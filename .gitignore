@@ -1,0 +1,8 @@
+/target/
+/.venv/
+__pycache__/
+*.duckdb
+*.duckdb.wal
+*.owner.lock
+*.so
+*.pyd

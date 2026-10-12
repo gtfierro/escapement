@@ -1,0 +1,18 @@
+[project]
+name = "softsensor-core"
+version = "0.1.0"
+description = "Python bindings for the atomic-epoch Rust time-series engine"
+requires-python = ">=3.11"
+dependencies = ["polars>=1.30,<2", "pyarrow>=20,<24"]
+
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "bindings/python/Cargo.toml"
+python-source = "python"
+module-name = "softsensor._native"
+# Reuse the Rust demo's dev build for local editable installs. Wheel builds keep
+# maturin's release default; this avoids rebuilding bundled DuckDB on uv sync.
+editable-profile = "dev"

@@ -1,0 +1,362 @@
+use crate::{
+    plan::{bindings, compile},
+    *,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, mpsc},
+    thread,
+};
+
+type InputKey = (String, Key);
+type InputRelation = BTreeMap<InputKey, InputRow>;
+
+fn selected(
+    snapshot: &Snapshot,
+    plan: &Plan,
+    op: &Operator,
+    limit: usize,
+) -> Result<InputRelation> {
+    let mut relation = BTreeMap::new();
+    for m in bindings(plan, op) {
+        if let Some(rows) = snapshot.streams.get(&m.stream) {
+            let end = m.valid_to.map_or(std::ops::Bound::Unbounded, |t| {
+                std::ops::Bound::Excluded((t, i64::MIN))
+            });
+            for (_, row) in rows.range((std::ops::Bound::Included((m.valid_from, i64::MIN)), end)) {
+                relation.insert(
+                    (m.role.clone(), row.key.clone()),
+                    InputRow {
+                        role: m.role.clone(),
+                        reading: row.clone(),
+                        context: m.context.clone(),
+                    },
+                );
+                if relation.len() > limit {
+                    return Err(Error::Capacity(format!("operator {} input rows", op.id)));
+                }
+            }
+        }
+    }
+    Ok(relation)
+}
+
+fn same_input(a: Option<&InputRow>, b: Option<&InputRow>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.reading.data == b.reading.data && a.context == b.context,
+        _ => false,
+    }
+}
+
+struct TaskResult {
+    streams: Snapshot,
+    lineage: Lineage,
+}
+
+fn evaluate_node(
+    old: &Snapshot,
+    candidate: &Snapshot,
+    op: &Operator,
+    executor: &dyn Executor,
+    rebuild: bool,
+    limits: &Limits,
+) -> Result<TaskResult> {
+    let plan = candidate.plan.as_ref().expect("active plan");
+    let unchanged = !rebuild
+        && bindings(plan, op).iter().all(|m| {
+            match (old.streams.get(&m.stream), candidate.streams.get(&m.stream)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        });
+    let new_inputs = if unchanged {
+        BTreeMap::new()
+    } else {
+        selected(candidate, plan, op, limits.max_input_rows)?
+    };
+    // Rebuild uses every observed group and all previous output keys. Incremental
+    // evaluation compares complete old/new selected rows, ignoring storage revisions.
+    let old_inputs = if rebuild || unchanged {
+        BTreeMap::new()
+    } else {
+        selected(old, plan, op, limits.max_input_rows)?
+    };
+    let mut groups = BTreeSet::new();
+    for key in old_inputs.keys().chain(new_inputs.keys()) {
+        if rebuild || !same_input(old_inputs.get(key), new_inputs.get(key)) {
+            groups.insert(op.window.group(key.1.time)?);
+        }
+    }
+    if rebuild {
+        for stream in op.outputs.values() {
+            for row in old.readings(stream) {
+                groups.insert(op.window.group(row.key.time)?);
+            }
+        }
+    }
+    if groups.len() > limits.max_groups_per_operator {
+        return Err(Error::Capacity(format!("operator {} groups", op.id)));
+    }
+    let mut by_group: BTreeMap<i64, Vec<InputRow>> =
+        groups.iter().map(|&g| (g, Vec::new())).collect();
+    let mut revisions = BTreeSet::new();
+    for row in new_inputs.into_values() {
+        let group = op.window.group(row.reading.key.time)?;
+        if let Some(rows) = by_group.get_mut(&group) {
+            revisions.insert((row.reading.key.clone(), row.reading.revision));
+            rows.push(row);
+        }
+    }
+    let memberships = bindings(plan, op);
+    let mut staged = Snapshot::default();
+    for stream in op.outputs.values() {
+        staged.streams.insert(
+            stream.clone(),
+            candidate.streams.get(stream).cloned().unwrap_or_default(),
+        );
+    }
+    let mut output_count = 0;
+    for (group, rows) in by_group {
+        let in_group: Vec<_> = memberships
+            .iter()
+            .filter(|m| match op.window {
+                Window::Pointwise => m.contains(group),
+                Window::Fixed { width_ns, .. } => {
+                    m.valid_from < group + width_ns && m.valid_to.is_none_or(|end| group < end)
+                }
+            })
+            .cloned()
+            .collect();
+        let input = GroupInput {
+            epoch: candidate.epoch,
+            applied_through: candidate.applied,
+            plan_id: plan.id.clone(),
+            graph_revision: plan.graph.revision.clone(),
+            group,
+            rows,
+            memberships: in_group,
+        };
+        let output = executor.evaluate(op, &input)?;
+        if output.keys().ne(op.outputs.keys()) {
+            return Err(invalid(format!("{} returned wrong ports", op.id)));
+        }
+        for (port, rows) in output {
+            output_count += rows.len();
+            if output_count > limits.max_output_rows {
+                return Err(Error::Capacity(format!("operator {} output rows", op.id)));
+            }
+            let stream = &op.outputs[&port];
+            let mut replacement = BTreeMap::new();
+            for row in rows {
+                if row.time != group || !row.data.value.is_finite() {
+                    return Err(invalid(
+                        "output must be finite and anchored at its group timestamp",
+                    ));
+                }
+                let key = Key {
+                    stream: stream.clone(),
+                    time: row.time,
+                    sample: row.sample,
+                };
+                if replacement.insert(key, row.data).is_some() {
+                    return Err(invalid("duplicate output key"));
+                }
+            }
+            let previous: Vec<_> = staged
+                .streams
+                .get(stream)
+                .expect("owned stream")
+                .range((group, i64::MIN)..=(group, i64::MAX))
+                .map(|(_, row)| row.clone())
+                .collect();
+            for row in &previous {
+                if replacement.get(&row.key) != Some(&row.data) {
+                    staged.delete(&row.key);
+                }
+            }
+            for (key, data) in replacement {
+                if staged.get(&key).is_none_or(|old| old.data != data) {
+                    // A rebuilt but unchanged row keeps its material revision,
+                    // matching the durable relation and avoiding fictitious lineage.
+                    let revision = old
+                        .get(&key)
+                        .filter(|r| r.data == data)
+                        .map_or(candidate.epoch, |r| r.revision);
+                    staged.put(Reading {
+                        key,
+                        data,
+                        revision,
+                    });
+                }
+            }
+        }
+    }
+    let previous = Snapshot {
+        streams: op
+            .outputs
+            .values()
+            .filter_map(|stream| {
+                old.streams
+                    .get(stream)
+                    .map(|rows| (stream.clone(), rows.clone()))
+            })
+            .collect(),
+        ..Snapshot::default()
+    };
+    let changed_rows = diff(&previous, &staged).len();
+    Ok(TaskResult {
+        streams: staged,
+        lineage: Lineage {
+            epoch: candidate.epoch,
+            plan_id: plan.id.clone(),
+            operator: op.id.clone(),
+            version: op.version.clone(),
+            input_epoch: old.epoch,
+            applied_through: candidate.applied,
+            groups: groups.into_iter().collect(),
+            input_revisions: revisions.into_iter().collect(),
+            changed_rows,
+        },
+    })
+}
+
+pub(crate) struct Evaluation {
+    pub snapshot: Snapshot,
+    pub lineage: Vec<Lineage>,
+    pub peak_workers: usize,
+}
+
+pub(crate) fn evaluate(
+    old: &Snapshot,
+    mut candidate: Snapshot,
+    executor: &Arc<dyn Executor>,
+    rebuild: bool,
+    limits: &Limits,
+) -> Result<Evaluation> {
+    let Some(plan) = candidate.plan.clone() else {
+        return Ok(Evaluation {
+            snapshot: candidate,
+            lineage: Vec::new(),
+            peak_workers: 0,
+        });
+    };
+    let compiled = compile(&plan)?;
+    let mut pending: Vec<_> = compiled.parents.iter().map(BTreeSet::len).collect();
+    let mut ready: VecDeque<_> = pending
+        .iter()
+        .enumerate()
+        .filter_map(|(i, count)| (*count == 0).then_some(i))
+        .collect();
+    let (sender, receiver) = mpsc::channel();
+    let mut lineage = Vec::new();
+    let mut peak = 0;
+    thread::scope(|scope| -> Result<()> {
+        let mut running = 0;
+        let mut completed = 0;
+        let mut failure = None;
+        while completed < plan.operators.len() {
+            while failure.is_none() && running < limits.workers && !ready.is_empty() {
+                let index = ready.pop_front().expect("ready task");
+                let op = &plan.operators[index];
+                let frozen = candidate.clone();
+                let sender = sender.clone();
+                let executor = executor.clone();
+                scope.spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        evaluate_node(old, &frozen, op, executor.as_ref(), rebuild, limits)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(Error::Execution(format!("operator {} panicked", op.id)))
+                    });
+                    let _ = sender.send((index, result));
+                });
+                running += 1;
+                peak = peak.max(running);
+            }
+            if running == 0 {
+                break;
+            }
+            let (index, result) = receiver
+                .recv()
+                .map_err(|_| Error::Execution("worker channel closed".into()))?;
+            running -= 1;
+            completed += 1;
+            match result {
+                Ok(result) if failure.is_none() => {
+                    for (stream, rows) in result.streams.streams {
+                        candidate.streams.insert(stream, rows);
+                    }
+                    lineage.push(result.lineage);
+                    // Completion, including zero delta, releases every dependent node.
+                    for &child in &compiled.children[index] {
+                        pending[child] -= 1;
+                        if pending[child] == 0 {
+                            ready.push_back(child);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if completed != plan.operators.len() {
+            return Err(invalid("scheduler did not finish the DAG"));
+        }
+        Ok(())
+    })?;
+    lineage.sort_by(|a, b| a.operator.cmp(&b.operator));
+    Ok(Evaluation {
+        snapshot: candidate,
+        lineage,
+        peak_workers: peak,
+    })
+}
+
+pub(crate) fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
+    let streams: BTreeSet<_> = old.streams.keys().chain(new.streams.keys()).collect();
+    let mut changes = Vec::new();
+    let empty = BTreeMap::new();
+    for stream in streams {
+        let a = old.streams.get(stream);
+        let b = new.streams.get(stream);
+        if matches!((a,b), (Some(a),Some(b)) if Arc::ptr_eq(a,b)) {
+            continue;
+        }
+        let a = a.map(Arc::as_ref).unwrap_or(&empty);
+        let b = b.map(Arc::as_ref).unwrap_or(&empty);
+        let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
+        for key in keys {
+            let before = a.get(key);
+            let after = b.get(key);
+            if before.map(|r| &r.data) == after.map(|r| &r.data) {
+                continue;
+            }
+            if let Some(row) = before {
+                changes.push(Change {
+                    epoch: new.epoch,
+                    ordinal: changes.len() as u64,
+                    weight: -1,
+                    row: row.clone(),
+                });
+            }
+            if let Some(row) = after {
+                changes.push(Change {
+                    epoch: new.epoch,
+                    ordinal: changes.len() as u64,
+                    weight: 1,
+                    row: row.clone(),
+                });
+            }
+        }
+    }
+    changes
+}

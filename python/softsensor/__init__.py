@@ -1,0 +1,110 @@
+"""Embedded Rust engine with small, typed helpers for dataflow declarations.
+
+Engine, mutations, receipts and snapshots are native PyO3 objects. The frozen
+dataclasses below only construct declarations; Rust validates and executes them.
+"""
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ._native import (
+    BusyError, CapacityError, ClosedError, Engine, EngineError, ExecutionError,
+    Mutation, PendingError, Reading, Receipt, RetryConflictError, Snapshot,
+    ValidationError, artifact_digest, resolve_turtle,
+)
+
+
+@dataclass(frozen=True)
+class Selection:
+    """One role in one entity group resolved by a named graph selector."""
+    selection: str
+    group: str
+    role: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "selection", "selection": self.selection,
+                "group": self.group, "role": self.role}
+
+
+@dataclass(frozen=True)
+class Streams:
+    """Explicit raw or derived streams, all assigned to a named input role."""
+    role: str
+    streams: Sequence[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "streams", "role": self.role, "streams": list(self.streams)}
+
+
+@dataclass(frozen=True)
+class FixedBucket:
+    """Half-open UTC buckets, emitting at bucket start."""
+    width_ns: int
+    origin_ns: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "fixed", "width_ns": self.width_ns, "origin_ns": self.origin_ns}
+
+
+@dataclass(frozen=True)
+class Pointwise:
+    """Read inputs and emit outputs at the same event timestamp."""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "pointwise"}
+
+
+@dataclass(frozen=True)
+class PythonFunction:
+    """Immutable module bytes + entrypoint. Editing the module requires redeploy."""
+    path: str
+    sha256: str
+    entrypoint: str
+
+    @classmethod
+    def from_file(cls, path: str | Path, entrypoint: str) -> "PythonFunction":
+        path = Path(path).resolve()
+        return cls(str(path), artifact_digest(path.read_bytes()), entrypoint)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "python", "path": self.path,
+                "sha256": self.sha256, "entrypoint": self.entrypoint}
+
+
+@dataclass(frozen=True)
+class Operator:
+    """A deterministic function with declared inputs, window and owned outputs."""
+    id: str
+    inputs: Sequence[Selection | Streams]
+    outputs: Mapping[str, str]
+    window: FixedBucket | Pointwise
+    function: PythonFunction | Mapping[str, Any]
+    version: str = "1"
+
+    def to_dict(self) -> dict[str, Any]:
+        function = self.function.to_dict() if isinstance(self.function, PythonFunction) else dict(self.function)
+        return {"id": self.id, "version": self.version,
+                "inputs": [item.to_dict() for item in self.inputs],
+                "outputs": dict(self.outputs), "window": self.window.to_dict(),
+                "function": function}
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Complete graph snapshot and dataflow; activate under a new immutable ID."""
+    id: str
+    graph: Mapping[str, Any]
+    operators: Sequence[Operator]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "graph": dict(self.graph),
+                "operators": [operator.to_dict() for operator in self.operators]}
+
+
+__all__ = [
+    "Engine", "Mutation", "Receipt", "Reading", "Snapshot", "Plan", "Operator",
+    "Selection", "Streams", "FixedBucket", "Pointwise", "PythonFunction",
+    "resolve_turtle", "artifact_digest", "EngineError", "ValidationError",
+    "RetryConflictError", "PendingError", "CapacityError", "BusyError",
+    "ExecutionError", "ClosedError",
+]

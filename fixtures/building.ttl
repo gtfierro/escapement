@@ -1,0 +1,7 @@
+@prefix brick: <https://brickschema.org/schema/Brick#> .
+@prefix ex: <urn:example:> .
+ex:R a brick:Room .
+ex:S a brick:Room .
+ex:A a brick:Temperature_Sensor ; brick:hasLocation ex:R .
+ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:R .
+ex:C a brick:Temperature_Sensor ; brick:hasLocation ex:S .

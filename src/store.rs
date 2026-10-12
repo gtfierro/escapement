@@ -1,0 +1,367 @@
+use crate::{
+    graph::{lineage_triples, plan_triples},
+    plan::digest,
+    *,
+};
+use duckdb::{Connection, OptionalExt, params};
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+};
+
+pub(crate) struct Store {
+    pub db: Connection,
+    pub snapshot: Snapshot,
+    // A second Engine in the same process must not maintain a stale private cache.
+    // DuckDB's own file lock already excludes other writer processes.
+    _owner: Option<File>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let path = if path == Path::new(":memory:") {
+            path.to_path_buf()
+        } else if path.exists() {
+            std::fs::canonicalize(path)?
+        } else {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::canonicalize(parent)?.join(
+                path.file_name()
+                    .ok_or_else(|| invalid("database path must name a file"))?,
+            )
+        };
+        let owner = if path == Path::new(":memory:") {
+            None
+        } else {
+            let mut lock_path = path.as_os_str().to_os_string();
+            lock_path.push(".owner.lock");
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            lock.try_lock()
+                .map_err(|e| invalid(format!("database already owned or lock unavailable: {e}")))?;
+            Some(lock)
+        };
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS state (
+            singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
+            epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL, plan VARCHAR);
+            INSERT INTO state SELECT 1, 1, 0, 0, 1, NULL WHERE NOT EXISTS (SELECT 1 FROM state);
+            CREATE TABLE IF NOT EXISTS inbox (
+                seq UBIGINT PRIMARY KEY, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
+                digest VARCHAR NOT NULL, payload VARCHAR NOT NULL, UNIQUE(source, request_id));
+            CREATE TABLE IF NOT EXISTS readings (
+                stream VARCHAR, event_time BIGINT, sample BIGINT, value DOUBLE NOT NULL,
+                quality UINTEGER NOT NULL, revision UBIGINT NOT NULL,
+                PRIMARY KEY(stream, event_time, sample));
+            CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
+            CREATE TABLE IF NOT EXISTS changes (epoch UBIGINT, ordinal UBIGINT, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, ordinal));
+            CREATE TABLE IF NOT EXISTS lineage (epoch UBIGINT, operator VARCHAR, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, operator));
+            CREATE TABLE IF NOT EXISTS provenance (id UBIGINT PRIMARY KEY, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL, projected BOOLEAN NOT NULL);")?;
+        let (version, epoch, applied, plan): (u32, u64, u64, Option<String>) = db.query_row(
+            "SELECT schema_version, epoch, applied, plan FROM state WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if version != 1 {
+            return Err(invalid("unsupported database schema"));
+        }
+        let mut snapshot = Snapshot {
+            epoch,
+            applied,
+            plan: plan.map(|p| serde_json::from_str(&p)).transpose()?,
+            ..Snapshot::default()
+        };
+        {
+            let mut statement = db.prepare("SELECT stream, event_time, sample, value, quality, revision FROM readings ORDER BY stream, event_time, sample")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                snapshot.put(Reading {
+                    key: Key {
+                        stream: row.get(0)?,
+                        time: row.get(1)?,
+                        sample: row.get(2)?,
+                    },
+                    data: Value {
+                        value: row.get(3)?,
+                        quality: row.get(4)?,
+                    },
+                    revision: row.get(5)?,
+                });
+            }
+        }
+        Ok(Self {
+            db,
+            snapshot,
+            _owner: owner,
+        })
+    }
+
+    pub fn submit(
+        &mut self,
+        source: &str,
+        request_id: &str,
+        request: &Request,
+        limits: &Limits,
+    ) -> Result<Receipt> {
+        let payload = serde_json::to_string(request)?;
+        let hash = digest(payload.as_bytes());
+        let previous: Option<(u64, String)> = self
+            .db
+            .query_row(
+                "SELECT seq, digest FROM inbox WHERE source=? AND request_id=?",
+                params![source, request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sequence, previous)) = previous {
+            return if previous == hash {
+                Ok(Receipt { sequence })
+            } else {
+                Err(Error::RetryConflict)
+            };
+        }
+        if payload.len() > limits.max_request_bytes {
+            return Err(Error::Capacity("request bytes".into()));
+        }
+        let (sequence, applied): (u64, u64) =
+            self.db
+                .query_row("SELECT next_seq, applied FROM state", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        if sequence - applied > limits.max_pending_requests as u64 {
+            return Err(Error::Capacity("pending requests".into()));
+        }
+        let next = sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("inbox sequence overflow"))?;
+        let tx = self.db.transaction()?;
+        let reserve = |stream: &str, kind: &str| -> Result<()> {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT kind FROM stream_kinds WHERE stream=?",
+                    [stream],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing.is_some_and(|previous| previous != kind) {
+                return Err(invalid(format!(
+                    "stream {stream} has conflicting source/derived ownership"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO stream_kinds VALUES (?, ?) ON CONFLICT DO NOTHING",
+                params![stream, kind],
+            )?;
+            Ok(())
+        };
+        match request {
+            Request::Mutations { mutations } => {
+                for mutation in mutations {
+                    reserve(&mutation.key().stream, "source")?;
+                }
+            }
+            Request::Activate { plan } => {
+                let plan_digest = digest(&serde_json::to_vec(plan)?);
+                let existing: Option<String> = tx
+                    .query_row("SELECT digest FROM plans WHERE id=?", [&plan.id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if existing.is_some_and(|previous| previous != plan_digest) {
+                    return Err(invalid("plan ID is immutable; use a new ID"));
+                }
+                tx.execute(
+                    "INSERT INTO plans VALUES (?, ?) ON CONFLICT DO NOTHING",
+                    params![plan.id, plan_digest],
+                )?;
+                for operator in &plan.operators {
+                    let hash = digest(&serde_json::to_vec(operator)?);
+                    let existing: Option<String> = tx
+                        .query_row(
+                            "SELECT digest FROM definitions WHERE id=? AND version=?",
+                            params![operator.id, operator.version],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if existing.is_some_and(|previous| previous != hash) {
+                        return Err(invalid("operator version is immutable; use a new version"));
+                    }
+                    tx.execute(
+                        "INSERT INTO definitions VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                        params![operator.id, operator.version, hash],
+                    )?;
+                    for stream in operator.outputs.values() {
+                        reserve(stream, "derived")?;
+                    }
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO inbox VALUES (?, ?, ?, ?, ?)",
+            params![sequence, source, request_id, hash, payload],
+        )?;
+        tx.execute("UPDATE state SET next_seq=? WHERE singleton=1", [next])?;
+        tx.commit()?;
+        Ok(Receipt { sequence })
+    }
+
+    pub fn prefix(&self, limit: usize) -> Result<Vec<(u64, Request)>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT seq, payload FROM inbox WHERE seq>? ORDER BY seq LIMIT ?")?;
+        let mut rows = statement.query(params![self.snapshot.applied, limit as u64])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(1)?;
+            result.push((row.get(0)?, serde_json::from_str(&payload)?));
+        }
+        Ok(result)
+    }
+
+    pub fn publish(
+        &mut self,
+        snapshot: Snapshot,
+        changes: &[Change],
+        lineage: &[Lineage],
+        plan_changed: bool,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for change in changes {
+            let key = &change.row.key;
+            if change.weight == -1 {
+                tx.execute(
+                    "DELETE FROM readings WHERE stream=? AND event_time=? AND sample=?",
+                    params![key.stream, key.time, key.sample],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO readings VALUES (?, ?, ?, ?, ?, ?)",
+                    params![
+                        key.stream,
+                        key.time,
+                        key.sample,
+                        change.row.data.value,
+                        change.row.data.quality,
+                        change.row.revision
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO changes VALUES (?, ?, ?)",
+                params![change.epoch, change.ordinal, serde_json::to_string(change)?],
+            )?;
+        }
+        let mut outbox_id: u64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM provenance", [], |r| {
+                r.get(0)
+            })?;
+        let mut outbox = |triples: String| -> Result<()> {
+            outbox_id = outbox_id
+                .checked_add(1)
+                .ok_or_else(|| invalid("outbox sequence overflow"))?;
+            tx.execute(
+                "INSERT INTO provenance VALUES (?, ?, ?, false)",
+                params![outbox_id, snapshot.epoch, triples],
+            )?;
+            Ok(())
+        };
+        if plan_changed && let Some(plan) = &snapshot.plan {
+            outbox(plan_triples(plan, snapshot.epoch)?)?;
+        }
+        for record in lineage {
+            tx.execute(
+                "INSERT INTO lineage VALUES (?, ?, ?)",
+                params![
+                    record.epoch,
+                    record.operator,
+                    serde_json::to_string(record)?
+                ],
+            )?;
+            outbox(lineage_triples(
+                record,
+                snapshot.plan.as_ref().expect("lineage has active plan"),
+            )?)?;
+        }
+        tx.execute(
+            "UPDATE state SET epoch=?, applied=?, plan=? WHERE singleton=1",
+            params![
+                snapshot.epoch,
+                snapshot.applied,
+                snapshot
+                    .plan
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?
+            ],
+        )?;
+        // Used by recovery tests at the actual transaction boundary, after writes.
+        before_commit()?;
+        tx.commit()?;
+        self.snapshot = snapshot;
+        Ok(())
+    }
+
+    pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
+        let mut statement = self.db.prepare("SELECT payload FROM changes WHERE epoch>? OR (epoch=? AND ordinal>?) ORDER BY epoch, ordinal LIMIT ?")?;
+        let mut rows = statement.query(params![epoch, epoch, ordinal, limit as u64])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(0)?;
+            result.push(serde_json::from_str(&payload)?);
+        }
+        Ok(result)
+    }
+
+    pub fn lineage(&self, epoch: u64) -> Result<Vec<Lineage>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT payload FROM lineage WHERE epoch=? ORDER BY operator")?;
+        let mut rows = statement.query([epoch])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(0)?;
+            result.push(serde_json::from_str(&payload)?);
+        }
+        Ok(result)
+    }
+
+    pub fn provenance(&self, limit: usize) -> Result<Vec<ProvenanceRecord>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, epoch, triples FROM provenance WHERE NOT projected ORDER BY id LIMIT ?",
+        )?;
+        let mut rows = statement.query([limit as u64])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(ProvenanceRecord {
+                id: row.get(0)?,
+                epoch: row.get(1)?,
+                triples: row.get(2)?,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn ack_provenance(&mut self, id: u64) -> Result<()> {
+        let exists: u64 =
+            self.db
+                .query_row("SELECT COUNT(*) FROM provenance WHERE id=?", [id], |r| {
+                    r.get(0)
+                })?;
+        if exists == 0 {
+            return Err(invalid("unknown provenance cursor"));
+        }
+        self.db
+            .execute("UPDATE provenance SET projected=true WHERE id<=?", [id])?;
+        Ok(())
+    }
+}

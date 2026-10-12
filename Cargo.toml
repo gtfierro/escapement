@@ -1,0 +1,24 @@
+[package]
+name = "softsensor-core"
+version = "0.1.0"
+edition = "2024"
+description = "An atomic-epoch materialized view engine for contextual time series"
+license = "MIT"
+
+[workspace]
+members = ["bindings/python"]
+default-members = ["."]
+resolver = "3"
+
+[dependencies]
+duckdb = { version = "=1.4.4", features = ["bundled"] }
+arrow-ipc = "=56.2.1"
+oxigraph = { version = "=0.5.11", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tempfile = "3"
+
+[profile.dev]
+debug = 1

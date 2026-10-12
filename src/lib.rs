@@ -1,0 +1,48 @@
+//! Atomic epochs over keyed time-series relations. See CORE.md for the contract.
+mod engine;
+mod executor;
+pub mod graph;
+mod model;
+mod plan;
+mod scheduler;
+mod store;
+
+pub use engine::{Engine, Limits};
+pub use executor::{Executor, NativeExecutor, PythonExecutor};
+pub use model::*;
+pub use plan::digest as artifact_digest;
+pub use plan::validate_plan;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid declaration or data: {0}")]
+    Invalid(String),
+    #[error("request identity reused with different content")]
+    RetryConflict,
+    #[error("admission limit exceeded: {0}")]
+    Capacity(String),
+    #[error("receipt {0} has not been applied")]
+    Pending(u64),
+    #[error("execution failed: {0}")]
+    Execution(String),
+    #[error("another epoch is running")]
+    Busy,
+    #[error("injected failure before commit")]
+    InjectedFailure,
+    #[error("internal synchronization failure")]
+    Poisoned,
+    #[error(transparent)]
+    Database(#[from] duckdb::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Arrow(#[from] duckdb::arrow::error::ArrowError),
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}

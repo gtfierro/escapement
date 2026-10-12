@@ -1,0 +1,520 @@
+#[path = "../examples/support/mod.rs"]
+mod support;
+use softsensor_core::*;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use support::*;
+
+fn open(path: &std::path::Path, workers: usize) -> Engine {
+    Engine::open(
+        path,
+        Limits {
+            workers,
+            ..Limits::default()
+        },
+        Arc::new(NativeExecutor),
+    )
+    .unwrap()
+}
+
+fn setup(engine: &Engine) -> Receipt {
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    let receipt = ingest(
+        engine,
+        "initial",
+        vec![
+            put(A, 1, 20.0),
+            put(A, 2, 24.0),
+            put(B, 3, 30.0),
+            put(C, 1, 100.0),
+        ],
+    );
+    engine.step().unwrap();
+    receipt
+}
+
+#[test]
+fn correction_membership_deletion_and_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let mut engine = open(&path, 4);
+    let receipt = setup(&engine);
+    let pinned = engine.read_after(receipt, Duration::ZERO).unwrap();
+    assert_eq!(value(&pinned, R), Some(26.0));
+    assert_eq!(value(&pinned, RA), Some(26.0));
+    let same = ingest(
+        &engine,
+        "initial",
+        vec![
+            put(A, 1, 20.0),
+            put(A, 2, 24.0),
+            put(B, 3, 30.0),
+            put(C, 1, 100.0),
+        ],
+    );
+    assert_eq!(same, receipt);
+    assert!(engine.step().unwrap().is_none());
+    assert!(matches!(
+        engine.submit(
+            "sensors",
+            "initial",
+            Request::Mutations { mutations: vec![] }
+        ),
+        Err(Error::RetryConflict)
+    ));
+    let correction = ingest(&engine, "correction", vec![put(B, 3, 20.0)]);
+    assert!(matches!(
+        engine.read_after(correction, Duration::ZERO),
+        Err(Error::Pending(_))
+    ));
+    engine.step().unwrap();
+    assert_eq!(value(&engine.snapshot().unwrap(), R), Some(21.0));
+    assert_eq!(value(&engine.snapshot().unwrap(), RA), None);
+    assert_eq!(value(&pinned, R), Some(26.0));
+    drop(engine);
+    engine = open(&path, 4);
+    assert_eq!(value(&engine.snapshot().unwrap(), R), Some(21.0));
+    let graph = graph_without_b(plan(false));
+    engine
+        .submit("admin", "graph", Request::Activate { plan: graph })
+        .unwrap();
+    engine.step().unwrap();
+    assert_eq!(value(&engine.snapshot().unwrap(), R), Some(22.0));
+    for (id, mutations, expected, alarm) in [
+        ("late", vec![put(A, 4, 40.0)], Some(28.0), Some(28.0)),
+        ("remove-late", vec![delete(A, 4)], Some(22.0), None),
+        ("remove-last", vec![delete(A, 1), delete(A, 2)], None, None),
+    ] {
+        let receipt = ingest(&engine, id, mutations);
+        engine.step().unwrap();
+        let snapshot = engine.read_after(receipt, Duration::ZERO).unwrap();
+        assert_eq!(value(&snapshot, R), expected);
+        assert_eq!(value(&snapshot, RA), alarm);
+    }
+    let feed = engine.changes(0, 0, 10000).unwrap();
+    assert!(
+        feed.iter()
+            .any(|c| c.weight == -1 && c.row.key.stream == RA && c.row.data.value == 26.0)
+    );
+    let outbox = engine.provenance(1000).unwrap();
+    let rdf = oxigraph::store::Store::new().unwrap();
+    for record in &outbox {
+        rdf.load_from_reader(oxigraph::io::RdfFormat::NTriples, record.triples.as_bytes())
+            .unwrap();
+    }
+    assert!(outbox.iter().any(|r| r.triples.contains("readsStream")));
+    let last = outbox.last().unwrap().id;
+    engine.ack_provenance(last).unwrap();
+    engine.ack_provenance(last).unwrap();
+    assert!(engine.provenance(10).unwrap().is_empty());
+    drop(engine);
+    assert!(open(&path, 2).provenance(10).unwrap().is_empty());
+}
+
+// Independent oracle: regroup every source reading from scratch, with no engine
+// affected-key methods or native executor. Exact fixture functions only.
+fn oracle(source: &BTreeMap<Key, f64>, plan: &Plan) -> BTreeMap<Key, f64> {
+    let mut expected = BTreeMap::new();
+    let mut room_buckets = BTreeMap::<(String, i64), BTreeMap<String, Vec<f64>>>::new();
+    for (key, value) in source {
+        let mut seen = std::collections::BTreeSet::new();
+        for m in &plan.graph.memberships {
+            if key.stream == m.stream
+                && key.time >= m.valid_from
+                && m.valid_to.is_none_or(|end| key.time < end)
+                && seen.insert(m.group.clone())
+            {
+                let start = key.time.div_euclid(5 * MINUTE) * 5 * MINUTE;
+                room_buckets
+                    .entry((m.group.clone(), start))
+                    .or_default()
+                    .entry(key.stream.clone())
+                    .or_default()
+                    .push(*value);
+            }
+        }
+    }
+    let mut totals = BTreeMap::<i64, f64>::new();
+    for ((room, start), sensors) in room_buckets {
+        let mean = sensors
+            .values()
+            .map(|v| v.iter().sum::<f64>() / v.len() as f64)
+            .sum::<f64>()
+            / sensors.len() as f64;
+        let (output, alarm) = if room == ROOM_R { (R, RA) } else { (S, SA) };
+        expected.insert(Key::new(output, start), mean);
+        if mean > 25.0 {
+            expected.insert(Key::new(alarm, start), mean);
+        }
+        *totals.entry(start).or_default() += mean;
+    }
+    for (t, total) in totals {
+        expected.insert(Key::new(TOTAL, t), total);
+    }
+    expected
+}
+
+fn assert_outputs(engine: &Engine, expected: &BTreeMap<Key, f64>) {
+    let snapshot = engine.snapshot().unwrap();
+    let actual: BTreeMap<_, _> = snapshot
+        .all_readings()
+        .filter(|r| [R, S, RA, SA, TOTAL].contains(&r.key.stream.as_str()))
+        .map(|r| (r.key.clone(), r.data.value))
+        .collect();
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
+    for (key, value) in expected {
+        assert!(
+            (actual[key] - value).abs() < 1e-10,
+            "{key:?}: {} != {value}",
+            actual[key]
+        );
+    }
+}
+
+#[test]
+fn randomized_incremental_matches_serial_and_full_recompute() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = [
+        directory.path().join("serial.duckdb"),
+        directory.path().join("parallel.duckdb"),
+    ];
+    let mut engines = [open(&paths[0], 1), open(&paths[1], 4)];
+    let mut plan = plan(false);
+    for engine in &engines {
+        engine
+            .submit(
+                "admin",
+                "initial-plan",
+                Request::Activate { plan: plan.clone() },
+            )
+            .unwrap();
+    }
+    let mut source = BTreeMap::new();
+    let mut random = 42_u64;
+    for index in 0..120 {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let stream = [A, B, C][(random as usize >> 9) % 3];
+        let minute = ((random >> 22) % 20) as i64;
+        let key = Key::new(stream, BASE + minute * MINUTE);
+        let mutation = if random.is_multiple_of(5) {
+            source.remove(&key);
+            Mutation::Delete { key }
+        } else {
+            let value = ((random >> 35) % 50) as f64;
+            source.insert(key.clone(), value);
+            Mutation::Put {
+                key,
+                data: Value::new(value),
+            }
+        };
+        for engine in &engines {
+            ingest(engine, &format!("reading-{index}"), vec![mutation.clone()]);
+        }
+        if index % 13 == 0 {
+            plan.id = format!("P-{index}");
+            plan.graph.revision = format!("G-{index}");
+            for m in &mut plan.graph.memberships {
+                if m.stream == B {
+                    m.group = if index % 2 == 0 { ROOM_S } else { ROOM_R }.into();
+                    m.valid_from = BASE + (index % 7) * MINUTE;
+                    m.valid_to = (index % 3 == 0).then_some(BASE + 17 * MINUTE);
+                }
+            }
+            for engine in &engines {
+                engine
+                    .submit(
+                        "admin",
+                        &format!("plan-{index}"),
+                        Request::Activate { plan: plan.clone() },
+                    )
+                    .unwrap();
+            }
+        }
+        let expected = oracle(&source, &plan);
+        for engine in &engines {
+            engine.step().unwrap();
+            assert_outputs(engine, &expected);
+        }
+        if index % 29 == 0 {
+            drop(engines);
+            engines = [open(&paths[0], 1), open(&paths[1], 4)];
+            for engine in &engines {
+                assert_outputs(engine, &expected);
+            }
+        }
+    }
+}
+
+struct ObservedExecutor {
+    first_pair: Barrier,
+    active: AtomicUsize,
+    max: AtomicUsize,
+    done: Mutex<Vec<String>>,
+}
+impl Executor for ObservedExecutor {
+    fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max.fetch_max(active, Ordering::SeqCst);
+        if op.id.ends_with("mean") {
+            self.first_pair.wait(); // Test would deadlock if the scheduler serialized the roots.
+            if op.id == "S-mean" {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if op.id == "building" {
+            let done = self.done.lock().unwrap();
+            assert!(done.contains(&"R-mean".into()) && done.contains(&"S-mean".into()));
+        }
+        let result = NativeExecutor.evaluate(op, input);
+        self.done.lock().unwrap().push(op.id.clone());
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+#[test]
+fn shared_sources_run_in_parallel_and_diamond_waits() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(ObservedExecutor {
+        first_pair: Barrier::new(2),
+        active: AtomicUsize::new(0),
+        max: AtomicUsize::new(0),
+        done: Mutex::new(Vec::new()),
+    });
+    let engine = Engine::open(
+        directory.path().join("data.duckdb"),
+        Limits::default(),
+        executor.clone(),
+    )
+    .unwrap();
+    let mut plan = plan(false);
+    // Two room operators share raw A, but own disjoint outputs.
+    let mut shared = plan
+        .graph
+        .memberships
+        .iter()
+        .find(|m| m.stream == A)
+        .unwrap()
+        .clone();
+    shared.group = ROOM_S.into();
+    plan.graph.memberships.push(shared);
+    engine
+        .submit("admin", "plan", Request::Activate { plan })
+        .unwrap();
+    ingest(&engine, "initial", vec![put(A, 1, 20.0)]);
+    engine.step().unwrap();
+    assert!(executor.max.load(Ordering::SeqCst) >= 2);
+    assert_eq!(value(&engine.snapshot().unwrap(), TOTAL), Some(40.0));
+    // Change R inputs but preserve R's average; the building still runs from S's
+    // delta, after BOTH predecessors complete, one of which emitted no delta.
+    executor.done.lock().unwrap().clear();
+    ingest(&engine, "second", vec![put(B, 3, 20.0), put(C, 1, 40.0)]);
+    let report = engine.step().unwrap().unwrap();
+    assert_eq!(report.evaluated_groups["building"], 1);
+    assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
+    assert_eq!(value(&engine.snapshot().unwrap(), TOTAL), Some(50.0));
+}
+
+#[test]
+fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
+    struct Blocking {
+        entered: Barrier,
+        release: Barrier,
+    }
+    impl Executor for Blocking {
+        fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+            if op.id == "R-mean" {
+                self.entered.wait();
+                self.release.wait();
+            }
+            NativeExecutor.evaluate(op, input)
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let blocker = Arc::new(Blocking {
+        entered: Barrier::new(2),
+        release: Barrier::new(2),
+    });
+    let engine = Engine::open(
+        directory.path().join("data.duckdb"),
+        Limits::default(),
+        blocker.clone(),
+    )
+    .unwrap();
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    let initial = ingest(&engine, "initial", vec![put(A, 1, 20.0)]);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| engine.step().unwrap());
+        blocker.entered.wait();
+        assert_eq!(engine.snapshot().unwrap().epoch, 0);
+        let next = ingest(&engine, "next", vec![put(A, 1, 40.0)]);
+        assert!(matches!(engine.step(), Err(Error::Busy)));
+        assert!(matches!(
+            engine.read_after(initial, Duration::ZERO),
+            Err(Error::Pending(_))
+        ));
+        blocker.release.wait();
+        worker.join().unwrap();
+        assert_eq!(engine.snapshot().unwrap().applied, initial.sequence);
+        assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
+        assert!(matches!(
+            engine.read_after(next, Duration::ZERO),
+            Err(Error::Pending(_))
+        ));
+        let next_worker = scope.spawn(|| engine.step().unwrap());
+        blocker.entered.wait();
+        blocker.release.wait();
+        next_worker.join().unwrap();
+        assert_eq!(
+            value(&engine.read_after(next, Duration::ZERO).unwrap(), R),
+            Some(40.0)
+        );
+    });
+}
+
+#[test]
+fn rollback_preserves_frontier_feed_outbox_and_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let engine = open(&path, 4);
+    setup(&engine);
+    let before = engine.snapshot().unwrap();
+    let feed_len = engine.changes(0, 0, 1000).unwrap().len();
+    let provenance_len = engine.provenance(1000).unwrap().len();
+    let receipt = ingest(&engine, "correction", vec![put(B, 3, 20.0)]);
+    assert!(matches!(
+        engine.step_at_commit(|| Err(Error::InjectedFailure)),
+        Err(Error::InjectedFailure)
+    ));
+    assert_eq!(engine.snapshot().unwrap().epoch, before.epoch);
+    assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), feed_len);
+    assert_eq!(engine.provenance(1000).unwrap().len(), provenance_len);
+    drop(engine);
+    let engine = open(&path, 4);
+    assert_eq!(value(&engine.snapshot().unwrap(), R), Some(26.0));
+    engine.step().unwrap();
+    assert_eq!(
+        value(&engine.read_after(receipt, Duration::ZERO).unwrap(), R),
+        Some(21.0)
+    );
+    assert_eq!(engine.lineage(2).unwrap().len(), 5);
+}
+
+#[test]
+fn no_op_epochs_keep_revisions_stable_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let engine = open(&path, 4);
+    setup(&engine);
+    let before: Vec<_> = engine.snapshot().unwrap().all_readings().cloned().collect();
+    ingest(&engine, "up", vec![put(A, 1, 99.0)]);
+    ingest(&engine, "down", vec![put(A, 1, 20.0)]);
+    assert_eq!(engine.step().unwrap().unwrap().changes, 0);
+    assert!(
+        engine
+            .lineage(2)
+            .unwrap()
+            .iter()
+            .all(|record| record.changed_rows == 0)
+    );
+    assert_eq!(
+        engine
+            .snapshot()
+            .unwrap()
+            .all_readings()
+            .cloned()
+            .collect::<Vec<_>>(),
+        before
+    );
+    let mut replacement = plan(false);
+    replacement.id = "same-content-new-id".into();
+    engine
+        .submit("admin", "rebuild", Request::Activate { plan: replacement })
+        .unwrap();
+    assert_eq!(engine.step().unwrap().unwrap().changes, 0);
+    let rebuilt_lineage = engine.lineage(3).unwrap();
+    assert_eq!(rebuilt_lineage.len(), 5);
+    assert!(
+        rebuilt_lineage
+            .iter()
+            .all(|record| record.changed_rows == 0)
+    );
+    assert_eq!(
+        engine
+            .snapshot()
+            .unwrap()
+            .all_readings()
+            .cloned()
+            .collect::<Vec<_>>(),
+        before
+    );
+    drop(engine);
+    assert_eq!(
+        open(&path, 4)
+            .snapshot()
+            .unwrap()
+            .all_readings()
+            .cloned()
+            .collect::<Vec<_>>(),
+        before
+    );
+}
+
+#[test]
+fn shuffled_distinct_readings_and_epoch_batch_sizes_converge() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut source = BTreeMap::new();
+    let mutations: Vec<_> = (0..24)
+        .map(|i| {
+            let stream = [A, B, C][(i % 3) as usize];
+            let key = Key::new(stream, BASE + (i % 19) * MINUTE);
+            let value = (i + 10) as f64;
+            source.insert(key.clone(), value);
+            Mutation::Put {
+                key,
+                data: Value::new(value),
+            }
+        })
+        .collect();
+    let p = plan(false);
+    let expected = oracle(&source, &p);
+    for size in [1, 3, 128] {
+        let e = Engine::open(
+            directory.path().join(format!("batch-{size}.duckdb")),
+            Limits {
+                epoch_requests: size,
+                ..Limits::default()
+            },
+            Arc::new(NativeExecutor),
+        )
+        .unwrap();
+        e.submit("admin", "plan", Request::Activate { plan: p.clone() })
+            .unwrap();
+        let mut shuffled = mutations.clone();
+        if size == 3 {
+            shuffled.reverse();
+        }
+        if size == 128 {
+            shuffled.rotate_left(7);
+        }
+        for (index, mutation) in shuffled.into_iter().enumerate() {
+            ingest(&e, &format!("{index}"), vec![mutation]);
+        }
+        while e.step().unwrap().is_some() {}
+        assert_outputs(&e, &expected);
+    }
+}

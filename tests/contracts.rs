@@ -1,0 +1,357 @@
+#[path = "../examples/support/mod.rs"]
+mod support;
+use softsensor_core::*;
+use std::{collections::BTreeMap, sync::Arc};
+use support::*;
+
+fn engine(directory: &tempfile::TempDir, limits: Limits) -> Engine {
+    Engine::open(
+        directory.path().join("data.duckdb"),
+        limits,
+        Arc::new(NativeExecutor),
+    )
+    .unwrap()
+}
+
+#[test]
+fn rejects_cycles_conflicting_outputs_and_ambiguous_context() {
+    let mut p = plan(false);
+    p.operators[0].outputs.insert("other".into(), S.into());
+    assert!(validate_plan(&p).is_err());
+    let mut p = plan(false);
+    p.operators[0].inputs = vec![Input::Streams {
+        role: "feedback".into(),
+        streams: vec![TOTAL.into()],
+    }];
+    assert!(validate_plan(&p).is_err());
+    let mut p = plan(false);
+    let mut m = p.graph.memberships[0].clone();
+    m.context.insert("unit".into(), "K".into());
+    p.graph.memberships.push(m);
+    assert!(validate_plan(&p).is_err());
+}
+
+#[test]
+fn admission_identity_limits_and_reserved_ownership_are_durable() {
+    let directory = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        max_pending_requests: 1,
+        ..Limits::default()
+    };
+    let e = engine(&directory, limits.clone());
+    let initial_plan = plan(false);
+    let first = e
+        .submit(
+            "admin",
+            "plan",
+            Request::Activate {
+                plan: initial_plan.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        e.submit("admin", "plan", Request::Activate { plan: initial_plan })
+            .unwrap(),
+        first
+    );
+    assert!(matches!(
+        e.submit("sensors", "full", Request::Mutations { mutations: vec![] }),
+        Err(Error::Capacity(_))
+    ));
+    e.step().unwrap();
+    assert!(
+        e.submit(
+            "sensors",
+            "owned",
+            Request::Mutations {
+                mutations: vec![put(R, 1, 2.0)]
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        e.submit(
+            "sensors",
+            "dupe",
+            Request::Mutations {
+                mutations: vec![put(A, 1, 2.0), put(A, 1, 3.0)]
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        e.submit(
+            "sensors",
+            "nan",
+            Request::Mutations {
+                mutations: vec![put(A, 1, f64::NAN)]
+            }
+        )
+        .is_err()
+    );
+    let mut reuse = plan(false);
+    reuse.graph.revision = "changed".into();
+    assert!(
+        e.submit("admin", "changed", Request::Activate { plan: reuse })
+            .is_err()
+    );
+    let mut remove = plan(false);
+    remove.id = "empty".into();
+    remove.operators.clear();
+    e.submit("admin", "remove", Request::Activate { plan: remove })
+        .unwrap();
+    e.step().unwrap();
+    drop(e);
+    let e = engine(&directory, limits);
+    assert!(
+        e.submit(
+            "sensors",
+            "still-owned",
+            Request::Mutations {
+                mutations: vec![put(R, 1, 2.0)]
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn single_owner_prevents_multiple_private_snapshot_caches() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = engine(&directory, Limits::default());
+    assert!(
+        Engine::open(
+            directory.path().join("data.duckdb"),
+            Limits::default(),
+            Arc::new(NativeExecutor)
+        )
+        .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let alias = directory.path().join("alias.duckdb");
+        std::os::unix::fs::symlink(directory.path().join("data.duckdb"), &alias).unwrap();
+        assert!(Engine::open(alias, Limits::default(), Arc::new(NativeExecutor)).is_err());
+    }
+    drop(first);
+    engine(&directory, Limits::default());
+}
+
+#[test]
+fn request_and_computation_limits_fail_without_partial_publication() {
+    for limits in [
+        Limits {
+            max_mutations: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_request_bytes: 10,
+            ..Limits::default()
+        },
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let e = engine(&directory, limits);
+        assert!(matches!(
+            e.submit(
+                "source",
+                "oversized",
+                Request::Mutations {
+                    mutations: vec![put(A, 1, 1.0), put(A, 6, 2.0)]
+                }
+            ),
+            Err(Error::Capacity(_))
+        ));
+        assert!(e.step().unwrap().is_none());
+    }
+    for limits in [
+        Limits {
+            max_input_rows: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_groups_per_operator: 1,
+            ..Limits::default()
+        },
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let e = engine(&directory, limits);
+        e.submit("admin", "plan", Request::Activate { plan: plan(false) })
+            .unwrap();
+        ingest(
+            &e,
+            "over-compute-limit",
+            vec![put(A, 1, 1.0), put(A, 6, 2.0)],
+        );
+        assert!(matches!(e.step(), Err(Error::Capacity(_))));
+        assert_eq!(e.snapshot().unwrap().epoch, 0);
+        assert!(e.changes(0, 0, 10).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn buckets_use_floor_half_open_edges_and_checked_arithmetic() {
+    let window = Window::Fixed {
+        width_ns: 5,
+        origin_ns: 0,
+    };
+    assert_eq!(window.group(-1).unwrap(), -5);
+    assert_eq!(window.group(0).unwrap(), 0);
+    assert_eq!(window.group(4).unwrap(), 0);
+    assert_eq!(window.group(5).unwrap(), 5);
+    assert!(window.group(i64::MAX).is_err());
+    assert!(window.group(i64::MIN).is_err());
+    let shifted = Window::Fixed {
+        width_ns: 5,
+        origin_ns: 2,
+    };
+    assert_eq!(shifted.group(1).unwrap(), -3);
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(&e, "edges", vec![put(A, 4, 20.0), put(A, 5, 40.0)]);
+    e.step().unwrap();
+    let snapshot = e.snapshot().unwrap();
+    assert_eq!(snapshot.get(&Key::new(R, BASE)).unwrap().data.value, 20.0);
+    assert_eq!(
+        snapshot
+            .get(&Key::new(R, BASE + 5 * MINUTE))
+            .unwrap()
+            .data
+            .value,
+        40.0
+    );
+}
+
+#[test]
+fn plan_rebuild_clears_old_geometry_and_removed_outputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    let mut p = plan(false);
+    e.submit("admin", "plan", Request::Activate { plan: p.clone() })
+        .unwrap();
+    ingest(
+        &e,
+        "readings",
+        vec![put(A, 1, 20.0), put(A, 6, 40.0), put(C, 1, 70.0)],
+    );
+    e.step().unwrap();
+    p.id = "wide-window".into();
+    p.operators[0].version = "2".into();
+    p.operators[0].window = Window::Fixed {
+        width_ns: 10 * MINUTE,
+        origin_ns: 0,
+    };
+    e.submit("admin", "wide", Request::Activate { plan: p.clone() })
+        .unwrap();
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(30.0));
+    assert!(
+        e.snapshot()
+            .unwrap()
+            .get(&Key::new(R, BASE + 5 * MINUTE))
+            .is_none()
+    );
+    // Change the DAG: building now reads raw C and R; S's producer is removed.
+    p.id = "new-dependencies".into();
+    p.operators
+        .retain(|o| !["S-mean", "S-alarm"].contains(&o.id.as_str()));
+    let building = p.operators.iter_mut().find(|o| o.id == "building").unwrap();
+    building.version = "2".into();
+    building.inputs = vec![Input::Streams {
+        role: "rooms".into(),
+        streams: vec![R.into(), C.into()],
+    }];
+    e.submit("admin", "rewire", Request::Activate { plan: p })
+        .unwrap();
+    e.step().unwrap();
+    assert!(e.snapshot().unwrap().readings(S).is_empty());
+    assert!(e.snapshot().unwrap().readings(SA).is_empty());
+    assert_eq!(value(&e.snapshot().unwrap(), TOTAL), Some(30.0));
+    assert_eq!(
+        e.snapshot()
+            .unwrap()
+            .get(&Key::new(TOTAL, BASE + MINUTE))
+            .unwrap()
+            .data
+            .value,
+        70.0
+    );
+}
+
+#[test]
+fn empty_selector_can_gain_inputs_at_next_plan_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    let mut p = plan(false);
+    p.graph.memberships.clear();
+    e.submit("admin", "empty", Request::Activate { plan: p.clone() })
+        .unwrap();
+    ingest(&e, "before-selection", vec![put(A, 1, 42.0)]);
+    e.step().unwrap();
+    assert!(e.snapshot().unwrap().readings(R).is_empty());
+    p.id = "resolved".into();
+    p.graph = plan(false).graph;
+    e.submit("admin", "resolved", Request::Activate { plan: p })
+        .unwrap();
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(42.0));
+}
+
+#[test]
+fn one_to_many_results_replace_complete_groups_across_ports() {
+    struct Expand;
+    impl Executor for Expand {
+        fn evaluate(&self, _: &Operator, input: &GroupInput) -> Result<Output> {
+            let rows = input
+                .rows
+                .first()
+                .map(|r| {
+                    vec![
+                        OutputRow {
+                            time: input.group,
+                            sample: 0,
+                            data: r.reading.data.clone(),
+                        },
+                        OutputRow {
+                            time: input.group,
+                            sample: 1,
+                            data: Value::new(r.reading.data.value * 2.0),
+                        },
+                    ]
+                })
+                .unwrap_or_default();
+            Ok(BTreeMap::from([
+                ("expanded".into(), rows),
+                ("empty".into(), vec![]),
+            ]))
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let e = Engine::open(
+        directory.path().join("expand.duckdb"),
+        Limits::default(),
+        Arc::new(Expand),
+    )
+    .unwrap();
+    let mut p = plan(false);
+    p.operators.truncate(1);
+    let op = &mut p.operators[0];
+    op.outputs = BTreeMap::from([("expanded".into(), R.into()), ("empty".into(), RA.into())]);
+    // The function declaration is an external immutable artifact; Expand supplies
+    // the test execution implementation of this valid multi-port contract.
+    op.function = Function::Python {
+        path: "fixture.py".into(),
+        sha256: "0".repeat(64),
+        entrypoint: "expand".into(),
+    };
+    e.submit("admin", "plan", Request::Activate { plan: p })
+        .unwrap();
+    ingest(&e, "put", vec![put(A, 1, 20.0)]);
+    e.step().unwrap();
+    assert_eq!(e.snapshot().unwrap().readings(R).len(), 2);
+    ingest(&e, "delete", vec![delete(A, 1)]);
+    e.step().unwrap();
+    assert!(e.snapshot().unwrap().readings(R).is_empty());
+    assert!(e.snapshot().unwrap().readings(RA).is_empty());
+}
