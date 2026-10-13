@@ -275,6 +275,37 @@ impl Snapshot {
     }
 }
 
+/// A half-open event-time range [start, end) of one or more streams, with the
+/// order and maximum number of results. Unbounded ends read all of history.
+#[derive(Clone, Copy, Debug)]
+pub struct Range {
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub limit: usize,
+    pub descending: bool,
+}
+
+impl Default for Range {
+    fn default() -> Self {
+        Self {
+            start: None,
+            end: None,
+            limit: usize::MAX,
+            descending: false,
+        }
+    }
+}
+
+/// One version of a reading: current from `since_epoch` until `until_epoch`
+/// (exclusive), or still current when `until_epoch` is None. A correction ends
+/// one version and begins the next in the same epoch; a deletion only ends one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Version {
+    pub reading: Reading,
+    pub since_epoch: u64,
+    pub until_epoch: Option<u64>,
+}
+
 /// Complete row retractions/insertions, never ambiguous value-only updates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Change {

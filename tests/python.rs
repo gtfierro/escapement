@@ -133,7 +133,7 @@ fn malformed_python_results_never_publish_source_or_frontier() {
         assert_eq!(e.snapshot().unwrap().epoch, 0);
         assert_eq!(e.snapshot().unwrap().all_readings().count(), 0);
         assert!(e.changes(0, 0, 10).unwrap().is_empty());
-        assert!(e.history(0, 10).unwrap().is_empty());
+        assert!(e.epochs(0, 10).unwrap().is_empty());
     }
 }
 

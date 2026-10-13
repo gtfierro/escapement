@@ -66,6 +66,11 @@ def bindings_from_frame(
     return {"selections": {selection: revision}, "memberships": memberships}
 
 
+def _require_sample_zero(rows: Sequence[Any]) -> None:
+    if any(row.sample_key != 0 for row in rows):
+        raise ValueError("Acquirium time-series queries require sample_key=0")
+
+
 def _timestamp_bound(value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not -(2**63) <= value < 2**63:
         raise ValueError("timestamp bounds must be signed 64-bit UTC nanoseconds")
@@ -221,11 +226,11 @@ class AcquiriumProcessor:
             self._ensure_open()
             return self._engine.changes(epoch=epoch, ordinal=ordinal, limit=limit)
 
-    def history(self, *, epoch: int = 0, limit: int = 1000) -> list[dict[str, Any]]:
+    def epochs(self, *, epoch: int = 0, limit: int = 1000) -> list[dict[str, Any]]:
         """Provenance records of epochs published after ``epoch``, oldest first."""
         with self._gate:
             self._ensure_open()
-            return self._engine.history(epoch=epoch, limit=limit)
+            return self._engine.epochs(epoch=epoch, limit=limit)
 
     def explain(self, ref_uri: str, event_time_ns: int, *, epoch: int | None = None) -> dict[str, Any] | None:
         """Recompute the inputs behind one reading as of an epoch (default: latest)."""
@@ -236,23 +241,55 @@ class AcquiriumProcessor:
     def timeseries(
         self, ref_uri: str, *, start_ns: int | None = None, end_ns: int | None = None,
         limit: int = 10_000, descending: bool = False, snapshot: Snapshot | None = None,
+        epoch: int | None = None,
     ) -> pa.Table:
         """Read [start_ns, end_ns) into UTC-ns Arrow (ref_uri, ts, value).
 
-        Optional snapshot pins a coherent epoch across several stream queries.
-        Acquirium streams have sample_key=0. Use the native query API for outputs
-        with multiple sample keys or quality/revision fields.
+        By default reads the latest epoch. ``snapshot`` pins one in-memory epoch
+        across several stream queries; ``epoch`` reads any published epoch from
+        history instead. Acquirium streams have sample_key=0. Use the native
+        query API for outputs with multiple sample keys or quality/revision fields.
         """
         self._ensure_open()
-        if snapshot is None:
-            snapshot = self.snapshot()
-        rows = snapshot.query(ref_uri, start=start_ns, end=end_ns, limit=limit, descending=descending)
-        if any(row.sample_key != 0 for row in rows):
-            raise ValueError("Acquirium time-series queries require sample_key=0")
+        if snapshot is not None and epoch is not None:
+            raise ValueError("pass either snapshot or epoch, not both")
+        if epoch is not None:
+            with self._gate:
+                self._ensure_open()
+                rows = self._engine.query(ref_uri, start=start_ns, end=end_ns, epoch=epoch,
+                                          limit=limit, descending=descending)
+        else:
+            snapshot = snapshot or self.snapshot()
+            rows = snapshot.query(ref_uri, start=start_ns, end=end_ns, limit=limit, descending=descending)
+        _require_sample_zero(rows)
         return pa.table({
             "ref_uri": pa.array([row.stream for row in rows], type=pa.string()),
             "ts": pa.array([row.event_time_ns for row in rows], type=pa.timestamp("ns", tz="UTC")),
             "value": pa.array([row.value for row in rows], type=pa.float64()),
+        })
+
+    def versions(
+        self, ref_uri: str, *, start_ns: int | None = None, end_ns: int | None = None,
+        limit: int = 10_000,
+    ) -> pa.Table:
+        """Every version of [start_ns, end_ns) as Arrow, oldest first per timestamp.
+
+        Columns: ref_uri, ts, value, quality, revision, since_epoch and
+        until_epoch (exclusive; null while current). Corrections appear as a
+        closed version followed by its replacement; deletions only close one.
+        """
+        with self._gate:
+            self._ensure_open()
+            rows = self._engine.versions(ref_uri, start=start_ns, end=end_ns, limit=limit)
+        _require_sample_zero(rows)
+        return pa.table({
+            "ref_uri": pa.array([row.stream for row in rows], type=pa.string()),
+            "ts": pa.array([row.event_time_ns for row in rows], type=pa.timestamp("ns", tz="UTC")),
+            "value": pa.array([row.value for row in rows], type=pa.float64()),
+            "quality": pa.array([row.quality for row in rows], type=pa.uint32()),
+            "revision": pa.array([row.revision for row in rows], type=pa.uint64()),
+            "since_epoch": pa.array([row.since_epoch for row in rows], type=pa.uint64()),
+            "until_epoch": pa.array([row.until_epoch for row in rows], type=pa.uint64()),
         })
 
     def close(self, *, drain: bool = True) -> None:

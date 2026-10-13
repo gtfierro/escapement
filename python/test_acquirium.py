@@ -66,13 +66,21 @@ class AcquiriumTest(unittest.TestCase):
                 self.assertEqual((explained["reading"]["data"]["value"], inputs(explained)), (22, [20, 24]))
                 self.assertIsNone(processor.explain(SENSOR, BASE + MINUTE)["derivation"])
                 self.assertIsNone(processor.explain(OUTPUT, BASE + MINUTE))
+                # Past epochs stay queryable, and every version is kept.
+                at_pin = processor.timeseries(OUTPUT, epoch=pinned.epoch)
+                self.assertEqual(at_pin["value"].to_pylist(), [22])
+                versions = processor.versions(OUTPUT).to_pydict()
+                self.assertEqual(versions["value"], [22, 27])
+                self.assertEqual(versions["until_epoch"], [versions["since_epoch"][1], None])
+                with self.assertRaises(ValueError):
+                    processor.timeseries(OUTPUT, epoch=1, snapshot=pinned)
                 latest = processor.timeseries(SENSOR, limit=1, descending=True)
                 self.assertEqual(latest["ts"].cast(pa.int64()).to_pylist(), [BASE + 2 * MINUTE])
                 self.assertEqual(processor.status()["engine"]["pending_requests"], 0)
                 changes = processor.changes()
                 self.assertTrue(any(change["weight"] == -1 and change["row"]["key"]["stream"] == OUTPUT
                                     for change in changes))
-                history = processor.history()
+                history = processor.epochs()
                 self.assertEqual(history[0]["activated"]["plan"]["id"], "P1")
                 self.assertTrue(all(run["operator"] == "tank-mean"
                                     for record in history[1:] for run in record["executions"]))

@@ -319,7 +319,50 @@ impl Engine {
     /// Provenance of epochs published after `epoch`, oldest first. To mirror
     /// it elsewhere, store the last epoch written in the same transaction as
     /// the records; after a crash, resume from it and rewrite the same records.
-    pub fn history(&self, epoch: u64, limit: usize) -> Result<Vec<EpochRecord>> {
-        self.store()?.history(epoch, limit)
+    pub fn epochs(&self, epoch: u64, limit: usize) -> Result<Vec<EpochRecord>> {
+        self.store()?.epochs(epoch, limit)
+    }
+
+    /// A stream's readings in `range` as published by `epoch` (default: the
+    /// latest, served from memory; earlier epochs are read from history).
+    pub fn query(&self, stream: &str, range: Range, epoch: Option<u64>) -> Result<Vec<Reading>> {
+        if range
+            .start
+            .zip(range.end)
+            .is_some_and(|(start, end)| start > end)
+        {
+            return Err(invalid("query start must not exceed end"));
+        }
+        let store = self.store()?;
+        let latest = store.snapshot.epoch;
+        match epoch {
+            None => store.snapshot.query(
+                stream,
+                range.start,
+                range.end,
+                range.limit,
+                range.descending,
+            ),
+            Some(epoch) if epoch > latest => Err(invalid("epoch has not been published")),
+            Some(epoch) => Ok(store
+                .versions(&[stream], range, Some(epoch))?
+                .into_iter()
+                .map(|version| version.reading)
+                .collect()),
+        }
+    }
+
+    /// Every version of a stream's readings in `range`: each value with the
+    /// epochs it was current for, so corrections and deletions stay visible.
+    /// Ordered by key, then oldest version first.
+    pub fn versions(&self, stream: &str, range: Range) -> Result<Vec<Version>> {
+        if range
+            .start
+            .zip(range.end)
+            .is_some_and(|(start, end)| start > end)
+        {
+            return Err(invalid("query start must not exceed end"));
+        }
+        self.store()?.versions(&[stream], range, None)
     }
 }

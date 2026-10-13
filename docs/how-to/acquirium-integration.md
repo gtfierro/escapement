@@ -61,7 +61,7 @@ The source-store outbox is integration work still to be implemented.
 Either route registered derived references to `processor.timeseries(...)`, or
 project the signed change feed into the existing time-series store. A projection
 must apply retractions and persist its cursor with the sink update. Mirror
-`history` into a provenance graph the same way: store the last epoch with the
+`epochs` into a provenance graph the same way: store the last epoch with the
 written triples, and keep that graph separate from the metadata selections read.
 
 Capture one snapshot for related reads. Check `status()` for pending work and

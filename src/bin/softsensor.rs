@@ -29,9 +29,23 @@ enum Command {
         ordinal: u64,
         limit: usize,
     },
-    History {
+    Epochs {
         #[serde(default)]
         epoch: u64,
+        limit: usize,
+    },
+    /// Readings as published by `epoch` (default: latest).
+    Query {
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        epoch: Option<u64>,
+        limit: usize,
+    },
+    Versions {
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
         limit: usize,
     },
     Explain {
@@ -44,6 +58,14 @@ const MAX_COMMAND_BYTES: u64 = 5 * 1024 * 1024;
 
 fn json<T: Serialize>(value: T) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(value)?)
+}
+fn range(start: Option<i64>, end: Option<i64>, limit: usize) -> Range {
+    Range {
+        start,
+        end,
+        limit,
+        descending: false,
+    }
 }
 fn snapshot(snapshot: Snapshot) -> Result<serde_json::Value> {
     Ok(
@@ -70,7 +92,20 @@ fn run(engine: &Engine, command: Command) -> Result<serde_json::Value> {
             ordinal,
             limit,
         } => json(engine.changes(epoch, ordinal, limit)?),
-        Command::History { epoch, limit } => json(engine.history(epoch, limit)?),
+        Command::Epochs { epoch, limit } => json(engine.epochs(epoch, limit)?),
+        Command::Query {
+            stream,
+            start,
+            end,
+            epoch,
+            limit,
+        } => json(engine.query(&stream, range(start, end, limit), epoch)?),
+        Command::Versions {
+            stream,
+            start,
+            end,
+            limit,
+        } => json(engine.versions(&stream, range(start, end, limit))?),
         Command::Explain { key, epoch } => json(engine.explain(&key, epoch)?),
     }
 }

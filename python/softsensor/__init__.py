@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 
 from ._native import (
     BusyError, CapacityError, ClosedError, Engine, EngineError, ExecutionError,
-    Mutation, PendingError, Processor, Reading, Receipt, RetryConflictError, Snapshot,
+    Mutation, PendingError, Processor, Reading, Receipt, RetryConflictError, Snapshot, Version,
     ValidationError, artifact_digest, build_info,
 )
 
@@ -106,7 +106,7 @@ class Plan:
 
 
 __all__ = [
-    "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Plan", "Operator",
+    "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
     "Selection", "Streams", "FixedBucket", "Pointwise", "PythonFunction",
     "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",

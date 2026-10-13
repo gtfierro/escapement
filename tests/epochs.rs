@@ -107,7 +107,7 @@ fn correction_membership_deletion_and_restart() {
     );
     // One history record per epoch, surviving restart: two activations, and
     // the alarm's retraction recorded as a change by its operator.
-    let history = engine.history(0, 1000).unwrap();
+    let history = engine.epochs(0, 1000).unwrap();
     let epoch = engine.snapshot().unwrap().epoch;
     assert_eq!(
         history.iter().map(|r| r.epoch).collect::<Vec<_>>(),
@@ -128,7 +128,7 @@ fn correction_membership_deletion_and_restart() {
             .any(|e| e.operator == "R-alarm" && e.changed_rows > 0)
     }));
     drop(engine);
-    assert_eq!(open(&path, 2).history(0, 1000).unwrap(), history);
+    assert_eq!(open(&path, 2).epochs(0, 1000).unwrap(), history);
 }
 
 // Independent oracle: regroup every source reading from scratch, with no engine
@@ -415,7 +415,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     setup(&engine);
     let before = engine.snapshot().unwrap();
     let feed_len = engine.changes(0, 0, 1000).unwrap().len();
-    let history_len = engine.history(0, 1000).unwrap().len();
+    let history_len = engine.epochs(0, 1000).unwrap().len();
     let receipt = ingest(&engine, "correction", vec![put(B, 3, 20.0)]);
     assert!(matches!(
         engine.step_at_commit(|| Err(Error::Execution("injected".into()))),
@@ -423,7 +423,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     ));
     assert_eq!(engine.snapshot().unwrap().epoch, before.epoch);
     assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), feed_len);
-    assert_eq!(engine.history(0, 1000).unwrap().len(), history_len);
+    assert_eq!(engine.epochs(0, 1000).unwrap().len(), history_len);
     drop(engine);
     let engine = open(&path, 4);
     assert_eq!(value(&engine.snapshot().unwrap(), R), Some(26.0));
@@ -644,7 +644,7 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
             // An unchanged group keeps its evaluation across activations that
             // leave its operator as is, so only the epoch's own plan is named.
             let active = engine
-                .history(0, 100)
+                .epochs(0, 100)
                 .unwrap()
                 .into_iter()
                 .filter(|r| r.epoch <= snapshot.epoch)
@@ -669,4 +669,92 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
     assert!(engine.explain(&deleted, None).unwrap().is_none());
     assert!(engine.explain(&deleted, Some(2)).unwrap().is_some());
     assert!(engine.explain(&room, Some(99)).is_err());
+}
+
+#[test]
+fn queries_at_past_epochs_match_the_snapshots_published_then() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let engine = open(&path, 4);
+    setup(&engine);
+    let mut snapshots = vec![engine.snapshot().unwrap()];
+    for (source, id, request) in [
+        (
+            "sensors",
+            "correct",
+            Request::Mutations {
+                mutations: vec![put(B, 3, 20.0)],
+            },
+        ),
+        (
+            "sensors",
+            "delete",
+            Request::Mutations {
+                mutations: vec![delete(A, 1)],
+            },
+        ),
+        (
+            "admin",
+            "regraph",
+            Request::Activate {
+                plan: graph_without_b(plan(false)),
+            },
+        ),
+        (
+            "sensors",
+            "late",
+            Request::Mutations {
+                mutations: vec![put(A, 4, 40.0)],
+            },
+        ),
+    ] {
+        engine.submit(source, id, request).unwrap();
+        engine.step().unwrap();
+        snapshots.push(engine.snapshot().unwrap());
+    }
+    drop(engine);
+    let engine = open(&path, 4);
+    let all = Range::default();
+    for snapshot in &snapshots {
+        for stream in [A, B, C, R, S, RA, SA, TOTAL] {
+            let at = engine.query(stream, all, Some(snapshot.epoch)).unwrap();
+            assert_eq!(
+                at,
+                snapshot.readings(stream),
+                "{stream} at {}",
+                snapshot.epoch
+            );
+        }
+    }
+    let latest = engine.query(R, all, None).unwrap();
+    assert_eq!(latest, snapshots.last().unwrap().readings(R));
+    assert!(engine.query(R, all, Some(99)).is_err());
+    // B's correction closes one version and opens the next in the same epoch;
+    // A's deletion only closes one.
+    let history = |stream, minute| -> Vec<_> {
+        let time = BASE + minute * MINUTE;
+        let range = Range {
+            start: Some(time),
+            end: Some(time + 1),
+            ..Range::default()
+        };
+        let versions = engine.versions(stream, range).unwrap();
+        versions
+            .into_iter()
+            .map(|v| (v.reading.data.value, v.since_epoch, v.until_epoch))
+            .collect()
+    };
+    assert_eq!(history(B, 3), [(30.0, 1, Some(2)), (20.0, 2, None)]);
+    assert_eq!(history(A, 1), [(20.0, 1, Some(3))]);
+    // R's 10:00 mean through every correction, deletion and membership change.
+    assert_eq!(
+        history(R, 0),
+        [
+            (26.0, 1, Some(2)),
+            (21.0, 2, Some(3)),
+            (22.0, 3, Some(4)),
+            (24.0, 4, Some(5)),
+            (32.0, 5, None),
+        ]
+    );
 }

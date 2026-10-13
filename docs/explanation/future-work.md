@@ -136,5 +136,5 @@ bundles.
 - **Independent component commits**, so a slow repair does not delay unrelated live
   outputs; see the [semantic core](../../CORE.md).
 - **Acquirium integration:** a durable ingestion relay, a deployment controller,
-  derived-query routing, and a provenance graph that mirrors `history` outside the
+  derived-query routing, and a provenance graph that mirrors `epochs` outside the
   source graphs selections are resolved from.

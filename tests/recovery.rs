@@ -54,7 +54,7 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
             assert_eq!(engine.snapshot().unwrap().epoch, 1);
             assert_eq!(value(&engine.snapshot().unwrap(), R), Some(25.0));
             assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), original_changes);
-            assert_eq!(engine.history(0, 1000).unwrap().len(), 1);
+            assert_eq!(engine.epochs(0, 1000).unwrap().len(), 1);
             engine.step().unwrap();
         } else {
             assert!(engine.step().unwrap().is_none());
@@ -64,7 +64,7 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
         // The correction re-evaluates R's mean, its alarm and the building
         // total; the alarm stays clear, so only two operators changed rows.
-        let history = engine.history(1, 10).unwrap();
+        let history = engine.epochs(1, 10).unwrap();
         assert_eq!(history.len(), 1);
         let ran: Vec<_> = history[0]
             .executions
@@ -230,20 +230,20 @@ fn history_pages_resume_from_any_epoch_after_restart() {
             engine = open(&path);
         }
     }
-    let full = engine.history(0, 1000).unwrap();
+    let full = engine.epochs(0, 1000).unwrap();
     assert_eq!(full.len(), 40);
     assert_eq!(full.iter().filter(|r| r.activated.is_some()).count(), 2);
     assert!(full.iter().all(|r| !r.executions.is_empty()));
     // A consumer resumes from the last epoch it stored, in any page size.
     let (mut cursor, mut paged) = (0, Vec::new());
     for _ in 0..=full.len() {
-        let page = engine.history(cursor, 7).unwrap();
+        let page = engine.epochs(cursor, 7).unwrap();
         let Some(last) = page.last() else { break };
         cursor = last.epoch;
         paged.extend(page);
     }
     assert_eq!(paged, full);
-    assert!(engine.history(cursor, 7).unwrap().is_empty());
+    assert!(engine.epochs(cursor, 7).unwrap().is_empty());
 }
 
 #[test]

@@ -166,6 +166,55 @@ impl Reading {
     }
 }
 
+/// One version of a reading, current from since_epoch until until_epoch
+/// (exclusive; None while still current).
+#[pyclass(name = "Version", module = "softsensor._native", frozen, get_all)]
+struct Version {
+    stream: String,
+    event_time_ns: i64,
+    sample_key: i64,
+    value: f64,
+    quality: u32,
+    revision: u64,
+    since_epoch: u64,
+    until_epoch: Option<u64>,
+}
+
+impl From<core::Version> for Version {
+    fn from(version: core::Version) -> Self {
+        let row = version.reading;
+        Self {
+            stream: row.key.stream,
+            event_time_ns: row.key.time,
+            sample_key: row.key.sample,
+            value: row.data.value,
+            quality: row.data.quality,
+            revision: row.revision,
+            since_epoch: version.since_epoch,
+            until_epoch: version.until_epoch,
+        }
+    }
+}
+
+#[pymethods]
+impl Version {
+    fn __repr__(&self) -> String {
+        format!(
+            "Version(stream={:?}, event_time_ns={}, value={}, since_epoch={}, until_epoch={:?})",
+            self.stream, self.event_time_ns, self.value, self.since_epoch, self.until_epoch
+        )
+    }
+}
+
+fn range(start: Option<i64>, end: Option<i64>, limit: usize, descending: bool) -> core::Range {
+    core::Range {
+        start,
+        end,
+        limit,
+        descending,
+    }
+}
+
 /// Pinned committed snapshot. Remains readable after new epochs or Engine.close().
 #[pyclass(name = "Snapshot", module = "softsensor._native", frozen)]
 struct Snapshot {
@@ -414,12 +463,49 @@ impl Engine {
     }
 
     #[pyo3(signature = (*, epoch=0, limit=1000))]
-    fn history(&self, py: Python<'_>, epoch: u64, limit: usize) -> PyResult<Py<PyAny>> {
+    fn epochs(&self, py: Python<'_>, epoch: u64, limit: usize) -> PyResult<Py<PyAny>> {
         let engine = self.engine()?;
         to_python(
             py,
-            py.detach(|| engine.history(epoch, limit)).map_err(error)?,
+            py.detach(|| engine.epochs(epoch, limit)).map_err(error)?,
         )
+    }
+
+    /// Readings as published by `epoch` (default: the latest).
+    #[pyo3(signature = (stream, *, start=None, end=None, epoch=None, limit=10_000, descending=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query(
+        &self,
+        py: Python<'_>,
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        epoch: Option<u64>,
+        limit: usize,
+        descending: bool,
+    ) -> PyResult<Vec<Reading>> {
+        let engine = self.engine()?;
+        let range = range(start, end, limit, descending);
+        py.detach(|| engine.query(&stream, range, epoch))
+            .map(|rows| rows.into_iter().map(Reading::from).collect())
+            .map_err(error)
+    }
+
+    /// Every version of the stream's readings in [start, end), oldest first per key.
+    #[pyo3(signature = (stream, *, start=None, end=None, limit=10_000))]
+    fn versions(
+        &self,
+        py: Python<'_>,
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: usize,
+    ) -> PyResult<Vec<Version>> {
+        let engine = self.engine()?;
+        let range = range(start, end, limit, false);
+        py.detach(|| engine.versions(&stream, range))
+            .map(|rows| rows.into_iter().map(Version::from).collect())
+            .map_err(error)
     }
 
     #[pyo3(signature = (stream, event_time_ns, *, sample_key=0, epoch=None))]
@@ -491,6 +577,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Mutation>()?;
     module.add_class::<Snapshot>()?;
     module.add_class::<Reading>()?;
+    module.add_class::<Version>()?;
     module.add_function(wrap_pyfunction!(artifact_digest, module)?)?;
     module.add_function(wrap_pyfunction!(build_info, module)?)?;
     let py = module.py();

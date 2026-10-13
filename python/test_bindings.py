@@ -95,10 +95,10 @@ class BindingsTest(unittest.TestCase):
                 execution, = report["executions"]
                 self.assertEqual((execution["operator"], execution["groups"]), ("mean", 1))
                 # The same epoch's durable provenance: the activation and the run.
-                record, = engine.history()
+                record, = engine.epochs()
                 self.assertEqual(record["activated"]["plan"]["id"], "P1")
                 self.assertEqual(record["executions"], [execution])
-                self.assertEqual(engine.history(epoch=record["epoch"]), [])
+                self.assertEqual(engine.epochs(epoch=record["epoch"]), [])
                 corrected = engine.ingest("source", "correct", [Mutation.put("urn:example:B", 63, 20)])
                 engine.step()
                 self.assertEqual(engine.read_after(corrected).value("urn:mean", 0), 21)

@@ -170,7 +170,13 @@ declared and clear old selected outputs on activation.
 `timeseries(ref_uri, start_ns=..., end_ns=..., limit=..., descending=...)` returns
 Arrow columns `ref_uri`, `ts: timestamp[ns, UTC]`, `value: float64`. Bounds are
 half-open. Pass one captured `snapshot()` to multiple queries for coherent reads,
-or use `wait(receipt)` for read-your-write behavior. Native `Snapshot.query` also
+or use `wait(receipt)` for read-your-write behavior. Pass `epoch=` to read any
+earlier published epoch from history.
+
+`versions(ref_uri, start_ns=..., end_ns=...)` returns every version of the range:
+`ref_uri`, `ts`, `value`, `quality`, `revision`, `since_epoch` and `until_epoch`
+(null while current). Every source and soft-sensor stream keeps its full history,
+including corrected and deleted values. Native `Snapshot.query` also
 exposes sample keys, quality and material revisions. Arrow export currently copies
 through Reading objects; it is not a zero-copy bulk API.
 
@@ -185,7 +191,7 @@ Two options for integrating Acquirium's query API:
   and lookahead to the next epoch can identify completion. Existing `emit_outputs`
   only writes values and cannot apply this feed safely.
 
-`history` exposes each epoch's provenance in the core's own types: the applied
+`epochs` exposes each epoch's provenance in the core's own types: the applied
 frontier, any activated plan with its digest, and the operators that ran. How to
 represent it in RDF is Acquirium's choice; [provenance_graph.py](../examples/provenance_graph.py)
 is a reference rdflib mapping. A mirror stores its last epoch with what it wrote

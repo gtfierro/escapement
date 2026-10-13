@@ -96,7 +96,7 @@ def cursor(graph: Graph) -> int:
 
 def mirror(engine: Any, graph: Graph, *, page: int = 100) -> int:
     """Copy every record after the graph's cursor; return the new cursor."""
-    while records := engine.history(epoch=cursor(graph), limit=page):
+    while records := engine.epochs(epoch=cursor(graph), limit=page):
         for record in records:
             add_record(graph, record)
         graph.set((CURSOR, SS.projectedThrough, Literal(records[-1]["epoch"])))

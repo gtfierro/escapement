@@ -16,10 +16,12 @@ purpose; [API contracts](../implementation.md) give the operational details.
 | `Bindings` | selection handle → revision, normalized memberships | Resolved stream sets; the core never sees the query. A handle stays declared while it matches nothing |
 | `Operator` | ID/version, inputs, output-port map, window, function | One computation instance with exclusive output-stream ownership |
 | `Plan` | ID, bindings, operators | Complete active configuration; plan IDs are immutable |
-| `EpochRecord` | epoch, applied frontier, optional `Activation` (plan and digest), `Execution`s | Durable provenance of one epoch, from `history` |
+| `EpochRecord` | epoch, applied frontier, optional `Activation` (plan and digest), `Execution`s | Durable provenance of one epoch, from `epochs` |
 | `Execution` | operator, version, groups evaluated, rows changed | One operator's work in an epoch |
 | `Receipt` | `sequence: u64` | Durable request acceptance position, scoped to one database |
 | `Snapshot` | epoch, applied frontier, plan, stream partitions | Immutable committed relations |
+| `Range` | optional start and end (half-open event time), limit, descending | Bounds for `query` and `versions` |
+| `Version` | reading, `since_epoch`, optional `until_epoch` | One value of a key and the epochs it was current for |
 
 Source material revisions identify the inbox sequence that last changed the row.
 Derived material revisions identify the publication epoch that last changed it.
@@ -51,9 +53,11 @@ Groups within one operator are evaluated sequentially.
 | `stream_kinds` | Reserved source/derived identities |
 | `plans`, `definitions` | Immutable declaration digests |
 | `epochs` | Applied frontier per published epoch |
-| `activations` | Every activated plan declaration, by publishing epoch; `history` derives its digest |
+| `activations` | Every activated plan declaration, by publishing epoch; `epochs` derives its digest |
 | `executions` | Operators that invoked their function per epoch, with group and changed-row counts |
-| `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal. The complete history of every source and derived stream; current readings are each key's latest change, folded on open |
+| `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal: the complete history of every source and derived stream |
+| `versions` (view) | Every version of every reading from `changes`: its row plus `since_epoch` and `until_epoch` (the epoch of the key's next change; NULL while current) |
+| `readings` (view) | The current version of every reading: `versions` where `until_epoch` is NULL. Loaded into memory on open |
 
 Publication only appends, except for deleting applied `pending` payloads.
 DuckDB reclaims deleted rows at checkpoint only in tables without an index, so
@@ -63,8 +67,12 @@ becomes current. At least that many recent identities stay deduplicated; an
 older request ID is accepted again as a new request. The window must cover
 `max_pending_requests`.
 
-`epochs`, `activations` and `executions` back `history`. Row-level lineage is
-not stored: `explain` recomputes it from `activations` and `changes`.
+The `epochs`, `activations` and `executions` tables back the `epochs` feed.
+Row-level lineage is not stored: `explain` recomputes it from `activations` and
+`versions`. A reading as of epoch E is the version with `since_epoch <= E` and
+`until_epoch` NULL or greater than E; `query` and `explain` use that predicate.
+The views can also be queried directly with DuckDB on a copy of the file, or
+while no engine owns it.
 
 The authoritative implementation is `src/store.rs`. Schema migrations, feed
 retention and archived segments are absent. Without feed retention, `explain`

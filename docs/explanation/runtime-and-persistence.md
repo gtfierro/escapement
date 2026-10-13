@@ -105,7 +105,7 @@ deadline for interrupting an already-running native function.
 ## External delivery uses cursor feeds
 
 Two append-only feeds share the epoch cursor. `changes` exposes committed signed
-rows; `history` exposes each epoch's provenance in the core's own types: the
+rows; `epochs` exposes each epoch's provenance in the core's own types: the
 applied frontier, any activated plan, and the operators that ran. A consumer, such
 as a graph mirror, stores the last epoch it wrote in the same transaction as what
 it wrote, and resumes from there. Records are immutable, so a replay rewrites the

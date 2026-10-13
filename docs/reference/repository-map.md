@@ -23,7 +23,7 @@ another scheduler.
 | `examples/demo.py`, `examples/demo.rs` | Eight-step correctness scenario with real Python functions |
 | `examples/live/` | Separate generator, RDF-selected DAG, functions, consumer and runner |
 | `examples/rdf_selection.py` | rdflib/SPARQL resolution of a selection into memberships |
-| `examples/provenance_graph.py` | Reference rdflib mirror of the `history` feed |
+| `examples/provenance_graph.py` | Reference rdflib mirror of the `epochs` feed |
 | `benchmarks/` | Seeded workload generation, timing correlation, sweeps and result export |
 | `docs/`, `myst.yml` | Diátaxis book pages, existing design documents and navigation |
 | `docs/diagrams/`, `scripts/build_docs.py` | Editable Benitoite sources and checked SVG/book pipeline |

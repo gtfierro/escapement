@@ -206,7 +206,7 @@ def run(database: Path):
 
         # Each epoch's provenance (activated plans, operators that ran) was
         # committed with its values. A graph mirror would follow this feed.
-        history = engine.history()
+        history = engine.epochs()
         assert len(history) == after_delete_last.epoch
         activations = sum(record["activated"] is not None for record in history)
         print(f"{len(history)} epochs of provenance, {activations} plan activations")

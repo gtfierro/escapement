@@ -116,7 +116,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     // Each epoch's provenance (activated plans, operators that ran) was
     // committed alongside the values. A graph mirror would follow this feed.
-    let history = engine.history(0, 1000)?;
+    let history = engine.epochs(0, 1000)?;
     assert_eq!(history.len() as u64, engine.snapshot()?.epoch);
     println!(
         "{} epochs of provenance, {} plan activations",

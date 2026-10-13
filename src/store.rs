@@ -13,8 +13,9 @@ use std::{
     sync::Arc,
 };
 
-// Current readings are not stored separately: they are the latest change of
-// each key in the append-only `changes` feed, folded on open. DuckDB reclaims
+// Current readings are not stored separately: the `versions` and `readings`
+// views derive every version, and the current one, from the append-only
+// `changes` feed. Open loads `readings`; historical reads query `versions`. DuckDB reclaims
 // deleted rows only in tables without an index, so `pending`, the one table
 // that deletes rows, has none. Retry identities are bounded by rotating
 // between two tables and dropping the older one.
@@ -176,7 +177,17 @@ impl Store {
             CREATE TABLE IF NOT EXISTS changes (
                 epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, weight TINYINT NOT NULL,
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
-                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);",
+                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
+            -- Each version of a reading is current from since_epoch until until_epoch
+            -- (exclusive; NULL while current): the key's next change ends it.
+            CREATE OR REPLACE VIEW versions AS
+            SELECT stream, event_time, sample, value, quality, revision, since_epoch, until_epoch
+            FROM (SELECT *, epoch AS since_epoch, lead(epoch) OVER (
+                    PARTITION BY stream, event_time, sample ORDER BY epoch, ordinal) AS until_epoch
+                  FROM changes)
+            WHERE weight = 1;
+            CREATE OR REPLACE VIEW readings AS
+            SELECT * EXCLUDE (until_epoch) FROM versions WHERE until_epoch IS NULL;",
             retries_0 = retries(0), retries_1 = retries(1)))?;
         let (version, epoch, applied, next_seq, retry_generation): (u32, u64, u64, u64, u64) = db
             .query_row(
@@ -218,11 +229,8 @@ impl Store {
             snapshot.set_plan(Arc::new(plan))?;
         }
         {
-            // Each key's current reading is its latest change, if an insertion.
             let mut statement = db.prepare(
-                "SELECT stream, event_time, sample, value, quality, revision FROM changes
-                 QUALIFY row_number() OVER (PARTITION BY stream, event_time, sample
-                     ORDER BY epoch DESC, ordinal DESC) = 1 AND weight = 1",
+                "SELECT stream, event_time, sample, value, quality, revision FROM readings",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -469,7 +477,7 @@ impl Store {
         Ok(result)
     }
 
-    pub fn history(&self, after: u64, limit: usize) -> Result<Vec<EpochRecord>> {
+    pub fn epochs(&self, after: u64, limit: usize) -> Result<Vec<EpochRecord>> {
         let mut records = Vec::new();
         let mut statement = self
             .db
@@ -532,9 +540,55 @@ impl Store {
         Ok(Some((Arc::new(plan), Arc::new(compiled))))
     }
 
+    /// Versions of `streams` with event time in [start, end), by key then
+    /// age. With `at`, only each key's version current after that epoch.
+    pub fn versions(
+        &self,
+        streams: &[&str],
+        range: Range,
+        at: Option<u64>,
+    ) -> Result<Vec<Version>> {
+        if streams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!(
+            "SELECT stream, event_time, sample, value, quality, revision, since_epoch, until_epoch
+             FROM versions WHERE stream IN ({})",
+            vec!["?"; streams.len()].join(", ")
+        );
+        let mut values: Vec<Sql> = streams.iter().map(|s| Sql::Text((*s).into())).collect();
+        if let Some(start) = range.start {
+            sql += " AND event_time >= ?";
+            values.push(Sql::BigInt(start));
+        }
+        if let Some(end) = range.end {
+            sql += " AND event_time < ?";
+            values.push(Sql::BigInt(end));
+        }
+        if let Some(epoch) = at {
+            sql += " AND since_epoch <= ? AND (until_epoch IS NULL OR until_epoch > ?)";
+            values.extend([Sql::UBigInt(epoch), Sql::UBigInt(epoch)]);
+        }
+        let order = if range.descending { "DESC" } else { "ASC" };
+        sql += &format!(" ORDER BY stream, event_time {order}, sample {order}, since_epoch");
+        if range.limit < usize::MAX {
+            sql += &format!(" LIMIT {}", range.limit);
+        }
+        let mut statement = self.db.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(values))?;
+        let mut versions = Vec::new();
+        while let Some(row) = rows.next()? {
+            versions.push(Version {
+                reading: reading_at(row, 0)?,
+                since_epoch: row.get(6)?,
+                until_epoch: row.get(7)?,
+            });
+        }
+        Ok(versions)
+    }
+
     /// Readings including those of `streams` with event time in [start, end]
-    /// as published by `epoch`. The latest epoch is in memory; earlier ones
-    /// are replayed from the change feed.
+    /// as published by `epoch`. The latest epoch is in memory.
     pub fn readings_as_of(
         &self,
         streams: &[&str],
@@ -545,27 +599,14 @@ impl Store {
         if epoch == self.snapshot.epoch {
             return Ok(self.snapshot.clone());
         }
+        let range = Range {
+            start: Some(start),
+            end: end.checked_add(1),
+            ..Range::default()
+        };
         let mut snapshot = Snapshot::default();
-        if streams.is_empty() {
-            return Ok(snapshot);
-        }
-        let placeholders = vec!["?"; streams.len()].join(", ");
-        let mut statement = self.db.prepare(&format!(
-            "SELECT weight, stream, event_time, sample, value, quality, revision FROM changes
-             WHERE epoch<=? AND event_time>=? AND event_time<=? AND stream IN ({placeholders})
-             ORDER BY epoch, ordinal"
-        ))?;
-        let mut values = vec![Sql::UBigInt(epoch), Sql::BigInt(start), Sql::BigInt(end)];
-        values.extend(streams.iter().map(|stream| Sql::Text((*stream).to_owned())));
-        let mut rows = statement.query(params_from_iter(values))?;
-        while let Some(row) = rows.next()? {
-            let reading = reading_at(row, 1)?;
-            // Within an epoch a key's retraction precedes its insertion.
-            if row.get::<_, i8>(0)? == -1 {
-                snapshot.delete(&reading.key);
-            } else {
-                snapshot.put(reading);
-            }
+        for version in self.versions(streams, range, Some(epoch))? {
+            snapshot.put(version.reading);
         }
         Ok(snapshot)
     }
