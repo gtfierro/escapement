@@ -65,3 +65,32 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         assert_eq!(engine.lineage(2).unwrap().len(), 5);
     }
 }
+
+#[test]
+fn reopened_readings_match_published_snapshot_after_corrections_and_deletes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let streams = [A, B, C, R, S, RA, SA, TOTAL];
+    let engine = open(&path);
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(
+        &engine,
+        "initial",
+        vec![put(A, 1, 20.0), put(B, 3, 30.0), put(C, 2, 10.0)],
+    );
+    engine.step().unwrap();
+    ingest(&engine, "correct", vec![put(B, 3, 20.0), put(A, 4, 21.0)]);
+    engine.step().unwrap();
+    ingest(&engine, "delete", vec![delete(A, 1), delete(C, 2)]);
+    engine.step().unwrap();
+    let published = engine.snapshot().unwrap();
+    let expected: Vec<_> = streams.iter().map(|s| published.readings(s)).collect();
+    assert!(expected.iter().any(|rows| !rows.is_empty()));
+    drop(engine);
+    let reopened = open(&path).snapshot().unwrap();
+    for (stream, rows) in streams.iter().zip(expected) {
+        assert_eq!(reopened.readings(stream), rows, "{stream}");
+    }
+}

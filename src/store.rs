@@ -69,7 +69,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS changes (epoch UBIGINT, ordinal UBIGINT, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, ordinal));
             CREATE TABLE IF NOT EXISTS lineage (epoch UBIGINT, operator VARCHAR, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, operator));
-            CREATE TABLE IF NOT EXISTS provenance (id UBIGINT PRIMARY KEY, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL, projected BOOLEAN NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS provenance (id UBIGINT PRIMARY KEY, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL, projected BOOLEAN NOT NULL);
+            CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);")?;
         let (version, epoch, applied, plan): (u32, u64, u64, Option<String>) = db.query_row(
             "SELECT schema_version, epoch, applied, plan FROM state WHERE singleton=1",
             [],
@@ -257,62 +258,79 @@ impl Store {
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
-        for change in changes {
-            let key = &change.row.key;
-            if change.weight == -1 {
-                tx.execute(
-                    "DELETE FROM readings WHERE stream=? AND event_time=? AND sample=?",
-                    params![key.stream, key.time, key.sample],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO readings VALUES (?, ?, ?, ?, ?, ?)",
-                    params![
-                        key.stream,
-                        key.time,
-                        key.sample,
-                        change.row.data.value,
-                        change.row.data.quality,
-                        change.row.revision
-                    ],
-                )?;
+        // Rows are written in bulk: a statement per row dominated epoch time.
+        // diff emits at most one retraction then one insertion per key, so
+        // deleting every retracted key before inserting matches row order.
+        if changes.iter().any(|change| change.weight == -1) {
+            let mut staged = tx.appender_to_catalog_and_db("staged_deletes", "temp", "main")?;
+            for change in changes.iter().filter(|change| change.weight == -1) {
+                let key = &change.row.key;
+                staged.append_row(params![key.stream, key.time, key.sample])?;
             }
-            tx.execute(
-                "INSERT INTO changes VALUES (?, ?, ?)",
-                params![change.epoch, change.ordinal, serde_json::to_string(change)?],
+            staged.flush()?;
+            drop(staged);
+            tx.execute_batch(
+                "DELETE FROM readings USING staged_deletes d
+                    WHERE readings.stream=d.stream AND readings.event_time=d.event_time
+                    AND readings.sample=d.sample;
+                 DELETE FROM staged_deletes;",
             )?;
         }
+        let mut readings = tx.appender("readings")?;
+        for change in changes.iter().filter(|change| change.weight != -1) {
+            let key = &change.row.key;
+            readings.append_row(params![
+                key.stream,
+                key.time,
+                key.sample,
+                change.row.data.value,
+                change.row.data.quality,
+                change.row.revision
+            ])?;
+        }
+        readings.flush()?;
+        drop(readings);
+        let mut log = tx.appender("changes")?;
+        for change in changes {
+            log.append_row(params![
+                change.epoch,
+                change.ordinal,
+                serde_json::to_string(change)?
+            ])?;
+        }
+        log.flush()?;
+        drop(log);
         let mut outbox_id: u64 =
             tx.query_row("SELECT COALESCE(MAX(id), 0) FROM provenance", [], |r| {
                 r.get(0)
             })?;
+        let mut provenance = tx.appender("provenance")?;
         let mut outbox = |triples: String| -> Result<()> {
             outbox_id = outbox_id
                 .checked_add(1)
                 .ok_or_else(|| invalid("outbox sequence overflow"))?;
-            tx.execute(
-                "INSERT INTO provenance VALUES (?, ?, ?, false)",
-                params![outbox_id, snapshot.epoch, triples],
-            )?;
+            provenance.append_row(params![outbox_id, snapshot.epoch, triples, false])?;
             Ok(())
         };
         if plan_changed && let Some(plan) = &snapshot.plan {
             outbox(plan_triples(plan, snapshot.epoch)?)?;
         }
+        let mut records = tx.appender("lineage")?;
         for record in lineage {
-            tx.execute(
-                "INSERT INTO lineage VALUES (?, ?, ?)",
-                params![
-                    record.epoch,
-                    record.operator,
-                    serde_json::to_string(record)?
-                ],
-            )?;
+            records.append_row(params![
+                record.epoch,
+                record.operator,
+                serde_json::to_string(record)?
+            ])?;
             outbox(lineage_triples(
                 record,
                 snapshot.plan.as_ref().expect("lineage has active plan"),
             )?)?;
         }
+        records.flush()?;
+        drop(records);
+        provenance.flush()?;
+        drop(provenance);
         tx.execute(
             "UPDATE state SET epoch=?, applied=?, plan=? WHERE singleton=1",
             params![
