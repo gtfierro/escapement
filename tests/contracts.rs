@@ -116,6 +116,35 @@ fn admission_identity_limits_and_reserved_ownership_are_durable() {
 }
 
 #[test]
+fn rejected_admission_reserves_no_stream_ownership() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit(
+        "sensors",
+        "total",
+        Request::Mutations {
+            mutations: vec![put(TOTAL, 1, 1.0)],
+        },
+    )
+    .unwrap();
+    // The plan derives R, S, RA and SA before reaching its conflicting TOTAL output.
+    assert!(
+        e.submit("admin", "plan", Request::Activate { plan: plan(false) })
+            .is_err()
+    );
+    for (index, stream) in [R, S, RA, SA].into_iter().enumerate() {
+        e.submit(
+            "sensors",
+            &format!("source-{index}"),
+            Request::Mutations {
+                mutations: vec![put(stream, 1, 1.0)],
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn single_owner_prevents_multiple_private_snapshot_caches() {
     let directory = tempfile::tempdir().unwrap();
     let first = engine(&directory, Limits::default());

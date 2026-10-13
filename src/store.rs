@@ -5,6 +5,7 @@ use crate::{
 };
 use duckdb::{Connection, OptionalExt, params};
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     path::Path,
 };
@@ -12,6 +13,9 @@ use std::{
 pub(crate) struct Store {
     pub db: Connection,
     pub snapshot: Snapshot,
+    // Committed stream_kinds rows. Admission checks ownership here instead of
+    // issuing a lookup per mutation; only this Store writes the table.
+    kinds: HashMap<String, &'static str>,
     // A second Engine in the same process must not maintain a stale private cache.
     // DuckDB's own file lock already excludes other writer processes.
     _owner: Option<File>,
@@ -98,9 +102,23 @@ impl Store {
                 });
             }
         }
+        let mut kinds = HashMap::new();
+        {
+            let mut statement = db.prepare("SELECT stream, kind FROM stream_kinds")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let kind = match row.get::<_, String>(1)?.as_str() {
+                    "source" => "source",
+                    "derived" => "derived",
+                    other => return Err(invalid(format!("unknown stream kind {other}"))),
+                };
+                kinds.insert(row.get(0)?, kind);
+            }
+        }
         Ok(Self {
             db,
             snapshot,
+            kinds,
             _owner: owner,
         })
     }
@@ -144,24 +162,20 @@ impl Store {
             .checked_add(1)
             .ok_or_else(|| invalid("inbox sequence overflow"))?;
         let tx = self.db.transaction()?;
-        let reserve = |stream: &str, kind: &str| -> Result<()> {
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT kind FROM stream_kinds WHERE stream=?",
-                    [stream],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if existing.is_some_and(|previous| previous != kind) {
-                return Err(invalid(format!(
+        let kinds = &self.kinds;
+        // Streams first seen in this request; cached only after commit.
+        let mut reserved: HashMap<String, &'static str> = HashMap::new();
+        let mut reserve = |stream: &str, kind: &'static str| -> Result<()> {
+            match reserved.get(stream).or_else(|| kinds.get(stream)) {
+                Some(previous) if *previous != kind => Err(invalid(format!(
                     "stream {stream} has conflicting source/derived ownership"
-                )));
+                ))),
+                Some(_) => Ok(()),
+                None => {
+                    reserved.insert(stream.to_owned(), kind);
+                    Ok(())
+                }
             }
-            tx.execute(
-                "INSERT INTO stream_kinds VALUES (?, ?) ON CONFLICT DO NOTHING",
-                params![stream, kind],
-            )?;
-            Ok(())
         };
         match request {
             Request::Mutations { mutations } => {
@@ -205,12 +219,19 @@ impl Store {
                 }
             }
         }
+        if !reserved.is_empty() {
+            let mut insert = tx.prepare("INSERT INTO stream_kinds VALUES (?, ?)")?;
+            for (stream, kind) in &reserved {
+                insert.execute(params![stream, kind])?;
+            }
+        }
         tx.execute(
             "INSERT INTO inbox VALUES (?, ?, ?, ?, ?)",
             params![sequence, source, request_id, hash, payload],
         )?;
         tx.execute("UPDATE state SET next_seq=? WHERE singleton=1", [next])?;
         tx.commit()?;
+        self.kinds.extend(reserved);
         Ok(Receipt { sequence })
     }
 
