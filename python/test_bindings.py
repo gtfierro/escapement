@@ -84,7 +84,7 @@ class BindingsTest(unittest.TestCase):
                 ])
                 self.assertEqual(engine.snapshot().applied, 0)
             with Engine(path) as engine:
-                engine.step()
+                report = engine.step()
                 pinned = engine.read_after(receipt)
                 self.assertEqual(pinned.value("urn:mean", 0), 26)
                 self.assertEqual(pinned.plan["id"], "P1")
@@ -92,11 +92,13 @@ class BindingsTest(unittest.TestCase):
                 copy = pinned.plan
                 copy["id"] = "mutated"
                 self.assertEqual(engine.snapshot().plan["id"], "P1")
-                lineage, = engine.lineage(pinned.epoch)
+                # Lineage is reported per epoch, not stored.
+                lineage, = report["lineage"]
                 self.assertEqual(lineage["operator"], "mean")
-                self.assertEqual(len(lineage["input_revisions"]), 3)
+                self.assertEqual(lineage["input_streams"], ["urn:example:A", "urn:example:B"])
                 outbox = engine.provenance()
                 self.assertTrue(any("readsStream" in record["triples"] for record in outbox))
+                self.assertTrue(any("usedStream" in record["triples"] for record in outbox))
                 engine.ack_provenance(outbox[-1]["id"])
                 self.assertEqual(engine.provenance(), [])
                 corrected = engine.ingest("source", "correct", [Mutation.put("urn:example:B", 63, 20)])

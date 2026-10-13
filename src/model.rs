@@ -282,6 +282,8 @@ pub struct OutputRow {
 
 pub type Output = BTreeMap<String, Vec<OutputRow>>;
 
+/// Stream-level summary of one operator execution. It is reported, not stored:
+/// row-level inputs can be recomputed from the plan and the change feed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lineage {
     pub epoch: u64,
@@ -290,8 +292,8 @@ pub struct Lineage {
     pub version: String,
     pub input_epoch: u64,
     pub applied_through: u64,
-    pub groups: Vec<i64>,
-    pub input_revisions: Vec<(Key, u64)>,
+    pub groups: usize,
+    pub input_streams: Vec<String>,
     pub changed_rows: usize,
 }
 
@@ -311,6 +313,8 @@ pub struct EpochReport {
     /// Per-operator work, including input selection/diff; excludes dependency wait.
     #[serde(default)]
     pub operator_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub lineage: Vec<Lineage>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

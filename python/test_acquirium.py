@@ -67,9 +67,8 @@ class AcquiriumTest(unittest.TestCase):
                 changes = processor.changes()
                 self.assertTrue(any(change["weight"] == -1 and change["row"]["key"]["stream"] == OUTPUT
                                     for change in changes))
-                self.assertTrue(processor.lineage(processor.snapshot().epoch))
                 provenance = processor.provenance()
-                self.assertTrue(provenance)
+                self.assertTrue(any("usedStream" in record["triples"] for record in provenance))
                 processor.ack_provenance(provenance[-1]["id"])
                 self.assertEqual(processor.provenance(), [])
             with AcquiriumProcessor(path) as processor:

@@ -406,12 +406,12 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     drop(engine);
     let engine = open(&path, 4);
     assert_eq!(value(&engine.snapshot().unwrap(), R), Some(26.0));
-    engine.step().unwrap();
+    let report = engine.step().unwrap().unwrap();
     assert_eq!(
         value(&engine.read_after(receipt, Duration::ZERO).unwrap(), R),
         Some(21.0)
     );
-    assert_eq!(engine.lineage(2).unwrap().len(), 5);
+    assert_eq!(report.lineage.len(), 5);
 }
 
 #[test]
@@ -423,14 +423,9 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
     let before: Vec<_> = engine.snapshot().unwrap().all_readings().cloned().collect();
     ingest(&engine, "up", vec![put(A, 1, 99.0)]);
     ingest(&engine, "down", vec![put(A, 1, 20.0)]);
-    assert_eq!(engine.step().unwrap().unwrap().changes, 0);
-    assert!(
-        engine
-            .lineage(2)
-            .unwrap()
-            .iter()
-            .all(|record| record.changed_rows == 0)
-    );
+    let report = engine.step().unwrap().unwrap();
+    assert_eq!(report.changes, 0);
+    assert!(report.lineage.iter().all(|record| record.changed_rows == 0));
     assert_eq!(
         engine
             .snapshot()
@@ -445,8 +440,9 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
     engine
         .submit("admin", "rebuild", Request::Activate { plan: replacement })
         .unwrap();
-    assert_eq!(engine.step().unwrap().unwrap().changes, 0);
-    let rebuilt_lineage = engine.lineage(3).unwrap();
+    let report = engine.step().unwrap().unwrap();
+    assert_eq!(report.changes, 0);
+    let rebuilt_lineage = report.lineage;
     assert_eq!(rebuilt_lineage.len(), 5);
     assert!(
         rebuilt_lineage

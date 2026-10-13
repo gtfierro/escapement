@@ -104,11 +104,13 @@ fn evaluate_node(
     }
     let mut by_group: BTreeMap<i64, Vec<InputRow>> =
         groups.iter().map(|&g| (g, Vec::new())).collect();
-    let mut revisions = BTreeSet::new();
+    let mut input_streams = BTreeSet::new();
     for row in new_inputs.into_values() {
         let group = op.window.group(row.reading.key.time)?;
         if let Some(rows) = by_group.get_mut(&group) {
-            revisions.insert((row.reading.key.clone(), row.reading.revision));
+            if !input_streams.contains(&row.reading.key.stream) {
+                input_streams.insert(row.reading.key.stream.clone());
+            }
             rows.push(row);
         }
     }
@@ -219,8 +221,8 @@ fn evaluate_node(
             version: op.version.clone(),
             input_epoch: old.epoch,
             applied_through: candidate.applied,
-            groups: groups.into_iter().collect(),
-            input_revisions: revisions.into_iter().collect(),
+            groups: groups.len(),
+            input_streams: input_streams.into_iter().collect(),
             changed_rows,
         },
     })

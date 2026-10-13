@@ -233,12 +233,13 @@ impl Engine {
             evaluated_groups: evaluated
                 .lineage
                 .iter()
-                .map(|l| (l.operator.clone(), l.groups.len()))
+                .map(|l| (l.operator.clone(), l.groups))
                 .collect(),
             peak_workers: evaluated.peak_workers,
             requests: request_count,
             source_mutations,
             operator_ms: evaluated.operator_ms,
+            lineage: evaluated.lineage.clone(),
             timings: EpochTimings {
                 prepare_ms,
                 compute_ms: compute_started.elapsed().as_secs_f64() * 1000.0,
@@ -261,9 +262,6 @@ impl Engine {
     /// Feed cursor is exclusive; (0,0) includes all published epochs (which start at 1).
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         self.store()?.changes(epoch, ordinal, limit)
-    }
-    pub fn lineage(&self, epoch: u64) -> Result<Vec<Lineage>> {
-        self.store()?.lineage(epoch)
     }
     /// Write these stable records idempotently to a graph, then acknowledge its ID.
     /// Generated provenance never feeds selectors implicitly.

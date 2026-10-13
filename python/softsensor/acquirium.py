@@ -220,11 +220,6 @@ class AcquiriumProcessor:
             self._ensure_open()
             return self._engine.changes(epoch=epoch, ordinal=ordinal, limit=limit)
 
-    def lineage(self, epoch: int) -> list[dict[str, Any]]:
-        with self._gate:
-            self._ensure_open()
-            return self._engine.lineage(epoch)
-
     def provenance(self, *, limit: int = 1000) -> list[dict[str, Any]]:
         with self._gate:
             self._ensure_open()

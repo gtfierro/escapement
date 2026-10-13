@@ -408,11 +408,6 @@ impl Engine {
         )
     }
 
-    fn lineage(&self, py: Python<'_>, epoch: u64) -> PyResult<Py<PyAny>> {
-        let engine = self.engine()?;
-        to_python(py, py.detach(|| engine.lineage(epoch)).map_err(error)?)
-    }
-
     #[pyo3(signature = (*, limit=1000))]
     fn provenance(&self, py: Python<'_>, limit: usize) -> PyResult<Py<PyAny>> {
         let engine = self.engine()?;

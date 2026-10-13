@@ -10,12 +10,36 @@ use std::{
     path::Path,
 };
 
+// DuckDB never reclaims or reuses space freed by DELETE; only dropping a table
+// does. Queue tables are therefore rebuilt from their live rows once this many
+// rows have been deleted, which bounds dead space at a small amortized cost.
+const COMPACT_AFTER_DELETES: usize = 256;
+const PENDING: &str = "pending (seq UBIGINT PRIMARY KEY, payload VARCHAR NOT NULL)";
+const PROVENANCE: &str =
+    "provenance (id UBIGINT PRIMARY KEY, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL)";
+
+/// Replaces `table` with a copy holding only its live rows. Renaming an indexed
+/// table trips a DuckDB internal assertion, so rows are copied out and back.
+fn compact(db: &Connection, table: &str, schema: &str) -> Result<()> {
+    db.execute_batch(&format!(
+        "CREATE TEMP TABLE compacting AS SELECT * FROM {table};
+         DROP TABLE {table};
+         CREATE TABLE {schema};
+         INSERT INTO {table} SELECT * FROM compacting;
+         DROP TABLE compacting;"
+    ))?;
+    Ok(())
+}
+
 pub(crate) struct Store {
     pub db: Connection,
     pub snapshot: Snapshot,
     // Committed stream_kinds rows. Admission checks ownership here instead of
     // issuing a lookup per mutation; only this Store writes the table.
     kinds: HashMap<String, &'static str>,
+    // Rows deleted from each queue table since it was last compacted.
+    dead_pending: usize,
+    dead_provenance: usize,
     // A second Engine in the same process must not maintain a stale private cache.
     // DuckDB's own file lock already excludes other writer processes.
     _owner: Option<File>,
@@ -53,13 +77,16 @@ impl Store {
             Some(lock)
         };
         let db = Connection::open(&path)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS state (
+        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS state (
             singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
-            epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL, plan VARCHAR);
-            INSERT INTO state SELECT 1, 1, 0, 0, 1, NULL WHERE NOT EXISTS (SELECT 1 FROM state);
+            epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL, plan VARCHAR,
+            next_provenance UBIGINT NOT NULL);
+            INSERT INTO state SELECT 1, 2, 0, 0, 1, NULL, 1 WHERE NOT EXISTS (SELECT 1 FROM state);
+            -- Retry identities are permanent; payloads are deleted once applied.
             CREATE TABLE IF NOT EXISTS inbox (
                 seq UBIGINT PRIMARY KEY, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
-                digest VARCHAR NOT NULL, payload VARCHAR NOT NULL, UNIQUE(source, request_id));
+                digest VARCHAR NOT NULL, UNIQUE(source, request_id));
+            CREATE TABLE IF NOT EXISTS {PENDING};
             CREATE TABLE IF NOT EXISTS readings (
                 stream VARCHAR, event_time BIGINT, sample BIGINT, value DOUBLE NOT NULL,
                 quality UINTEGER NOT NULL, revision UBIGINT NOT NULL,
@@ -68,15 +95,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS changes (epoch UBIGINT, ordinal UBIGINT, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, ordinal));
-            CREATE TABLE IF NOT EXISTS lineage (epoch UBIGINT, operator VARCHAR, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, operator));
-            CREATE TABLE IF NOT EXISTS provenance (id UBIGINT PRIMARY KEY, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL, projected BOOLEAN NOT NULL);
-            CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);")?;
+            -- Outbox only: rows are deleted once the RDF projection acknowledges them.
+            CREATE TABLE IF NOT EXISTS {PROVENANCE};
+            CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);"))?;
         let (version, epoch, applied, plan): (u32, u64, u64, Option<String>) = db.query_row(
             "SELECT schema_version, epoch, applied, plan FROM state WHERE singleton=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        if version != 1 {
+        if version != 2 {
             return Err(invalid("unsupported database schema"));
         }
         let mut snapshot = Snapshot {
@@ -120,6 +147,9 @@ impl Store {
             db,
             snapshot,
             kinds,
+            // Dead rows from earlier sessions are uncounted: compact on first use.
+            dead_pending: COMPACT_AFTER_DELETES,
+            dead_provenance: COMPACT_AFTER_DELETES,
             _owner: owner,
         })
     }
@@ -227,8 +257,12 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO inbox VALUES (?, ?, ?, ?, ?)",
-            params![sequence, source, request_id, hash, payload],
+            "INSERT INTO inbox VALUES (?, ?, ?, ?)",
+            params![sequence, source, request_id, hash],
+        )?;
+        tx.execute(
+            "INSERT INTO pending VALUES (?, ?)",
+            params![sequence, payload],
         )?;
         tx.execute("UPDATE state SET next_seq=? WHERE singleton=1", [next])?;
         tx.commit()?;
@@ -239,7 +273,7 @@ impl Store {
     pub fn prefix(&self, limit: usize) -> Result<Vec<(u64, Request)>> {
         let mut statement = self
             .db
-            .prepare("SELECT seq, payload FROM inbox WHERE seq>? ORDER BY seq LIMIT ?")?;
+            .prepare("SELECT seq, payload FROM pending WHERE seq>? ORDER BY seq LIMIT ?")?;
         let mut rows = statement.query(params![self.snapshot.applied, limit as u64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
@@ -258,6 +292,13 @@ impl Store {
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
+        // Compact before this transaction deletes anything: DuckDB asserts if a
+        // table is dropped after rows were deleted from it in the same transaction.
+        let mut dead_pending = self.dead_pending;
+        if dead_pending >= COMPACT_AFTER_DELETES {
+            compact(&tx, "pending", PENDING)?;
+            dead_pending = 0;
+        }
         // Rows are written in bulk: a statement per row dominated epoch time.
         // diff emits at most one retraction then one insertion per key, so
         // deleting every retracted key before inserting matches row order.
@@ -300,39 +341,36 @@ impl Store {
         }
         log.flush()?;
         drop(log);
-        let mut outbox_id: u64 =
-            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM provenance", [], |r| {
-                r.get(0)
-            })?;
+        dead_pending += tx.execute("DELETE FROM pending WHERE seq<=?", [snapshot.applied])?;
+        // Acknowledged rows are deleted, so the next ID is kept in state.
+        let mut outbox_id: u64 = tx.query_row(
+            "SELECT next_provenance FROM state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
         let mut provenance = tx.appender("provenance")?;
         let mut outbox = |triples: String| -> Result<()> {
+            provenance.append_row(params![outbox_id, snapshot.epoch, triples])?;
             outbox_id = outbox_id
                 .checked_add(1)
                 .ok_or_else(|| invalid("outbox sequence overflow"))?;
-            provenance.append_row(params![outbox_id, snapshot.epoch, triples, false])?;
             Ok(())
         };
         if plan_changed && let Some(plan) = &snapshot.plan {
             outbox(plan_triples(plan, snapshot.epoch)?)?;
         }
-        let mut records = tx.appender("lineage")?;
-        for record in lineage {
-            records.append_row(params![
-                record.epoch,
-                record.operator,
-                serde_json::to_string(record)?
-            ])?;
+        // Plan triples already declare reads/writes; record only executions
+        // that changed outputs, so idle operators add no graph volume.
+        for record in lineage.iter().filter(|record| record.changed_rows > 0) {
             outbox(lineage_triples(
                 record,
                 snapshot.plan.as_ref().expect("lineage has active plan"),
             )?)?;
         }
-        records.flush()?;
-        drop(records);
         provenance.flush()?;
         drop(provenance);
         tx.execute(
-            "UPDATE state SET epoch=?, applied=?, plan=? WHERE singleton=1",
+            "UPDATE state SET epoch=?, applied=?, plan=?, next_provenance=? WHERE singleton=1",
             params![
                 snapshot.epoch,
                 snapshot.applied,
@@ -340,13 +378,15 @@ impl Store {
                     .plan
                     .as_ref()
                     .map(serde_json::to_string)
-                    .transpose()?
+                    .transpose()?,
+                outbox_id
             ],
         )?;
         // Used by recovery tests at the actual transaction boundary, after writes.
         before_commit()?;
         tx.commit()?;
         self.snapshot = snapshot;
+        self.dead_pending = dead_pending;
         Ok(())
     }
 
@@ -361,23 +401,10 @@ impl Store {
         Ok(result)
     }
 
-    pub fn lineage(&self, epoch: u64) -> Result<Vec<Lineage>> {
+    pub fn provenance(&self, limit: usize) -> Result<Vec<ProvenanceRecord>> {
         let mut statement = self
             .db
-            .prepare("SELECT payload FROM lineage WHERE epoch=? ORDER BY operator")?;
-        let mut rows = statement.query([epoch])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            let payload: String = row.get(0)?;
-            result.push(serde_json::from_str(&payload)?);
-        }
-        Ok(result)
-    }
-
-    pub fn provenance(&self, limit: usize) -> Result<Vec<ProvenanceRecord>> {
-        let mut statement = self.db.prepare(
-            "SELECT id, epoch, triples FROM provenance WHERE NOT projected ORDER BY id LIMIT ?",
-        )?;
+            .prepare("SELECT id, epoch, triples FROM provenance ORDER BY id LIMIT ?")?;
         let mut rows = statement.query([limit as u64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
@@ -391,16 +418,25 @@ impl Store {
     }
 
     pub fn ack_provenance(&mut self, id: u64) -> Result<()> {
-        let exists: u64 =
-            self.db
-                .query_row("SELECT COUNT(*) FROM provenance WHERE id=?", [id], |r| {
-                    r.get(0)
-                })?;
-        if exists == 0 {
+        // Any issued ID is a valid cursor, so repeated acknowledgments are no-ops.
+        let next: u64 = self.db.query_row(
+            "SELECT next_provenance FROM state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        if id == 0 || id >= next {
             return Err(invalid("unknown provenance cursor"));
         }
-        self.db
-            .execute("UPDATE provenance SET projected=true WHERE id<=?", [id])?;
+        let tx = self.db.transaction()?;
+        // As in publish, compaction must precede this transaction's delete.
+        let mut dead = self.dead_provenance;
+        if dead >= COMPACT_AFTER_DELETES {
+            compact(&tx, "provenance", PROVENANCE)?;
+            dead = 0;
+        }
+        dead += tx.execute("DELETE FROM provenance WHERE id<=?", [id])?;
+        tx.commit()?;
+        self.dead_provenance = dead;
         Ok(())
     }
 }

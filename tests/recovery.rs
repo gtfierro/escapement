@@ -54,7 +54,8 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
             assert_eq!(engine.snapshot().unwrap().epoch, 1);
             assert_eq!(value(&engine.snapshot().unwrap(), R), Some(25.0));
             assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), original_changes);
-            assert!(engine.lineage(2).unwrap().is_empty());
+            let outbox = engine.provenance(1000).unwrap();
+            assert!(outbox.iter().all(|record| record.epoch < 2));
             engine.step().unwrap();
         } else {
             assert!(engine.step().unwrap().is_none());
@@ -62,7 +63,14 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         assert_eq!(engine.snapshot().unwrap().epoch, 2);
         assert_eq!(engine.snapshot().unwrap().applied, receipt.sequence);
         assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
-        assert_eq!(engine.lineage(2).unwrap().len(), 5);
+        // Only the 2 operators whose outputs the correction changed are recorded.
+        let executions = engine
+            .provenance(1000)
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.epoch == 2)
+            .count();
+        assert_eq!(executions, 2);
     }
 }
 
@@ -93,4 +101,69 @@ fn reopened_readings_match_published_snapshot_after_corrections_and_deletes() {
     for (stream, rows) in streams.iter().zip(expected) {
         assert_eq!(reopened.readings(stream), rows, "{stream}");
     }
+}
+
+#[test]
+fn applied_payloads_do_not_grow_the_database_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    // Identical values are no-ops, so only the request queue churns.
+    let mutations: Vec<_> = (0..100).map(|minute| put(A, minute, 20.0)).collect();
+    // The file keeps freed blocks for reuse, so measure blocks holding data.
+    let used_bytes = || -> u64 {
+        let db = duckdb::Connection::open(&path).unwrap();
+        db.query_row(
+            "SELECT used_blocks * block_size FROM pragma_database_size()",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as u64
+    };
+    let mut used = Vec::new();
+    for round in 0..2 {
+        let engine = open(&path);
+        for index in 0..1000 {
+            ingest(
+                &engine,
+                &format!("batch-{round}-{index}"),
+                mutations.clone(),
+            );
+            engine.step().unwrap();
+        }
+        drop(engine);
+        used.push(used_bytes());
+    }
+    // Each round passes ~11 MB of payloads; only ~1 KB retry identities remain.
+    let growth = used[1].saturating_sub(used[0]);
+    assert!(growth <= 2 << 20, "used space grew {growth} bytes");
+}
+
+#[test]
+fn outbox_ids_stay_monotonic_across_compaction_and_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let mut engine = open(&path);
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    let mut last = 0;
+    for index in 0..300 {
+        let value = if index % 2 == 0 { 21.0 } else { 20.0 };
+        ingest(&engine, &format!("flip-{index}"), vec![put(A, 1, value)]);
+        engine.step().unwrap();
+        let outbox = engine.provenance(1000).unwrap();
+        assert!(!outbox.is_empty());
+        assert!(outbox.iter().all(|record| record.id > last));
+        last = outbox.last().unwrap().id;
+        engine.ack_provenance(last).unwrap();
+        // Restart midway so compaction also runs against a reopened store.
+        if index == 150 {
+            drop(engine);
+            engine = open(&path);
+        }
+    }
+    assert!(last > 300);
+    assert!(engine.provenance(1000).unwrap().is_empty());
+    engine.ack_provenance(last).unwrap();
+    assert!(engine.ack_provenance(last + 1).is_err());
 }

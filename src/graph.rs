@@ -181,20 +181,16 @@ pub(crate) fn lineage_triples(lineage: &Lineage, plan: &Plan) -> Result<String> 
         .iter()
         .position(|op| op.id == lineage.operator)
         .ok_or_else(|| invalid("unknown lineage operator"))?;
-    let mut rdf = triple(&node, "lineage", &serde_json::to_string(lineage)?);
-    rdf += &edge(&node, "operator", &format!("{root}:operator:{index}"));
+    let mut rdf = edge(&node, "operator", &format!("{root}:operator:{index}"));
     rdf += &triple(&node, "epoch", &lineage.epoch.to_string());
     rdf += &triple(
         &node,
         "appliedThrough",
         &lineage.applied_through.to_string(),
     );
-    let streams: BTreeSet<_> = lineage
-        .input_revisions
-        .iter()
-        .map(|(key, _)| &key.stream)
-        .collect();
-    for stream in streams {
+    rdf += &triple(&node, "inputEpoch", &lineage.input_epoch.to_string());
+    rdf += &triple(&node, "changedRows", &lineage.changed_rows.to_string());
+    for stream in &lineage.input_streams {
         rdf += &edge(&node, "usedStream", &stream_node(stream));
     }
     Ok(rdf)

@@ -29,9 +29,6 @@ enum Command {
         ordinal: u64,
         limit: usize,
     },
-    Lineage {
-        epoch: u64,
-    },
     Provenance {
         limit: usize,
     },
@@ -68,7 +65,6 @@ fn run(engine: &Engine, command: Command) -> Result<serde_json::Value> {
             ordinal,
             limit,
         } => json(engine.changes(epoch, ordinal, limit)?),
-        Command::Lineage { epoch } => json(engine.lineage(epoch)?),
         Command::Provenance { limit } => json(engine.provenance(limit)?),
         Command::AckProvenance { id } => {
             engine.ack_provenance(id)?;
