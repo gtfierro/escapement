@@ -87,10 +87,13 @@ impl Store {
                 seq UBIGINT PRIMARY KEY, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
                 digest VARCHAR NOT NULL, UNIQUE(source, request_id));
             CREATE TABLE IF NOT EXISTS {PENDING};
+            -- Keys are unique by construction (publish deletes every retracted key
+            -- before inserting) and checked on load. A key index would be ~80% of
+            -- this table and memory-resident, yet DuckDB never uses it for the
+            -- staged DELETE ... USING join.
             CREATE TABLE IF NOT EXISTS readings (
-                stream VARCHAR, event_time BIGINT, sample BIGINT, value DOUBLE NOT NULL,
-                quality UINTEGER NOT NULL, revision UBIGINT NOT NULL,
-                PRIMARY KEY(stream, event_time, sample));
+                stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
+                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
@@ -121,12 +124,16 @@ impl Store {
             let mut statement = db.prepare("SELECT stream, event_time, sample, value, quality, revision FROM readings ORDER BY stream, event_time, sample")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
+                let key = Key {
+                    stream: row.get(0)?,
+                    time: row.get(1)?,
+                    sample: row.get(2)?,
+                };
+                if snapshot.get(&key).is_some() {
+                    return Err(invalid(format!("duplicate stored reading {key:?}")));
+                }
                 snapshot.put(Reading {
-                    key: Key {
-                        stream: row.get(0)?,
-                        time: row.get(1)?,
-                        sample: row.get(2)?,
-                    },
+                    key,
                     data: Value {
                         value: row.get(3)?,
                         quality: row.get(4)?,
