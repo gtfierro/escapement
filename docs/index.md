@@ -1,8 +1,8 @@
 ---
-title: Softsensor Core
+title: Escapement
 ---
 
-# Softsensor Core
+# Escapement
 
 A **soft sensor** is a stream computed from other streams: a room's mean
 temperature from its thermometers, an alarm from that mean, a building total from
@@ -11,12 +11,17 @@ report late. Gateways resend corrected values. A thermometer moves to another
 room, and the metadata graph that said which sensors belong to which room changes
 under the computation.
 
-Softsensor Core is a small embeddable engine that keeps derived streams correct
+Escapement is a small embeddable engine that keeps derived streams correct
 as their inputs change. You declare each computation, its inputs, and the streams
 it owns. The engine stores incoming readings, recomputes only what those changes
 affect, and publishes inputs and outputs together as one consistent snapshot.
 It is a Rust library with Python bindings. Its state is held in memory and
 persisted in a DuckDB file.
+
+An *escapement* is the clock mechanism that holds a gear train back and releases
+it one tick at a time. The engine does the same with accepted work: requests wait
+in a durable inbox and are released in discrete, all-or-nothing epochs, and
+published state only ever moves forward.
 
 ```{figure} _generated/diagrams/overview.svg
 :label: fig-overview
@@ -50,7 +55,7 @@ Each guarantee holds for every published epoch:
    inputs changed. It never rescans history to handle an ordinary update.
 5. **History and explanation.** Every version of every row is kept, and you can
    read any stream as of any past epoch. For any derived value, the engine can
-   produce the exact input rows and memberships its function received.
+   produce the exact input rows its function received.
 
 These follow from one abstraction, the *materialized function*, and one
 mechanism, the *atomic epoch*. The [concepts chapters](concepts/model.md) develop
@@ -61,8 +66,8 @@ both.
 The core is deliberately narrow. The application keeps responsibility for:
 
 - **Metadata queries.** The engine never runs SPARQL or reads RDF. Your
-  integrator resolves each selection into stream memberships and hands over the
-  result. The engine diffs successive results.
+  integrator turns metadata into each operator's input list and hands the lists
+  over in a plan. The engine diffs successive plans.
 - **Function correctness.** Functions must be deterministic and must read only
   their declared inputs. The engine validates declarations and outputs, but it
   cannot prove that arbitrary Python obeys them.
@@ -76,10 +81,10 @@ The core is deliberately narrow. The application keeps responsibility for:
 | --- | --- | --- |
 | Reading | A numeric value at a key `(stream, event time, sample)` | [The model](concepts/model.md) |
 | Change | A complete row with weight `+1` (insert) or `−1` (retract) | [The model](concepts/model.md) |
-| Membership | "Stream *s* plays role *r* in group *g* over a time interval" | [Operators and plans](concepts/operators.md) |
-| Operator | Inputs, a window, a function, and owned output streams | [Operators and plans](concepts/operators.md) |
+| Input | "Stream *s* plays role *r* for this operator over a time interval" | [Operators and plans](concepts/operators.md) |
+| Operator | A list of inputs, a window, a function, and owned output streams | [Operators and plans](concepts/operators.md) |
 | Group | The inputs one function call sees, such as one room's 10-second bucket | [Operators and plans](concepts/operators.md) |
-| Plan | All operators plus resolved memberships; compiled into a DAG | [Operators and plans](concepts/operators.md) |
+| Plan | All operators, each with its inputs; compiled into a DAG | [Operators and plans](concepts/operators.md) |
 | Request, receipt | A durable unit of input, and the proof it was accepted | [Epochs](concepts/epochs.md) |
 | Epoch | One atomic step from published state *k* to *k + 1* | [Epochs](concepts/epochs.md) |
 | Snapshot | An immutable view of one published epoch | [Storage and history](concepts/storage.md) |
@@ -104,8 +109,8 @@ The core is deliberately narrow. The application keeps responsibility for:
 ## Status
 
 Implemented today: a single-node Rust library with PyO3 bindings, pointwise and
-fixed-bucket operators, native and Python/Polars functions, metadata-selected
-inputs with effective-time memberships, corrections and deletions, parallel
+fixed-bucket operators, native and Python/Polars functions, per-operator inputs
+with effective-time validity, corrections and deletions, parallel
 operator execution, atomic publication in DuckDB, history queries, provenance
 feeds, a background processor, and a numeric
 [Acquirium bridge](reference/acquirium.md).

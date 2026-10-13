@@ -12,7 +12,7 @@ An operator has four parts:
 
 | Part | Declares | Example |
 | --- | --- | --- |
-| **Inputs** | Named roles, each filled by a *selection* or an explicit list of streams | role `temperature` ← selection `room-sensors`, group R |
+| **Inputs** | A list of streams, each with a role and an event-time validity interval | `urn:sensor:a` and `urn:sensor:b` as `temperature` |
 | **Window** | How rows are grouped for one function call | fixed 10-second buckets |
 | **Function** | What a call computes: native (`mean`, `sum`, `threshold`) or a Python entry point pinned by SHA-256 | `mean` |
 | **Outputs** | Port names, each mapped to a stream the operator exclusively owns | port `mean` → `urn:room:r:mean` |
@@ -20,20 +20,22 @@ An operator has four parts:
 In Python:
 
 ```python
-from softsensor import FixedBucket, Operator, Selection
+from escapement import FixedBucket, Input, Operator
 
 room_mean = Operator(
     id="room-mean",
-    inputs=[Selection(selection="room-sensors", group="urn:room:r", role="temperature")],
+    inputs=[Input("urn:sensor:a", "temperature"), Input("urn:sensor:b", "temperature")],
     outputs={"mean": "urn:room:r:mean"},
     window=FixedBucket(width_ns=10 * 1_000_000_000),
     function={"kind": "mean", "port": "mean", "per_stream": False},
 )
 ```
 
-An operator's ID and version name an immutable definition. Changing anything
-about the operator requires a new version, and the engine then rebuilds that
-operator's outputs. Output ownership is exclusive. No two operators may write
+An operator's ID and version name an immutable **definition**: its window,
+function, and outputs. Changing any of those requires a new version, and the
+engine then rebuilds that operator's outputs. Inputs are not part of the
+definition. A later plan may give the same operator a different input list,
+and the engine recomputes only what the change affects. Output ownership is exclusive. No two operators may write
 the same stream, and a gateway can never write a stream that an operator owns.
 
 ## From relations to function calls
@@ -43,25 +45,36 @@ published rows.
 
 ```{figure} ../_generated/diagrams/operator-evaluation.svg
 :label: fig-operator-evaluation
-:alt: A readings table with rows A 1s 20, B 2s 10, C 3s 18, A 12s 22, and a memberships table placing A and B in group R and C in group S. Step one selects rows of group R valid at their time. Step two groups them into 10-second buckets: group 0s holds A 1s 20 and B 2s 10, group 10s holds A 12s 22. Each group calls mean, giving 15 and 22, which become rows 0s 15 and 10s 22 of the output stream.
+:alt: A readings table with rows A 1s 20, B 2s 10, C 3s 18, A 12s 22, and the inputs table of room-r-mean listing A and B as temperature. Step one keeps readings of listed streams that are valid at their time. Step two groups them into 10-second buckets: group 0s holds A 1s 20 and B 2s 10, group 10s holds A 12s 22. Each group calls mean, giving 15 and 22, which become rows 0s 15 and 10s 22 of the output stream.
 
 Evaluating Room R's mean over the relations of epoch 2. ① *Select* joins
-readings to memberships and keeps group R. C's rows are grayed because C belongs
-to group S, so this operator never sees them. ② *Group* assigns each row to the
+readings to the operator's inputs. C's rows are grayed because C is not one of
+this operator's inputs, so it never sees them. ② *Group* assigns each row to the
 fixed bucket that holds its event time. ③ The function runs once per group on
 the group's **complete** input. ④ Its results become rows on the operator's
 output stream, timestamped at the group start.
 ```
 
-**Selection** connects the operator to metadata. A *membership* is one row of
-the form "stream *s* plays role *r* in group *g* of selection *h*, valid over
-event time `[from, to)`." Your integrator produces memberships by running its
-own query, such as SPARQL over a Brick model, and passes them in the plan under
-a selection handle. The engine never runs the query. It only joins readings to
-memberships and keeps a reading when its event time lies inside the
-membership's validity. Validity is in event time, so moving a thermometer on
-the first of the month means closing one membership and opening another at
-that time. Editing an interval in the past re-assigns past readings.
+**Inputs** connect the operator to metadata. Each input says "stream *s*
+plays role *r* for this operator, valid over event time `[from, to)`." Your
+integrator builds each operator's list by running its own query, such as
+SPARQL over a Brick model that says which sensors are in which room. The engine
+never runs the query. It only joins readings to the list and keeps a reading
+when its event time lies inside the input's validity. Validity is in event
+time, so moving a thermometer on the first of the month means closing its input
+in one room's operator and opening one in the other room's operator at that
+time. Editing an interval in the past re-assigns past readings.
+
+**Roles** are names the function sees its inputs under, like column aliases.
+Every input row carries its input's role, in the `role` column of a Python
+function's frame. The engine never acts on a role: scheduling, change detection,
+and storage use only the stream and its validity. Several inputs usually share
+a role. Room R's two sensors are both `temperature`, so the function receives
+both streams' rows under that one name and can average them together, or split
+them by the `stream` column. Different roles let one function tell kinds of
+input apart, such as `measured` and `setpoint`. Listing the same stream twice
+under one role adds nothing, because its rows are keyed by role and reading.
+Listing it under two roles delivers each of its readings once per role.
 
 **Grouping** bounds a function call. Two windows exist today:
 
@@ -75,7 +88,7 @@ that time. Editing an interval in the past re-assigns past readings.
 A function maps one group's complete input to that group's complete output:
 
 ```text
-f(all input rows of the group, its memberships, the declaration)  →  {port: rows}
+f(all input rows of the group, its inputs, the declaration)  →  {port: rows}
 ```
 
 The function never sees "what changed" and never patches old output. It returns
@@ -93,7 +106,7 @@ that answer against the stored rows. This one rule gives three behaviors:
 
 A Python function receives a Polars frame (`role`, `stream`, `event_time_ns`,
 `sample_key`, `value`, `quality`) and a `context` dictionary holding the group
-start, the group's memberships, and the operator declaration. It returns a
+start, the inputs valid in the group, and the operator declaration. It returns a
 frame per port:
 
 ```python
@@ -127,9 +140,10 @@ shows.
 
 ```{figure} ../_generated/diagrams/affected-groups.svg
 :label: fig-affected-groups
-:alt: A table with four 10-second buckets of Room R's mean as columns and rows for inputs before, changed keys, inputs after, evaluated, old and new result, and output changes. Bucket 0s has a correction from 30 to 10 and its mean goes from 25 to 15. Bucket 10s has no change and is not evaluated. Bucket 20s receives a late reading and gains mean 21. Bucket 30s loses its only reading and its mean 19 is retracted.
+:alt: An event-time axis from 0 to 40 seconds above a table with four 10-second buckets of Room R's mean as columns and rows for inputs before, changed keys, inputs after, evaluated, old and new result, and output changes. Bucket 0s has a correction from 30 to 10 and its mean goes from 25 to 15. Bucket 10s has no change and is not evaluated. Bucket 20s receives a late reading and gains mean 21. Bucket 30s loses its only reading and its mean 19 is retracted.
 
-One epoch's work for one operator. Each column is a group (a bucket). The
+One epoch's work for one operator. Each column is a group (a bucket), in
+event-time order from left to right. Rows follow the epoch from top to bottom. The
 engine evaluates exactly the groups that contain a changed input key: a
 correction (0 s), a late arrival that creates a new group (20 s), and a
 deletion that empties one (30 s). The emptied group is still visited. Its new
@@ -141,7 +155,7 @@ The precise rule:
 1. The epoch records every key it changes: source mutations, and every row each
    operator writes.
 2. For each operator, the engine maps the changed keys of its input streams to
-   groups. A key counts if any membership, old or new, makes it valid at its
+   groups. A key counts if any input, old or new, makes it valid at its
    time.
 3. Each affected group is evaluated over its complete current input. Groups
    with no changed key are not touched, and their stored output stays.
@@ -149,35 +163,35 @@ The precise rule:
 The work is proportional to the number of changed keys and the size of the
 groups they touch, not to the length of history.
 
-**Metadata changes** take a slower path. When a re-activated plan moves a
-stream's memberships, the engine scans that stream's history once. It
-re-evaluates every group whose input rows or memberships differ, including old
+**Metadata changes** take a slower path. When a re-activated plan changes an
+operator's inputs, the engine scans each changed stream's history once. It
+re-evaluates every group whose input rows or inputs differ, including old
 ones, because validity is in event time. **Definition changes** are coarser
 still: a new or redefined operator is rebuilt over all of its input history,
 and a removed operator's outputs are retracted.
 
 ## A plan compiles into a DAG
 
-A **plan** is the complete set of operators plus the memberships of every
-selection, activated together under an immutable plan ID. Activation compiles
-it. The compiler finds the owner of every output stream, then adds an edge from
-that owner to every operator that reads the stream, directly or through a
-selection. The result must be a directed acyclic graph (DAG). Cycles, two
-owners for one stream, and conflicting memberships are rejected when the plan
-is submitted.
+A **plan** is the complete set of operators, each with its inputs, activated
+together under an immutable plan ID. Activation compiles it. The compiler
+finds the owner of every output stream, then adds an edge from that owner to
+every operator that lists the stream as an input. The result must be a
+directed acyclic graph (DAG). Cycles, two owners for one stream, and
+overlapping inputs with conflicting context are rejected when the plan is
+submitted.
 
 To see the DAG, extend the example. Room S holds C = 18 and D = 22, so its mean
-is 20. Each room has an alarm (`mean > 20`), and a building operator sums the
+is 20. Each room has an alarm (`mean > 24`), and a building operator sums the
 two means.
 
 ```{figure} ../_generated/diagrams/parallel-dag.svg
 :label: fig-parallel-dag
-:alt: Epoch 2's input branches into Room R mean, which changes from 25 to 15, and Room S mean, which is unchanged. Room R's alarm retracts; the building sum changes from 45 to 35 after both means finish; Room S's alarm has nothing to evaluate. All outputs pass through one atomic commit.
+:alt: Epoch 2's input branches into Room R mean, which changes from 25 to 15, and Room S mean, which is unchanged. Room R's alarm retracts; the building total changes from 45 to 35 after both means finish; Room S's alarm has nothing to evaluate. All outputs pass through one atomic commit.
 
 The plan as a DAG during B's correction. The two room means are independent
-and may run at the same time. The building sum waits for both. Room S has no
+and may run at the same time. The building total waits for both. Room S has no
 changed input and evaluates zero groups, but it still has to *complete* before
-the sum may start. A consumer never reads an older result in place of
+the total may start. A consumer never reads an older result in place of
 unfinished work. Every branch publishes in the same commit.
 ```
 

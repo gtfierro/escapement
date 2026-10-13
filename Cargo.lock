@@ -576,6 +576,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapement-core"
+version = "0.1.0"
+dependencies = [
+ "arrow-ipc",
+ "duckdb",
+ "imbl",
+ "oxigraph",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "escapement-python"
+version = "0.1.0"
+dependencies = [
+ "escapement-core",
+ "pyo3",
+ "pyo3-build-config",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2123,32 +2149,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "softsensor-core"
-version = "0.1.0"
-dependencies = [
- "arrow-ipc",
- "duckdb",
- "imbl",
- "oxigraph",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "softsensor-python"
-version = "0.1.0"
-dependencies = [
- "pyo3",
- "pyo3-build-config",
- "serde",
- "serde_json",
- "softsensor-core",
 ]
 
 [[package]]

@@ -26,11 +26,11 @@ style old_root.box use:root
 style new_root.box use:root
 
 old_b: Node("stream B")
-new_b: Node("stream B′")
+new_b: Node("new B")
 style new_b.box use:fresh
 stream_a: Node("stream A")
 stream_mean_old: Node("stream mean")
-stream_mean_new: Node("stream mean′")
+stream_mean_new: Node("new mean")
 style stream_mean_new.box use:fresh
 row streams {
   items old_b.box stream_mean_old.box stream_a.box new_b.box stream_mean_new.box

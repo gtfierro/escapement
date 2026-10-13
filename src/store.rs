@@ -19,7 +19,8 @@ use std::{
 // deleted rows only in tables without an index, so `pending`, the one table
 // that deletes rows, has none. Retry identities are bounded by rotating
 // between two tables and dropping the older one.
-const SCHEMA_VERSION: u32 = 6;
+// 7: plans carry per-operator inputs instead of shared bindings.
+const SCHEMA_VERSION: u32 = 7;
 
 /// Retry identities live in two generations, retries_0 and retries_1. When the
 /// current one holds a full window the older one is dropped and reused, so at
@@ -329,7 +330,8 @@ impl Store {
                         &tx,
                         "definitions",
                         &[&operator.id, &operator.version],
-                        &digest(&serde_json::to_vec(operator)?),
+                        // Inputs may change under one version; see plan::definition.
+                        &digest(&serde_json::to_vec(&crate::plan::definition(operator))?),
                         "operator version is immutable; use a new version",
                     )?;
                     for stream in operator.outputs.values() {

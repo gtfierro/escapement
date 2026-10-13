@@ -12,7 +12,7 @@ All input arrives as a **request**. There are two kinds:
 | Request | Carries | Python | Rust |
 | --- | --- | --- | --- |
 | Mutations | up to 10,000 `put` or `delete` operations on source keys | `engine.ingest(source, id, mutations)` | `Request::Mutations` |
-| Activation | a complete plan: operators plus resolved memberships | `engine.activate(id, plan)` | `Request::Activate` |
+| Activation | a complete plan: every operator with its inputs | `engine.activate(id, plan)` | `Request::Activate` |
 
 Submitting a request validates it, writes it to the **inbox** (a DuckDB table),
 and returns a **receipt**: the request's position in the inbox sequence. A
@@ -41,12 +41,13 @@ An epoch takes the oldest pending requests and turns them into one publication.
 
 ```{figure} ../_generated/diagrams/epoch-pipeline.svg
 :label: fig-epoch-pipeline
-:alt: Five stages left to right. Take prefix reads request 3. Apply produces a candidate snapshot equal to epoch 1 plus B at 2s equals 10, with changed keys B at 2s. Evaluate runs room-mean on group 0s, giving mean 15, and adds mean at 0s to the changed keys. Diff emits retraction and insertion pairs for B and mean. Commit writes one transaction. A rule marks stages one to four as private and stage five as visible.
+:alt: Five stages left to right, each with the relation it produces. Take prefix reads pending request 3, put B at 2s equals 10. Apply shows candidate rows A 20, B 10 highlighted, and a stale mean 25, with changed keys B at 2s. Evaluate shows mean recomputed to 15 and changed keys B at 2s and mean at 0s. Diff shows four signed changes, minus and plus for B and for mean. Commit lists one DuckDB transaction: append 4 changes, delete request 3, record epoch 2, set applied to 3. A rule marks stages one to four as private and stage five as visible.
 
-The stages of `step()`. Stages 1–4 build a private candidate. Readers still see
-epoch 1 throughout, and nothing is written to the database. Stage 5 is one DuckDB
-transaction followed by swapping in the new snapshot. The set of changed keys
-Δ grows as it passes through: first source keys, then each operator's output
+The stages of `step()`, shown with the rows each stage produces. Shaded cells
+were written by that stage. Stages 1–4 build a private candidate. Readers still
+see epoch 1 throughout, and nothing is written to the database. Stage 5 is one
+DuckDB transaction followed by swapping in the new snapshot. The set of changed
+keys grows as it passes through: first source keys, then each operator's output
 keys.
 ```
 
@@ -56,11 +57,11 @@ keys.
 2. **Apply.** Clone the published snapshot, which is cheap (see
    [](#fig-snapshots)), and apply each request in order. Last write wins within
    the prefix. If several activations appear, the last plan wins, and
-   intermediate plans are never visible. Record every changed key in Δ.
+   intermediate plans are never visible. Record every changed key.
 3. **Evaluate.** Run the plan's DAG over the candidate, as described in the
    [operators chapter](operators.md#which-groups-an-epoch-evaluates). Each
-   operator's writes are added to Δ, so downstream operators see them.
-4. **Diff.** For each key in Δ, compare the old and new rows. Emit
+   operator's writes are added to the changed keys, so downstream operators see them.
+4. **Diff.** For each changed key, compare the old and new rows. Emit
    `(−old, +new)` where they differ, and nothing where a key changed and then
    changed back.
 5. **Commit.** In one transaction, append the signed changes to the change log,

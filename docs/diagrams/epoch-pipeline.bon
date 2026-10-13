@@ -1,46 +1,294 @@
-// The stages of one epoch (Engine::step), with what each produces for the
-// running correction. Only the last stage touches what readers can see.
-canvas page 1000 360
+// The stages of one epoch (Engine::step) for B's correction, shown as the
+// relations each stage reads and produces. Only the last stage is visible.
+canvas page 1200 500
 param ink: Color = #253346
 param paper: Color = #ffffff
 param wash: Color = #f1f3f5
 param border: Color = #8d99a6
 param muted: Color = #5b6b7c
-param stage_w: Length = 180
-param stage_gap: Length = 20
-style_set operation fill:wash stroke:ink stroke-width:1.5 corner-radius:14 color:ink font-size:18 font-weight:bold
-style_set data fill:paper stroke:border stroke-width:1 color:ink font-size:16 line-height:23 font-family:monospace
-style_set band fill:none stroke:none color:muted font-size:17 font-style:italic
+param hot_fill: Color = #e3ebf5
+param stage_w: Length = 214
+param stage_gap: Length = 22
+param row_h: Length = 28
+style_set operation fill:wash stroke:ink stroke-width:1.5 corner-radius:14 color:ink font-size:17 font-weight:bold
+style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:13 font-family:monospace
+style_set head use:cell fill:wash font-weight:bold
+style_set hot use:cell fill:hot_fill font-weight:bold
+style_set faint use:cell color:#a3adb8
+style_set caption fill:none stroke:none color:ink font-size:14 font-weight:bold align:left
+style_set note fill:none stroke:none color:muted font-size:13 line-height:18 align:left
+style_set band fill:none stroke:none color:muted font-size:16 font-style:italic
 
-define Stage(title: Text, detail: Text) {
-  rectangle op use:operation
-  label op title
-  rectangle data use:data
-  label data detail
-  op.width == stage_w
-  op.height == 56
-  data.width == stage_w
-  data.height == 168
+// A table with a bold title above and a short note below.
+define Relation(title: Text, note: Text, body: Box) {
+  rectangle heading use:caption
+  label heading title
+  rectangle remark use:note
+  label remark note
+  heading.width == body.width
+  heading.height == 22
+  remark.width == body.width
+  remark.height == 38
   column stack {
-    items op data
-    gap 26
+    items heading body remark
+    gap 4
+    align left
   }
 }
 
-take: Stage("1 · Take prefix", "request #3\nput B@2s = 10\n\n≤ 128 requests\nin inbox order")
-apply: Stage("2 · Apply", "candidate =\n epoch 1 snapshot\n+ B@2s = 10\n\nΔ = {B@2s}")
-evaluate: Stage("3 · Evaluate", "room-mean\n groups {0s}\n mean@0s = 15\n\nΔ += {mean@0s}")
-diff: Stage("4 · Diff", "per key in Δ\n− B@2s = 30\n+ B@2s = 10\n− mean@0s = 25\n+ mean@0s = 15")
-publish: Stage("5 · Commit", "one transaction\nappend changes\nepoch record\napplied = 3\nswap snapshot")
-style publish.op fill:ink color:paper stroke:ink corner-radius:0
-
+rectangle op1 use:operation
+label op1 1 · Take prefix
+table inbox {
+  columns 1 3
+  row inbox_0_0 inbox_0_1
+  row inbox_1_0 inbox_1_1
+}
+label inbox_0_0 seq
+style inbox_0_0 use:head
+label inbox_0_1 request
+style inbox_0_1 use:head
+label inbox_1_0 #3
+style inbox_1_0 use:hot
+label inbox_1_1 put B@2s = 10
+style inbox_1_1 use:hot
+constraint inbox_size {
+  inbox.width == stage_w
+  inbox.height == 2 * row_h
+}
+inbox_r: Relation("pending requests", "applied through #2\ntake the oldest · at most 128", inbox)
+rectangle op2 use:operation
+label op2 2 · Apply
+table cand1 {
+  columns 1.4 1 1
+  row cand1_0_0 cand1_0_1 cand1_0_2
+  row cand1_1_0 cand1_1_1 cand1_1_2
+  row cand1_2_0 cand1_2_1 cand1_2_2
+  row cand1_3_0 cand1_3_1 cand1_3_2
+}
+label cand1_0_0 stream
+style cand1_0_0 use:head
+label cand1_0_1 time
+style cand1_0_1 use:head
+label cand1_0_2 value
+style cand1_0_2 use:head
+label cand1_1_0 A
+style cand1_1_0 use:cell
+label cand1_1_1 1s
+style cand1_1_1 use:cell
+label cand1_1_2 20
+style cand1_1_2 use:cell
+label cand1_2_0 B
+style cand1_2_0 use:hot
+label cand1_2_1 2s
+style cand1_2_1 use:hot
+label cand1_2_2 10
+style cand1_2_2 use:hot
+label cand1_3_0 mean
+style cand1_3_0 use:faint
+label cand1_3_1 0s
+style cand1_3_1 use:faint
+label cand1_3_2 25
+style cand1_3_2 use:faint
+constraint cand1_size {
+  cand1.width == stage_w
+  cand1.height == 4 * row_h
+}
+cand1_r: Relation("candidate rows", "a copy of epoch 1 with B written\nmean is stale until step 3", cand1)
+table keys1 {
+  columns 1
+  row keys1_0_0
+  row keys1_1_0
+}
+label keys1_0_0 key
+style keys1_0_0 use:head
+label keys1_1_0 B@2s
+style keys1_1_0 use:hot
+constraint keys1_size {
+  keys1.width == stage_w
+  keys1.height == 2 * row_h
+}
+keys1_r: Relation("changed keys", "every write adds its key", keys1)
+rectangle op3 use:operation
+label op3 3 · Evaluate
+table cand2 {
+  columns 1.4 1 1
+  row cand2_0_0 cand2_0_1 cand2_0_2
+  row cand2_1_0 cand2_1_1 cand2_1_2
+  row cand2_2_0 cand2_2_1 cand2_2_2
+  row cand2_3_0 cand2_3_1 cand2_3_2
+}
+label cand2_0_0 stream
+style cand2_0_0 use:head
+label cand2_0_1 time
+style cand2_0_1 use:head
+label cand2_0_2 value
+style cand2_0_2 use:head
+label cand2_1_0 A
+style cand2_1_0 use:cell
+label cand2_1_1 1s
+style cand2_1_1 use:cell
+label cand2_1_2 20
+style cand2_1_2 use:cell
+label cand2_2_0 B
+style cand2_2_0 use:cell
+label cand2_2_1 2s
+style cand2_2_1 use:cell
+label cand2_2_2 10
+style cand2_2_2 use:cell
+label cand2_3_0 mean
+style cand2_3_0 use:hot
+label cand2_3_1 0s
+style cand2_3_1 use:hot
+label cand2_3_2 15
+style cand2_3_2 use:hot
+constraint cand2_size {
+  cand2.width == stage_w
+  cand2.height == 4 * row_h
+}
+cand2_r: Relation("candidate rows", "room-mean re-ran group 0s only\nmean of 20 and 10 = 15", cand2)
+table keys2 {
+  columns 1
+  row keys2_0_0
+  row keys2_1_0
+  row keys2_2_0
+}
+label keys2_0_0 key
+style keys2_0_0 use:head
+label keys2_1_0 B@2s
+style keys2_1_0 use:cell
+label keys2_2_0 mean@0s
+style keys2_2_0 use:hot
+constraint keys2_size {
+  keys2.width == stage_w
+  keys2.height == 3 * row_h
+}
+keys2_r: Relation("changed keys", "outputs join the set\nso downstream operators see them", keys2)
+rectangle op4 use:operation
+label op4 4 · Diff
+table chg {
+  columns 0.8 1.4 1 1
+  row chg_0_0 chg_0_1 chg_0_2 chg_0_3
+  row chg_1_0 chg_1_1 chg_1_2 chg_1_3
+  row chg_2_0 chg_2_1 chg_2_2 chg_2_3
+  row chg_3_0 chg_3_1 chg_3_2 chg_3_3
+  row chg_4_0 chg_4_1 chg_4_2 chg_4_3
+}
+label chg_0_0 w
+style chg_0_0 use:head
+label chg_0_1 stream
+style chg_0_1 use:head
+label chg_0_2 time
+style chg_0_2 use:head
+label chg_0_3 value
+style chg_0_3 use:head
+label chg_1_0 −1
+style chg_1_0 use:cell
+label chg_1_1 B
+style chg_1_1 use:cell
+label chg_1_2 2s
+style chg_1_2 use:cell
+label chg_1_3 30
+style chg_1_3 use:cell
+label chg_2_0 +1
+style chg_2_0 use:cell
+label chg_2_1 B
+style chg_2_1 use:cell
+label chg_2_2 2s
+style chg_2_2 use:cell
+label chg_2_3 10
+style chg_2_3 use:cell
+label chg_3_0 −1
+style chg_3_0 use:cell
+label chg_3_1 mean
+style chg_3_1 use:cell
+label chg_3_2 0s
+style chg_3_2 use:cell
+label chg_3_3 25
+style chg_3_3 use:cell
+label chg_4_0 +1
+style chg_4_0 use:cell
+label chg_4_1 mean
+style chg_4_1 use:cell
+label chg_4_2 0s
+style chg_4_2 use:cell
+label chg_4_3 15
+style chg_4_3 use:cell
+constraint chg_size {
+  chg.width == stage_w
+  chg.height == 5 * row_h
+}
+chg_r: Relation("signed changes", "old vs new rows at each\nchanged key · nothing else", chg)
+rectangle op5 use:operation fill:ink color:paper stroke:ink corner-radius:0
+label op5 5 · Commit
+table tx {
+  columns 1
+  row tx_0_0
+  row tx_1_0
+  row tx_2_0
+  row tx_3_0
+  row tx_4_0
+}
+label tx_0_0 in one transaction
+style tx_0_0 use:head
+label tx_1_0 append 4 changes
+style tx_1_0 use:cell
+label tx_2_0 delete request #3
+style tx_2_0 use:cell
+label tx_3_0 record epoch 2
+style tx_3_0 use:cell
+label tx_4_0 set applied = 3
+style tx_4_0 use:cell
+constraint tx_size {
+  tx.width == stage_w
+  tx.height == 5 * row_h
+}
+tx_r: Relation("DuckDB", "then the candidate becomes\nthe published snapshot", tx)
+column stage1 {
+  items op1 inbox_r.stack
+  gap 16
+  align left
+}
+column stage2 {
+  items op2 cand1_r.stack keys1_r.stack
+  gap 16
+  align left
+}
+column stage3 {
+  items op3 cand2_r.stack keys2_r.stack
+  gap 16
+  align left
+}
+column stage4 {
+  items op4 chg_r.stack
+  gap 16
+  align left
+}
+column stage5 {
+  items op5 tx_r.stack
+  gap 16
+  align left
+}
+constraint ops {
+  op1.width == stage_w
+  op1.height == 50
+  op2.width == stage_w
+  op2.height == 50
+  op3.width == stage_w
+  op3.height == 50
+  op4.width == stage_w
+  op4.height == 50
+  op5.width == stage_w
+  op5.height == 50
+}
 row stages {
-  items take.stack apply.stack evaluate.stack diff.stack publish.stack
+  items stage1 stage2 stage3 stage4 stage5
   gap stage_gap
   align top
 }
-
-// Bands above the stages say who can observe each one.
+edge e1 op1.east -> op2.west
+edge e2 op2.east -> op3.west
+edge e3 op3.east -> op4.west
+edge e4 op4.east -> op5.west
 rectangle private_band use:band
 label private_band private to the epoch · readers still see epoch 1
 rectangle private_rule fill:ink stroke:none
@@ -48,16 +296,16 @@ rectangle public_band use:band
 label public_band now visible
 rectangle public_rule fill:ink stroke:none
 constraint geometry {
-  private_rule.left == take.op.left
-  private_rule.right == diff.op.right
+  private_rule.left == op1.left
+  private_rule.right == op4.right
   private_rule.height == 2
   private_rule.bottom == stages.top - 14
   private_band.left == private_rule.left
   private_band.right == private_rule.right
   private_band.height == 26
   private_band.bottom == private_rule.top - 4
-  public_rule.left == publish.op.left
-  public_rule.right == publish.op.right
+  public_rule.left == op5.left
+  public_rule.right == op5.right
   public_rule.height == 2
   public_rule.bottom == private_rule.bottom
   public_band.left == public_rule.left
@@ -65,15 +313,5 @@ constraint geometry {
   public_band.height == 26
   public_band.bottom == public_rule.top - 4
   stages.center.x == page.center.x
-  stages.bottom == page.bottom - 16
+  stages.top == page.top + 62
 }
-
-edge e1 take.op.east -> apply.op.west
-edge e2 apply.op.east -> evaluate.op.west
-edge e3 evaluate.op.east -> diff.op.west
-edge e4 diff.op.east -> publish.op.west
-edge d1 take.op.south -> take.data.north
-edge d2 apply.op.south -> apply.data.north
-edge d3 evaluate.op.south -> evaluate.data.north
-edge d4 diff.op.south -> diff.data.north
-edge d5 publish.op.south -> publish.data.north

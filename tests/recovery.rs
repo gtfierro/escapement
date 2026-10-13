@@ -1,6 +1,6 @@
 #[path = "../examples/support/mod.rs"]
 mod support;
-use softsensor_core::*;
+use escapement_core::*;
 use std::{process::Command, sync::Arc};
 use support::*;
 
@@ -10,11 +10,11 @@ fn open(path: &std::path::Path) -> Engine {
 
 #[test]
 fn crash_worker() {
-    let Ok(path) = std::env::var("SOFTSENSOR_TEST_DATABASE") else {
+    let Ok(path) = std::env::var("ESCAPEMENT_TEST_DATABASE") else {
         return;
     };
     let engine = open(std::path::Path::new(&path));
-    if std::env::var("SOFTSENSOR_TEST_PHASE").unwrap() == "before" {
+    if std::env::var("ESCAPEMENT_TEST_PHASE").unwrap() == "before" {
         engine.step_at_commit(|| std::process::exit(73)).unwrap();
     } else {
         engine.step().unwrap();
@@ -38,8 +38,8 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         drop(engine);
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_worker", "--nocapture"])
-            .env("SOFTSENSOR_TEST_DATABASE", &path)
-            .env("SOFTSENSOR_TEST_PHASE", phase)
+            .env("ESCAPEMENT_TEST_DATABASE", &path)
+            .env("ESCAPEMENT_TEST_PHASE", phase)
             .output()
             .unwrap();
         assert_eq!(

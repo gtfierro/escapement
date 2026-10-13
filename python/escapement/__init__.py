@@ -15,25 +15,25 @@ from ._native import (
 
 
 @dataclass(frozen=True)
-class Selection:
-    """One role in one entity group of a selection handle's memberships."""
-    selection: str
-    group: str
+class Input:
+    """One input stream of an operator, valid over [valid_from, valid_to) in event time.
+
+    ``role`` is the name the function sees the stream's rows under. Omitted
+    bounds are unbounded. An integrator builds these lists, e.g. from a metadata
+    query; the core never runs the query.
+    """
+    stream: str
     role: str
+    valid_from: int | None = None
+    valid_to: int | None = None
+    context: Mapping[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "selection", "selection": self.selection,
-                "group": self.group, "role": self.role}
-
-
-@dataclass(frozen=True)
-class Streams:
-    """Explicit raw or derived streams, all assigned to a named input role."""
-    role: str
-    streams: Sequence[str]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"kind": "streams", "role": self.role, "streams": list(self.streams)}
+        item: dict[str, Any] = {"stream": self.stream, "role": self.role,
+                                "valid_to": self.valid_to, "context": dict(self.context or {})}
+        if self.valid_from is not None:
+            item["valid_from"] = self.valid_from
+        return item
 
 
 @dataclass(frozen=True)
@@ -73,9 +73,14 @@ class PythonFunction:
 
 @dataclass(frozen=True)
 class Operator:
-    """A deterministic function with declared inputs, window and owned outputs."""
+    """A deterministic function with its inputs, window and owned outputs.
+
+    ``(id, version)`` names the definition: window, function and outputs. Inputs
+    are not part of it, so a new plan may give an operator new inputs under the
+    same version; changing anything else needs a new version.
+    """
     id: str
-    inputs: Sequence[Selection | Streams]
+    inputs: Sequence[Input]
     outputs: Mapping[str, str]
     window: FixedBucket | Pointwise
     function: PythonFunction | Mapping[str, Any]
@@ -91,23 +96,21 @@ class Operator:
 
 @dataclass(frozen=True)
 class Plan:
-    """Operators plus the memberships each selection handle currently resolves to.
+    """Every operator, each with its own inputs, deployed together.
 
-    Activate under a new immutable ID. Re-activating with changed memberships
-    recomputes only the groups they affect; changed operators are rebuilt.
+    Activate under a new immutable ID. Re-activating with changed inputs
+    recomputes only the groups they affect; changed definitions are rebuilt.
     """
     id: str
-    bindings: Mapping[str, Any]
     operators: Sequence[Operator]
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "bindings": dict(self.bindings),
-                "operators": [operator.to_dict() for operator in self.operators]}
+        return {"id": self.id, "operators": [operator.to_dict() for operator in self.operators]}
 
 
 __all__ = [
     "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
-    "Selection", "Streams", "FixedBucket", "Pointwise", "PythonFunction",
+    "Input", "FixedBucket", "Pointwise", "PythonFunction",
     "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",
     "ExecutionError", "ClosedError",

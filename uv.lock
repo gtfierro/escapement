@@ -3,6 +3,29 @@ revision = 3
 requires-python = ">=3.11"
 
 [[package]]
+name = "escapement-db"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "polars" },
+    { name = "pyarrow" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "rdflib" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "polars", specifier = ">=1.30,<2" },
+    { name = "pyarrow", specifier = ">=20,<24" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "rdflib", specifier = ">=7.1,<8" }]
+
+[[package]]
 name = "polars"
 version = "1.44.2"
 source = { registry = "https://pypi.org/simple" }
@@ -100,26 +123,3 @@ sdist = { url = "https://files.pythonhosted.org/packages/98/f5/18bb77b7af9526add
 wheels = [
     { url = "https://files.pythonhosted.org/packages/10/c2/6604a71269e0c1bd75656d5a001432d16f2cc5b8c057140ec797155c295e/rdflib-7.6.0-py3-none-any.whl", hash = "sha256:30c0a3ebf4c0e09215f066be7246794b6492e054e782d7ac2a34c9f70a15e0dd", size = 615416, upload-time = "2026-02-13T07:15:46.487Z" },
 ]
-
-[[package]]
-name = "softsensor-core"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "polars" },
-    { name = "pyarrow" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "rdflib" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "polars", specifier = ">=1.30,<2" },
-    { name = "pyarrow", specifier = ">=20,<24" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "rdflib", specifier = ">=7.1,<8" }]

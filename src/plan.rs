@@ -11,8 +11,8 @@ pub(crate) struct CompiledPlan {
     pub owners: BTreeMap<String, usize>,
     /// Operator ID -> index into `Plan::operators`.
     pub index: BTreeMap<String, usize>,
-    /// Each operator's memberships, sorted, as `bindings` resolves them.
-    pub bindings: Vec<Vec<Membership>>,
+    /// Each operator's inputs, sorted and deduplicated.
+    pub inputs: Vec<Vec<Input>>,
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -23,41 +23,22 @@ pub fn validate_plan(plan: &Plan) -> Result<()> {
     compile(plan).map(|_| ())
 }
 
-pub(crate) fn bindings(plan: &Plan, op: &Operator) -> Vec<Membership> {
-    let mut result = BTreeSet::new();
-    for input in &op.inputs {
-        match input {
-            Input::Streams { role, streams } => {
-                for stream in streams {
-                    result.insert(Membership {
-                        selection: String::new(),
-                        stream: stream.clone(),
-                        group: op.id.clone(),
-                        role: role.clone(),
-                        valid_from: i64::MIN,
-                        valid_to: None,
-                        context: BTreeMap::new(),
-                    });
-                }
-            }
-            Input::Selection {
-                selection,
-                group,
-                role,
-            } => {
-                result.extend(
-                    plan.bindings
-                        .memberships
-                        .iter()
-                        .filter(|m| {
-                            &m.selection == selection && &m.group == group && &m.role == role
-                        })
-                        .cloned(),
-                );
-            }
-        }
+/// An operator's definition: everything but its inputs. `(id, version)` names
+/// it immutably; inputs may change between plans without a new version.
+pub(crate) fn definition(op: &Operator) -> Operator {
+    Operator {
+        inputs: Vec::new(),
+        ..op.clone()
     }
-    result.into_iter().collect()
+}
+
+/// Whether two operators share a definition, whatever their inputs.
+pub(crate) fn same_definition(a: &Operator, b: &Operator) -> bool {
+    a.id == b.id
+        && a.version == b.version
+        && a.outputs == b.outputs
+        && a.window == b.window
+        && a.function == b.function
 }
 
 pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
@@ -86,36 +67,27 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
         {
             return Err(invalid("bucket width must be positive"));
         }
-        let mut roles = BTreeSet::new();
+        // A stream may appear more than once in one role, for example after
+        // it moves away and back, but never with two contexts at one time.
+        let mut seen = BTreeMap::<_, Vec<&Input>>::new();
         for input in &op.inputs {
-            let role = match input {
-                Input::Streams { role, streams } => {
-                    if streams.iter().any(String::is_empty)
-                        || streams.iter().collect::<BTreeSet<_>>().len() != streams.len()
-                    {
-                        return Err(invalid("explicit streams must be nonempty and unique"));
-                    }
-                    role
-                }
-                Input::Selection {
-                    selection,
-                    group,
-                    role,
-                } => {
-                    if !plan.bindings.selections.contains_key(selection)
-                        || group.is_empty()
-                        || group.starts_with("_:")
-                    {
-                        return Err(invalid(
-                            "selection must be declared and group identity stable",
-                        ));
-                    }
-                    role
-                }
-            };
-            if role.is_empty() || !roles.insert(role) {
-                return Err(invalid("input roles must be nonempty and unique"));
+            if input.stream.is_empty()
+                || input.role.is_empty()
+                || input.valid_to.is_some_and(|end| end <= input.valid_from)
+            {
+                return Err(invalid(
+                    "inputs need a stream, a role and a nonempty validity",
+                ));
             }
+            let existing = seen.entry((&input.stream, &input.role)).or_default();
+            if existing.iter().any(|other| {
+                other.context != input.context
+                    && input.valid_to.is_none_or(|end| other.valid_from < end)
+                    && other.valid_to.is_none_or(|end| input.valid_from < end)
+            }) {
+                return Err(invalid("overlapping inputs with conflicting context"));
+            }
+            existing.push(input);
         }
         match &op.function {
             Function::Mean { port, .. }
@@ -147,35 +119,23 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
             }
         }
     }
-    let mut membership_ids = BTreeMap::<_, Vec<&Membership>>::new();
-    for m in &plan.bindings.memberships {
-        if m.stream.is_empty()
-            || m.group.is_empty()
-            || m.group.starts_with("_:")
-            || m.role.is_empty()
-            || !plan.bindings.selections.contains_key(&m.selection)
-            || m.valid_to.is_some_and(|end| end <= m.valid_from)
-        {
-            return Err(invalid("invalid effective-time membership"));
-        }
-        let existing = membership_ids
-            .entry((&m.selection, &m.stream, &m.group, &m.role))
-            .or_default();
-        if existing.iter().any(|other| {
-            other.context != m.context
-                && m.valid_to.is_none_or(|end| other.valid_from < end)
-                && other.valid_to.is_none_or(|end| m.valid_from < end)
-        }) {
-            return Err(invalid("overlapping memberships with conflicting context"));
-        }
-        existing.push(m);
-    }
     let mut parents = vec![BTreeSet::new(); plan.operators.len()];
     let mut children = vec![Vec::new(); plan.operators.len()];
-    let resolved: Vec<_> = plan.operators.iter().map(|op| bindings(plan, op)).collect();
-    for (index, memberships) in resolved.iter().enumerate() {
-        for m in memberships {
-            if let Some(&parent) = owners.get(&m.stream) {
+    let resolved: Vec<Vec<Input>> = plan
+        .operators
+        .iter()
+        .map(|op| {
+            op.inputs
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .collect();
+    for (index, inputs) in resolved.iter().enumerate() {
+        for input in inputs {
+            if let Some(&parent) = owners.get(&input.stream) {
                 parents[index].insert(parent);
             }
         }
@@ -213,6 +173,6 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
             .enumerate()
             .map(|(index, op)| (op.id.clone(), index))
             .collect(),
-        bindings: resolved,
+        inputs: resolved,
     })
 }

@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from rdflib import RDF, Graph, Literal, Namespace, URIRef
 
-SS = Namespace("urn:softsensor:")
+SS = Namespace("urn:escapement:")
 CURSOR = SS["projection"]
 
 
@@ -30,16 +30,8 @@ def operator_node(plan: URIRef, operator: str) -> URIRef:
     return URIRef(f"{plan}/operator/{quote(operator, safe='')}")
 
 
-def declared_reads(plan: dict[str, Any], op: dict[str, Any]) -> set[str]:
-    streams = set()
-    for item in op["inputs"]:
-        if item["kind"] == "streams":
-            streams.update(item["streams"])
-        else:
-            streams.update(m["stream"] for m in plan["bindings"]["memberships"]
-                           if (m["selection"], m["group"], m["role"])
-                           == (item["selection"], item["group"], item["role"]))
-    return streams
+def declared_reads(op: dict[str, Any]) -> set[str]:
+    return {item["stream"] for item in op["inputs"]}
 
 
 def add_activation(graph: Graph, epoch: int, activation: dict[str, Any]) -> URIRef:
@@ -47,11 +39,6 @@ def add_activation(graph: Graph, epoch: int, activation: dict[str, Any]) -> URIR
     graph.add((node, RDF.type, SS.Plan))
     graph.add((node, SS.planId, Literal(plan["id"])))
     graph.add((node, SS.activatedAt, Literal(epoch)))
-    for selection, revision in plan["bindings"]["selections"].items():
-        resolution = URIRef(f"{node}/selection/{quote(selection, safe='')}")
-        graph.add((node, SS.selection, resolution))
-        graph.add((resolution, SS.handle, Literal(selection)))
-        graph.add((resolution, SS.revision, Literal(revision)))
     for op in plan["operators"]:
         operator = operator_node(node, op["id"])
         graph.add((node, SS.operator, operator))
@@ -59,7 +46,7 @@ def add_activation(graph: Graph, epoch: int, activation: dict[str, Any]) -> URIR
         graph.add((operator, SS.version, Literal(op["version"])))
         for stream in op["outputs"].values():
             graph.add((operator, SS.writesStream, stream_node(stream)))
-        for stream in declared_reads(plan, op):
+        for stream in declared_reads(op):
             graph.add((operator, SS.readsStream, stream_node(stream)))
     return node
 

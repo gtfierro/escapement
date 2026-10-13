@@ -1,7 +1,7 @@
 version: 1
 project:
-  id: softsensor-core
-  title: Softsensor Core
+  id: escapement
+  title: Escapement
   description: A small engine for keeping derived sensor streams correct as data and metadata change.
   # Number figures across the whole book, as in a paper, so cross-chapter
   # references are unambiguous.
@@ -51,4 +51,4 @@ project:
 site:
   template: book-theme
   options:
-    logo_text: Softsensor Core
+    logo_text: Escapement

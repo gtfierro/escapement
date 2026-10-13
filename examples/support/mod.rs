@@ -5,7 +5,7 @@ use oxigraph::{
     sparql::{QueryResults, SparqlEvaluator},
     store::Store,
 };
-use softsensor_core::*;
+use escapement_core::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -29,7 +29,7 @@ pub const SA: &str = "urn:derived:S:alarm";
 pub const TOTAL: &str = "urn:derived:building:sum";
 
 pub const TURTLE: &str = include_str!("../../fixtures/building.ttl");
-// The adapter converts query results into effective-time Membership rows.
+// The adapter converts query results into effective-time operator inputs.
 // "temperature" is the role name the room operator declares in its input.
 pub const QUERY: &str = "PREFIX brick: <https://brickschema.org/schema/Brick#>
 SELECT ?stream ?group ?role WHERE {
@@ -41,18 +41,24 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 
-/// Resolve a selection the way an integrator would: run its SPARQL query over
-/// metadata and freeze the rows as memberships. The core only sees the result.
+/// One row of a resolved metadata query: a stream placed in a group (here, a
+/// room) with a role and a validity interval.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Placement {
+    pub group: String,
+    pub input: Input,
+}
+
+/// Resolve metadata the way an integrator would: run a SPARQL query and freeze
+/// the rows. The core never sees the query, only the input lists built from it.
 /// The query must SELECT URI-valued ?stream and ?group and a ?role. Optional
 /// ?valid_from/?valid_to are integer UTC nanoseconds; other variables become
 /// transform-visible context.
 pub fn resolve_turtle(
-    revision: &str,
-    selection: &str,
     turtle: &str,
     query: &str,
     default_valid_from: i64,
-) -> Result<Bindings> {
+) -> Result<Vec<Placement>> {
     let store = Store::new().map_err(|e| invalid(e.to_string()))?;
     store
         .load_from_reader(RdfFormat::Turtle, turtle.as_bytes())
@@ -67,7 +73,7 @@ pub fn resolve_turtle(
     else {
         return Err(invalid("selector must be SELECT"));
     };
-    let mut memberships = BTreeSet::new();
+    let mut placements = BTreeSet::new();
     for solution in solutions {
         let row = solution.map_err(|e| invalid(e.to_string()))?;
         let uri = |name| -> Result<String> {
@@ -101,26 +107,45 @@ pub fn resolve_turtle(
                 context.insert(name.to_owned(), value);
             }
         }
-        memberships.insert(Membership {
-            selection: selection.to_owned(),
-            stream: uri("stream")?,
+        placements.insert(Placement {
             group: uri("group")?,
-            role: text("role")?.ok_or_else(|| invalid("missing role"))?,
-            valid_from: number("valid_from")?.unwrap_or(default_valid_from),
-            valid_to: number("valid_to")?,
-            context,
+            input: Input {
+                stream: uri("stream")?,
+                role: text("role")?.ok_or_else(|| invalid("missing role"))?,
+                valid_from: number("valid_from")?.unwrap_or(default_valid_from),
+                valid_to: number("valid_to")?,
+                context,
+            },
         });
     }
-    Ok(Bindings {
-        selections: BTreeMap::from([(selection.to_owned(), revision.to_owned())]),
-        memberships: memberships.into_iter().collect(),
-    })
+    Ok(placements.into_iter().collect())
+}
+
+/// The input list of one room's operator: every placement in that room.
+pub fn room_inputs(placements: &[Placement], room: &str) -> Vec<Input> {
+    placements
+        .iter()
+        .filter(|p| p.group == room)
+        .map(|p| p.input.clone())
+        .collect()
+}
+
+/// Replace the room operators' inputs with a new resolution of the metadata.
+pub fn rebind(plan: &mut Plan, placements: &[Placement]) {
+    for op in &mut plan.operators {
+        let room = match op.id.as_str() {
+            "R-mean" => ROOM_R,
+            "S-mean" => ROOM_S,
+            _ => continue,
+        };
+        op.inputs = room_inputs(placements, room);
+    }
 }
 
 pub fn plan(python: bool) -> Plan {
-    // BASE is the assumed validity start of these memberships. Changing them
-    // with the same validity start explicitly repairs historical buckets.
-    let bindings = resolve_turtle("G1", "room-temperature", TURTLE, QUERY, BASE).unwrap();
+    // BASE is the assumed validity start of these inputs. Changing them with
+    // the same validity start explicitly repairs historical buckets.
+    let placements = resolve_turtle(TURTLE, QUERY, BASE).unwrap();
     let code = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/transforms.py");
     let hash = artifact_digest(&std::fs::read(&code).unwrap());
     // The module digest freezes the implementation; editing it requires a new
@@ -136,16 +161,12 @@ pub fn plan(python: bool) -> Plan {
             native
         }
     };
-    // Each room is a separate instance of the same function. Selection resolves
-    // its raw sensor inputs; a fixed bucket emits at its start (10:00 here).
-    let mean = |id: &str, group: &str, stream: &str| Operator {
+    // Each room is a separate instance of the same function, with the room's
+    // sensors as its inputs; a fixed bucket emits at its start (10:00 here).
+    let mean = |id: &str, room: &str, stream: &str| Operator {
         id: id.into(),
         version: "1".into(),
-        inputs: vec![Input::Selection {
-            selection: "room-temperature".into(),
-            group: group.into(),
-            role: "temperature".into(),
-        }],
+        inputs: room_inputs(&placements, room),
         outputs: BTreeMap::from([("mean".into(), stream.into())]),
         window: Window::Fixed {
             width_ns: 5 * MINUTE,
@@ -164,10 +185,7 @@ pub fn plan(python: bool) -> Plan {
     let alarm = |id: &str, input: &str, output: &str| Operator {
         id: id.into(),
         version: "1".into(),
-        inputs: vec![Input::Streams {
-            role: "mean".into(),
-            streams: vec![input.into()],
-        }],
+        inputs: vec![Input::new(input, "mean")],
         outputs: BTreeMap::from([("alarm".into(), output.into())]),
         window: Window::Pointwise,
         function: function(
@@ -185,7 +203,6 @@ pub fn plan(python: bool) -> Plan {
     // The scheduler infers edges from declared stream ownership, not Vec order.
     Plan {
         id: "P1".into(),
-        bindings,
         operators: vec![
             mean("R-mean", ROOM_R, R),
             mean("S-mean", ROOM_S, S),
@@ -194,10 +211,7 @@ pub fn plan(python: bool) -> Plan {
             Operator {
                 id: "building".into(),
                 version: "1".into(),
-                inputs: vec![Input::Streams {
-                    role: "rooms".into(),
-                    streams: vec![R.into(), S.into()],
-                }],
+                inputs: vec![Input::new(R, "rooms"), Input::new(S, "rooms")],
                 outputs: BTreeMap::from([("total".into(), TOTAL.into())]),
                 window: Window::Pointwise,
                 function: function(
@@ -241,7 +255,7 @@ pub fn graph_without_b(mut plan: Plan) -> Plan {
         "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:R .",
         "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:S .",
     );
-    plan.bindings = resolve_turtle("G2", "room-temperature", &turtle, QUERY, BASE).unwrap();
+    rebind(&mut plan, &resolve_turtle(&turtle, QUERY, BASE).unwrap());
     // B now contributes to S. Effective-time repair also removes its earlier
     // contribution to R's existing 10:00 bucket; new readings are not required.
     plan

@@ -1,12 +1,17 @@
-# Softsensor Core
+# Escapement
 
 A small embeddable engine that keeps derived sensor streams ("soft sensors")
 correct as their inputs change: late readings, corrections, deletions, and
-metadata edits that move sensors between groups. You declare each computation,
+metadata edits that move sensors between rooms. You declare each computation,
 its inputs, and the streams it owns. The engine stores readings, recomputes only
 the groups a change affects, and publishes inputs and outputs together in one
 atomic **epoch**. It is a Rust library with Python bindings. State is held in
 memory and persisted in DuckDB.
+
+The name comes from the clock mechanism that holds a gear train back and
+releases it one tick at a time. The engine does the same with accepted work:
+requests wait in a durable inbox and are released in discrete, all-or-nothing
+epochs, and published state only ever moves forward.
 
 **Read the [documentation book](docs/index.md).** Start with the
 [overview](docs/index.md), then the four concepts chapters
@@ -24,7 +29,7 @@ uv run --locked python examples/first_soft_sensor.py
 ```
 
 ```python
-from softsensor import Engine, Mutation
+from escapement import Engine, Mutation
 
 with Engine("sensors.duckdb") as engine:
     receipt = engine.ingest("gateway", "batch-1", [
@@ -81,11 +86,11 @@ uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.to
 
 This is a local correctness prototype. All current state fits in memory, one
 process owns one database, and no throughput target is claimed. The core never
-runs metadata queries: callers resolve selections into memberships (the examples
-use rdflib) and mirror the provenance feed into their own graph. Next steps
+runs metadata queries: callers turn metadata into each operator's input list
+(the examples use rdflib) and mirror the provenance feed into their own graph. Next steps
 include rolling windows, SQL operators, pooled Python workers, tiered history,
 and a network service; see [future work](docs/design/future-work.md).
 
-**Invariant.** For fixed resolved inputs, membership history, and operator
+**Invariant.** For fixed source readings, input lists, and operator
 versions, applying corrections in any batching or order converges to a full
 recomputation of the same result, and retry and restart preserve it.

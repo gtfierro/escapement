@@ -199,7 +199,7 @@ impl Executor for PythonExecutor {
             writer.write(&batch)?;
             writer.finish()?;
             drop(writer);
-            // Rows travel only over Arrow. The finite context includes empty memberships.
+            // Rows travel only over Arrow. The finite context includes inputs without rows.
             let mut context = serde_json::to_value(input)?;
             context
                 .as_object_mut()

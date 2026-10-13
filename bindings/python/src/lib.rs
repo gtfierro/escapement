@@ -6,21 +6,21 @@ use pyo3::{
     types::PyDict,
 };
 use serde::Serialize;
-use softsensor_core as core;
+use escapement_core as core;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-create_exception!(softsensor, EngineError, PyRuntimeError);
-create_exception!(softsensor, ValidationError, PyValueError);
-create_exception!(softsensor, RetryConflictError, PyValueError);
-create_exception!(softsensor, PendingError, PyTimeoutError);
-create_exception!(softsensor, CapacityError, EngineError);
-create_exception!(softsensor, BusyError, EngineError);
-create_exception!(softsensor, ExecutionError, EngineError);
-create_exception!(softsensor, ClosedError, EngineError);
+create_exception!(escapement, EngineError, PyRuntimeError);
+create_exception!(escapement, ValidationError, PyValueError);
+create_exception!(escapement, RetryConflictError, PyValueError);
+create_exception!(escapement, PendingError, PyTimeoutError);
+create_exception!(escapement, CapacityError, EngineError);
+create_exception!(escapement, BusyError, EngineError);
+create_exception!(escapement, ExecutionError, EngineError);
+create_exception!(escapement, ClosedError, EngineError);
 
 fn error(error: core::Error) -> PyErr {
     let message = error.to_string();
@@ -58,7 +58,7 @@ fn declaration_json(value: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 /// A database-scoped durable acceptance receipt. It does not mean applied yet.
-#[pyclass(name = "Receipt", module = "softsensor._native", frozen, get_all, eq)]
+#[pyclass(name = "Receipt", module = "escapement._native", frozen, get_all, eq)]
 #[derive(PartialEq)]
 struct Receipt {
     sequence: u64,
@@ -101,7 +101,7 @@ fn timeout(seconds: f64) -> PyResult<Duration> {
 }
 
 /// A source upsert or deletion, identified by stream, time and sample key.
-#[pyclass(name = "Mutation", module = "softsensor._native", frozen)]
+#[pyclass(name = "Mutation", module = "escapement._native", frozen)]
 struct Mutation {
     inner: core::Mutation,
 }
@@ -133,7 +133,7 @@ impl Mutation {
 }
 
 /// Immutable committed observation; material revisions survive no-op epochs.
-#[pyclass(name = "Reading", module = "softsensor._native", frozen, get_all)]
+#[pyclass(name = "Reading", module = "escapement._native", frozen, get_all)]
 struct Reading {
     stream: String,
     event_time_ns: i64,
@@ -168,7 +168,7 @@ impl Reading {
 
 /// One version of a reading, current from since_epoch until until_epoch
 /// (exclusive; None while still current).
-#[pyclass(name = "Version", module = "softsensor._native", frozen, get_all)]
+#[pyclass(name = "Version", module = "escapement._native", frozen, get_all)]
 struct Version {
     stream: String,
     event_time_ns: i64,
@@ -216,7 +216,7 @@ fn range(start: Option<i64>, end: Option<i64>, limit: usize, descending: bool) -
 }
 
 /// Pinned committed snapshot. Remains readable after new epochs or Engine.close().
-#[pyclass(name = "Snapshot", module = "softsensor._native", frozen)]
+#[pyclass(name = "Snapshot", module = "escapement._native", frozen)]
 struct Snapshot {
     inner: core::Snapshot,
 }
@@ -276,7 +276,7 @@ impl Snapshot {
 }
 
 /// Background driver owns a shared engine reference until it is dropped.
-#[pyclass(name = "Processor", module = "softsensor._native", frozen)]
+#[pyclass(name = "Processor", module = "escapement._native", frozen)]
 struct Processor {
     inner: core::Processor,
 }
@@ -320,7 +320,7 @@ impl Processor {
 
 /// Embedded Rust engine. Drive step() explicitly or keep a start() Processor.
 /// Blocking operations detach from Python so ingestion/queries can use other threads.
-#[pyclass(name = "Engine", module = "softsensor._native", frozen)]
+#[pyclass(name = "Engine", module = "escapement._native", frozen)]
 struct Engine {
     inner: Mutex<Option<Arc<core::Engine>>>,
 }

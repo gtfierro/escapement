@@ -1,25 +1,16 @@
-"""Two paper-inspired DAG shapes over selection-bound source inputs."""
+"""Two paper-inspired DAG shapes over listed source inputs."""
 from pathlib import Path
 
-from softsensor import Operator, Plan, Pointwise, PythonFunction, Selection, Streams
-
-GROUP = "urn:bench:equipment"
-
+from escapement import Input, Operator, Plan, Pointwise, PythonFunction
 
 def source_stream(index):
     return f"urn:bench:source:{index}"
 
 
 def build(config):
-    # Fanout selects one sensor for each independent threshold. A chain's first
-    # node selects all sensors; later nodes depend on their predecessor's output.
-    # Memberships are what an integrator's resolved metadata query would supply.
-    memberships = [{
-        "selection": "sensors", "stream": source_stream(index),
-        "group": f"urn:bench:group:{index}" if config.shape == "fanout" else GROUP,
-        "role": "value", "valid_from": 0, "valid_to": None, "context": {},
-    } for index in range(config.streams)]
-    bindings = {"selections": {"sensors": "benchmark"}, "memberships": memberships}
+    # Fanout gives each independent threshold one sensor. A chain's first node
+    # reads all sensors; later nodes depend on their predecessor's output.
+    # These lists are what an integrator's resolved metadata query would supply.
     operators = []
     terminals = []
     count = config.width if config.shape == "fanout" else config.depth
@@ -29,15 +20,14 @@ def build(config):
     for index in range(count):
         output = f"urn:bench:derived:{index}"
         if config.shape == "fanout":
-            group = f"urn:bench:group:{index % config.streams}"
-            inputs = [Selection("sensors", group, "value")]
+            inputs = [Input(source_stream(index % config.streams), "value")]
             function = {"kind": "threshold", "port": "out", "above": 25.0}
             entrypoint = "threshold"
             terminals.append(output)
         else:
-            inputs = [Selection("sensors", GROUP, "value")]
+            inputs = [Input(source_stream(i), "value") for i in range(config.streams)]
             if previous is not None:
-                inputs = [Streams("value", [previous])]
+                inputs = [Input(previous, "value")]
             function = {"kind": "sum", "port": "out"}
             entrypoint = "total"
         if config.backend == "python":
@@ -49,7 +39,7 @@ def build(config):
         previous = output
     if config.shape == "chain":
         terminals.append(previous)
-    return Plan("benchmark", bindings, operators), terminals
+    return Plan("benchmark", operators), terminals
 
 
 def verify(processor, config, expected, terminals):

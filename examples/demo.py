@@ -8,9 +8,9 @@ from pathlib import Path
 import tempfile
 
 from rdf_selection import resolve_turtle
-from softsensor import (
+from escapement import (
     Engine, FixedBucket, Mutation, Operator, Plan, Pointwise,
-    PythonFunction, Selection, Streams,
+    Input, PythonFunction,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,10 +36,10 @@ SELECT ?stream ?group ?role WHERE {
 """
 
 
-def make_plan(turtle: str) -> Plan:
-    # Resolve the selection with SPARQL, as Acquirium would; the engine only
-    # sees the memberships, effective from BASE even for older data.
-    bindings = resolve_turtle("G1", "room-temperature", turtle, QUERY, BASE)
+def make_plan(turtle: str, plan_id: str = "P1") -> Plan:
+    # Resolve each room's sensors with SPARQL, as Acquirium would; the engine
+    # only sees the resulting input lists, effective from BASE even for older data.
+    by_room = resolve_turtle(turtle, QUERY, BASE)
     module = ROOT / "python/transforms.py"
     mean = PythonFunction.from_file(module, "room_mean")
     alarm = PythonFunction.from_file(module, "alarm")
@@ -49,7 +49,7 @@ def make_plan(turtle: str) -> Plan:
     # The versioned module digest pins the function implementation for replay.
     room_r_mean = Operator(
         id="R-mean",
-        inputs=[Selection(selection="room-temperature", group=ROOM_R, role="temperature")],
+        inputs=by_room.get(ROOM_R, []),
         outputs={"mean": R_MEAN},
         window=FixedBucket(width_ns=5 * MINUTE),
         function=mean,
@@ -57,7 +57,7 @@ def make_plan(turtle: str) -> Plan:
 
     room_s_mean = Operator(
         id="S-mean",
-        inputs=[Selection(selection="room-temperature", group=ROOM_S, role="temperature")],
+        inputs=by_room.get(ROOM_S, []),
         outputs={"mean": S_MEAN},
         window=FixedBucket(width_ns=5 * MINUTE),
         function=mean,
@@ -68,7 +68,7 @@ def make_plan(turtle: str) -> Plan:
     # alarm if one existed. Pointwise outputs keep the mean's bucket timestamp.
     room_r_alarm = Operator(
         id="R-alarm",
-        inputs=[Streams(role="mean", streams=[R_MEAN])],
+        inputs=[Input(R_MEAN, "mean")],
         outputs={"alarm": R_ALARM},
         window=Pointwise(),
         function=alarm,
@@ -76,7 +76,7 @@ def make_plan(turtle: str) -> Plan:
 
     room_s_alarm = Operator(
         id="S-alarm",
-        inputs=[Streams(role="mean", streams=[S_MEAN])],
+        inputs=[Input(S_MEAN, "mean")],
         outputs={"alarm": S_ALARM},
         window=Pointwise(),
         function=alarm,
@@ -86,15 +86,14 @@ def make_plan(turtle: str) -> Plan:
     # dataflow demonstration; this is not a physical building temperature.
     building_sum = Operator(
         id="building",
-        inputs=[Streams(role="rooms", streams=[R_MEAN, S_MEAN])],
+        inputs=[Input(R_MEAN, "rooms"), Input(S_MEAN, "rooms")],
         outputs={"total": TOTAL},
         window=Pointwise(),
         function=total,
     )
 
     return Plan(
-        id="P1",
-        bindings=bindings,
+        id=plan_id,
         operators=[room_r_mean, room_s_mean, room_r_alarm, room_s_alarm, building_sum],
     )
 
@@ -156,15 +155,14 @@ def run(database: Path):
         assert restart_report is None
         print("restart preserved the complete epoch")
 
-        # 5. Move B to S in RDF and re-resolve effective membership from 10:00.
-        # A new plan ID activates the new memberships. Operators are unchanged,
-        # so only groups whose memberships moved are recomputed, history included.
+        # 5. Move B to S in RDF and rebuild the room inputs, effective from 10:00.
+        # A new plan ID activates the new inputs. The operator definitions are
+        # unchanged, so only groups whose inputs moved are recomputed, history included.
         moved = turtle.replace(
             "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:R .",
             "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:S .",
         )
-        bindings = resolve_turtle("G2", "room-temperature", moved, QUERY, BASE)
-        updated_plan = Plan(id="P2", bindings=bindings, operators=plan.operators)
+        updated_plan = make_plan(moved, "P2")
         metadata_receipt = engine.activate("plan-2", updated_plan)
         engine.step()
         repaired = engine.read_after(metadata_receipt)

@@ -7,9 +7,9 @@ import threading
 import time
 import unittest
 
-from softsensor import (
+from escapement import (
     CapacityError, ClosedError, Engine, FixedBucket, Mutation, Operator, PendingError,
-    Plan, PythonFunction, RetryConflictError, Selection, ValidationError,
+    Input, Plan, PythonFunction, RetryConflictError, ValidationError,
     artifact_digest,
 )
 
@@ -17,16 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def plan(python=False):
-    # Static memberships, as an integrator's resolved selection would supply.
-    memberships = [{"selection": "temperature", "stream": f"urn:example:{sensor}",
-                    "group": f"urn:example:{room}", "role": "temperature",
-                    "valid_from": 0, "valid_to": None, "context": {}}
-                   for sensor, room in (("A", "R"), ("B", "R"), ("C", "S"))]
-    bindings = {"selections": {"temperature": "G1"}, "memberships": memberships}
+    # Room R's sensors, as an integrator's metadata query would list them.
+    inputs = [Input(f"urn:example:{sensor}", "temperature", valid_from=0) for sensor in ("A", "B")]
     function = (PythonFunction.from_file(ROOT / "python/transforms.py", "room_mean")
                 if python else {"kind": "mean", "port": "mean", "per_stream": True})
-    return Plan("P1", bindings, [Operator(
-        id="mean", inputs=[Selection("temperature", "urn:example:R", "temperature")],
+    return Plan("P1", [Operator(
+        id="mean", inputs=inputs,
         outputs={"mean": "urn:mean"}, window=FixedBucket(300), function=function,
     )])
 

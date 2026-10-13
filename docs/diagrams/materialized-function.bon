@@ -21,18 +21,18 @@ define Operation(content: Text, width: Length = 280, height: Length = 80) {
   box.width == width
   box.height == height
 }
-old_x: Data("X[1]  BEFORE\nA@1s = 20\nB@2s = 30")
-new_x: Data("X[2]  AFTER\nA@1s = 20\nB@2s = 10")
-change: Operation("Apply ΔX[2]\n− REMOVE B@2s = 30\n+ INSERT B@2s = 10", 240, 100)
-old_f: Operation("F(X[1])\n(20 + 30) / 2 = 25")
-new_f: Operation("F(X[2])\n(20 + 10) / 2 = 15")
-old_y: Data("Y[1]  BEFORE\nmean@0s = 25", height: 80)
-new_y: Data("Y[2]  AFTER\nmean@0s = 15", height: 80)
-diff: Operation("D  Compare rows\nY[2] − Y[1]", 240)
+old_x: Data("Inputs X[1] · epoch 1\nA@1s = 20\nB@2s = 30")
+new_x: Data("Inputs X[2] · epoch 2\nA@1s = 20\nB@2s = 10")
+change: Operation("Correction ΔX[2]\n− remove B@2s = 30\n+ insert B@2s = 10", 240, 100)
+old_f: Operation("F = room mean over X[1]\n(20 + 30) / 2 = 25")
+new_f: Operation("F = room mean over X[2]\n(20 + 10) / 2 = 15")
+old_y: Data("Output Y[1] · epoch 1\nmean@0s = 25", height: 80)
+new_y: Data("Output Y[2] · epoch 2\nmean@0s = 15", height: 80)
+diff: Operation("Compare outputs\nY[2] − Y[1]", 240)
 rectangle spacer use:plain
-changes: Data("ΔY[2]  OUTPUT CHANGES\n− REMOVE mean@0s = 25\n+ INSERT mean@0s = 15", 420, 110)
+changes: Data("Published output changes ΔY[2]\n− remove mean@0s = 25\n+ insert mean@0s = 15", 420, 110)
 rectangle key use:plain
-label key Square boxes hold data; rounded boxes perform operations.\nFollow each snapshot down through F; compare the two result rows at D.
+label key Square boxes hold data; rounded boxes perform operations.\nFollow each epoch down through F, then compare the two outputs.
 column before {
   items old_x.box old_f.box old_y.box
   gap step_gap

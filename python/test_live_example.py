@@ -10,7 +10,7 @@ from examples.live.dag import (
     build_plan,
 )
 from examples.live.generator import SENSOR_R1, SENSOR_R2, SENSOR_S1
-from softsensor.acquirium import AcquiriumProcessor
+from escapement.acquirium import AcquiriumProcessor
 
 BUCKET = 20_000_000_000
 TIME = BUCKET + 1_000_000_000

@@ -13,21 +13,22 @@ window, stable output stream references, and a versioned function. Each output
 stream must have one owner.
 
 Resolve inputs with Acquirium's graph tooling. Convert the resolved results into
-`stream`, `group`, and `role` columns, then call `bindings_from_frame`. Use the
+`stream`, `group`, and `role` columns, then call `inputs_from_frame`, which
+returns each group's input list. Use the
 canonical external `ref_uri` as each stream ID. A point/property URI is not
 necessarily its storage reference.
 
-Choose membership validity before deployment. Preserve old intervals for
+Choose input validity before deployment. Preserve old intervals for
 prospective changes; edit past intervals when you intend to repair history. Build
 one complete plan containing all operators that should remain active.
 
 ## Open one shared processor
 
 ```python
-from softsensor.acquirium import AcquiriumProcessor
+from escapement.acquirium import AcquiriumProcessor
 
 processor = AcquiriumProcessor(
-    "softsensors.duckdb",
+    "escapements.duckdb",
     workers=4,
     max_pending_requests=1000,
     report_capacity=1024,

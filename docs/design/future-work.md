@@ -18,7 +18,7 @@ benchmark results:
 
 | Candidate | Role considered | Decision |
 | --- | --- | --- |
-| Small Rust engine (this project) | Selection, Python execution, historical repair, atomic publication | Chosen |
+| Small Rust engine (this project) | Metadata-driven inputs, Python execution, historical repair, atomic publication | Chosen |
 | Feldera `dbsp` crate | Native relational delta operators, maintained aggregates | Deferred; Python UDFs would still need a separate path |
 | Full Feldera platform | SQL-first continuous analytics | Strong if SQL becomes the main authoring model; a larger compiler and deployment commitment. Checkpointing is documented as Enterprise-only |
 | Timely/Differential Dataflow | General incremental and iterative computation | Viable, but more machinery than needed |

@@ -15,7 +15,7 @@ first build compiles DuckDB.
 ```python
 import tempfile
 from pathlib import Path
-from softsensor import Engine, FixedBucket, Mutation, Operator, Plan, Selection
+from escapement import Engine, FixedBucket, Input, Mutation, Operator, Plan
 
 SECOND = 1_000_000_000          # event times are integer UTC nanoseconds
 A, B = "urn:sensor:a", "urn:sensor:b"
@@ -33,33 +33,30 @@ computes. `":memory:"` opens a throwaway database. Close the engine with
 
 ## 2. Declare a plan
 
-A plan has two halves: **bindings**, the memberships your metadata query
-resolved, and **operators**.
+A plan is a list of operators. Each operator lists its own inputs: the
+streams it reads, the role each plays, and when each is valid.
 
 ```python
-bindings = {
-    "selections": {"room-sensors": "graph-rev-1"},   # handle → your revision label
-    "memberships": [
-        {"selection": "room-sensors", "stream": s, "group": ROOM, "role": "temperature",
-         "valid_from": 0, "valid_to": None, "context": {}}
-        for s in (A, B)
-    ],
-}
 room_mean = Operator(
     id="room-mean",
-    inputs=[Selection(selection="room-sensors", group=ROOM, role="temperature")],
+    inputs=[
+        Input(A, "temperature", valid_from=0),   # valid_to=None: still valid
+        Input(B, "temperature", valid_from=0),
+    ],
     outputs={"mean": ROOM_MEAN},
     window=FixedBucket(width_ns=10 * SECOND),
     function={"kind": "mean", "port": "mean", "per_stream": False},
 )
-plan = Plan(id="plan-1", bindings=bindings, operators=[room_mean])
+plan = Plan(id="plan-1", operators=[room_mean])
 ```
 
-In practice, bindings come from a query. The examples include
+In practice, input lists come from a metadata query, such as "which sensors
+are in room R". The examples include
 [`resolve_turtle`](../../examples/rdf_selection.py), which runs SPARQL over a
-Turtle file with rdflib. The Acquirium bridge provides `bindings_from_frame` for
-query results already in a Polars frame. Validity bounds are event times:
-`valid_from=0, valid_to=None` means "from 1970 onward."
+Turtle file with rdflib and returns each room's list. The Acquirium bridge
+provides `inputs_from_frame` for query results already in a Polars frame.
+Validity bounds are event times: `valid_from=0, valid_to=None` means "from
+1970 onward". Omitting `valid_from` means "always".
 
 For a Python function, use `PythonFunction.from_file(path, "entrypoint")`. It
 pins the module's SHA-256, so editing the file later requires a new operator
@@ -72,11 +69,13 @@ deploy = engine.activate("deploy-1", plan)
 ```
 
 Activation is an ordinary request. It is validated now (acyclic DAG, unique
-output owners, well-formed memberships) and takes effect in the next epoch,
+output owners, well-formed inputs) and takes effect in the next epoch,
 atomically with any data in that epoch. Plan IDs are immutable. To change
-anything, including memberships after a metadata edit, activate a plan with a
-new ID. Unchanged operators then re-evaluate only the groups whose memberships
-moved. Changed operators are rebuilt.
+anything, including inputs after a metadata edit, activate a plan with a new
+ID. An operator's version names its definition (window, function, outputs),
+not its inputs. An operator with new inputs under the same version
+re-evaluates only the groups whose inputs moved. A changed definition needs a
+new version, and that operator is rebuilt.
 
 ## 4. Ingest readings
 
@@ -180,7 +179,7 @@ engine.close()
 ```
 
 `explain(stream, time, epoch=E)` returns the reading and, for a derived row,
-the plan, operator, group, and exact input rows and memberships its function
+the plan, operator, group, and exact input rows and inputs its function
 received at epoch E. Call it on those inputs to walk upstream.
 
 ## Errors
@@ -203,7 +202,7 @@ received at epoch E. Call it on those inputs to walk upstream.
 
 | Purpose | Python | Rust | JSON command driver |
 | --- | --- | --- | --- |
-| Open | `Engine(path, workers=…)` | `Engine::open(path, Limits, executor)` | `softsensor DB [PYTHON]` |
+| Open | `Engine(path, workers=…)` | `Engine::open(path, Limits, executor)` | `escapement DB [PYTHON]` |
 | Deploy | `activate(id, plan)` | `submit(src, id, Request::Activate{plan})` | `submit` |
 | Ingest | `ingest(src, id, mutations)` | `submit(src, id, Request::Mutations{…})` | `submit` |
 | Drive | `step()`, `start()` → `Processor` | `step()`, `Processor::start(engine, interval)` | `step` |

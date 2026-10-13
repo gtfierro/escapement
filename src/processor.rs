@@ -95,7 +95,7 @@ impl Processor {
         let owned = engine.clone();
         let started = Instant::now();
         let worker = thread::Builder::new()
-            .name("softsensor-processor".into())
+            .name("escapement-processor".into())
             .spawn(move || {
                 // Even an unexpected panic must wake waiters and release ownership.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

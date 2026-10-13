@@ -6,8 +6,8 @@ import uuid
 
 import pyarrow as pa
 
-from softsensor import Receipt
-from softsensor.acquirium import AcquiriumProcessor
+from escapement import Receipt
+from escapement.acquirium import AcquiriumProcessor
 
 SENSOR_R1 = "urn:demo:stream:r1"
 SENSOR_R2 = "urn:demo:stream:r2"

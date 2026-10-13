@@ -13,8 +13,8 @@ import sys
 import tempfile
 import time
 
-from softsensor import CapacityError, build_info
-from softsensor.acquirium import AcquiriumProcessor
+from escapement import CapacityError, build_info
+from escapement.acquirium import AcquiriumProcessor
 
 from .config import load
 from .dag import build, verify
@@ -119,13 +119,13 @@ def run(config, output, *, keep_database=False, progress=False):
         "platform": platform.platform(), "python": sys.version,
         "logical_cpus": os.cpu_count(), "executable": sys.executable,
         "versions": {name: importlib.metadata.version(name)
-                     for name in ("softsensor-core", "polars", "pyarrow")},
+                     for name in ("escapement-db", "polars", "pyarrow")},
         "native_build": build_info(), "git": revision(),
         "terminal_progress": progress,
         "source_sha256": source_digest(),
         "resource_scope": "engine + Python harness; child RSS is maximum child, not a sum",
     })
-    temporary = tempfile.TemporaryDirectory(prefix="softsensor-benchmark-")
+    temporary = tempfile.TemporaryDirectory(prefix="escapement-benchmark-")
     database = (output if keep_database else Path(temporary.name)) / "state.duckdb"
     processor = None
     collector = None

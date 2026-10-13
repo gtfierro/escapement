@@ -7,11 +7,11 @@ import unittest
 import polars as pl
 import pyarrow as pa
 
-from softsensor import (
+from escapement import (
     BusyError, ClosedError, Engine, ExecutionError, FixedBucket, Mutation,
-    Operator, Plan, PythonFunction, Selection,
+    Operator, Plan, PythonFunction,
 )
-from softsensor.acquirium import AcquiriumProcessor, bindings_from_frame
+from escapement.acquirium import AcquiriumProcessor, inputs_from_frame
 
 SENSOR = "urn:acquirium#sensor-ref"
 OUTPUT = "urn:acquirium#output-ref"
@@ -20,14 +20,12 @@ BASE = 1_800_000_000_000_000_000
 MINUTE = 60_000_000_000
 
 
-def make_plan(bindings=None, id="P1", function=None):
-    if bindings is None:
-        bindings = pl.DataFrame({"stream": [SENSOR], "group": [GROUP], "role": ["temperature"]})
-    resolved = bindings_from_frame(
-        selection="temperatures", revision=id, frame=bindings, valid_from_ns=BASE,
-    )
-    return Plan(id=id, bindings=resolved, operators=[Operator(
-        id="tank-mean", inputs=[Selection("temperatures", GROUP, "temperature")],
+def make_plan(rows=None, id="P1", function=None):
+    if rows is None:
+        rows = pl.DataFrame({"stream": [SENSOR], "group": [GROUP], "role": ["temperature"]})
+    by_group = inputs_from_frame(frame=rows, valid_from_ns=BASE)
+    return Plan(id=id, operators=[Operator(
+        id="tank-mean", inputs=by_group.get(GROUP, []),
         outputs={"mean": OUTPUT}, window=FixedBucket(5 * MINUTE),
         function=function or {"kind": "mean", "port": "mean", "per_stream": False},
     )])
@@ -87,7 +85,7 @@ class AcquiriumTest(unittest.TestCase):
             with AcquiriumProcessor(path) as processor:
                 self.assertEqual(processor.timeseries(OUTPUT)["value"].to_pylist(), [27])
                 empty = pl.DataFrame(schema={"stream": pl.String, "group": pl.String, "role": pl.String})
-                deployment = processor.activate("remove-membership", make_plan(empty, id="P2"))
+                deployment = processor.activate("remove-input", make_plan(empty, id="P2"))
                 processor.wait(deployment)
                 self.assertEqual(processor.timeseries(OUTPUT).num_rows, 0)
                 self.assertEqual(processor.timeseries(SENSOR).num_rows, 2)
@@ -202,18 +200,16 @@ def mean(frame, context):
             with self.assertRaises(ValueError):
                 driver.retry()
 
-    def test_empty_bindings_and_explicit_membership_time_bounds(self):
-        bindings = pl.DataFrame({"stream": [SENSOR], "group": [GROUP], "role": ["temperature"],
-                                 "unit": ["urn:unit:degC"]})
-        resolved = bindings_from_frame(selection="temperature", revision="G1", frame=bindings,
-                                       valid_from_ns=BASE, valid_to_ns=BASE + MINUTE,
-                                       context_columns=["unit"])
-        self.assertEqual(resolved["selections"], {"temperature": "G1"})
-        self.assertEqual(resolved["memberships"][0]["context"], {"unit": "urn:unit:degC"})
-        self.assertEqual(resolved["memberships"][0]["valid_to"], BASE + MINUTE)
+    def test_inputs_from_frame_groups_rows_and_keeps_time_bounds(self):
+        rows = pl.DataFrame({"stream": [SENSOR], "group": [GROUP], "role": ["temperature"],
+                             "unit": ["urn:unit:degC"]})
+        by_group = inputs_from_frame(frame=rows, valid_from_ns=BASE, valid_to_ns=BASE + MINUTE,
+                                     context_columns=["unit"])
+        self.assertEqual(list(by_group), [GROUP])
+        self.assertEqual(by_group[GROUP][0].context, {"unit": "urn:unit:degC"})
+        self.assertEqual(by_group[GROUP][0].valid_to, BASE + MINUTE)
         with self.assertRaises(ValueError):
-            bindings_from_frame(selection="temperature", revision="G2", frame=bindings,
-                                valid_from_ns=BASE, valid_to_ns=BASE)
+            inputs_from_frame(frame=rows, valid_from_ns=BASE, valid_to_ns=BASE)
 
 
 if __name__ == "__main__":

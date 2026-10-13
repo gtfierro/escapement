@@ -15,55 +15,50 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from . import ClosedError, Engine, Mutation, Plan, Processor, Receipt, Snapshot
+from . import ClosedError, Engine, Input, Mutation, Plan, Processor, Receipt, Snapshot
 
 
-def bindings_from_frame(
+def inputs_from_frame(
     *,
-    selection: str,
-    revision: str,
     frame: pl.DataFrame,
     valid_from_ns: int,
     valid_to_ns: int | None = None,
     context_columns: Sequence[str] = (),
-) -> dict[str, Any]:
-    """Freeze one selection's resolved stream/group/role rows as plan bindings.
+) -> dict[str, list[Input]]:
+    """Build each group's operator inputs from resolved stream/group/role rows.
 
-    Acquirium runs the selection's query; the core only sees this result, under
-    the selection handle. ``revision`` names the resolution, e.g. a graph
-    source version. Rename ref_uri to stream and entity/alias columns to
-    group/role beforehand. Bounds apply to all rows and are half-open in event
-    time. An empty frame keeps the handle declared so a later resolution can add
-    memberships. Rust validates/deduplicates these when the plan is activated.
+    Acquirium runs the metadata query; the core only sees the resulting input
+    lists. Rename ref_uri to stream and entity/alias columns to group/role
+    beforehand. ``group`` names the operator instance a stream feeds, such as
+    a room. Bounds apply to all rows and are half-open in event time. Rust
+    validates and deduplicates the lists when the plan is activated.
     """
     required = {"stream", "group", "role", *context_columns}
     if not required.issubset(frame.columns):
-        raise ValueError(f"missing binding columns: {sorted(required - set(frame.columns))}")
+        raise ValueError(f"missing input columns: {sorted(required - set(frame.columns))}")
     _timestamp_bound(valid_from_ns)
     if valid_to_ns is not None:
         _timestamp_bound(valid_to_ns)
         if valid_to_ns <= valid_from_ns:
-            raise ValueError("membership end must be after start")
+            raise ValueError("input end must be after start")
 
-    memberships = []
+    groups: dict[str, list[Input]] = {}
     for row in frame.iter_rows(named=True):
         for column in ("stream", "group", "role"):
             if not isinstance(row[column], str) or not row[column]:
-                raise ValueError(f"binding {column} must be a nonempty string")
+                raise ValueError(f"input {column} must be a nonempty string")
         context = {}
         for column in context_columns:
             if row[column] is not None:
                 context[column] = str(row[column])
-        memberships.append({
-            "selection": selection,
-            "stream": row["stream"],
-            "group": row["group"],
-            "role": row["role"],
-            "valid_from": valid_from_ns,
-            "valid_to": valid_to_ns,
-            "context": context,
-        })
-    return {"selections": {selection: revision}, "memberships": memberships}
+        groups.setdefault(row["group"], []).append(Input(
+            stream=row["stream"],
+            role=row["role"],
+            valid_from=valid_from_ns,
+            valid_to=valid_to_ns,
+            context=context,
+        ))
+    return groups
 
 
 def _require_sample_zero(rows: Sequence[Any]) -> None:

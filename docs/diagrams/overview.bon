@@ -21,7 +21,7 @@ define Client(content: Text) {
 }
 
 gateway: Client("Sensor gateway\nreadings · corrections · deletes")
-integrator: Client("Integrator\nresolves selections to memberships")
+integrator: Client("Integrator\nbuilds each operator's input list")
 row writers {
   items gateway.box integrator.box
   gap 24

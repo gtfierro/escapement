@@ -12,10 +12,9 @@ This page describes implemented types and bounds. The
 | `Value` | `value: f64`, `quality: u32` | Finite numeric data and application-defined quality |
 | `Reading` | key, data, material revision | Current source or derived row |
 | `Mutation` | `Put` or `Delete` at a key | Last accepted write wins; absent-key deletion is a no-op |
-| `Membership` | selection, stream, group, role, `valid_from`, optional `valid_to`, context | A stream's effective-time contribution; interval is half-open |
-| `Bindings` | selection handle → revision, normalized memberships | Resolved stream sets; the core never sees the query. A handle stays declared while it matches nothing |
-| `Operator` | ID/version, inputs, output-port map, window, function | One computation instance with exclusive output-stream ownership |
-| `Plan` | ID, bindings, operators | Complete active configuration; plan IDs are immutable |
+| `Input` | stream, role, `valid_from` (default unbounded), optional `valid_to`, context | One stream an operator reads, over a half-open event-time interval; the core never sees the query that produced it. The role is the name the function sees the stream's rows under; inputs may share it |
+| `Operator` | ID/version, inputs, output-port map, window, function | One computation instance with exclusive output-stream ownership; the version names the definition (window, function, outputs), not the inputs |
+| `Plan` | ID, operators | Complete active configuration; plan IDs are immutable |
 | `EpochRecord` | epoch, applied frontier, optional `Activation` (plan and digest), `Execution`s | Durable provenance of one epoch, from `epochs` |
 | `Execution` | operator, version, groups evaluated, rows changed | One operator's work in an epoch |
 | `Receipt` | `sequence: u64` | Durable request acceptance position, scoped to one database |
@@ -38,7 +37,7 @@ records the keys it changed, by stream; it drives affected groups and the signed
 change list.
 
 The compiled plan is built once per activation. It has an output-stream-to-owner
-map, an operator index, each operator's resolved memberships, predecessor counts,
+map, an operator index, each operator's sorted inputs, predecessor counts,
 and child lists. The scheduler uses a ready queue, remaining-predecessor counts, and bounded
 worker slots. It merges staged predecessor results before scheduling a consumer.
 Groups within one operator are evaluated sequentially.

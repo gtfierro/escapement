@@ -1,4 +1,4 @@
-// One operator evaluated over relations: select by membership, group by
+// One operator evaluated over relations: select by its inputs, group by
 // bucket, call the function once per group, and emit rows on the owned stream.
 canvas page 1000 1000
 param ink: Color = #253346
@@ -68,45 +68,30 @@ style r4_value use:cell
 readings_t: Titled("Readings", readings)
 
 table members {
-  columns 1 1 1.4 1.3
-  row mh_stream mh_group mh_role mh_valid
-  row m1_stream m1_group m1_role m1_valid
-  row m2_stream m2_group m2_role m2_valid
-  row m3_stream m3_group m3_role m3_valid
+  columns 1 1.4 1.3
+  row mh_stream mh_role mh_valid
+  row m1_stream m1_role m1_valid
+  row m2_stream m2_role m2_valid
 }
 label mh_stream stream
-label mh_group group
 label mh_role role
 label mh_valid valid
 label m1_stream A
-label m1_group R
-label m1_role temp
+label m1_role temperature
 label m1_valid [0, ∞)
 label m2_stream B
-label m2_group R
-label m2_role temp
+label m2_role temperature
 label m2_valid [0, ∞)
-label m3_stream C
-label m3_group S
-label m3_role temp
-label m3_valid [0, ∞)
 style mh_stream use:head
-style mh_group use:head
 style mh_role use:head
 style mh_valid use:head
 style m1_stream use:cell
-style m1_group use:cell
 style m1_role use:cell
 style m1_valid use:cell
 style m2_stream use:cell
-style m2_group use:cell
 style m2_role use:cell
 style m2_valid use:cell
-style m3_stream use:dim
-style m3_group use:dim
-style m3_role use:dim
-style m3_valid use:dim
-members_t: Titled("Memberships  ·  selection room-sensors", members)
+members_t: Titled("Inputs  ·  operator room-r-mean", members)
 
 row inputs {
   items readings_t.stack members_t.stack
@@ -116,9 +101,9 @@ row inputs {
 
 // ---- The operator ---------------------------------------------------------
 rectangle select use:operation
-label select ① Select  ·  join readings to memberships on stream; keep group R\nand only rows whose time lies inside the membership's validity
+label select ① Select  ·  join readings to the operator's inputs on stream\nand keep only rows whose time lies inside the input's validity
 rectangle group use:operation
-label group ② Group  ·  fixed 10 s buckets: each row joins the bucket [k·10s, (k+1)·10s) holding its time
+label group ② Group  ·  fixed 10 s buckets: each row joins the bucket that holds its time
 column steps {
   items select group
   gap 16
@@ -215,8 +200,8 @@ column composition {
 constraint geometry {
   readings.width == 270
   readings.height == 5 * row_h
-  members.width == 400
-  members.height == 4 * row_h
+  members.width == 340
+  members.height == 3 * row_h
   select.width == inputs.width
   select.height == 66
   group.width == inputs.width
@@ -234,7 +219,7 @@ constraint geometry {
 }
 
 edge rows readings_t.stack.south -> select.north(?)
-edge memberships members_t.stack.south -> select.north(?)
+edge from_inputs members_t.stack.south -> select.north(?)
 edge to_groups group.south(?) -> g0_t.stack.north
 edge to_group1 group.south(?) -> g1_t.stack.north
 edge call0 g0_t.stack.south -> f0.north
@@ -243,7 +228,7 @@ edge emit0 f0.south -> out_t.stack.north(?)
 edge emit1 f1.south -> out_t.stack.north(?)
 constraint ports {
   rows.end.x == readings.center.x
-  memberships.end.x == members.center.x
+  from_inputs.end.x == members.center.x
   to_groups.start.x == g0.center.x
   to_group1.start.x == g1.center.x
   emit0.end.x == out.left + 90

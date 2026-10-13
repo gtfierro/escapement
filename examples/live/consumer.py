@@ -1,7 +1,7 @@
 """Poll committed snapshots and display the latest derived history."""
 from datetime import datetime, timezone
 
-from softsensor.acquirium import AcquiriumProcessor
+from escapement.acquirium import AcquiriumProcessor
 
 from .dag import HIGH_TEMPERATURE_ALARM, HOTTEST_ROOM, ROOM_R_MEAN, ROOM_S_MEAN
 

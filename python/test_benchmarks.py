@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from softsensor import CapacityError, Engine
-from softsensor.acquirium import AcquiriumProcessor
+from escapement import CapacityError, Engine
+from escapement.acquirium import AcquiriumProcessor
 
 from benchmarks.config import Config, load
 from benchmarks.metrics import correlate

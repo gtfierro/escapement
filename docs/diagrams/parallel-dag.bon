@@ -20,15 +20,15 @@ rectangle source use:node fill:paper stroke:border stroke-width:1 corner-radius:
 label source Epoch 2 input: B@2s corrected from 30 to 10\nRoom R  ←  A = 20 · B = 10\nRoom S  ←  C = 18 · D = 22  (unchanged)
 r: Operator("Room R mean", "(20 + 10) / 2 = 15", "mean@0s = 25 → 15", 300)
 s: Operator("Room S mean", "no input changed · 0 groups", "mean@0s = 20 kept", 300)
-r_alarm: Operator("Room R alarm", "15 > 20 is false", "alarm@0s retracted", 250)
-total: Operator("Building sum", "15 + 20 = 35", "sum@0s = 45 → 35", 250)
+r_alarm: Operator("Room R alarm", "15 > 24 is false", "alarm@0s retracted", 250)
+total: Operator("Building total", "15 + 20 = 35", "total@0s = 45 → 35", 250)
 s_alarm: Operator("Room S alarm", "no input changed", "nothing to evaluate", 250)
 rectangle commit_bar fill:ink stroke:none color:paper font-size:19 font-weight:bold
 label commit_bar ATOMIC COMMIT
 rectangle publication use:node fill:paper stroke:border stroke-width:1 corner-radius:0 font-size:19 line-height:28
-label publication Published epoch 2 after the whole DAG completes\nRoom R mean = 15; its alarm is removed; Room S mean = 20; building sum = 35
+label publication Published epoch 2 after the whole DAG completes\nRoom R mean = 15; its alarm is removed; Room S mean = 20; building total = 35
 rectangle readiness fill:none stroke:none color:ink font-size:18 line-height:26
-label readiness The two means may run in parallel; the sum waits for both.\nRoom S changes nothing, but its completion still releases the sum.
+label readiness The two means may run in parallel; the total waits for both.\nRoom S changes nothing, but its completion still releases the total.
 row means {
   items r.box s.box
   gap 180

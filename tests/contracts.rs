@@ -1,6 +1,6 @@
 #[path = "../examples/support/mod.rs"]
 mod support;
-use softsensor_core::*;
+use escapement_core::*;
 use std::{collections::BTreeMap, sync::Arc};
 use support::*;
 
@@ -19,15 +19,12 @@ fn rejects_cycles_conflicting_outputs_and_ambiguous_context() {
     p.operators[0].outputs.insert("other".into(), S.into());
     assert!(validate_plan(&p).is_err());
     let mut p = plan(false);
-    p.operators[0].inputs = vec![Input::Streams {
-        role: "feedback".into(),
-        streams: vec![TOTAL.into()],
-    }];
+    p.operators[0].inputs = vec![Input::new(TOTAL, "feedback")];
     assert!(validate_plan(&p).is_err());
     let mut p = plan(false);
-    let mut m = p.bindings.memberships[0].clone();
+    let mut m = p.operators[0].inputs[0].clone();
     m.context.insert("unit".into(), "K".into());
-    p.bindings.memberships.push(m);
+    p.operators[0].inputs.push(m);
     assert!(validate_plan(&p).is_err());
 }
 
@@ -90,10 +87,9 @@ fn admission_identity_limits_and_reserved_ownership_are_durable() {
         .is_err()
     );
     let mut reuse = plan(false);
-    reuse
-        .bindings
-        .selections
-        .insert("room-temperature".into(), "changed".into());
+    reuse.operators[0].inputs[0]
+        .context
+        .insert("unit".into(), "K".into());
     assert!(
         e.submit("admin", "changed", Request::Activate { plan: reuse })
             .is_err()
@@ -290,10 +286,7 @@ fn plan_rebuild_clears_old_geometry_and_removed_outputs() {
         .retain(|o| !["S-mean", "S-alarm"].contains(&o.id.as_str()));
     let building = p.operators.iter_mut().find(|o| o.id == "building").unwrap();
     building.version = "2".into();
-    building.inputs = vec![Input::Streams {
-        role: "rooms".into(),
-        streams: vec![R.into(), C.into()],
-    }];
+    building.inputs = vec![Input::new(R, "rooms"), Input::new(C, "rooms")];
     e.submit("admin", "rewire", Request::Activate { plan: p })
         .unwrap();
     e.step().unwrap();
@@ -312,18 +305,18 @@ fn plan_rebuild_clears_old_geometry_and_removed_outputs() {
 }
 
 #[test]
-fn empty_selector_can_gain_inputs_at_next_plan_boundary() {
+fn operator_without_inputs_can_gain_them_at_next_plan_boundary() {
     let directory = tempfile::tempdir().unwrap();
     let e = engine(&directory, Limits::default());
     let mut p = plan(false);
-    p.bindings.memberships.clear();
+    rebind(&mut p, &[]);
     e.submit("admin", "empty", Request::Activate { plan: p.clone() })
         .unwrap();
     ingest(&e, "before-selection", vec![put(A, 1, 42.0)]);
     e.step().unwrap();
     assert!(e.snapshot().unwrap().readings(R).is_empty());
     p.id = "resolved".into();
-    p.bindings = plan(false).bindings;
+    rebind(&mut p, &resolve_turtle(TURTLE, QUERY, BASE).unwrap());
     e.submit("admin", "resolved", Request::Activate { plan: p })
         .unwrap();
     e.step().unwrap();
@@ -386,4 +379,73 @@ fn one_to_many_results_replace_complete_groups_across_ports() {
     e.step().unwrap();
     assert!(e.snapshot().unwrap().readings(R).is_empty());
     assert!(e.snapshot().unwrap().readings(RA).is_empty());
+}
+
+#[test]
+fn operator_versions_name_definitions_not_inputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit("admin", "p1", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(&e, "readings", vec![put(A, 1, 20.0), put(B, 1, 30.0)]);
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(25.0));
+    // New inputs under the same version: accepted, and only R's groups move.
+    let mut rebound = graph_without_b(plan(false));
+    rebound.id = "rebound".into();
+    e.submit("admin", "rebound", Request::Activate { plan: rebound.clone() })
+        .unwrap();
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
+    // A changed definition under the same version is refused.
+    let mut redefined = rebound;
+    redefined.id = "redefined".into();
+    redefined.operators[0].window = Window::Pointwise;
+    assert!(
+        e.submit("admin", "redefined", Request::Activate { plan: redefined })
+            .is_err()
+    );
+}
+
+#[test]
+fn roles_name_input_sets_and_a_stream_may_take_two_roles() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    let op = Operator {
+        id: "roles".into(),
+        version: "1".into(),
+        inputs: vec![
+            // Two streams sharing a role: both arrive under "x".
+            Input::new(A, "x"),
+            Input::new(B, "x"),
+            // A listed again under "x": the same input, so it collapses.
+            Input::new(A, "x"),
+            // A under a second role: each of its readings arrives twice.
+            Input::new(A, "y"),
+        ],
+        outputs: BTreeMap::from([("sum".into(), TOTAL.into())]),
+        window: Window::Pointwise,
+        function: Function::Sum { port: "sum".into() },
+    };
+    let p = Plan {
+        id: "roles".into(),
+        operators: vec![op],
+    };
+    e.submit("admin", "roles", Request::Activate { plan: p }).unwrap();
+    ingest(&e, "readings", vec![put(A, 0, 20.0), put(B, 0, 30.0)]);
+    e.step().unwrap();
+    // A as x, B as x, A as y: 20 + 30 + 20.
+    assert_eq!(value(&e.snapshot().unwrap(), TOTAL), Some(70.0));
+    let why = e.explain(&Key::new(TOTAL, BASE), None).unwrap().unwrap();
+    let rows: Vec<_> = why
+        .derivation
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| (r.role.clone(), r.reading.key.stream.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        [("x", A), ("x", B), ("y", A)].map(|(r, s)| (r.to_owned(), s.to_owned()))
+    );
 }

@@ -20,14 +20,14 @@ pub(crate) fn record(delta: &mut Delta, key: &Key) {
 /// The input rows one group's function receives, in evaluation order.
 pub(crate) fn group_inputs(
     snapshot: &Snapshot,
-    memberships: &[Membership],
+    declared: &[Input],
     op: &Operator,
     group: i64,
     limit: usize,
 ) -> Result<Vec<InputRow>> {
     let (start, end) = group_span(&op.window, group);
     let mut relation = BTreeMap::new();
-    for m in memberships.iter().filter(|m| m.overlaps(start, end)) {
+    for m in declared.iter().filter(|m| m.overlaps(start, end)) {
         let upper = match (end.checked_add(1), m.valid_to) {
             (Some(end), Some(to)) => Some(end.min(to)),
             (end, to) => end.or(to),
@@ -49,14 +49,14 @@ pub(crate) fn group_inputs(
     Ok(relation.into_values().collect())
 }
 
-/// Memberships overlapping a group, including streams with no readings in it.
-pub(crate) fn group_memberships(
+/// Inputs valid in a group, including streams with no readings in it.
+pub(crate) fn inputs_in_group(
     op: &Operator,
-    memberships: &[Membership],
+    declared: &[Input],
     group: i64,
-) -> Vec<Membership> {
+) -> Vec<Input> {
     let (start, end) = group_span(&op.window, group);
-    memberships
+    declared
         .iter()
         .filter(|m| m.overlaps(start, end))
         .cloned()
@@ -81,13 +81,16 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
         .collect();
     let current: BTreeMap<_, _> = new.operators.iter().map(|op| (&op.id, op)).collect();
     let mut cleared = BTreeSet::new();
+    // Inputs are not part of a definition: rebinding keeps the outputs and
+    // recomputes only the groups whose inputs moved.
+    let kept = |a: Option<&&Operator>, b: &Operator| a.is_some_and(|a| crate::plan::same_definition(a, b));
     for op in &new.operators {
-        if previous.get(&op.id) != Some(&op) {
+        if !kept(previous.get(&op.id), op) {
             cleared.extend(op.outputs.values().cloned());
         }
     }
     for (id, op) in previous {
-        if current.get(id) != Some(&op) {
+        if !kept(current.get(id), op) {
             cleared.extend(op.outputs.values().cloned());
         }
     }
@@ -95,26 +98,26 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
 }
 
 /// The groups an operator must re-evaluate. Data changes affect the groups of
-/// changed input keys. Changed memberships also affect every group with a row
-/// of a rebound stream, and every observed group whose memberships differ,
-/// since functions see memberships even for streams without rows. A new or
-/// redefined operator has no previous memberships, so all its groups qualify.
+/// changed input keys. Changed inputs also affect every group with a row
+/// of a rebound stream, and every observed group whose inputs differ,
+/// since functions see their inputs even for streams without rows. A new or
+/// redefined operator has no previous inputs, so all its groups qualify.
 fn affected_groups(
     old: &Snapshot,
     candidate: &Snapshot,
     op: &Operator,
-    previous: &[Membership],
-    current: &[Membership],
+    previous: &[Input],
+    current: &[Input],
     inputs: &Delta,
 ) -> Result<BTreeSet<i64>> {
-    let mut by_stream = BTreeMap::<&str, (Vec<&Membership>, Vec<&Membership>)>::new();
+    let mut by_stream = BTreeMap::<&str, (Vec<&Input>, Vec<&Input>)>::new();
     for m in previous {
         by_stream.entry(&m.stream).or_default().0.push(m);
     }
     for m in current {
         by_stream.entry(&m.stream).or_default().1.push(m);
     }
-    let valid = |members: &(Vec<&Membership>, Vec<&Membership>), time| {
+    let valid = |members: &(Vec<&Input>, Vec<&Input>), time| {
         members.0.iter().chain(&members.1).any(|m| m.contains(time))
     };
     let mut groups = BTreeSet::new();
@@ -147,7 +150,7 @@ fn affected_groups(
         }
     }
     for group in observed {
-        if group_memberships(op, previous, group) != group_memberships(op, current, group) {
+        if inputs_in_group(op, previous, group) != inputs_in_group(op, current, group) {
             groups.insert(group);
         }
     }
@@ -173,8 +176,8 @@ fn evaluate_node(
     let plan = candidate.plan.as_ref().expect("active plan");
     let compiled = candidate.compiled.as_ref().expect("compiled plan");
     let op = &plan.operators[index];
-    let current = &compiled.bindings[index];
-    // An operator kept unchanged from the previous plan diffs its memberships;
+    let current = &compiled.inputs[index];
+    // An operator whose definition is unchanged from the previous plan diffs its inputs;
     // a new or redefined one starts from none, which rebuilds it.
     let previous = old
         .plan
@@ -182,7 +185,8 @@ fn evaluate_node(
         .zip(old.compiled.as_ref())
         .and_then(|(plan, compiled)| {
             let old_index = *compiled.index.get(&op.id)?;
-            (plan.operators[old_index] == *op).then(|| compiled.bindings[old_index].as_slice())
+            crate::plan::same_definition(&plan.operators[old_index], op)
+                .then(|| compiled.inputs[old_index].as_slice())
         })
         .unwrap_or_default();
     let groups = affected_groups(old, candidate, op, previous, current, inputs)?;
@@ -216,7 +220,7 @@ fn evaluate_node(
             plan_id: plan.id.clone(),
             group,
             rows,
-            memberships: group_memberships(op, current, group),
+            inputs: inputs_in_group(op, current, group),
         });
     }
     // All of the operator's groups go to the executor at once, so a Python
@@ -349,8 +353,8 @@ pub(crate) fn evaluate(
                 let previous = old
                     .compiled
                     .as_ref()
-                    .and_then(|c| c.index.get(&op.id).map(|&i| c.bindings[i].as_slice()));
-                let streams = compiled.bindings[index]
+                    .and_then(|c| c.index.get(&op.id).map(|&i| c.inputs[i].as_slice()));
+                let streams = compiled.inputs[index]
                     .iter()
                     .chain(previous.into_iter().flatten())
                     .map(|m| &m.stream)

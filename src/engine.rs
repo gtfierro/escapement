@@ -104,8 +104,12 @@ impl Engine {
                 }
             }
             Request::Activate { plan } => {
-                plan.bindings.memberships.sort();
-                plan.bindings.memberships.dedup();
+                // Input order is not meaningful; a canonical order keeps
+                // the plan's digest stable.
+                for op in &mut plan.operators {
+                    op.inputs.sort();
+                    op.inputs.dedup();
+                }
                 validate_plan(plan)?;
             }
         }
@@ -265,7 +269,7 @@ impl Engine {
 
     /// Recomputes why `key` held its value after `epoch` was published (default:
     /// the latest), from the plan active then and the change feed. A derived
-    /// reading yields the exact input rows and memberships its operator's
+    /// reading yields the exact input rows and inputs its operator's
     /// function saw for that group; explain derived inputs at the same epoch to
     /// walk further upstream. Returns None when the key had no reading.
     pub fn explain(&self, key: &Key, epoch: Option<u64>) -> Result<Option<Explanation>> {
@@ -293,11 +297,11 @@ impl Engine {
         let op = &plan.operators[index];
         let group = op.window.group(key.time)?;
         let (start, end) = scheduler::group_span(&op.window, group);
-        let memberships = &compiled.bindings[index];
-        let streams: Vec<&str> = memberships.iter().map(|m| m.stream.as_str()).collect();
+        let declared = &compiled.inputs[index];
+        let streams: Vec<&str> = declared.iter().map(|m| m.stream.as_str()).collect();
         let inputs = as_of(&streams, start, end)?;
         let rows =
-            scheduler::group_inputs(&inputs, memberships, op, group, self.limits.max_input_rows)?;
+            scheduler::group_inputs(&inputs, declared, op, group, self.limits.max_input_rows)?;
         Ok(Some(Explanation {
             epoch,
             reading,
@@ -307,7 +311,7 @@ impl Engine {
                 version: op.version.clone(),
                 group,
                 rows,
-                memberships: scheduler::group_memberships(op, memberships, group),
+                inputs: scheduler::inputs_in_group(op, declared, group),
             }),
         }))
     }

@@ -4,7 +4,7 @@ These are small, repeatable experiments for the embedded engine and Acquirium
 wrapper. The [Acquirium paper, §6.5](https://gtf.fyi/papers/acquirium2026saka.pdf)
 motivates two axes: concurrent lightweight apps and composed chain depth. Here,
 fanout uses independent thresholds; chains use a sum followed by identity sums,
-rather than the paper's increments. Inputs are selection memberships, as an
+rather than the paper's increments. Each operator lists its inputs, as an
 integrator's resolved metadata query would supply them. The paper measures individual app processing; these experiments
 measure durable receipt-frontier publication for an atomic DAG epoch, including
 local storage. Results are not directly comparable. Plan setup is timed
@@ -122,7 +122,7 @@ backlog together. A slow producer can miss its target without filling the inbox.
 | Artifact | Contents |
 | --- | --- |
 | `config.json`, `environment.json` | Effective settings, seed, versions, native debug flag, host, source digest and Git state |
-| `plan.json` | Selection memberships and DAG, including Python artifact digest |
+| `plan.json` | Operators with their inputs, including Python artifact digest |
 | `requests.csv` | Offered batch deadlines, call entry/return, acceptance/rejection, receipt sequence and completion |
 | `epochs.jsonl` | Committed epoch frontiers, counts, stage times, per-operator times and evaluated groups |
 | `backlog.csv` | Sampled accepted/applied frontiers and pending requests |
@@ -200,7 +200,7 @@ load experiments can be added as separate workloads once these baselines are use
 ## Runtime stats without this harness
 
 ```python
-from softsensor.acquirium import AcquiriumProcessor
+from escapement.acquirium import AcquiriumProcessor
 
 with AcquiriumProcessor("sensors.duckdb", report_capacity=1024) as processor:
     status = processor.status()

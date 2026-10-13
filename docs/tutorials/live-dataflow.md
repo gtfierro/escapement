@@ -41,16 +41,17 @@ The producer, Rust processor, and consumer share one local engine.
 Copy the graph, then run continuously:
 
 ```sh
-cp examples/live/metadata.ttl /tmp/softsensor-live.ttl
-uv run --locked python -m examples.live --metadata /tmp/softsensor-live.ttl
+cp examples/live/metadata.ttl /tmp/escapement-live.ttl
+uv run --locked python -m examples.live --metadata /tmp/escapement-live.ttl
 ```
 
 In the copy, change `ex:sensor_r2` from `brick:hasLocation ex:room_r` to
-`brick:hasLocation ex:room_s`. Save it. The runner resolves the selection again and
-activates a plan with the new memberships. The operators are unchanged, so only
-the room buckets whose memberships moved, and their dependents, are recomputed.
+`brick:hasLocation ex:room_s`. Save it. The runner runs the query again, builds
+each room's input list, and activates a plan with the new lists. The operator
+definitions are unchanged, so only the room buckets whose inputs moved, and their
+dependents, are recomputed.
 
-The example deliberately applies graph membership from event time zero. This
+The example deliberately makes every input valid from event time zero. This
 exercise therefore reinterprets retained history. A prospective move needs old
 and new effective-time intervals; see the
 [bridge contract](../reference/acquirium.md#metadata-and-deployment).
@@ -58,7 +59,7 @@ and new effective-time intervals; see the
 ## Keep the database
 
 ```sh
-uv run --locked python -m examples.live --database /tmp/softsensor-live.duckdb
+uv run --locked python -m examples.live --database /tmp/escapement-live.duckdb
 ```
 
 Stop with Ctrl-C and run the same command again. History survives. Without

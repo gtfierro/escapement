@@ -22,14 +22,14 @@ Event timestamps are ordinary row fields. Epoch numbers describe processing orde
 
 ```text
 Readings(stream, event_time, sample_key, value, quality)
-Membership(stream, group, role, valid_from, valid_to, context)
+Input(operator, stream, role, valid_from, valid_to, context)
 ```
 
-The integrator resolves each selection (SPARQL or otherwise) into Membership rows and supplies them under the selection's handle with a revision; the core never evaluates queries or RDF. Re-resolving and activating new memberships recomputes only the groups they affect. The logical selected relation joins readings to membership on stream and event-time validity. A graph change and a sensor correction both change this relation.
+The integrator turns metadata (SPARQL or otherwise) into each operator's input list; the core never evaluates queries or RDF. Activating new input lists recomputes only the groups they affect, because an operator's version names its definition (window, function, outputs) and not its inputs. Each operator's input relation joins readings to its inputs on stream and event-time validity. A graph change and a sensor correction both change this relation.
 
-For a changed membership interval, affected historical readings must be discoverable by stream and time. This work can be large; representing the change algebraically does not make it cheap. Canonicalize duplicate matches and declare role cardinality so multiple graph paths do not accidentally multiply a reading's contribution.
+For a changed input interval, affected historical readings must be discoverable by stream and time. This work can be large; representing the change algebraically does not make it cheap. Canonicalize duplicate matches and declare role cardinality so multiple graph paths do not accidentally multiply a reading's contribution.
 
-The recommended semantics remain effective-time membership. Reinterpreting older history is represented by editing those validity intervals. Code versions stay immutable within an epoch; a version change rebuilds the affected view before activation.
+The recommended semantics remain effective-time inputs. Reinterpreting older history is represented by editing those validity intervals. Code versions stay immutable within an epoch; a version change rebuilds the affected view before activation.
 
 **One practical primitive: recompute affected output groups and diff.**
 
@@ -123,7 +123,7 @@ Graph changes that add a cross-component dependency require an activation barrie
 
 Tiered history implements the logical relation read interface. S3/PostgreSQL segments and local overlays must still preserve keyed values, deletions, and snapshot visibility. Moving data between tiers produces zero logical change. The archive handoff protocol in [Decisions and future work](docs/design/future-work.md) remains necessary, but initially one active epoch plus short-lived query pins bounds the number of snapshots that must be retained. Unlimited audit history is optional.
 
-Large backfill imports may be split into explicitly separate input epochs. Each epoch publishes a correct result for its own accumulated inputs; the import is visibly partial until its final receipt is applied. A single correction or membership change with large fanout must finish all of its affected computation before its epoch publishes. Physical chunking/spilling reduces memory, not the semantic atomicity requirement. Restart may repeat that unfinished work.
+Large backfill imports may be split into explicitly separate input epochs. Each epoch publishes a correct result for its own accumulated inputs; the import is visibly partial until its final receipt is applied. A single correction or input change with large fanout must finish all of its affected computation before its epoch publishes. Physical chunking/spilling reduces memory, not the semantic atomicity requirement. Restart may repeat that unfinished work.
 
 Consequences of this simplification:
 
@@ -134,9 +134,9 @@ Consequences of this simplification:
 
 **Minimal implementation.**
 
-Implement five components: durable inbox/current relations, graph-to-membership/provenance adapter, affected-group operators, dependency-ready parallel epoch evaluator, and atomic publisher/query frontier. Start with pointwise and fixed-bucket Python transforms, then add finite rolling output grids and SQL using the same evaluation contract. The archive protocol in [Decisions and future work](docs/design/future-work.md) is a later backend milestone.
+Implement five components: durable inbox/current relations, graph-to-input/provenance adapter, affected-group operators, dependency-ready parallel epoch evaluator, and atomic publisher/query frontier. Start with pointwise and fixed-bucket Python transforms, then add finite rolling output grids and SQL using the same evaluation contract. The archive protocol in [Decisions and future work](docs/design/future-work.md) is a later backend milestone.
 
-Correctness can be shown by induction over epochs and the DAG: a correct previous snapshot, sound affected-group selection, exact recomputation for affected groups, and atomic publication imply a correct next committed snapshot. This is a conditional argument, not proof of the implementation. Validate it against independent full recomputation, shuffled input batches, deletion of the last group member, simultaneous reading/membership changes, and crashes around commit.
+Correctness can be shown by induction over epochs and the DAG: a correct previous snapshot, sound affected-group selection, exact recomputation for affected groups, and atomic publication imply a correct next committed snapshot. This is a conditional argument, not proof of the implementation. Validate it against independent full recomputation, shuffled input batches, deletion of the last group member, simultaneous reading/input changes, and crashes around commit.
 
 For parallel execution, randomize task completion order and compare against serial evaluation. Include a diamond join, a predecessor emitting no delta, shared raw inputs, overlapping rolling input context with disjoint outputs, rejected duplicate output ownership, and a graph edit that changes the dependency structure. The eight-step correction/deletion scenario in the demos is an additional oracle.
 

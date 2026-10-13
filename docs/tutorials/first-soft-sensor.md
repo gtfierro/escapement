@@ -44,12 +44,12 @@ the output is stored at event time zero.
 
 Open [the lesson source](../../examples/first_soft_sensor.py). The Turtle says both
 sensors belong to the same room. The query produces the stream, group, and role
-columns that the engine needs. `resolve_turtle`, a small rdflib helper in the
-examples, freezes them as the plan's bindings. The engine itself never runs the
-query; it only sees which streams belong to which room.
+columns. `resolve_turtle`, a small rdflib helper in the examples, turns them
+into one input list per room. The engine itself never runs the query; it only
+sees the operator's inputs.
 
-The `Selection` names that query result, the room, and the `temperature` input
-role. The operator owns one output stream, `urn:lesson:room-mean`. Its ten-second
+The operator's `inputs` is the room's list: both sensors, each in the
+`temperature` role. The operator owns one output stream, `urn:lesson:room-mean`. Its ten-second
 bucket rule determines which readings the mean function receives together.
 
 The complete runnable source is included here:

@@ -1,5 +1,5 @@
 [project]
-name = "softsensor-core"
+name = "escapement-db"
 version = "0.1.0"
 description = "Python bindings for the atomic-epoch Rust time-series engine"
 requires-python = ">=3.11"
@@ -12,7 +12,7 @@ build-backend = "maturin"
 [tool.maturin]
 manifest-path = "bindings/python/Cargo.toml"
 python-source = "python"
-module-name = "softsensor._native"
+module-name = "escapement._native"
 # Editable installs (uv sync / uv run) build in release so local benchmarks and
 # Python tests measure optimized code. Rust edits rebuild more slowly than dev.
 editable-profile = "release"

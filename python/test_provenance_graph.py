@@ -4,18 +4,17 @@ import unittest
 from rdflib import Graph, Literal
 
 from examples.provenance_graph import CURSOR, SS, cursor, mirror
-from softsensor import Engine, FixedBucket, Mutation, Operator, Plan, Selection
+from escapement import Engine, FixedBucket, Input, Mutation, Operator, Plan
 
 MEAN = "urn:example:room-r-mean"
 
 
 def plan(id, b_room):
-    memberships = [{"selection": "temperature", "stream": f"urn:example:{sensor}",
-                    "group": f"urn:example:{room}", "role": "temperature",
-                    "valid_from": 0, "valid_to": None, "context": {}}
-                   for sensor, room in (("A", "R"), ("B", b_room))]
-    return Plan(id, {"selections": {"temperature": id}, "memberships": memberships}, [Operator(
-        id="room-r-mean", inputs=[Selection("temperature", "urn:example:R", "temperature")],
+    # Room R's sensors: A always, and B while it is in room R.
+    sensors = ["A"] + (["B"] if b_room == "R" else [])
+    inputs = [Input(f"urn:example:{sensor}", "temperature", valid_from=0) for sensor in sensors]
+    return Plan(id, [Operator(
+        id="room-r-mean", inputs=inputs,
         outputs={"mean": MEAN}, window=FixedBucket(300),
         function={"kind": "mean", "port": "mean", "per_stream": False},
     )])
@@ -61,7 +60,7 @@ class ProvenanceGraphTest(unittest.TestCase):
             SELECT ?epoch ?revision ?rows WHERE {{
                 ?run ss:during ?at ; ss:ran ?operator ; ss:changedRows ?rows .
                 ?at ss:epoch ?epoch ; ss:activePlan ?plan .
-                ?plan ss:selection/ss:revision ?revision .
+                ?plan ss:planId ?revision .
                 ?operator ss:writesStream <{MEAN}> .
                 FILTER(?rows > 0)
             }} ORDER BY ?epoch""")

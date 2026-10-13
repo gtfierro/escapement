@@ -1,6 +1,6 @@
 //! JSON-lines command driver for embedding/service integration experiments.
 use serde::{Deserialize, Serialize};
-use softsensor_core::*;
+use escapement_core::*;
 use std::{
     io::{self, BufRead, Write},
     sync::Arc,
@@ -114,7 +114,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: softsensor DATABASE [PYTHON_EXECUTABLE]")?;
+        .ok_or("usage: escapement DATABASE [PYTHON_EXECUTABLE]")?;
     let executor: Arc<dyn Executor> = if let Some(python) = args.next() {
         Arc::new(PythonExecutor::new(python))
     } else {

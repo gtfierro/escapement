@@ -1,6 +1,6 @@
 #[path = "../examples/support/mod.rs"]
 mod support;
-use softsensor_core::*;
+use escapement_core::*;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -43,7 +43,7 @@ fn setup(engine: &Engine) -> Receipt {
 }
 
 #[test]
-fn correction_membership_deletion_and_restart() {
+fn correction_input_change_deletion_and_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data.duckdb");
     let mut engine = open(&path, 4);
@@ -138,15 +138,22 @@ fn oracle(source: &BTreeMap<Key, f64>, plan: &Plan) -> BTreeMap<Key, f64> {
     let mut room_buckets = BTreeMap::<(String, i64), BTreeMap<String, Vec<f64>>>::new();
     for (key, value) in source {
         let mut seen = std::collections::BTreeSet::new();
-        for m in &plan.bindings.memberships {
+        let rooms = [(ROOM_R, "R-mean"), (ROOM_S, "S-mean")];
+        let inputs = rooms.iter().flat_map(|&(room, id)| {
+            plan.operators
+                .iter()
+                .filter(move |o| o.id == id)
+                .flat_map(move |o| o.inputs.iter().map(move |m| (room, m)))
+        });
+        for (room, m) in inputs {
             if key.stream == m.stream
                 && key.time >= m.valid_from
                 && m.valid_to.is_none_or(|end| key.time < end)
-                && seen.insert(m.group.clone())
+                && seen.insert(room)
             {
                 let start = key.time.div_euclid(5 * MINUTE) * 5 * MINUTE;
                 room_buckets
-                    .entry((m.group.clone(), start))
+                    .entry((room.to_owned(), start))
                     .or_default()
                     .entry(key.stream.clone())
                     .or_default()
@@ -203,6 +210,7 @@ fn randomized_incremental_matches_serial_and_full_recompute() {
     ];
     let mut engines = [open(&paths[0], 1), open(&paths[1], 4)];
     let mut plan = plan(false);
+    let mut placements = resolve_turtle(TURTLE, QUERY, BASE).unwrap();
     for engine in &engines {
         engine
             .submit(
@@ -235,16 +243,14 @@ fn randomized_incremental_matches_serial_and_full_recompute() {
         }
         if index % 13 == 0 {
             plan.id = format!("P-{index}");
-            plan.bindings
-                .selections
-                .insert("room-temperature".into(), format!("G-{index}"));
-            for m in &mut plan.bindings.memberships {
-                if m.stream == B {
-                    m.group = if index % 2 == 0 { ROOM_S } else { ROOM_R }.into();
-                    m.valid_from = BASE + (index % 7) * MINUTE;
-                    m.valid_to = (index % 3 == 0).then_some(BASE + 17 * MINUTE);
+            for p in &mut placements {
+                if p.input.stream == B {
+                    p.group = if index % 2 == 0 { ROOM_S } else { ROOM_R }.into();
+                    p.input.valid_from = BASE + (index % 7) * MINUTE;
+                    p.input.valid_to = (index % 3 == 0).then_some(BASE + 17 * MINUTE);
                 }
             }
+            rebind(&mut plan, &placements);
             for engine in &engines {
                 engine
                     .submit(
@@ -314,15 +320,18 @@ fn shared_sources_run_in_parallel_and_diamond_waits() {
     .unwrap();
     let mut plan = plan(false);
     // Two room operators share raw A, but own disjoint outputs.
-    let mut shared = plan
-        .bindings
-        .memberships
+    let shared = plan.operators[0]
+        .inputs
         .iter()
         .find(|m| m.stream == A)
         .unwrap()
         .clone();
-    shared.group = ROOM_S.into();
-    plan.bindings.memberships.push(shared);
+    plan.operators
+        .iter_mut()
+        .find(|o| o.id == "S-mean")
+        .unwrap()
+        .inputs
+        .push(shared);
     engine
         .submit("admin", "plan", Request::Activate { plan })
         .unwrap();
@@ -567,21 +576,15 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
     let engine = open();
     setup(&engine);
     let mut snapshots = vec![engine.snapshot().unwrap()];
-    // Corrections, late data, a deletion and a membership change all alter
+    // Corrections, late data, a deletion and an input change all alter
     // which rows a group sees, so history differs from the latest state.
-    // A sensor without readings joining room R changes only the memberships
-    // R's mean sees, not its rows; that group must still be re-evaluated.
+    // A sensor without readings joining room R changes only the inputs R's
+    // mean sees, not its rows; that group must still be re-evaluated.
     let mut idle = graph_without_b(plan(false));
     idle.id = "P3".into();
-    let mut joined = idle
-        .bindings
-        .memberships
-        .iter()
-        .find(|m| m.group == ROOM_R)
-        .unwrap()
-        .clone();
+    let mut joined = idle.operators[0].inputs[0].clone();
     joined.stream = "urn:example:D".into();
-    idle.bindings.memberships.push(joined);
+    idle.operators[0].inputs.push(joined);
     let mutations = |mutations| Request::Mutations { mutations };
     let steps = [
         (
@@ -640,7 +643,7 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
                 .next_back()
                 .expect("group was evaluated");
             assert_eq!(json(&derivation.rows), json(&input.rows));
-            assert_eq!(derivation.memberships, input.memberships);
+            assert_eq!(derivation.inputs, input.inputs);
             // An unchanged group keeps its evaluation across activations that
             // leave its operator as is, so only the epoch's own plan is named.
             let active = engine
@@ -746,7 +749,7 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
     };
     assert_eq!(history(B, 3), [(30.0, 1, Some(2)), (20.0, 2, None)]);
     assert_eq!(history(A, 1), [(20.0, 1, Some(3))]);
-    // R's 10:00 mean through every correction, deletion and membership change.
+    // R's 10:00 mean through every correction, deletion and input change.
     assert_eq!(
         history(R, 0),
         [

@@ -16,7 +16,7 @@ writing a key copies only the path from the root to that key.
 
 ```{figure} ../_generated/diagrams/snapshots.svg
 :label: fig-snapshots
-:alt: Two roots, epoch 1 and epoch 2. Epoch 1 points to streams B, mean, and A; epoch 2 points to A, B prime, and mean prime. Stream A and its row are shared by both. B prime and mean prime and their rows B at 2s equals 10 and mean at 0s equals 15 are new, drawn bold.
+:alt: Two roots, epoch 1 and epoch 2. Epoch 1 points to streams B, mean, and A; epoch 2 points to A, a new B, and a new mean. Stream A and its row are shared by both. The new B and new mean nodes and their rows B at 2s equals 10 and mean at 0s equals 15 are new, drawn bold.
 
 Structural sharing between epochs 1 and 2. B's correction and the new mean
 copy only their own paths, shown bold. Stream A is shared. A reader holding
@@ -101,8 +101,8 @@ identical value keeps the old revision.
 The engine records provenance at two levels and recomputes a third on demand.
 
 **The plan is structural provenance.** It declares every operator, version,
-input, and output, and the memberships that bind streams to groups. Each
-activated plan is stored with the epoch that activated it.
+input, and output. Each activated plan is stored with the epoch that
+activated it.
 
 **The epochs feed is execution provenance.** For each epoch,
 `engine.epochs(epoch=after)` returns its applied frontier, the plan it

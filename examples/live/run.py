@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 
-from softsensor.acquirium import AcquiriumProcessor
+from escapement.acquirium import AcquiriumProcessor
 
 from .consumer import display
 from .dag import DIRECTORY, build_plan
@@ -22,10 +22,11 @@ def deploy(processor: AcquiriumProcessor, metadata: str) -> None:
     request_id = f"deploy-{uuid.uuid4().hex}"
     receipt = processor.activate(request_id, plan)
     processor.wait(receipt)
-    print("[metadata] Resolved stream memberships:", flush=True)
-    for membership in plan.bindings["memberships"]:
-        if membership["role"] == "temperature":
-            print(f"  {membership['stream']} -> {membership['group']}", flush=True)
+    print("[metadata] Resolved room inputs:", flush=True)
+    for operator in plan.operators:
+        for item in operator.inputs:
+            if item.role == "temperature":
+                print(f"  {item.stream} -> {operator.id}", flush=True)
 
 
 def run(database: Path, metadata_file: Path, *, interval: float, ticks: int) -> None:

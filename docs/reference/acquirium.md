@@ -1,6 +1,6 @@
 # Acquirium integration
 
-The [numeric bridge](../../python/softsensor/acquirium.py) embeds the Rust engine and
+The [numeric bridge](../../python/escapement/acquirium.py) embeds the Rust engine and
 a Rust background processor, accepts Acquirium's normalized numeric batches, and
 returns Arrow time-series ranges. It has no Acquirium/Ray import dependency.
 The existing Acquirium checkout has not been modified or switched to this backend.
@@ -16,7 +16,7 @@ generator, a DAG definition, Python/Polars functions and a terminal consumer.
 It executes real SPARQL against a Turtle fixture, selects both raw and derived
 streams, and demonstrates late readings, corrections and live metadata edits.
 It runs until Ctrl-C; use `--ticks 12 --interval 0.25` for a finite run and
-`--database /tmp/softsensor-live.duckdb` for persistence across runs. The components
+`--database /tmp/escapement-live.duckdb` for persistence across runs. The components
 share one local engine; the example does not connect to an Acquirium server.
 
 ## Replacement boundary
@@ -27,7 +27,7 @@ The current Acquirium checkout has these relevant interfaces:
 | --- | --- |
 | `Apps/runner.py`: Ray keep-alive loop and `App.run(ctx)` | Port deterministic numeric calculations to declared operators. The core schedules affected groups. |
 | `Server/manager.py`: three time-series insertion paths | Durably relay normalized numeric mutations after registered reference/value resolution. |
-| `Client/explore` and `DataObject.metadata(include_ref_uris=True)` | Keep semantic discovery/inference in Acquirium; freeze resolved results as memberships. |
+| `Client/explore` and `DataObject.metadata(include_ref_uris=True)` | Keep semantic discovery/inference in Acquirium; freeze resolved results as operator inputs. |
 | `graph_status()["source_version"]` | Detect source changes and activate a complete new plan with an explicit effective-time policy. |
 | `Storage/base.py`: `TimeseriesStore` | Keep raw/text stores. Route derived reads to the core or project its signed feed into the existing store. |
 | App graph registration | Register virtual points/external references as today; use their canonical reference IDs as outputs. |
@@ -50,9 +50,9 @@ key, including for outputs. Within Acquirium, obtain those IDs with its own help
 
 ```python
 from acquirium.internals.models import compute_ref_uri
-from softsensor.acquirium import AcquiriumProcessor
+from escapement.acquirium import AcquiriumProcessor
 
-processor = AcquiriumProcessor("softsensors.duckdb")
+processor = AcquiriumProcessor("escapements.duckdb")
 sensor_ref = str(compute_ref_uri("gateway", "temperature"))
 mean_ref = str(compute_ref_uri("app:tank_mean", "urn:derived:tank:mean"))
 ```
@@ -123,29 +123,24 @@ Keep inference/query building in Acquirium. Normalize results to `stream`, `grou
 
 ```python
 import polars as pl
-from softsensor.acquirium import bindings_from_frame
+from escapement.acquirium import inputs_from_frame
 
 data = query.data()  # Lazy DataObject; metadata uses resolved bindings.
 metadata = data.metadata(include_ref_uris=True)
-bindings = metadata.select(
+rows = metadata.select(
     pl.col("ref_uri").alias("stream"),
     pl.col("entity__tank").alias("group"),
     pl.col("data_alias").alias("role"),
 )
-resolved = bindings_from_frame(
-    selection="tank-inputs",
-    revision="source-generation-42",
-    frame=bindings,
-    valid_from_ns=effective_start_ns,
-)
+by_tank = inputs_from_frame(frame=rows, valid_from_ns=effective_start_ns)
+# One operator per tank: Operator(id=..., inputs=by_tank[tank_uri], ...)
 ```
 
-The core never sees `query`: Acquirium owns it and keeps it with the selection
-handle (`tank-inputs`). When `source_version` changes, rerun it and activate a plan
-with the new memberships; operators left unchanged recompute only the groups the
-new memberships affect. Alias names depend on the query. Each operator `Selection`
-names the handle,
-entity group and role. Optional `context_columns` preserve annotations as strings;
+The core never sees `query`: Acquirium owns it. When `source_version` changes,
+rerun it, rebuild the input lists, and activate a plan with them; operators with
+an unchanged definition recompute only the groups the new inputs affect. Alias
+names depend on the query. `group` decides which operator a row feeds, and
+`role` is the name its readings take in the function. Optional `context_columns` preserve annotations as strings;
 the bridge does not convert units. Fetch any additional unit metadata from
 Acquirium, then validate units or convert explicitly in the versioned function.
 
@@ -157,13 +152,13 @@ deployment controller is still needed in Acquirium for independently registered
 apps to share the engine. New metadata revisions require new immutable plan IDs;
 retries of a revision must reproduce the same declaration.
 
-Effective time is explicit. Reusing the historical start with new memberships
-repairs old groups. For prospective changes, carry old memberships with closed
-`valid_to` intervals plus new memberships starting at the change time. A graph
-containing only the new memberships loses old event-time context.
-`bindings_from_frame` creates one common interval; callers can combine interval
-rows and multiple named selectors into a complete graph. Empty selections remain
-declared and clear old selected outputs on activation.
+Effective time is explicit. Reusing the historical start with new inputs
+repairs old groups. For prospective changes, keep the old inputs with closed
+`valid_to` intervals and add new ones starting at the change time. A plan
+containing only the new inputs loses old event-time context.
+`inputs_from_frame` gives every row one common interval; callers can combine
+lists with different intervals. An operator whose list becomes empty stays
+deployed and clears its old outputs on activation.
 
 ## Reads, projections and operations
 

@@ -1,6 +1,6 @@
 #[path = "../examples/support/mod.rs"]
 mod support;
-use softsensor_core::*;
+use escapement_core::*;
 use std::{
     sync::{
         Arc,

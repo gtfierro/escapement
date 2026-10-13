@@ -17,7 +17,7 @@ import pyarrow.ipc as ipc
 
 def main():
     directory = pathlib.Path(sys.argv[1])
-    spec = importlib.util.spec_from_file_location("softsensor_function", directory / "function.py")
+    spec = importlib.util.spec_from_file_location("escapement_function", directory / "function.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     function = getattr(module, sys.argv[2])

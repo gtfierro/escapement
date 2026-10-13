@@ -4,7 +4,7 @@ import subprocess
 
 
 class Client:
-    def __init__(self, database, binary="target/debug/softsensor", python=None):
+    def __init__(self, database, binary="target/debug/escapement", python=None):
         self.process = subprocess.Popen(
             [str(binary), str(database)] + ([str(python)] if python else []),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,

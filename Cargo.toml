@@ -1,5 +1,5 @@
 [package]
-name = "softsensor-core"
+name = "escapement-core"
 version = "0.1.0"
 edition = "2024"
 description = "An atomic-epoch materialized view engine for contextual time series"
@@ -21,7 +21,7 @@ tempfile = "3"
 imbl = "6"
 
 [dev-dependencies]
-# Examples and tests resolve their RDF fixture into memberships; the core does not.
+# Examples and tests resolve their RDF fixture into operator inputs; the core does not.
 oxigraph = { version = "=0.5.11", default-features = false }
 
 [profile.dev]

@@ -60,19 +60,38 @@ impl Mutation {
     }
 }
 
+/// One input stream of an operator: the stream, the role its readings take in
+/// the operator's function, and the event-time interval over which it is an
+/// input. The core never evaluates the query that produced the list; an
+/// integrator builds it and activates a plan with a new list when it changes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Membership {
-    pub selection: String,
+pub struct Input {
     pub stream: String,
-    pub group: String,
     pub role: String,
+    /// Inclusive start; omitted means unbounded.
+    #[serde(default = "unbounded")]
     pub valid_from: i64,
+    /// Exclusive end; None means open-ended.
+    #[serde(default)]
     pub valid_to: Option<i64>,
     #[serde(default)]
     pub context: BTreeMap<String, String>,
 }
 
-impl Membership {
+fn unbounded() -> i64 {
+    i64::MIN
+}
+
+impl Input {
+    pub fn new(stream: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            stream: stream.into(),
+            role: role.into(),
+            valid_from: i64::MIN,
+            valid_to: None,
+            context: BTreeMap::new(),
+        }
+    }
     pub fn contains(&self, t: i64) -> bool {
         t >= self.valid_from && self.valid_to.is_none_or(|end| t < end)
     }
@@ -80,31 +99,6 @@ impl Membership {
     pub fn overlaps(&self, start: i64, end: i64) -> bool {
         self.valid_from <= end && self.valid_to.is_none_or(|to| start < to)
     }
-}
-
-/// Stream sets resolved outside the core, by selection handle. The core never
-/// evaluates the declarative query behind a selection: the integrator resolves
-/// it into memberships and activates a plan with new ones when it changes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct Bindings {
-    /// Selection handle -> integrator revision of its current resolution. A
-    /// handle is declared even while it currently matches no streams.
-    pub selections: BTreeMap<String, String>,
-    pub memberships: Vec<Membership>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Input {
-    Streams {
-        role: String,
-        streams: Vec<String>,
-    },
-    Selection {
-        selection: String,
-        group: String,
-        role: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +157,8 @@ pub enum Function {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Operator {
     pub id: String,
+    /// Names the definition: window, function and outputs. Inputs are not part
+    /// of it, so a plan can rebind an unchanged operator to new inputs.
     pub version: String,
     pub inputs: Vec<Input>,
     /// Port name -> uniquely owned, stable stream ID.
@@ -174,7 +170,6 @@ pub struct Operator {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub id: String,
-    pub bindings: Bindings,
     pub operators: Vec<Operator>,
 }
 
@@ -329,8 +324,9 @@ pub struct GroupInput {
     pub plan_id: String,
     pub group: i64,
     pub rows: Vec<InputRow>,
-    /// Includes selected streams with no readings in this group.
-    pub memberships: Vec<Membership>,
+    /// The operator's inputs valid in this group, including streams with no
+    /// readings in it.
+    pub inputs: Vec<Input>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -385,7 +381,7 @@ pub struct Explanation {
 }
 
 /// The operator group evaluation that produces a derived reading. `rows` and
-/// `memberships` equal the GroupInput its function last received.
+/// `inputs` equal the GroupInput its function last received.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Derivation {
     pub plan_id: String,
@@ -393,7 +389,7 @@ pub struct Derivation {
     pub version: String,
     pub group: i64,
     pub rows: Vec<InputRow>,
-    pub memberships: Vec<Membership>,
+    pub inputs: Vec<Input>,
 }
 
 #[derive(Clone, Debug, Serialize)]

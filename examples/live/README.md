@@ -14,17 +14,17 @@ results update immediately and remain revisable by late readings and corrections
 An absent alarm row means clear for that bucket.
 
 ```text
-R sensors --[metadata selection]--> R mean --+
-                                           +--[metadata selection]--> hottest --> alarm
-S sensor  --[metadata selection]--> S mean --+
+R sensors --[inputs from metadata]--> R mean --+
+                                              +--[inputs from metadata]--> hottest --> alarm
+S sensor  --[inputs from metadata]--> S mean --+
 ```
 
 Read these files in order:
 
 | File | Responsibility |
 | --- | --- |
-| [metadata.ttl](metadata.ttl) | Physical/derived points, stream references and room membership. |
-| [dag.py](dag.py) | Real SPARQL selection, window declarations and four explicit operators. |
+| [metadata.ttl](metadata.ttl) | Physical/derived points, stream references and the room each sensor is in. |
+| [dag.py](dag.py) | Real SPARQL query building each operator's inputs, window declarations and four explicit operators. |
 | [transforms.py](transforms.py) | Pure Python/Polars functions for means, maximum and alarm. |
 | [generator.py](generator.py) | Periodic source batches, one late reading and one correction. |
 | [consumer.py](consumer.py) | Poll committed snapshots and display coherent derived history. |
@@ -35,8 +35,8 @@ driver, and the consumer reads on the main thread. They share one database owner
 This uses the Acquirium batch adapter locally; no Acquirium server, Ray cluster,
 broker, or network transport is required. Stream IDs are readable demo URIs;
 Acquirium supplies its canonical registered references in a real integration.
-The Turtle/SPARQL selection runs in rdflib, outside the engine, which only receives
-the resulting memberships.
+The Turtle/SPARQL query runs in rdflib, outside the engine, which only receives
+the resulting input lists.
 
 At batch 6, the generator delivers an event from twelve seconds before startup.
 At batch 9, it corrects the first r1 observation to 15 C. Watch earlier buckets
@@ -48,8 +48,8 @@ retract when the corrected hottest value no longer exceeds 27 C.
 Use a copy of the graph so you can edit it freely:
 
 ```sh
-cp examples/live/metadata.ttl /tmp/softsensor-live.ttl
-uv run --locked python -m examples.live --metadata /tmp/softsensor-live.ttl
+cp examples/live/metadata.ttl /tmp/escapement-live.ttl
+uv run --locked python -m examples.live --metadata /tmp/escapement-live.ttl
 ```
 
 Change `ex:sensor_r2` from `brick:hasLocation ex:room_r` to
@@ -68,7 +68,7 @@ live reload here applies to RDF, not Python modules.
 Keep data across runs:
 
 ```sh
-uv run --locked python -m examples.live --database /tmp/softsensor-live.duckdb
+uv run --locked python -m examples.live --database /tmp/escapement-live.duckdb
 ```
 
 Reopen the same path to restore history and continue with a new producer session.

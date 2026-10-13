@@ -1,6 +1,6 @@
 // Which groups one epoch re-evaluates. Columns are 10 s buckets of Room R's
 // mean; rows follow one epoch from changed keys to signed output changes.
-canvas page 1000 560
+canvas page 1000 600
 param ink: Color = #253346
 param paper: Color = #ffffff
 param wash: Color = #f1f3f5
@@ -10,6 +10,8 @@ style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:15 li
 style_set key use:cell fill:wash font-family:sans-serif font-weight:bold align:left padding:12
 style_set head use:cell fill:wash font-weight:bold
 style_set skipped use:cell color:faint
+style_set axis_label fill:none stroke:none color:ink font-size:15 font-family:monospace
+style_set axis_title fill:none stroke:none color:ink font-size:15 font-weight:bold align:right
 
 table buckets {
   columns 1.25 1 1 1 1
@@ -21,7 +23,7 @@ table buckets {
   row result_k result_b0 result_b1 result_b2 result_b3
   row dy_k dy_b0 dy_b1 dy_b2 dy_b3
 }
-label h_k Room R mean
+label h_k Room R mean\nsteps of one epoch ↓
 label h_b0 [0s, 10s)
 label h_b1 [10s, 20s)
 label h_b2 [20s, 30s)
@@ -94,8 +96,70 @@ style dy_b3 use:cell
 style eval_b0 font-weight:bold
 style eval_b2 font-weight:bold
 style eval_b3 font-weight:bold
+// An event-time axis over the bucket columns: ticks at each bucket boundary.
+rectangle axis_title use:axis_title
+label axis_title event time
+rectangle axis_start fill:none stroke:none
+rectangle axis_end fill:none stroke:none
+edge axis axis_start.east -> axis_end.west
+style axis stroke:ink stroke-width:2
+rectangle tick0 fill:ink stroke:none
+rectangle tick1 fill:ink stroke:none
+rectangle tick2 fill:ink stroke:none
+rectangle tick3 fill:ink stroke:none
+rectangle tick4 fill:ink stroke:none
+rectangle t0 use:axis_label
+label t0 0 s
+rectangle t1 use:axis_label
+label t1 10 s
+rectangle t2 use:axis_label
+label t2 20 s
+rectangle t3 use:axis_label
+label t3 30 s
+rectangle t4 use:axis_label
+label t4 40 s
 constraint geometry {
   buckets.width == 940
-  buckets.height == 520
-  center(buckets, page)
+  buckets.height == 500
+  buckets.center.x == page.center.x
+  buckets.bottom == page.bottom - 20
+  // The axis line runs just past the last bucket so its arrowhead clears the 40 s tick.
+  axis_start.width == 1
+  axis_start.height == 1
+  axis_start.right == h_b0.left
+  axis_start.center.y == buckets.top - 22
+  axis_end.width == 1
+  axis_end.height == 1
+  axis_end.left == h_b3.right + 28
+  axis_end.center.y == axis_start.center.y
+  axis_title.right == h_k.right - 12
+  axis_title.width == 160
+  axis_title.height == 24
+  axis_title.center.y == axis_start.center.y
+  same_size(tick0, tick1, tick2, tick3, tick4)
+  tick0.width == 2
+  tick0.height == 12
+  tick0.center.x == h_b0.left
+  tick1.center.x == h_b1.left
+  tick2.center.x == h_b2.left
+  tick3.center.x == h_b3.left
+  tick4.center.x == h_b3.right
+  tick0.center.y == axis_start.center.y
+  tick1.center.y == axis_start.center.y
+  tick2.center.y == axis_start.center.y
+  tick3.center.y == axis_start.center.y
+  tick4.center.y == axis_start.center.y
+  same_size(t0, t1, t2, t3, t4)
+  t0.width == 60
+  t0.height == 22
+  t0.center.x == tick0.center.x
+  t1.center.x == tick1.center.x
+  t2.center.x == tick2.center.x
+  t3.center.x == tick3.center.x
+  t4.center.x == tick4.center.x
+  t0.bottom == tick0.top - 2
+  t1.bottom == t0.bottom
+  t2.bottom == t0.bottom
+  t3.bottom == t0.bottom
+  t4.bottom == t0.bottom
 }

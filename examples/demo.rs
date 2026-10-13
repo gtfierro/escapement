@@ -2,7 +2,7 @@
 //! The fixture defines two room means, two alarms, and a building sum. Each call
 //! to `step()` publishes one consistent snapshot of that whole dependency DAG.
 mod support;
-use softsensor_core::*;
+use escapement_core::*;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use support::*;
 
@@ -34,7 +34,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let plan = plan(true);
     // Activation and readings enter the durable inbox. Acceptance does not make
-    // them queryable yet. This plan uses real SPARQL-selected sensor memberships;
+    // them queryable yet. This plan uses inputs resolved from a real SPARQL query;
     // see support::plan for input/output declarations and the dependency graph.
     engine.submit("admin", "plan-1", Request::Activate { plan: plan.clone() })?;
     let initial = vec![
