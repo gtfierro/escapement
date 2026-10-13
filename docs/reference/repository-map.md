@@ -44,4 +44,4 @@ another scheduler.
 
 These tests establish implementation evidence for the current slice. The
 [semantic core](../../CORE.md) states the conditional correctness argument; the
-[design archive](../explanation/design-history.md) records proposals beyond it.
+[future-work page](../explanation/future-work.md) records planned extensions.

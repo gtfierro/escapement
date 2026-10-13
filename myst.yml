@@ -22,16 +22,7 @@ project:
         - file: docs/explanation/runtime-and-persistence.md
         - file: CORE.md
           title: The semantic core
-        - file: docs/explanation/design-history.md
-          children:
-            - file: DESIGN.md
-              title: Earlier architecture proposal
-            - file: docs/processing.md
-              title: Earlier processing contract
-            - file: docs/storage.md
-              title: Storage and archive proposal
-            - file: docs/milestone-1.md
-              title: Original acceptance milestone
+        - file: docs/explanation/future-work.md
     - title: Reference
       children:
         - file: docs/reference/data-model.md

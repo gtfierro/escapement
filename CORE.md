@@ -1,6 +1,6 @@
 # A smaller semantic core
 
-Selected semantic baseline, 2026-10-12. This replaces the asynchronous per-binding scheduler in the earlier design. It preserves corrections, Python functions, graph selection, and tiered history. Operators and disjoint output groups can execute in parallel within one atomic epoch; independently committed components are a later extension. The [first local implementation](docs/implementation.md) implements fixed buckets and pointwise groups with parallel operator instances, DuckDB publication, RDF selection, and Python/Arrow execution. Groups within one operator currently execute sequentially; tiering remains future work. Tests establish implementation evidence, not formal verification.
+Selected semantic baseline, 2026-10-12. This replaces the asynchronous per-binding scheduler in the earlier design. It preserves corrections, Python functions, graph selection, and tiered history. Operators and disjoint output groups can execute in parallel within one atomic epoch; independently committed components are a later extension. The [first local implementation](docs/implementation.md) implements fixed buckets and pointwise groups with parallel operator instances, DuckDB publication, metadata-selected inputs, and Python/Arrow execution. Groups within one operator currently execute sequentially; tiering remains future work. Tests establish implementation evidence, not formal verification.
 
 **One abstraction: a materialized function over changing relations.**
 
@@ -121,7 +121,7 @@ Graph changes that add a cross-component dependency require an activation barrie
 
 **Storage and boundaries.**
 
-Tiered history implements the logical relation read interface. S3/PostgreSQL segments and local overlays must still preserve keyed values, deletions, and snapshot visibility. Moving data between tiers produces zero logical change. The existing archive handoff protocol remains necessary, but initially one active epoch plus short-lived query pins bounds the number of snapshots that must be retained. Unlimited audit history is optional.
+Tiered history implements the logical relation read interface. S3/PostgreSQL segments and local overlays must still preserve keyed values, deletions, and snapshot visibility. Moving data between tiers produces zero logical change. The archive handoff protocol in [Decisions and future work](docs/explanation/future-work.md) remains necessary, but initially one active epoch plus short-lived query pins bounds the number of snapshots that must be retained. Unlimited audit history is optional.
 
 Large backfill imports may be split into explicitly separate input epochs. Each epoch publishes a correct result for its own accumulated inputs; the import is visibly partial until its final receipt is applied. A single correction or membership change with large fanout must finish all of its affected computation before its epoch publishes. Physical chunking/spilling reduces memory, not the semantic atomicity requirement. Restart may repeat that unfinished work.
 
@@ -134,10 +134,10 @@ Consequences of this simplification:
 
 **Minimal implementation.**
 
-Implement five components: durable inbox/current relations, graph-to-membership/provenance adapter, affected-group operators, dependency-ready parallel epoch evaluator, and atomic publisher/query frontier. Start with pointwise and fixed-bucket Python transforms, then add finite rolling output grids and SQL using the same evaluation contract. Keep the earlier archive protocol as a later backend milestone.
+Implement five components: durable inbox/current relations, graph-to-membership/provenance adapter, affected-group operators, dependency-ready parallel epoch evaluator, and atomic publisher/query frontier. Start with pointwise and fixed-bucket Python transforms, then add finite rolling output grids and SQL using the same evaluation contract. The archive protocol in [Decisions and future work](docs/explanation/future-work.md) is a later backend milestone.
 
 Correctness can be shown by induction over epochs and the DAG: a correct previous snapshot, sound affected-group selection, exact recomputation for affected groups, and atomic publication imply a correct next committed snapshot. This is a conditional argument, not proof of the implementation. Validate it against independent full recomputation, shuffled input batches, deletion of the last group member, simultaneous reading/membership changes, and crashes around commit.
 
-For parallel execution, randomize task completion order and compare against serial evaluation. Include a diamond join, a predecessor emitting no delta, shared raw inputs, overlapping rolling input context with disjoint outputs, rejected duplicate output ownership, and a graph edit that changes the dependency structure. Use the existing correction/deletion fixture from the earlier milestone as an additional oracle; its old per-binding publication protocol is superseded.
+For parallel execution, randomize task completion order and compare against serial evaluation. Include a diamond join, a predecessor emitting no delta, shared raw inputs, overlapping rolling input context with disjoint outputs, rejected duplicate output ownership, and a graph edit that changes the dependency structure. The eight-step correction/deletion scenario in the demos is an additional oracle.
 
 The starting invariant is: every committed epoch is a complete materialization of the applied input relations under its recorded definitions. Parallel computation is part of the baseline; independent component commits are the scoped extension. Both retain the same materialized-function abstraction.

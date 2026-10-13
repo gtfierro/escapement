@@ -60,10 +60,7 @@ The selected baseline is the [smaller semantic core](CORE.md): DBSP-style signed
 | [Semantic core and parallel execution](CORE.md) | Current baseline: change algebra, epoch commit, provenance, and independence conditions |
 | [Implemented slice and usage](docs/implementation.md) | Runnable interfaces, contracts, validation, and limits |
 | [Acquirium integration](docs/acquirium.md) | Numeric bridge, background processing, server hooks and migration boundaries |
-| [Architecture and rationale](DESIGN.md) | Earlier architecture and background requirements; scheduling is superseded |
-| [Processing contract](docs/processing.md) | Earlier design; time geometry and function contracts remain useful reference material |
-| [Storage and recovery contract](docs/storage.md) | Earlier schema; archive handoff and physical recovery cases remain reference material |
-| [First milestone](docs/milestone-1.md) | Correction/deletion acceptance fixture; per-binding scheduling steps are superseded |
+| [Decisions and future work](docs/explanation/future-work.md) | Why an in-house engine, and contracts for rolling windows, tiered history, completeness and upgrades |
 
 **Baseline scope**
 

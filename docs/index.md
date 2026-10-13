@@ -34,5 +34,5 @@ parallel operator execution, and durable atomic publication in DuckDB.
 
 All current relations fit in memory. SQL transforms, rolling windows, pooled Python
 workers, tiered history, a network service, and a complete Acquirium server cutover
-are future work. The [design archive](explanation/design-history.md) preserves
-earlier proposals without presenting them as current behavior.
+are future work; [Decisions and future work](explanation/future-work.md) records
+the contracts those extensions must keep.
