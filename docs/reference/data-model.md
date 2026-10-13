@@ -28,13 +28,16 @@ clock or unlimited historical row versions.
 
 ## In-memory structures
 
-The snapshot maps stream IDs to shared, ordered stream partitions. Each partition
-is an `Arc<BTreeMap<(time, sample), Reading>>`. A candidate shares unchanged
-partitions with the old snapshot; changing a partition copies it. Range reads use
-the selected stream's ordered keys.
+The snapshot maps stream IDs to ordered stream partitions. Each partition is a
+persistent `imbl::OrdMap<(time, sample), Reading>`: cloning is constant time and a
+write copies only the path to its key, so candidates and old snapshots share
+history. Range reads use the selected stream's ordered keys. An epoch's `Delta`
+records the keys it changed, by stream; it drives affected groups and the signed
+change list.
 
-The compiled plan has an output-stream-to-owner map, predecessor sets, and child
-lists. The scheduler uses a ready queue, remaining-predecessor counts, and bounded
+The compiled plan is built once per activation. It has an output-stream-to-owner
+map, an operator index, each operator's resolved memberships, predecessor counts,
+and child lists. The scheduler uses a ready queue, remaining-predecessor counts, and bounded
 worker slots. It merges staged predecessor results before scheduling a consumer.
 Groups within one operator are evaluated sequentially.
 

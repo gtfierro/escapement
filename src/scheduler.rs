@@ -1,7 +1,4 @@
-use crate::{
-    plan::{bindings, compile},
-    *,
-};
+use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, mpsc},
@@ -9,18 +6,33 @@ use std::{
     time::Instant,
 };
 
-/// Selected input rows keyed by (role, key).
-type InputRelation = BTreeMap<(String, Key), InputRow>;
+/// Keys changed in this epoch, by stream. A key may have changed and changed
+/// back; consumers compare old and new rows, so extra keys cost only work.
+pub(crate) type Delta = BTreeMap<String, BTreeSet<(i64, i64)>>;
 
-fn selected(
+pub(crate) fn record(delta: &mut Delta, key: &Key) {
+    delta
+        .entry(key.stream.clone())
+        .or_default()
+        .insert((key.time, key.sample));
+}
+
+/// The input rows one group's function receives, in evaluation order.
+pub(crate) fn group_inputs(
     snapshot: &Snapshot,
     memberships: &[Membership],
     op: &Operator,
+    group: i64,
     limit: usize,
-) -> Result<InputRelation> {
+) -> Result<Vec<InputRow>> {
+    let (start, end) = group_span(&op.window, group);
     let mut relation = BTreeMap::new();
-    for m in memberships {
-        for row in snapshot.range(&m.stream, Some(m.valid_from), m.valid_to) {
+    for m in memberships.iter().filter(|m| m.overlaps(start, end)) {
+        let upper = match (end.checked_add(1), m.valid_to) {
+            (Some(end), Some(to)) => Some(end.min(to)),
+            (end, to) => end.or(to),
+        };
+        for row in snapshot.range(&m.stream, Some(start.max(m.valid_from)), upper) {
             relation.insert(
                 (m.role.clone(), row.key.clone()),
                 InputRow {
@@ -34,24 +46,7 @@ fn selected(
             }
         }
     }
-    Ok(relation)
-}
-
-/// The input rows one group's function receives, in evaluation order.
-pub(crate) fn group_rows(
-    snapshot: &Snapshot,
-    memberships: &[Membership],
-    op: &Operator,
-    group: i64,
-    limit: usize,
-) -> Result<Vec<InputRow>> {
-    let mut rows = Vec::new();
-    for row in selected(snapshot, memberships, op, limit)?.into_values() {
-        if op.window.group(row.reading.key.time)? == group {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
+    Ok(relation.into_values().collect())
 }
 
 /// Memberships overlapping a group, including streams with no readings in it.
@@ -76,32 +71,18 @@ pub(crate) fn group_span(window: &Window, group: i64) -> (i64, i64) {
     }
 }
 
-fn same_input(a: Option<&InputRow>, b: Option<&InputRow>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.reading.data == b.reading.data && a.context == b.context,
-        _ => false,
-    }
-}
-
-/// Operators an activation must rebuild (new or redefined) and the streams it
-/// clears first: their outputs, and those of removed or redefined operators.
-/// Operators kept unchanged evaluate incrementally, even if memberships moved.
-pub(crate) fn activation_changes(
-    old: Option<&Plan>,
-    new: &Plan,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+/// Output streams an activation clears: those of removed and redefined
+/// operators, and of new or redefined ones. Unchanged operators keep theirs.
+pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String> {
     let previous: BTreeMap<_, _> = old
         .iter()
         .flat_map(|plan| &plan.operators)
         .map(|op| (&op.id, op))
         .collect();
     let current: BTreeMap<_, _> = new.operators.iter().map(|op| (&op.id, op)).collect();
-    let mut rebuilt = BTreeSet::new();
     let mut cleared = BTreeSet::new();
     for op in &new.operators {
         if previous.get(&op.id) != Some(&op) {
-            rebuilt.insert(op.id.clone());
             cleared.extend(op.outputs.values().cloned());
         }
     }
@@ -110,11 +91,72 @@ pub(crate) fn activation_changes(
             cleared.extend(op.outputs.values().cloned());
         }
     }
-    (rebuilt, cleared)
+    cleared
+}
+
+/// The groups an operator must re-evaluate. Data changes affect the groups of
+/// changed input keys. Changed memberships also affect every group with a row
+/// of a rebound stream, and every observed group whose memberships differ,
+/// since functions see memberships even for streams without rows. A new or
+/// redefined operator has no previous memberships, so all its groups qualify.
+fn affected_groups(
+    old: &Snapshot,
+    candidate: &Snapshot,
+    op: &Operator,
+    previous: &[Membership],
+    current: &[Membership],
+    inputs: &Delta,
+) -> Result<BTreeSet<i64>> {
+    let mut by_stream = BTreeMap::<&str, (Vec<&Membership>, Vec<&Membership>)>::new();
+    for m in previous {
+        by_stream.entry(&m.stream).or_default().0.push(m);
+    }
+    for m in current {
+        by_stream.entry(&m.stream).or_default().1.push(m);
+    }
+    let valid = |members: &(Vec<&Membership>, Vec<&Membership>), time| {
+        members.0.iter().chain(&members.1).any(|m| m.contains(time))
+    };
+    let mut groups = BTreeSet::new();
+    for (stream, members) in &by_stream {
+        for &(time, _) in inputs.get(*stream).into_iter().flatten() {
+            if valid(members, time) {
+                groups.insert(op.window.group(time)?);
+            }
+        }
+    }
+    if previous == current {
+        return Ok(groups);
+    }
+    let mut observed = BTreeSet::new();
+    for (stream, members) in &by_stream {
+        let rebound = members.0 != members.1;
+        for row in old
+            .range(stream, None, None)
+            .chain(candidate.range(stream, None, None))
+        {
+            if valid(members, row.key.time) {
+                let group = op.window.group(row.key.time)?;
+                if rebound { &mut groups } else { &mut observed }.insert(group);
+            }
+        }
+    }
+    for stream in op.outputs.values() {
+        for row in old.range(stream, None, None) {
+            observed.insert(op.window.group(row.key.time)?);
+        }
+    }
+    for group in observed {
+        if group_memberships(op, previous, group) != group_memberships(op, current, group) {
+            groups.insert(group);
+        }
+    }
+    Ok(groups)
 }
 
 struct TaskResult {
     streams: Snapshot,
+    changed: Delta,
     execution: Execution,
     elapsed_ms: f64,
 }
@@ -122,74 +164,30 @@ struct TaskResult {
 fn evaluate_node(
     old: &Snapshot,
     candidate: &Snapshot,
-    op: &Operator,
+    index: usize,
+    inputs: &Delta,
     executor: &dyn Executor,
-    rebuild: bool,
     limits: &Limits,
 ) -> Result<TaskResult> {
     let started = Instant::now();
     let plan = candidate.plan.as_ref().expect("active plan");
-    let memberships = bindings(plan, op);
-    // A kept operator compares old and new bindings: an activation that only
-    // moves memberships recomputes just the groups whose inputs they change.
-    let previous = if rebuild {
-        Vec::new()
-    } else {
-        bindings(old.plan.as_ref().expect("kept operator has a plan"), op)
-    };
-    let rebound = !rebuild && previous != memberships;
-    let unchanged =
-        !rebuild && !rebound && memberships.iter().all(|m| old.shares(candidate, &m.stream));
-    let new_inputs = if unchanged {
-        BTreeMap::new()
-    } else {
-        selected(candidate, &memberships, op, limits.max_input_rows)?
-    };
-    // Rebuild uses every observed group and all previous output keys. Incremental
-    // evaluation compares complete old/new selected rows, ignoring storage revisions.
-    let old_inputs = if rebuild || unchanged {
-        BTreeMap::new()
-    } else {
-        selected(old, &previous, op, limits.max_input_rows)?
-    };
-    let mut groups = BTreeSet::new();
-    for key in old_inputs.keys().chain(new_inputs.keys()) {
-        // A rebuild has no old inputs, so every input row differs.
-        if !same_input(old_inputs.get(key), new_inputs.get(key)) {
-            groups.insert(op.window.group(key.1.time)?);
-        }
-    }
-    if rebuild || rebound {
-        // Functions also see memberships of streams without rows, so a rebinding
-        // re-evaluates groups with inputs or outputs whose memberships changed.
-        let mut observed = BTreeSet::new();
-        for stream in op.outputs.values() {
-            for row in old.range(stream, None, None) {
-                observed.insert(op.window.group(row.key.time)?);
-            }
-        }
-        for key in old_inputs.keys().chain(new_inputs.keys()) {
-            observed.insert(op.window.group(key.1.time)?);
-        }
-        for group in observed {
-            if rebuild
-                || group_memberships(op, &previous, group)
-                    != group_memberships(op, &memberships, group)
-            {
-                groups.insert(group);
-            }
-        }
-    }
+    let compiled = candidate.compiled.as_ref().expect("compiled plan");
+    let op = &plan.operators[index];
+    let current = &compiled.bindings[index];
+    // An operator kept unchanged from the previous plan diffs its memberships;
+    // a new or redefined one starts from none, which rebuilds it.
+    let previous = old
+        .plan
+        .as_ref()
+        .zip(old.compiled.as_ref())
+        .and_then(|(plan, compiled)| {
+            let old_index = *compiled.index.get(&op.id)?;
+            (plan.operators[old_index] == *op).then(|| compiled.bindings[old_index].as_slice())
+        })
+        .unwrap_or_default();
+    let groups = affected_groups(old, candidate, op, previous, current, inputs)?;
     if groups.len() > limits.max_groups_per_operator {
         return Err(Error::Capacity(format!("operator {} groups", op.id)));
-    }
-    let mut by_group: BTreeMap<i64, Vec<InputRow>> =
-        groups.iter().map(|&g| (g, Vec::new())).collect();
-    for row in new_inputs.into_values() {
-        let group = op.window.group(row.reading.key.time)?;
-        if let Some(rows) = by_group.get_mut(&group) {
-            rows.push(row);
-        }
     }
     let mut staged = Snapshot::default();
     for stream in op.outputs.values() {
@@ -198,16 +196,26 @@ fn evaluate_node(
             candidate.streams.get(stream).cloned().unwrap_or_default(),
         );
     }
-    let mut output_count = 0;
-    for (group, rows) in by_group {
-        let in_group = group_memberships(op, &memberships, group);
+    // Outputs an activation cleared count as changed, alongside new writes.
+    let mut changed: Delta = op
+        .outputs
+        .values()
+        .filter_map(|stream| Some((stream.clone(), inputs.get(stream)?.clone())))
+        .collect();
+    let (mut input_count, mut output_count) = (0, 0);
+    for &group in &groups {
+        let rows = group_inputs(candidate, current, op, group, limits.max_input_rows)?;
+        input_count += rows.len();
+        if input_count > limits.max_input_rows {
+            return Err(Error::Capacity(format!("operator {} input rows", op.id)));
+        }
         let input = GroupInput {
             epoch: candidate.epoch,
             applied_through: candidate.applied,
             plan_id: plan.id.clone(),
             group,
             rows,
-            memberships: in_group,
+            memberships: group_memberships(op, current, group),
         };
         let output = executor.evaluate(op, &input)?;
         if output.keys().ne(op.outputs.keys()) {
@@ -237,21 +245,23 @@ fn evaluate_node(
             }
             let previous: Vec<_> = staged
                 .range(stream, Some(group), group.checked_add(1))
-                .cloned()
+                .map(|row| (row.key.clone(), row.data.clone()))
                 .collect();
-            for row in &previous {
-                if replacement.get(&row.key) != Some(&row.data) {
-                    staged.delete(&row.key);
+            for (key, data) in previous {
+                if replacement.get(&key) != Some(&data) {
+                    staged.delete(&key);
+                    record(&mut changed, &key);
                 }
             }
             for (key, data) in replacement {
-                if staged.get(&key).is_none_or(|old| old.data != data) {
+                if staged.get(&key).is_none_or(|row| row.data != data) {
                     // A rebuilt but unchanged row keeps its material revision,
                     // matching the durable relation and avoiding fictitious lineage.
                     let revision = old
                         .get(&key)
-                        .filter(|r| r.data == data)
-                        .map_or(candidate.epoch, |r| r.revision);
+                        .filter(|row| row.data == data)
+                        .map_or(candidate.epoch, |row| row.revision);
+                    record(&mut changed, &key);
                     staged.put(Reading {
                         key,
                         data,
@@ -261,22 +271,11 @@ fn evaluate_node(
             }
         }
     }
-    let previous = Snapshot {
-        streams: op
-            .outputs
-            .values()
-            .filter_map(|stream| {
-                old.streams
-                    .get(stream)
-                    .map(|rows| (stream.clone(), rows.clone()))
-            })
-            .collect(),
-        ..Snapshot::default()
-    };
-    let changed_rows = diff(&previous, &staged).len();
+    let changed_rows = changes(old, &staged, &changed).len();
     Ok(TaskResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         streams: staged,
+        changed,
         execution: Execution {
             operator: op.id.clone(),
             version: op.version.clone(),
@@ -288,27 +287,32 @@ fn evaluate_node(
 
 pub(crate) struct Evaluation {
     pub snapshot: Snapshot,
+    /// Every key changed in the epoch, sources and outputs alike.
+    pub delta: Delta,
     pub executions: Vec<Execution>,
     pub peak_workers: usize,
     pub operator_ms: BTreeMap<String, f64>,
 }
 
+/// Evaluates the active plan's operators in dependency order, in parallel.
+/// `delta` holds the keys the epoch's requests and activation changed; each
+/// operator sees the changes of its inputs, including same-epoch upstream ones.
 pub(crate) fn evaluate(
     old: &Snapshot,
     mut candidate: Snapshot,
+    mut delta: Delta,
     executor: &Arc<dyn Executor>,
-    rebuilt: &BTreeSet<String>,
     limits: &Limits,
 ) -> Result<Evaluation> {
-    let Some(plan) = candidate.plan.clone() else {
+    let (Some(plan), Some(compiled)) = (candidate.plan.clone(), candidate.compiled.clone()) else {
         return Ok(Evaluation {
             snapshot: candidate,
+            delta,
             executions: Vec::new(),
             peak_workers: 0,
             operator_ms: BTreeMap::new(),
         });
     };
-    let compiled = compile(&plan)?;
     let mut pending = compiled.indegree.clone();
     let mut ready: VecDeque<_> = pending
         .iter()
@@ -327,13 +331,26 @@ pub(crate) fn evaluate(
             while failure.is_none() && running < limits.workers && !ready.is_empty() {
                 let index = ready.pop_front().expect("ready task");
                 let op = &plan.operators[index];
+                // Changes to the streams this operator reads now or read under
+                // the previous plan, and to its own (possibly cleared) outputs.
+                let previous = old
+                    .compiled
+                    .as_ref()
+                    .and_then(|c| c.index.get(&op.id).map(|&i| c.bindings[i].as_slice()));
+                let streams = compiled.bindings[index]
+                    .iter()
+                    .chain(previous.into_iter().flatten())
+                    .map(|m| &m.stream)
+                    .chain(op.outputs.values());
+                let inputs: Delta = streams
+                    .filter_map(|s| Some((s.clone(), delta.get(s)?.clone())))
+                    .collect();
                 let frozen = candidate.clone();
                 let sender = sender.clone();
                 let executor = executor.clone();
-                let rebuild = rebuilt.contains(&op.id);
                 scope.spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        evaluate_node(old, &frozen, op, executor.as_ref(), rebuild, limits)
+                        evaluate_node(old, &frozen, index, &inputs, executor.as_ref(), limits)
                     }))
                     .unwrap_or_else(|_| {
                         Err(Error::Execution(format!("operator {} panicked", op.id)))
@@ -356,6 +373,9 @@ pub(crate) fn evaluate(
                     operator_ms.insert(plan.operators[index].id.clone(), result.elapsed_ms);
                     for (stream, rows) in result.streams.streams {
                         candidate.streams.insert(stream, rows);
+                    }
+                    for (stream, keys) in result.changed {
+                        delta.entry(stream).or_default().extend(keys);
                     }
                     executions.push(result.execution);
                     // Completion, including zero delta, releases every dependent node.
@@ -385,46 +405,38 @@ pub(crate) fn evaluate(
     executions.sort_by(|a, b| a.operator.cmp(&b.operator));
     Ok(Evaluation {
         snapshot: candidate,
+        delta,
         executions,
         peak_workers: peak,
         operator_ms,
     })
 }
 
-pub(crate) fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
-    let streams: BTreeSet<_> = old.streams.keys().chain(new.streams.keys()).collect();
+/// Signed changes between `old` and `new` at the `delta` keys, in stream and
+/// key order: a key's retraction precedes its insertion.
+pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Vec<Change> {
     let mut changes = Vec::new();
-    let empty = BTreeMap::new();
-    for stream in streams {
-        let a = old.streams.get(stream);
-        let b = new.streams.get(stream);
-        if matches!((a,b), (Some(a),Some(b)) if Arc::ptr_eq(a,b)) {
-            continue;
-        }
-        let a = a.map(Arc::as_ref).unwrap_or(&empty);
-        let b = b.map(Arc::as_ref).unwrap_or(&empty);
-        let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
-        for key in keys {
-            let before = a.get(key);
-            let after = b.get(key);
+    for (stream, keys) in delta {
+        for &(time, sample) in keys {
+            let key = Key {
+                stream: stream.clone(),
+                time,
+                sample,
+            };
+            let before = old.get(&key);
+            let after = new.get(&key);
             if before.map(|r| &r.data) == after.map(|r| &r.data) {
                 continue;
             }
-            if let Some(row) = before {
-                changes.push(Change {
-                    epoch: new.epoch,
-                    ordinal: changes.len() as u64,
-                    weight: -1,
-                    row: row.clone(),
-                });
-            }
-            if let Some(row) = after {
-                changes.push(Change {
-                    epoch: new.epoch,
-                    ordinal: changes.len() as u64,
-                    weight: 1,
-                    row: row.clone(),
-                });
+            for (weight, row) in [(-1, before), (1, after)] {
+                if let Some(row) = row {
+                    changes.push(Change {
+                        epoch: new.epoch,
+                        ordinal: changes.len() as u64,
+                        weight,
+                        row: row.clone(),
+                    });
+                }
             }
         }
     }

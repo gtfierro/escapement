@@ -1,4 +1,7 @@
-use crate::{Result, invalid};
+use crate::{
+    Result, invalid,
+    plan::{CompiledPlan, compile},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
@@ -187,7 +190,9 @@ pub struct Receipt {
     pub sequence: u64,
 }
 
-type StreamPartition = Arc<BTreeMap<(i64, i64), Reading>>;
+/// One stream's rows by (time, sample). A persistent map: clones are O(1) and
+/// writes copy only the path to the changed key, so snapshots share history.
+type Partition = imbl::OrdMap<(i64, i64), Reading>;
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -195,8 +200,9 @@ pub struct Snapshot {
     pub applied: u64,
     /// Shared: snapshots are cloned per task and per read.
     pub plan: Option<Arc<Plan>>,
-    /// Copy-on-write per-stream partitions. Worker snapshots share unchanged data.
-    pub(crate) streams: BTreeMap<String, StreamPartition>,
+    /// Scheduling structures derived once from `plan` when it is activated.
+    pub(crate) compiled: Option<Arc<CompiledPlan>>,
+    pub(crate) streams: BTreeMap<String, Partition>,
 }
 
 impl Snapshot {
@@ -235,19 +241,8 @@ impl Snapshot {
             .into_iter()
             .flat_map(move |rows| rows.range((lower, upper)).map(|(_, row)| row))
     }
-    /// Whether both snapshots share one stream's partition (or both lack it).
-    pub(crate) fn shares(&self, other: &Snapshot, stream: &str) -> bool {
-        match (self.streams.get(stream), other.streams.get(stream)) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
     pub fn readings(&self, stream: &str) -> Vec<Reading> {
-        self.streams
-            .get(stream)
-            .map(|rows| rows.values().cloned().collect())
-            .unwrap_or_default()
+        self.range(stream, None, None).cloned().collect()
     }
     pub fn all_readings(&self) -> impl Iterator<Item = &Reading> {
         self.streams.values().flat_map(|rows| rows.values())
@@ -256,13 +251,27 @@ impl Snapshot {
         self.streams.get(&key.stream)?.get(&(key.time, key.sample))
     }
     pub(crate) fn put(&mut self, reading: Reading) {
-        let rows = self.streams.entry(reading.key.stream.clone()).or_default();
-        Arc::make_mut(rows).insert((reading.key.time, reading.key.sample), reading);
+        let slot = (reading.key.time, reading.key.sample);
+        match self.streams.get_mut(&reading.key.stream) {
+            Some(rows) => rows.insert(slot, reading),
+            None => self
+                .streams
+                .entry(reading.key.stream.clone())
+                .or_default()
+                .insert(slot, reading),
+        };
     }
-    pub(crate) fn delete(&mut self, key: &Key) {
-        if let Some(rows) = self.streams.get_mut(&key.stream) {
-            Arc::make_mut(rows).remove(&(key.time, key.sample));
-        }
+    pub(crate) fn delete(&mut self, key: &Key) -> bool {
+        self.streams
+            .get_mut(&key.stream)
+            .and_then(|rows| rows.remove(&(key.time, key.sample)))
+            .is_some()
+    }
+    /// Activates `plan`, compiling its scheduling structures once.
+    pub(crate) fn set_plan(&mut self, plan: Arc<Plan>) -> Result<()> {
+        self.compiled = Some(Arc::new(compile(&plan)?));
+        self.plan = Some(plan);
+        Ok(())
     }
 }
 

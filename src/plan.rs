@@ -2,11 +2,17 @@ use crate::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug)]
 pub(crate) struct CompiledPlan {
     /// Distinct producer operators each operator reads from.
     pub indegree: Vec<usize>,
     pub children: Vec<Vec<usize>>,
+    /// Output stream -> owning operator index.
     pub owners: BTreeMap<String, usize>,
+    /// Operator ID -> index into `Plan::operators`.
+    pub index: BTreeMap<String, usize>,
+    /// Each operator's memberships, sorted, as `bindings` resolves them.
+    pub bindings: Vec<Vec<Membership>>,
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -166,8 +172,9 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
     }
     let mut parents = vec![BTreeSet::new(); plan.operators.len()];
     let mut children = vec![Vec::new(); plan.operators.len()];
-    for (index, op) in plan.operators.iter().enumerate() {
-        for m in bindings(plan, op) {
+    let resolved: Vec<_> = plan.operators.iter().map(|op| bindings(plan, op)).collect();
+    for (index, memberships) in resolved.iter().enumerate() {
+        for m in memberships {
             if let Some(&parent) = owners.get(&m.stream) {
                 parents[index].insert(parent);
             }
@@ -200,5 +207,12 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
         indegree,
         children,
         owners,
+        index: plan
+            .operators
+            .iter()
+            .enumerate()
+            .map(|(index, op)| (op.id.clone(), index))
+            .collect(),
+        bindings: resolved,
     })
 }

@@ -88,13 +88,14 @@ the room mean is above 20. Its old input, 25, produced an alarm. Its new input,
 15, produces an empty result, so the engine retracts the old alarm row. Empty
 output is how the function says the alarm has cleared.
 
-This is the present optimization boundary. Changed operators currently compare
-complete selected histories to identify affected groups; unchanged shared stream
-partitions can skip that work. Plan activation rebuilds only new or redefined
-operators and clears removed outputs; an operator whose definition is unchanged
-treats new memberships like changed input, re-evaluating just the groups whose
-rows or memberships differ. Indexed input lookup and maintained
-aggregates can improve efficiency without changing the complete-result interface.
+The engine finds those groups from the keys that changed: each epoch records
+which keys its requests and upstream operators wrote, and an operator maps the
+changed keys of its inputs to groups. It never rescans history for ordinary
+updates. Plan activation rebuilds only new or redefined operators and clears
+removed outputs; an operator whose definition is unchanged treats new
+memberships like changed input, re-evaluating just the groups whose rows or
+memberships differ. Maintained aggregates can improve efficiency further without
+changing the complete-result interface.
 
 ## The plan composes operators
 

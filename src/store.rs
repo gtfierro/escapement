@@ -1,4 +1,7 @@
-use crate::{plan::digest, *};
+use crate::{
+    plan::{CompiledPlan, compile, digest},
+    *,
+};
 use duckdb::{
     Connection, OptionalExt, Row, Transaction, params, params_from_iter, types::Value as Sql,
 };
@@ -192,9 +195,11 @@ impl Store {
         let mut snapshot = Snapshot {
             epoch,
             applied,
-            plan: load_plan(&db, epoch)?.map(Arc::new),
             ..Snapshot::default()
         };
+        if let Some(plan) = load_plan(&db, epoch)? {
+            snapshot.set_plan(Arc::new(plan))?;
+        }
         {
             let mut statement = db.prepare("SELECT stream, event_time, sample, value, quality, revision FROM readings ORDER BY stream, event_time, sample")?;
             let mut rows = statement.query([])?;
@@ -524,12 +529,20 @@ impl Store {
         Ok(records)
     }
 
-    /// The plan active after `epoch` was published.
-    pub fn plan_at(&self, epoch: u64) -> Result<Option<Arc<Plan>>> {
+    /// The plan active after `epoch` was published, with its compiled form.
+    pub fn plan_at(&self, epoch: u64) -> Result<Option<(Arc<Plan>, Arc<CompiledPlan>)>> {
         if epoch == self.snapshot.epoch {
-            return Ok(self.snapshot.plan.clone());
+            return Ok(self
+                .snapshot
+                .plan
+                .clone()
+                .zip(self.snapshot.compiled.clone()));
         }
-        Ok(load_plan(&self.db, epoch)?.map(Arc::new))
+        let Some(plan) = load_plan(&self.db, epoch)? else {
+            return Ok(None);
+        };
+        let compiled = compile(&plan)?;
+        Ok(Some((Arc::new(plan), Arc::new(compiled))))
     }
 
     /// Readings including those of `streams` with event time in [start, end]

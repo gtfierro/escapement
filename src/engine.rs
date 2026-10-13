@@ -1,6 +1,5 @@
 use crate::{
-    plan::{bindings, compile},
-    scheduler,
+    scheduler::{self, Delta},
     store::{self, Store},
     *,
 };
@@ -182,6 +181,7 @@ impl Engine {
             .checked_add(1)
             .ok_or_else(|| invalid("epoch overflow"))?;
         let mut activated = false;
+        let mut delta = Delta::new();
         // Apply the exact accepted prefix in order. Multiple plan activations in
         // one epoch resolve to its final plan; intermediate states stay invisible.
         for (sequence, request) in requests {
@@ -199,6 +199,7 @@ impl Engine {
                                         .get(&key)
                                         .filter(|row| row.data == data)
                                         .map_or(sequence, |row| row.revision);
+                                    scheduler::record(&mut delta, &key);
                                     candidate.put(Reading {
                                         key,
                                         data,
@@ -206,29 +207,34 @@ impl Engine {
                                     });
                                 }
                             }
-                            Mutation::Delete { key } => candidate.delete(&key),
+                            Mutation::Delete { key } => {
+                                if candidate.delete(&key) {
+                                    scheduler::record(&mut delta, &key);
+                                }
+                            }
                         }
                     }
                 }
                 Request::Activate { plan } => {
-                    candidate.plan = Some(Arc::new(plan));
+                    candidate.set_plan(Arc::new(plan))?;
                     activated = true;
                 }
             }
         }
-        let mut rebuilt = BTreeSet::new();
         if activated && let Some(plan) = &candidate.plan {
             // Redefined and removed operators lose their outputs, which also
             // handles changed ports and bucket geometry without stale keys.
-            let (operators, cleared) = scheduler::activation_changes(old.plan.as_deref(), plan);
-            for stream in cleared {
-                candidate.streams.remove(&stream);
+            for stream in scheduler::cleared_streams(old.plan.as_deref(), plan) {
+                if let Some(rows) = candidate.streams.remove(&stream) {
+                    delta
+                        .entry(stream)
+                        .or_default()
+                        .extend(rows.keys().copied());
+                }
             }
-            rebuilt = operators;
         }
-        let evaluated =
-            scheduler::evaluate(&old, candidate, &self.executor, &rebuilt, &self.limits)?;
-        let changes = scheduler::diff(&old, &evaluated.snapshot);
+        let evaluated = scheduler::evaluate(&old, candidate, delta, &self.executor, &self.limits)?;
+        let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta);
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
             applied: evaluated.snapshot.applied,
@@ -276,10 +282,8 @@ impl Engine {
         let plan = store.plan_at(epoch)?;
         let owner = plan
             .as_ref()
-            .map(|plan| compile(plan).map(|compiled| compiled.owners.get(&key.stream).copied()))
-            .transpose()?
-            .flatten();
-        let (Some(plan), Some(index)) = (plan, owner) else {
+            .and_then(|(_, compiled)| compiled.owners.get(&key.stream).copied());
+        let (Some((plan, compiled)), Some(index)) = (plan, owner) else {
             return Ok(Some(Explanation {
                 epoch,
                 reading,
@@ -289,11 +293,11 @@ impl Engine {
         let op = &plan.operators[index];
         let group = op.window.group(key.time)?;
         let (start, end) = scheduler::group_span(&op.window, group);
-        let memberships = bindings(&plan, op);
+        let memberships = &compiled.bindings[index];
         let streams: Vec<&str> = memberships.iter().map(|m| m.stream.as_str()).collect();
         let inputs = as_of(&streams, start, end)?;
         let rows =
-            scheduler::group_rows(&inputs, &memberships, op, group, self.limits.max_input_rows)?;
+            scheduler::group_inputs(&inputs, memberships, op, group, self.limits.max_input_rows)?;
         Ok(Some(Explanation {
             epoch,
             reading,
@@ -303,7 +307,7 @@ impl Engine {
                 version: op.version.clone(),
                 group,
                 rows,
-                memberships: scheduler::group_memberships(op, &memberships, group),
+                memberships: scheduler::group_memberships(op, memberships, group),
             }),
         }))
     }
