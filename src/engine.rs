@@ -1,4 +1,9 @@
-use crate::{plan::compile, scheduler, store::Store, *};
+use crate::{
+    plan::{bindings, compile},
+    scheduler,
+    store::Store,
+    *,
+};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -12,6 +17,9 @@ pub struct Limits {
     pub workers: usize,
     pub epoch_requests: usize,
     pub max_pending_requests: usize,
+    /// Retry identities kept for deduplication: at least this many of the most
+    /// recent requests. An older request ID is accepted again as a new request.
+    pub retry_window: usize,
     pub max_request_bytes: usize,
     pub max_mutations: usize,
     pub max_input_rows: usize,
@@ -25,6 +33,7 @@ impl Default for Limits {
             workers: 4,
             epoch_requests: 128,
             max_pending_requests: 10_000,
+            retry_window: 100_000,
             max_request_bytes: 4 * 1024 * 1024,
             max_mutations: 10_000,
             max_input_rows: 1_000_000,
@@ -54,6 +63,10 @@ impl Engine {
             return Err(invalid(
                 "workers, epoch size and inbox capacity must be positive",
             ));
+        }
+        // Every pending request must stay deduplicated until it is applied.
+        if limits.retry_window < limits.max_pending_requests {
+            return Err(invalid("retry window must cover the pending-request limit"));
         }
         Ok(Self {
             store: Mutex::new(Store::open(path.as_ref())?),
@@ -257,6 +270,68 @@ impl Engine {
         report.timings.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
         report.timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(Some(report))
+    }
+
+    /// Recomputes why `key` held its value after `epoch` was published (default:
+    /// the latest), from the plan active then and the change feed. A derived
+    /// reading yields the exact input rows and memberships its operator's
+    /// function saw for that group; explain derived inputs at the same epoch to
+    /// walk further upstream. Returns None when the key had no reading.
+    pub fn explain(&self, key: &Key, epoch: Option<u64>) -> Result<Option<Explanation>> {
+        let store = self.store()?;
+        let latest = store.snapshot.epoch;
+        let epoch = epoch.unwrap_or(latest);
+        if epoch > latest {
+            return Err(invalid("epoch has not been published"));
+        }
+        // The latest epoch is already in memory; history is replayed from disk.
+        let as_of = |streams: &[&str], start: i64, end: i64| -> Result<Snapshot> {
+            if epoch == latest {
+                Ok(store.snapshot.clone())
+            } else {
+                store.readings_as_of(streams, start, end, epoch)
+            }
+        };
+        let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key).cloned() else {
+            return Ok(None);
+        };
+        let plan = if epoch == latest {
+            store.snapshot.plan.clone()
+        } else {
+            store.plan_at(epoch)?
+        };
+        let owner = plan
+            .as_ref()
+            .map(|plan| compile(plan).map(|compiled| compiled.owners.get(&key.stream).copied()))
+            .transpose()?
+            .flatten();
+        let (Some(plan), Some(index)) = (plan, owner) else {
+            return Ok(Some(Explanation {
+                epoch,
+                reading,
+                derivation: None,
+            }));
+        };
+        let op = &plan.operators[index];
+        let group = op.window.group(key.time)?;
+        let (start, end) = scheduler::group_span(&op.window, group);
+        let memberships = bindings(&plan, op);
+        let streams: Vec<&str> = memberships.iter().map(|m| m.stream.as_str()).collect();
+        let inputs = as_of(&streams, start, end)?;
+        let rows = scheduler::group_rows(&inputs, &plan, op, group, self.limits.max_input_rows)?;
+        Ok(Some(Explanation {
+            epoch,
+            reading,
+            derivation: Some(Derivation {
+                plan_id: plan.id.clone(),
+                graph_revision: plan.graph.revision.clone(),
+                operator: op.id.clone(),
+                version: op.version.clone(),
+                group,
+                rows,
+                memberships: scheduler::group_memberships(op, &memberships, group),
+            }),
+        }))
     }
 
     /// Feed cursor is exclusive; (0,0) includes all published epochs (which start at 1).

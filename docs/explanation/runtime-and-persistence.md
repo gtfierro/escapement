@@ -38,8 +38,9 @@ to the application. The live example supplies its own metadata-file watcher.
 
 A submission is durably recorded before its receipt returns. The retry identity
 is `(source, request_id)`. Identical normalized payloads return the original
-receipt; a different payload at that identity is rejected. Source conflicts use
-the last accepted write in inbox order.
+receipt; a different payload at that identity is rejected. Identities are kept
+for a bounded window of recent requests, so a retry must arrive within it.
+Source conflicts use the last accepted write in inbox order.
 
 An epoch consumes a bounded contiguous prefix. Submissions can continue while it
 computes, within inbox capacity, but those later requests wait for a later epoch.
@@ -112,7 +113,8 @@ boundary, not the complete server integration.
 ## Capacity is a separate concern
 
 Current relations fit in RAM. Applied request payloads and acknowledged provenance
-are deleted; retry identities and change feeds are not pruned. S3/PostgreSQL tiers, resumable repairs, and independently committing
+are deleted, and retry identities are kept for a bounded window; the change feed
+is not pruned. S3/PostgreSQL tiers, resumable repairs, and independently committing
 components are future work. Admission and computation have explicit bounds, but
 the idle polling interval is not a completion-latency guarantee.
 

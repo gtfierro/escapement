@@ -140,6 +140,8 @@ The same validated plan describes structural provenance: everything that may
 affect an operator. Execution lineage records how many groups each operator
 evaluated and which input streams it read in a committed epoch. An observed lineage edge is not a complete dependency
 declaration; an empty selection can acquire inputs after a metadata change.
+Row-level lineage is recomputed on demand: `explain` returns the exact rows and
+memberships a reading's group was evaluated with at an epoch.
 
 For worker execution, graph projection, and recovery, continue with
 [Runtime and persistence](runtime-and-persistence.md). For exact schemas, use the

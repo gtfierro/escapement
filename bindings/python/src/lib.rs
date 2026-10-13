@@ -277,7 +277,7 @@ impl Engine {
 #[pymethods]
 impl Engine {
     #[new]
-    #[pyo3(signature = (path, *, python=None, workers=4, epoch_requests=128, max_pending_requests=10_000))]
+    #[pyo3(signature = (path, *, python=None, workers=4, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000))]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -285,6 +285,7 @@ impl Engine {
         workers: usize,
         epoch_requests: usize,
         max_pending_requests: usize,
+        retry_window: usize,
     ) -> PyResult<Self> {
         let python = match python {
             Some(python) => python,
@@ -294,6 +295,7 @@ impl Engine {
             workers,
             epoch_requests,
             max_pending_requests,
+            retry_window,
             ..core::Limits::default()
         };
         let engine = py
@@ -417,6 +419,27 @@ impl Engine {
     fn ack_provenance(&self, py: Python<'_>, id: u64) -> PyResult<()> {
         let engine = self.engine()?;
         py.detach(|| engine.ack_provenance(id)).map_err(error)
+    }
+
+    #[pyo3(signature = (stream, event_time_ns, *, sample_key=0, epoch=None))]
+    fn explain(
+        &self,
+        py: Python<'_>,
+        stream: String,
+        event_time_ns: i64,
+        sample_key: i64,
+        epoch: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let engine = self.engine()?;
+        let key = core::Key {
+            stream,
+            time: event_time_ns,
+            sample: sample_key,
+        };
+        to_python(
+            py,
+            py.detach(|| engine.explain(&key, epoch)).map_err(error)?,
+        )
     }
 
     /// Prevent new operations and release ownership once any in-flight calls finish.

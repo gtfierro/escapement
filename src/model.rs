@@ -297,6 +297,28 @@ pub struct Lineage {
     pub changed_rows: usize,
 }
 
+/// Why a reading held its value at an epoch; see `Engine::explain`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Explanation {
+    pub epoch: u64,
+    pub reading: Reading,
+    /// None for source readings, which a request wrote directly.
+    pub derivation: Option<Derivation>,
+}
+
+/// The operator group evaluation that produces a derived reading. `rows` and
+/// `memberships` equal the GroupInput its function last received.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Derivation {
+    pub plan_id: String,
+    pub graph_revision: String,
+    pub operator: String,
+    pub version: String,
+    pub group: i64,
+    pub rows: Vec<InputRow>,
+    pub memberships: Vec<Membership>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EpochReport {
     pub epoch: u64,

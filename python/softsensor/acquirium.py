@@ -230,6 +230,12 @@ class AcquiriumProcessor:
             self._ensure_open()
             self._engine.ack_provenance(id)
 
+    def explain(self, ref_uri: str, event_time_ns: int, *, epoch: int | None = None) -> dict[str, Any] | None:
+        """Recompute the inputs behind one reading as of an epoch (default: latest)."""
+        with self._gate:
+            self._ensure_open()
+            return self._engine.explain(ref_uri, event_time_ns, epoch=epoch)
+
     def timeseries(
         self, ref_uri: str, *, start_ns: int | None = None, end_ns: int | None = None,
         limit: int = 10_000, descending: bool = False, snapshot: Snapshot | None = None,

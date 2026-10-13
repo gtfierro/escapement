@@ -514,3 +514,99 @@ fn shuffled_distinct_readings_and_epoch_batch_sizes_converge() {
         assert_outputs(&e, &expected);
     }
 }
+
+/// Keeps every group input an operator's function receives, by operator,
+/// group and epoch, so explanations can be checked against what really ran.
+#[derive(Default)]
+struct Recording {
+    inputs: Mutex<BTreeMap<(String, i64, u64), GroupInput>>,
+}
+
+impl Executor for Recording {
+    fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+        self.inputs
+            .lock()
+            .unwrap()
+            .insert((op.id.clone(), input.group, input.epoch), input.clone());
+        NativeExecutor.evaluate(op, input)
+    }
+}
+
+#[test]
+fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let recording = Arc::new(Recording::default());
+    let open = || Engine::open(&path, Limits::default(), recording.clone()).unwrap();
+    let engine = open();
+    setup(&engine);
+    let mut snapshots = vec![engine.snapshot().unwrap()];
+    // Corrections, late data, a deletion and a membership change all alter
+    // which rows a group sees, so history differs from the latest state.
+    let steps = [
+        ("sensors", "correct", vec![put(B, 3, 20.0), put(C, 4, 90.0)]),
+        ("sensors", "delete", vec![delete(A, 1)]),
+        ("admin", "regraph", Vec::new()),
+        ("sensors", "more", vec![put(B, 4, 50.0), put(A, 7, 10.0)]),
+    ];
+    for (source, id, mutations) in steps {
+        let request = if mutations.is_empty() {
+            Request::Activate {
+                plan: graph_without_b(plan(false)),
+            }
+        } else {
+            Request::Mutations { mutations }
+        };
+        engine.submit(source, id, request).unwrap();
+        engine.step().unwrap();
+        snapshots.push(engine.snapshot().unwrap());
+    }
+    // Restart so history comes from disk, including the earlier plan.
+    drop(engine);
+    let engine = open();
+    let recorded = recording.inputs.lock().unwrap().clone();
+    let json = |rows: &[InputRow]| serde_json::to_value(rows).unwrap();
+    let mut derived = 0;
+    for snapshot in &snapshots {
+        for reading in snapshot.all_readings() {
+            let explanation = engine
+                .explain(&reading.key, Some(snapshot.epoch))
+                .unwrap()
+                .unwrap();
+            assert_eq!(&explanation.reading, reading);
+            let Some(derivation) = explanation.derivation else {
+                assert!([A, B, C].contains(&reading.key.stream.as_str()));
+                continue;
+            };
+            derived += 1;
+            // A group is re-evaluated whenever its inputs change, so its last
+            // evaluation at or before the epoch saw exactly these inputs.
+            let operator = derivation.operator.clone();
+            let (_, input) = recorded
+                .range(
+                    (operator.clone(), derivation.group, 0)
+                        ..=(operator, derivation.group, snapshot.epoch),
+                )
+                .next_back()
+                .expect("group was evaluated");
+            assert_eq!(json(&derivation.rows), json(&input.rows));
+            assert_eq!(derivation.memberships, input.memberships);
+            assert_eq!(derivation.plan_id, input.plan_id);
+            assert_eq!(derivation.graph_revision, input.graph_revision);
+        }
+    }
+    assert!(derived >= 5 * snapshots.len() - 2);
+    // B left room R at epoch 4; history still shows it as an input there.
+    let room = Key::new(R, BASE);
+    let inputs = |epoch| -> Vec<String> {
+        let explanation = engine.explain(&room, Some(epoch)).unwrap().unwrap();
+        let rows = explanation.derivation.unwrap().rows;
+        rows.into_iter().map(|row| row.reading.key.stream).collect()
+    };
+    assert!(inputs(3).contains(&B.to_owned()));
+    assert!(!inputs(5).contains(&B.to_owned()));
+    let deleted = Key::new(A, BASE + MINUTE);
+    assert!(engine.explain(&deleted, None).unwrap().is_none());
+    assert!(engine.explain(&deleted, Some(2)).unwrap().is_some());
+    assert!(engine.explain(&room, Some(99)).is_err());
+}

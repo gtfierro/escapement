@@ -1,5 +1,11 @@
 """Opt-in terminal telemetry using the benchmark's publication timestamps."""
+from collections import deque
+
 from .metrics import correlate, distribution
+
+# Epochs publish many rows at once and can outlast the ~1 s print interval, so
+# a per-interval rate alternates between bursts and zero. Average over this.
+RATE_WINDOW_NS = 5_000_000_000
 
 
 class Progress:
@@ -8,7 +14,7 @@ class Progress:
         self.baseline = baseline
         self.origin_ns = origin_ns
         self.previous_ns = origin_ns
-        self.previous_mutations = baseline["source_mutations"]
+        self.history = deque([(origin_ns, baseline["source_mutations"])])
         self.phase = "load"
 
     def __call__(self, status, now_ns, reports, *, force=False):
@@ -24,8 +30,12 @@ class Progress:
         p95 = distribution(latencies)["p95"]
         latency = "invalid" if dropped else (f"{p95:.2f}" if p95 is not None else "-")
         mutations = stats["source_mutations"]
-        rate = ((mutations - self.previous_mutations) * 1e9 / elapsed_ns
-                if elapsed_ns > 0 else 0.0)
+        self.history.append((now_ns, mutations))
+        while len(self.history) > 2 and now_ns - self.history[1][0] >= RATE_WINDOW_NS:
+            self.history.popleft()
+        start_ns, start_mutations = self.history[0]
+        rate = ((mutations - start_mutations) * 1e9 / (now_ns - start_ns)
+                if now_ns > start_ns else 0.0)
         epochs = stats["completed_epochs"] - self.baseline["completed_epochs"]
         last = status["last_report"]
         epoch_ms = f"{last['timings']['total_ms']:.2f}" if epochs and last else "-"
@@ -33,7 +43,6 @@ class Progress:
         print(f"[{self.phase} {(now_ns - self.origin_ns) / 1e9:.1f}s] "
               f"accepted={len(accepted)} rejected={rejected} "
               f"pending={status['engine']['pending_requests']} "
-              f"applied_rows/s={rate:.1f} epochs={epochs} "
+              f"applied_rows/s(5s)={rate:.1f} epochs={epochs} "
               f"publication_p95_ms={latency} last_epoch_ms={epoch_ms}", flush=True)
         self.previous_ns = now_ns
-        self.previous_mutations = mutations

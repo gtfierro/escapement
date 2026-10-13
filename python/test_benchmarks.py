@@ -40,7 +40,9 @@ class BenchmarkTest(unittest.TestCase):
             reporter(status, 3_000_000_000, reports)
         first, lost = terminal.getvalue().splitlines()
         self.assertIn("accepted=2 rejected=1 pending=1", first)
-        self.assertIn("applied_rows/s=4.0 epochs=1", first)
+        self.assertIn("applied_rows/s(5s)=4.0 epochs=1", first)
+        # An interval without a published epoch averages, rather than reading 0.
+        self.assertIn("applied_rows/s(5s)=2.0 ", lost)
         # Printing happens 750 ms after commit; latency must still be 200 ms.
         self.assertIn("publication_p95_ms=200.00", first)
         self.assertIn("publication_p95_ms=invalid", lost)

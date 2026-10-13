@@ -40,22 +40,30 @@ Groups within one operator are evaluated sequentially.
 
 | Table | Role |
 | --- | --- |
-| `state` | Schema version, committed epoch, applied frontier, next sequence, next outbox ID, active plan |
-| `inbox` | Unique `(source, request_id)` retry identities and payload digests |
+| `state` | Schema version, committed epoch, applied frontier, next sequence, next outbox ID, retry generation |
+| `retries_0`, `retries_1` | `(source, request_id)` retry identities with 128-bit payload digests, in two generations |
 | `pending` | Payloads of accepted, not yet applied requests; deleted once applied |
 | `readings` | Current keyed source and derived rows; key uniqueness is checked on load, not indexed |
 | `stream_kinds` | Reserved source/derived identities |
 | `plans`, `definitions` | Immutable declaration digests |
+| `activations` | Every activated plan declaration, by publishing epoch |
 | `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal |
 | `provenance` | Durable RDF outbox; rows are deleted once acknowledged |
 
-DuckDB does not reclaim or reuse space freed by `DELETE`, so `pending` and
-`provenance` are rebuilt from their live rows after 256 deletions. Execution
-lineage is not stored: each epoch report carries stream-level lineage, and
-row-level inputs can be recomputed from the plan and the change feed.
+DuckDB reclaims deleted rows at checkpoint only in tables without an index, so
+`pending`, `provenance` and `readings` have none; their keys are unique by
+construction. Retry identities rotate: once the current generation holds
+`retry_window` identities (100,000 by default), the other table is dropped and
+becomes current. At least that many recent identities stay deduplicated; an
+older request ID is accepted again as a new request. The window must cover
+`max_pending_requests`.
+
+Execution lineage is not stored: each epoch report carries stream-level lineage,
+and `explain` recomputes row-level inputs from `activations` and `changes`.
 
 The authoritative implementation is `src/store.rs`. Schema migrations, feed
-retention, archived segments, and unlimited transaction-time travel are absent.
+retention and archived segments are absent. Without feed retention, `explain`
+reaches back to the first epoch.
 
 ## Function boundary
 

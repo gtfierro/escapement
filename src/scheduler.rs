@@ -42,6 +42,49 @@ fn selected(
     Ok(relation)
 }
 
+/// The input rows one group's function receives, in evaluation order.
+pub(crate) fn group_rows(
+    snapshot: &Snapshot,
+    plan: &Plan,
+    op: &Operator,
+    group: i64,
+    limit: usize,
+) -> Result<Vec<InputRow>> {
+    let mut rows = Vec::new();
+    for row in selected(snapshot, plan, op, limit)?.into_values() {
+        if op.window.group(row.reading.key.time)? == group {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+/// Memberships overlapping a group, including streams with no readings in it.
+pub(crate) fn group_memberships(
+    op: &Operator,
+    memberships: &[Membership],
+    group: i64,
+) -> Vec<Membership> {
+    memberships
+        .iter()
+        .filter(|m| match op.window {
+            Window::Pointwise => m.contains(group),
+            Window::Fixed { width_ns, .. } => {
+                m.valid_from < group + width_ns && m.valid_to.is_none_or(|end| group < end)
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Inclusive event-time range of a group. Window::group checked the end fits.
+pub(crate) fn group_span(window: &Window, group: i64) -> (i64, i64) {
+    match *window {
+        Window::Pointwise => (group, group),
+        Window::Fixed { width_ns, .. } => (group, group + (width_ns - 1)),
+    }
+}
+
 fn same_input(a: Option<&InputRow>, b: Option<&InputRow>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -124,16 +167,7 @@ fn evaluate_node(
     }
     let mut output_count = 0;
     for (group, rows) in by_group {
-        let in_group: Vec<_> = memberships
-            .iter()
-            .filter(|m| match op.window {
-                Window::Pointwise => m.contains(group),
-                Window::Fixed { width_ns, .. } => {
-                    m.valid_from < group + width_ns && m.valid_to.is_none_or(|end| group < end)
-                }
-            })
-            .cloned()
-            .collect();
+        let in_group = group_memberships(op, &memberships, group);
         let input = GroupInput {
             epoch: candidate.epoch,
             applied_through: candidate.applied,

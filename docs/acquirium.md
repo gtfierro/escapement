@@ -220,6 +220,6 @@ has no hard deadline.
 4. Measure burst backlog, repair cost, worker startup and restart memory with
    representative history; set admission/retention bounds before expanding.
 
-All current relations still fit in RAM; inbox/feed/history storage is unpruned.
+All current relations still fit in RAM; the change feed is unpruned.
 Tiered history, affected-input indexing, pooled workers, rolling windows, SQL and
 trained-model artifacts remain subsequent work.

@@ -32,6 +32,10 @@ enum Command {
     Provenance {
         limit: usize,
     },
+    Explain {
+        key: Key,
+        epoch: Option<u64>,
+    },
     AckProvenance {
         id: u64,
     },
@@ -66,6 +70,7 @@ fn run(engine: &Engine, command: Command) -> Result<serde_json::Value> {
             limit,
         } => json(engine.changes(epoch, ordinal, limit)?),
         Command::Provenance { limit } => json(engine.provenance(limit)?),
+        Command::Explain { key, epoch } => json(engine.explain(&key, epoch)?),
         Command::AckProvenance { id } => {
             engine.ack_provenance(id)?;
             json(())

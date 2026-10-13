@@ -3,32 +3,37 @@ use crate::{
     plan::digest,
     *,
 };
-use duckdb::{Connection, OptionalExt, params};
+use duckdb::{Connection, OptionalExt, params, params_from_iter, types::Value as Sql};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     path::Path,
 };
 
-// DuckDB never reclaims or reuses space freed by DELETE; only dropping a table
-// does. Queue tables are therefore rebuilt from their live rows once this many
-// rows have been deleted, which bounds dead space at a small amortized cost.
-const COMPACT_AFTER_DELETES: usize = 256;
-const PENDING: &str = "pending (seq UBIGINT PRIMARY KEY, payload VARCHAR NOT NULL)";
-const PROVENANCE: &str =
-    "provenance (id UBIGINT PRIMARY KEY, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL)";
+// DuckDB reclaims deleted rows only in tables without an index: a checkpoint
+// merges sparse row groups, which an index's fixed row IDs prevent. Tables
+// that delete rows (pending, provenance, readings) therefore carry no index;
+// their keys are unique by construction. DuckDB would not use a composite index
+// for retry lookups either, so retry identities are scanned and bounded by
+// rotating between two tables, dropping the older one.
+const SCHEMA_VERSION: u32 = 3;
 
-/// Replaces `table` with a copy holding only its live rows. Renaming an indexed
-/// table trips a DuckDB internal assertion, so rows are copied out and back.
-fn compact(db: &Connection, table: &str, schema: &str) -> Result<()> {
-    db.execute_batch(&format!(
-        "CREATE TEMP TABLE compacting AS SELECT * FROM {table};
-         DROP TABLE {table};
-         CREATE TABLE {schema};
-         INSERT INTO {table} SELECT * FROM compacting;
-         DROP TABLE compacting;"
-    ))?;
-    Ok(())
+/// Retry identities live in two generations, retries_0 and retries_1. When the
+/// current one holds a full window the older one is dropped and reused, so at
+/// least `retry_window` recent identities are kept. (source, request_id) is
+/// unique because submit looks it up before inserting, under the store lock.
+fn retries(generation: u64) -> String {
+    format!(
+        "retries_{} (seq UBIGINT NOT NULL, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
+            digest BLOB NOT NULL)",
+        generation % 2
+    )
+}
+
+/// 128 bits of SHA-256: ample to tell a genuine retry from a reused ID.
+fn request_digest(payload: &[u8]) -> Vec<u8> {
+    Sha256::digest(payload)[..16].to_vec()
 }
 
 pub(crate) struct Store {
@@ -37,9 +42,8 @@ pub(crate) struct Store {
     // Committed stream_kinds rows. Admission checks ownership here instead of
     // issuing a lookup per mutation; only this Store writes the table.
     kinds: HashMap<String, &'static str>,
-    // Rows deleted from each queue table since it was last compacted.
-    dead_pending: usize,
-    dead_provenance: usize,
+    retry_generation: u64,
+    retry_count: usize,
     // A second Engine in the same process must not maintain a stale private cache.
     // DuckDB's own file lock already excludes other writer processes.
     _owner: Option<File>,
@@ -79,23 +83,24 @@ impl Store {
         let db = Connection::open(&path)?;
         db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS state (
             singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
-            epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL, plan VARCHAR,
-            next_provenance UBIGINT NOT NULL);
-            INSERT INTO state SELECT 1, 2, 0, 0, 1, NULL, 1 WHERE NOT EXISTS (SELECT 1 FROM state);
-            -- Retry identities are permanent; payloads are deleted once applied.
-            CREATE TABLE IF NOT EXISTS inbox (
-                seq UBIGINT PRIMARY KEY, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
-                digest VARCHAR NOT NULL, UNIQUE(source, request_id));
-            CREATE TABLE IF NOT EXISTS {PENDING};
-            -- Keys are unique by construction (publish deletes every retracted key
-            -- before inserting) and checked on load. A key index would be ~80% of
-            -- this table and memory-resident, yet DuckDB never uses it for the
-            -- staged DELETE ... USING join.
+            epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL,
+            next_provenance UBIGINT NOT NULL, retry_generation UBIGINT NOT NULL);
+            INSERT INTO state SELECT 1, {SCHEMA_VERSION}, 0, 0, 1, 1, 0
+                WHERE NOT EXISTS (SELECT 1 FROM state);
+            CREATE TABLE IF NOT EXISTS {retries_0};
+            CREATE TABLE IF NOT EXISTS {retries_1};
+            -- Payloads are deleted once applied.
+            CREATE TABLE IF NOT EXISTS pending (seq UBIGINT NOT NULL, payload VARCHAR NOT NULL);
+            -- Unique keys: publish deletes every retracted key before inserting,
+            -- and load checks. A key index would also be ~80% of this table.
             CREATE TABLE IF NOT EXISTS readings (
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
                 value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
+            -- Every activated declaration, by the epoch that published it, so a
+            -- historical reading can be explained with the plan that produced it.
+            CREATE TABLE IF NOT EXISTS activations (epoch UBIGINT NOT NULL, plan VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
             -- Append-only in (epoch, ordinal) order by the single writer, so no key
             -- index is needed: zone maps prune cursor reads on the sorted epochs.
@@ -104,16 +109,30 @@ impl Store {
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
                 value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             -- Outbox only: rows are deleted once the RDF projection acknowledges them.
-            CREATE TABLE IF NOT EXISTS {PROVENANCE};
-            CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);"))?;
-        let (version, epoch, applied, plan): (u32, u64, u64, Option<String>) = db.query_row(
-            "SELECT schema_version, epoch, applied, plan FROM state WHERE singleton=1",
+            CREATE TABLE IF NOT EXISTS provenance (
+                id UBIGINT NOT NULL, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL);
+            CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);",
+            retries_0 = retries(0), retries_1 = retries(1)))?;
+        let (version, epoch, applied, retry_generation): (u32, u64, u64, u64) = db.query_row(
+            "SELECT schema_version, epoch, applied, retry_generation FROM state WHERE singleton=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        if version != 2 {
+        if version != SCHEMA_VERSION {
             return Err(invalid("unsupported database schema"));
         }
+        let plan: Option<String> = db
+            .query_row(
+                "SELECT plan FROM activations ORDER BY epoch DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let retry_count: u64 = db.query_row(
+            &format!("SELECT count(*) FROM retries_{}", retry_generation % 2),
+            [],
+            |r| r.get(0),
+        )?;
         let mut snapshot = Snapshot {
             epoch,
             applied,
@@ -159,9 +178,8 @@ impl Store {
             db,
             snapshot,
             kinds,
-            // Dead rows from earlier sessions are uncounted: compact on first use.
-            dead_pending: COMPACT_AFTER_DELETES,
-            dead_provenance: COMPACT_AFTER_DELETES,
+            retry_generation,
+            retry_count: retry_count as usize,
             _owner: owner,
         })
     }
@@ -174,12 +192,13 @@ impl Store {
         limits: &Limits,
     ) -> Result<Receipt> {
         let payload = serde_json::to_string(request)?;
-        let hash = digest(payload.as_bytes());
-        let previous: Option<(u64, String)> = self
+        let hash = request_digest(payload.as_bytes());
+        let previous: Option<(u64, Vec<u8>)> = self
             .db
             .query_row(
-                "SELECT seq, digest FROM inbox WHERE source=? AND request_id=?",
-                params![source, request_id],
+                "SELECT seq, digest FROM retries_0 WHERE source=? AND request_id=?
+                 UNION ALL SELECT seq, digest FROM retries_1 WHERE source=? AND request_id=?",
+                params![source, request_id, source, request_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -268,8 +287,22 @@ impl Store {
                 insert.execute(params![stream, kind])?;
             }
         }
+        let (mut generation, mut count) = (self.retry_generation, self.retry_count);
+        if count >= limits.retry_window {
+            generation += 1;
+            tx.execute_batch(&format!(
+                "DROP TABLE retries_{}; CREATE TABLE {};",
+                generation % 2,
+                retries(generation)
+            ))?;
+            tx.execute(
+                "UPDATE state SET retry_generation=? WHERE singleton=1",
+                [generation],
+            )?;
+            count = 0;
+        }
         tx.execute(
-            "INSERT INTO inbox VALUES (?, ?, ?, ?)",
+            &format!("INSERT INTO retries_{} VALUES (?, ?, ?, ?)", generation % 2),
             params![sequence, source, request_id, hash],
         )?;
         tx.execute(
@@ -279,6 +312,7 @@ impl Store {
         tx.execute("UPDATE state SET next_seq=? WHERE singleton=1", [next])?;
         tx.commit()?;
         self.kinds.extend(reserved);
+        (self.retry_generation, self.retry_count) = (generation, count + 1);
         Ok(Receipt { sequence })
     }
 
@@ -304,13 +338,6 @@ impl Store {
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
-        // Compact before this transaction deletes anything: DuckDB asserts if a
-        // table is dropped after rows were deleted from it in the same transaction.
-        let mut dead_pending = self.dead_pending;
-        if dead_pending >= COMPACT_AFTER_DELETES {
-            compact(&tx, "pending", PENDING)?;
-            dead_pending = 0;
-        }
         // Rows are written in bulk: a statement per row dominated epoch time.
         // diff emits at most one retraction then one insertion per key, so
         // deleting every retracted key before inserting matches row order.
@@ -360,7 +387,7 @@ impl Store {
         }
         log.flush()?;
         drop(log);
-        dead_pending += tx.execute("DELETE FROM pending WHERE seq<=?", [snapshot.applied])?;
+        tx.execute("DELETE FROM pending WHERE seq<=?", [snapshot.applied])?;
         // Acknowledged rows are deleted, so the next ID is kept in state.
         let mut outbox_id: u64 = tx.query_row(
             "SELECT next_provenance FROM state WHERE singleton=1",
@@ -377,6 +404,10 @@ impl Store {
         };
         if plan_changed && let Some(plan) = &snapshot.plan {
             outbox(plan_triples(plan, snapshot.epoch)?)?;
+            tx.execute(
+                "INSERT INTO activations VALUES (?, ?)",
+                params![snapshot.epoch, serde_json::to_string(plan)?],
+            )?;
         }
         // Plan triples already declare reads/writes; record only executions
         // that changed outputs, so idle operators add no graph volume.
@@ -389,23 +420,13 @@ impl Store {
         provenance.flush()?;
         drop(provenance);
         tx.execute(
-            "UPDATE state SET epoch=?, applied=?, plan=?, next_provenance=? WHERE singleton=1",
-            params![
-                snapshot.epoch,
-                snapshot.applied,
-                snapshot
-                    .plan
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                outbox_id
-            ],
+            "UPDATE state SET epoch=?, applied=?, next_provenance=? WHERE singleton=1",
+            params![snapshot.epoch, snapshot.applied, outbox_id],
         )?;
         // Used by recovery tests at the actual transaction boundary, after writes.
         before_commit()?;
         tx.commit()?;
         self.snapshot = snapshot;
-        self.dead_pending = dead_pending;
         Ok(())
     }
 
@@ -456,7 +477,7 @@ impl Store {
         Ok(result)
     }
 
-    pub fn ack_provenance(&mut self, id: u64) -> Result<()> {
+    pub fn ack_provenance(&self, id: u64) -> Result<()> {
         // Any issued ID is a valid cursor, so repeated acknowledgments are no-ops.
         let next: u64 = self.db.query_row(
             "SELECT next_provenance FROM state WHERE singleton=1",
@@ -466,16 +487,66 @@ impl Store {
         if id == 0 || id >= next {
             return Err(invalid("unknown provenance cursor"));
         }
-        let tx = self.db.transaction()?;
-        // As in publish, compaction must precede this transaction's delete.
-        let mut dead = self.dead_provenance;
-        if dead >= COMPACT_AFTER_DELETES {
-            compact(&tx, "provenance", PROVENANCE)?;
-            dead = 0;
-        }
-        dead += tx.execute("DELETE FROM provenance WHERE id<=?", [id])?;
-        tx.commit()?;
-        self.dead_provenance = dead;
+        self.db
+            .execute("DELETE FROM provenance WHERE id<=?", [id])?;
         Ok(())
+    }
+
+    /// The plan active after `epoch` was published.
+    pub fn plan_at(&self, epoch: u64) -> Result<Option<Plan>> {
+        let plan: Option<String> = self
+            .db
+            .query_row(
+                "SELECT plan FROM activations WHERE epoch<=? ORDER BY epoch DESC LIMIT 1",
+                [epoch],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(plan.map(|p| serde_json::from_str(&p)).transpose()?)
+    }
+
+    /// Readings of `streams` with event time in [start, end] as published by
+    /// `epoch`, replayed from the change feed.
+    pub fn readings_as_of(
+        &self,
+        streams: &[&str],
+        start: i64,
+        end: i64,
+        epoch: u64,
+    ) -> Result<Snapshot> {
+        let mut snapshot = Snapshot::default();
+        if streams.is_empty() {
+            return Ok(snapshot);
+        }
+        let placeholders = vec!["?"; streams.len()].join(", ");
+        let mut statement = self.db.prepare(&format!(
+            "SELECT weight, stream, event_time, sample, value, quality, revision FROM changes
+             WHERE epoch<=? AND event_time>=? AND event_time<=? AND stream IN ({placeholders})
+             ORDER BY epoch, ordinal"
+        ))?;
+        let mut values = vec![Sql::UBigInt(epoch), Sql::BigInt(start), Sql::BigInt(end)];
+        values.extend(streams.iter().map(|stream| Sql::Text((*stream).to_owned())));
+        let mut rows = statement.query(params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
+            let key = Key {
+                stream: row.get(1)?,
+                time: row.get(2)?,
+                sample: row.get(3)?,
+            };
+            // Within an epoch a key's retraction precedes its insertion.
+            if row.get::<_, i8>(0)? == -1 {
+                snapshot.delete(&key);
+            } else {
+                snapshot.put(Reading {
+                    key,
+                    data: Value {
+                        value: row.get(4)?,
+                        quality: row.get(5)?,
+                    },
+                    revision: row.get(6)?,
+                });
+            }
+        }
+        Ok(snapshot)
     }
 }

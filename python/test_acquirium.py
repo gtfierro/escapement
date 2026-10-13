@@ -61,6 +61,12 @@ class AcquiriumTest(unittest.TestCase):
                 self.assertEqual(result["value"].to_pylist(), [27])
                 self.assertEqual(result.schema.field("ts").type, pa.timestamp("ns", tz="UTC"))
                 self.assertEqual(processor.timeseries(OUTPUT, snapshot=pinned)["value"].to_pylist(), [22])
+                inputs = lambda e: [row["reading"]["data"]["value"] for row in e["derivation"]["rows"]]
+                self.assertEqual(inputs(processor.explain(OUTPUT, BASE)), [30, 24])
+                explained = processor.explain(OUTPUT, BASE, epoch=pinned.epoch)
+                self.assertEqual((explained["reading"]["data"]["value"], inputs(explained)), (22, [20, 24]))
+                self.assertIsNone(processor.explain(SENSOR, BASE + MINUTE)["derivation"])
+                self.assertIsNone(processor.explain(OUTPUT, BASE + MINUTE))
                 latest = processor.timeseries(SENSOR, limit=1, descending=True)
                 self.assertEqual(latest["ts"].cast(pa.int64()).to_pylist(), [BASE + 2 * MINUTE])
                 self.assertEqual(processor.status()["engine"]["pending_requests"], 0)

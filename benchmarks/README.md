@@ -38,7 +38,8 @@ uv run --locked python -m benchmarks.run \
 
 The line reports accepted and rejected batch counts, pending requests, applied
 source rows per second, completed epochs, cumulative publication p95, and the last
-epoch's duration. Rates cover the interval since the previous line; counts and
+epoch's duration. The rate averages the last five seconds, because an epoch
+publishes many rows at once and can outlast the print interval; counts and
 latency percentiles cover measured load since warmup ended. Publication latency
 uses actual commit timestamps, not the time the terminal line was printed.
 If timing reports are lost, the live percentile reads `invalid`. A final
@@ -127,6 +128,10 @@ backlog together. A slow producer can miss its target without filling the inbox.
 | `backlog.csv` | Sampled accepted/applied frontiers and pending requests |
 | `summary.json` | Rates, p50/p95/p99/max latency, counts, drain time, CPU/RSS, disk size and correctness result |
 
+The harness stands in for the RDF projection: each sample reads the provenance
+outbox and acknowledges it, so storage reflects a deployment whose graph sink
+keeps up. `provenance_records_acknowledged` counts the records it consumed.
+
 All request and completion timestamps use the **same Rust monotonic clock**.
 Completion is sampled just after `Engine.step()` returns, after commit. Reports
 are collected later; polling delay does not inflate publication timestamps.
@@ -194,8 +199,8 @@ otherwise idle machine. A width sweep changes the number of operators sharing a
 fixed sensor set; it does not increase source rate. A depth sweep keeps input rate
 fixed. Use the ingest baseline to see the storage/admission floor, and compare
 native/Python runs with the same DAG and data. The source digest describes files
-on disk; rebuild after Rust edits (`uv sync --locked --reinstall-package
-softsensor-core`) so the extension matches them.
+on disk. `uv run` rebuilds the release extension when Rust sources change, so
+the extension matches them.
 
 The first suite deliberately stays small: metadata redeployment under load,
 graph-model-size sweeps, long-lived retention, multiple producers and crash/restart
