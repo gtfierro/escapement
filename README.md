@@ -67,7 +67,7 @@ The selected baseline is the [smaller semantic core](CORE.md): DBSP-style signed
 
 **Baseline scope**
 
-Implemented: one database owner; embeddable Rust core with PyO3 Python bindings and typed declaration helpers; an optional Rust background processor with failure/retry status and draining shutdown; a numeric Acquirium bridge with Arrow range reads; a synchronous Python client for the local command driver; fixed declared output ports with stable stream IDs; pointwise and fixed-bucket transforms; effective-time graph membership; corrections and deletes; durable inbox; parallel operator computation; atomic whole-epoch publication; versioned structural provenance outbox and committed execution lineage.
+Implemented: one database owner; embeddable Rust core with PyO3 Python bindings and typed declaration helpers; an optional Rust background processor with failure/retry status and draining shutdown; a numeric Acquirium bridge with Arrow range reads; a synchronous Python client for the local command driver; fixed declared output ports with stable stream IDs; pointwise and fixed-bucket transforms; effective-time graph membership; corrections and deletes; durable inbox; parallel operator computation; atomic whole-epoch publication; versioned structural provenance outbox with stream-level execution records.
 
 DuckDB supplies local transactions. Arrow is the Python batch boundary. Oxigraph supplies a Turtle/SPARQL adapter; callers can instead provide normalized graph snapshots. Python workers do not write the database. The intended archive order is S3/Parquet followed by PostgreSQL; neither is implemented yet.
 

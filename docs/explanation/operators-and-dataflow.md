@@ -137,8 +137,8 @@ parallel evaluation sound. The engine validates declarations; it does not prove
 that arbitrary Python obeys them.
 
 The same validated plan describes structural provenance: everything that may
-affect an operator. Execution lineage records the groups and input revisions used
-in a committed epoch. An observed lineage edge is not a complete dependency
+affect an operator. Execution lineage records how many groups each operator
+evaluated and which input streams it read in a committed epoch. An observed lineage edge is not a complete dependency
 declaration; an empty selection can acquire inputs after a metadata change.
 
 For worker execution, graph projection, and recovery, continue with

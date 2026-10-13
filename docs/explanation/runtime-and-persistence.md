@@ -26,7 +26,7 @@ there is no publication between correcting B and replacing its mean.
 ```
 
 DuckDB provides local transactions and persists accepted requests, current rows,
-plans, feeds, and lineage. Rust maintains the in-memory relations and schedules
+plans, and feeds. Rust maintains the in-memory relations and schedules
 evaluation. DuckDB does not schedule the dataflow or execute its Python functions.
 
 An RDF adapter resolves stream memberships before deployment. The supplied
@@ -82,7 +82,7 @@ security sandbox or a fully hermetic dependency environment.
 ## A single transaction determines recovery
 
 Publication commits source and derived rows, the active plan, signed changes,
-lineage, provenance records, and the applied frontier together. If the process
+provenance outbox records, and the applied frontier together. If the process
 stops before commit, the old snapshot remains authoritative and the accepted
 prefix can run again. After commit, the applied frontier prevents another
 application of that prefix.
@@ -111,8 +111,8 @@ boundary, not the complete server integration.
 
 ## Capacity is a separate concern
 
-Current relations fit in RAM. Inbox history, change feeds, and lineage are not
-pruned. S3/PostgreSQL tiers, resumable repairs, and independently committing
+Current relations fit in RAM. Applied request payloads and acknowledged provenance
+are deleted; retry identities and change feeds are not pruned. S3/PostgreSQL tiers, resumable repairs, and independently committing
 components are future work. Admission and computation have explicit bounds, but
 the idle polling interval is not a completion-latency guarantee.
 

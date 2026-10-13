@@ -40,14 +40,19 @@ Groups within one operator are evaluated sequentially.
 
 | Table | Role |
 | --- | --- |
-| `state` | Schema version, committed epoch, applied frontier, next sequence, active plan |
-| `inbox` | Accepted payloads and unique `(source, request_id)` retry identities |
-| `readings` | Current keyed source and derived rows |
+| `state` | Schema version, committed epoch, applied frontier, next sequence, next outbox ID, active plan |
+| `inbox` | Unique `(source, request_id)` retry identities and payload digests |
+| `pending` | Payloads of accepted, not yet applied requests; deleted once applied |
+| `readings` | Current keyed source and derived rows; key uniqueness is checked on load, not indexed |
 | `stream_kinds` | Reserved source/derived identities |
 | `plans`, `definitions` | Immutable declaration digests |
-| `changes` | Ordered signed full-row changes, by epoch and ordinal |
-| `lineage` | Per-operator committed execution records |
-| `provenance` | Durable RDF outbox and projection acknowledgment |
+| `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal |
+| `provenance` | Durable RDF outbox; rows are deleted once acknowledged |
+
+DuckDB does not reclaim or reuse space freed by `DELETE`, so `pending` and
+`provenance` are rebuilt from their live rows after 256 deletions. Execution
+lineage is not stored: each epoch report carries stream-level lineage, and
+row-level inputs can be recomputed from the plan and the change feed.
 
 The authoritative implementation is `src/store.rs`. Schema migrations, feed
 retention, archived segments, and unlimited transaction-time travel are absent.

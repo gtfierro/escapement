@@ -182,7 +182,8 @@ Two options for integrating Acquirium's query API:
   and lookahead to the next epoch can identify completion. Existing `emit_outputs`
   only writes values and cannot apply this feed safely.
 
-`provenance` / `ack_provenance` expose the durable RDF outbox. Project idempotently
+`provenance` / `ack_provenance` expose the durable RDF outbox; acknowledged records
+are deleted from the core, so the graph is their long-term home. Project idempotently
 to an engine-owned named graph, then acknowledge. Separate it from authoritative
 source graphs to avoid selector refresh loops. Automated graph projection and
 source-generation filtering are still Acquirium integration work.

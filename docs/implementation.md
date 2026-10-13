@@ -1,6 +1,6 @@
 # First end-to-end slice
 
-The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every publication updates source rows, derived rows, active plan, signed change feed, execution lineage, provenance outbox, and applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart reconstructs current relations from the database and replays accepted, unapplied requests.
+The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every publication updates source rows, derived rows, active plan, signed change feed, provenance outbox, and applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart reconstructs current relations from the database and replays accepted, unapplied requests.
 
 **Interfaces**
 
@@ -9,12 +9,11 @@ The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every 
 | Method | Contract |
 | --- | --- |
 | `submit(source, request_id, Request)` | Durable accepted receipt, independent of application. Identical normalized payload returns its original receipt; different payload at that identity fails. |
-| `step()` | Processes at most `epoch_requests` accepted requests as a contiguous prefix. Returns an epoch report, `None` when idle, or an error with no publication. One epoch can run at a time. |
+| `step()` | Processes at most `epoch_requests` accepted requests as a contiguous prefix. Returns an epoch report with stream-level lineage per operator, `None` when idle, or an error with no publication. One epoch can run at a time. |
 | `snapshot()` | An immutable, coherent committed epoch, including active plan and applied frontier. Owned snapshots survive subsequent commits. |
 | `status()` | Durable accepted/applied frontiers, epoch and pending-request count. |
 | `read_after(receipt, timeout)` | Waits for a driver to apply that receipt, then returns a committed snapshot. Does not run computation. Receipts are scoped to their database. |
 | `changes(epoch, ordinal, limit)` | Exclusive ordered cursor over complete signed rows. Start with `(0,0)`. Includes source and derived changes. |
-| `lineage(epoch)` | Per-operator groups evaluated, exact contributing observation keys/material revisions, definition/plan, and input/publication frontiers. |
 | `provenance(limit)` / `ack_provenance(id)` | Pending stable RDF projection records; acknowledge a prefix only after the graph sink has applied it. |
 
 A caller can drive `step()` at its desired cadence or start an optional `Processor` with a shared `Arc<Engine>`. The Rust background driver processes pending work immediately at startup, polls when idle, and can be woken after submission. It pauses on failure until explicit retry, surfaces failures through its receipt wait/status APIs, and joins on shutdown with an optional drain to the accepted frontier. Only one Processor can own an engine at once; do not also call `step()` manually. Ingestion and querying can continue on other threads while it computes; both wait briefly for local transactions. `max_pending_requests` provides backpressure. The command driver remains synchronous.
@@ -69,9 +68,9 @@ The validated plan determines stream owners and predecessor edges, including der
 
 The staged relation uses copy-on-write stream partitions. Unchanged partitions are shared and skip input scans/diff work. Operators with changed inputs currently compare their complete selected old/new histories, then invoke functions only for changed groups. Publication compares only changed stream partitions and records actual differences. Native maintained aggregates, indexing affected inputs directly, and pooled Python workers are future optimizations behind the same contract.
 
-The same compiled plan generates RDF operator/dependency edges, stream input/output links, output-port nodes, selectors including empty selections, and exact binding declarations. Valid stream URIs join the existing metadata graph directly; arbitrary application keys map to stable hashed resource IDs. Execution records link back to their operator and actually used streams. Consumers project the durable outbox idempotently, then acknowledge its IDs. Use a database-specific named graph when projecting multiple databases. A lagging projection never replaces the authoritative plan or implicitly triggers selectors. The engine does not yet connect to an external graph sink.
+The same compiled plan generates RDF operator/dependency edges, stream input/output links, output-port nodes, selectors including empty selections, and exact binding declarations. Valid stream URIs join the existing metadata graph directly; arbitrary application keys map to stable hashed resource IDs. Execution records link back to their operator and actually used streams; only executions that changed outputs are recorded. Consumers project the durable outbox idempotently, then acknowledge its IDs. Use a database-specific named graph when projecting multiple databases. A lagging projection never replaces the authoritative plan or implicitly triggers selectors. The engine does not yet connect to an external graph sink.
 
-Lineage records material revisions and epoch cuts; the current store does not offer unlimited transaction-time travel. Keep source change-feed/artifact history if long-term reproduction is required. Old/new source and derived rows remain in the durable feed; dedup identities, feed, lineage, and outbox are not yet pruned.
+Lineage is reported per epoch at stream level and is not stored. Row-level inputs can be recomputed from the plan, the epoch cut and the change feed; the current store does not offer unlimited transaction-time travel. Keep source change-feed/artifact history if long-term reproduction is required. Old/new source and derived rows remain in the durable feed. Applied request payloads and acknowledged outbox rows are deleted; retry identities and the feed are not yet pruned.
 
 **Local driver and Python client**
 
@@ -80,7 +79,7 @@ cargo build --locked
 target/debug/softsensor /tmp/sensors.duckdb .venv/bin/python
 ```
 
-Send one JSON command per line; responses are `{"ok":true,"result":...}` or `{"ok":false,"error":...}`. The driver supports submit, step, snapshot, read_after, changes, lineage, provenance, and ack_provenance. For example:
+Send one JSON command per line; responses are `{"ok":true,"result":...}` or `{"ok":false,"error":...}`. The driver supports submit, step, snapshot, read_after, changes, provenance, and ack_provenance. For example:
 
 ```json
 {"command":"submit","source":"gateway","request_id":"1","request":{"kind":"mutations","mutations":[{"op":"put","key":{"stream":"urn:sensor:x","time":10},"data":{"value":21.5}}]}}
