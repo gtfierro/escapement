@@ -142,7 +142,7 @@ def run(config, output, *, keep_database=False, progress=False):
     try:
         started = time.perf_counter()
         plan, terminals = build(config)
-        setup["graph_and_plan_ms"] = (time.perf_counter() - started) * 1000
+        setup["plan_ms"] = (time.perf_counter() - started) * 1000
         write_json(output / "plan.json", plan.to_dict())
         processor = AcquiriumProcessor(
             database, workers=config.workers, epoch_requests=config.epoch_requests,

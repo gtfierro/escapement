@@ -7,8 +7,8 @@ fanout uses independent thresholds; chains use a sum followed by identity sums,
 rather than the paper's increments. Inputs are selection memberships, as an
 integrator's resolved metadata query would supply them. The paper measures individual app processing; these experiments
 measure durable receipt-frontier publication for an atomic DAG epoch, including
-local storage. Results are not directly comparable. Graph resolution/setup is
-timed separately; this is not a reproduction of the paper's graph-query study.
+local storage. Results are not directly comparable. Plan setup is timed
+separately; this is not a reproduction of the paper's graph-query study.
 
 Run commands from the repository root:
 
@@ -170,24 +170,19 @@ bounds the polling wait, not shutdown of already-running native computation.
 
 The harness holds finite request/report/oracle lists until completion. Its memory,
 sampling and Python normalization costs are part of this embedded benchmark.
-The core currently holds all relations in RAM, scans selected histories and writes
-changed rows individually. This measures the current implementation, not a
-capacity guarantee or an archive/tiering implementation.
+The core holds all current relations in RAM and evaluates only the groups each
+epoch's changes affect, so per-epoch cost should stay flat as history grows;
+compare early and late epochs in `epochs.jsonl` to check. This measures the
+current implementation, not a capacity guarantee or an archive/tiering
+implementation.
 
 ## Build mode and interpretation
 
-Editable `uv sync` builds use **dev** mode. They are useful for smoke tests; compare
-performance with a consistently built release extension. `environment.json`
-records the compiled extension's `debug_assertions` flag, which is a build hint,
-not a complete compiler-options record. A release wheel uses the configured
-release profile:
-
-```sh
-uv build --wheel --out-dir /tmp/softsensor-bench-wheels
-uv pip install --reinstall /tmp/softsensor-bench-wheels/softsensor_core-*.whl
-# Use the installed wheel without uv restoring the editable dev installation.
-.venv/bin/python -m benchmarks.run --config benchmarks/workloads/fanout.toml
-```
+`uv sync` and `uv run` build the extension with the **release** profile and rebuild
+it when Rust sources change, so `uv run --locked python -m benchmarks.run ...` measures
+optimized code. `environment.json` records the compiled extension's
+`debug_assertions` flag (`false` for release), a build hint rather than a complete
+compiler-options record.
 
 Keep the compiler/profile, hardware, seed, batch size, pacing, historical size,
 worker count and sampling settings with any comparison. Run repetitions on an
