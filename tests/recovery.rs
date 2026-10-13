@@ -167,3 +167,30 @@ fn outbox_ids_stay_monotonic_across_compaction_and_restart() {
     engine.ack_provenance(last).unwrap();
     assert!(engine.ack_provenance(last + 1).is_err());
 }
+
+#[test]
+fn paged_feed_matches_full_feed_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    let engine = open(&path);
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(&engine, "initial", vec![put(A, 1, 20.0), put(B, 3, 30.0)]);
+    engine.step().unwrap();
+    ingest(&engine, "correct", vec![put(B, 3, 20.0), delete(A, 1)]);
+    engine.step().unwrap();
+    drop(engine);
+    let engine = open(&path);
+    let full = engine.changes(0, 0, 10_000).unwrap();
+    assert!(full.iter().any(|change| change.weight == -1));
+    let (mut epoch, mut ordinal, mut paged) = (0, 0, Vec::new());
+    // Bounded so a cursor that fails to advance fails instead of hanging.
+    for _ in 0..=full.len() {
+        let page = engine.changes(epoch, ordinal, 3).unwrap();
+        let Some(last) = page.last() else { break };
+        (epoch, ordinal) = (last.epoch, last.ordinal);
+        paged.extend(page);
+    }
+    assert_eq!(paged, full);
+}

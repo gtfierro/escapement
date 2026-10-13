@@ -94,7 +94,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
-            CREATE TABLE IF NOT EXISTS changes (epoch UBIGINT, ordinal UBIGINT, payload VARCHAR NOT NULL, PRIMARY KEY(epoch, ordinal));
+            -- Append-only in (epoch, ordinal) order by the single writer, so no key
+            -- index is needed: zone maps prune cursor reads on the sorted epochs.
+            CREATE TABLE IF NOT EXISTS changes (
+                epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, weight TINYINT NOT NULL,
+                stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
+                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             -- Outbox only: rows are deleted once the RDF projection acknowledges them.
             CREATE TABLE IF NOT EXISTS {PROVENANCE};
             CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);"))?;
@@ -333,10 +338,17 @@ impl Store {
         drop(readings);
         let mut log = tx.appender("changes")?;
         for change in changes {
+            let row = &change.row;
             log.append_row(params![
                 change.epoch,
                 change.ordinal,
-                serde_json::to_string(change)?
+                change.weight,
+                row.key.stream,
+                row.key.time,
+                row.key.sample,
+                row.data.value,
+                row.data.quality,
+                row.revision
             ])?;
         }
         log.flush()?;
@@ -391,12 +403,32 @@ impl Store {
     }
 
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
-        let mut statement = self.db.prepare("SELECT payload FROM changes WHERE epoch>? OR (epoch=? AND ordinal>?) ORDER BY epoch, ordinal LIMIT ?")?;
+        // The redundant epoch>=? conjunct lets zone maps skip earlier epochs.
+        let mut statement = self.db.prepare(
+            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality, revision
+             FROM changes WHERE epoch>=? AND (epoch>? OR ordinal>?)
+             ORDER BY epoch, ordinal LIMIT ?",
+        )?;
         let mut rows = statement.query(params![epoch, epoch, ordinal, limit as u64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
-            let payload: String = row.get(0)?;
-            result.push(serde_json::from_str(&payload)?);
+            result.push(Change {
+                epoch: row.get(0)?,
+                ordinal: row.get(1)?,
+                weight: row.get(2)?,
+                row: Reading {
+                    key: Key {
+                        stream: row.get(3)?,
+                        time: row.get(4)?,
+                        sample: row.get(5)?,
+                    },
+                    data: Value {
+                        value: row.get(6)?,
+                        quality: row.get(7)?,
+                    },
+                    revision: row.get(8)?,
+                },
+            });
         }
         Ok(result)
     }
