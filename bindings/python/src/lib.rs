@@ -192,9 +192,72 @@ impl Snapshot {
                 .collect(),
         })
     }
+
+    #[pyo3(signature = (stream, *, start=None, end=None, limit=10_000, descending=false))]
+    fn query(
+        &self,
+        py: Python<'_>,
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: usize,
+        descending: bool,
+    ) -> PyResult<Vec<Reading>> {
+        py.detach(|| self.inner.query(&stream, start, end, limit, descending))
+            .map(|rows| rows.into_iter().map(Reading::from).collect())
+            .map_err(error)
+    }
 }
 
-/// Embedded Rust engine. Call step() explicitly to publish accepted input.
+/// Background driver owns a shared engine reference until it is dropped.
+#[pyclass(name = "Processor", module = "softsensor._native", frozen)]
+struct Processor {
+    inner: core::Processor,
+}
+
+#[pymethods]
+impl Processor {
+    fn clock_ns(&self) -> u64 {
+        self.inner.clock_ns()
+    }
+
+    fn take_reports(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, py.detach(|| self.inner.take_reports()).map_err(error)?)
+    }
+    fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, py.detach(|| self.inner.status()).map_err(error)?)
+    }
+
+    fn wake(&self) {
+        self.inner.wake();
+    }
+
+    fn retry(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.inner.retry()).map_err(error)
+    }
+
+    #[pyo3(signature = (receipt, *, timeout=30.0))]
+    fn read_after(&self, py: Python<'_>, receipt: &Receipt, timeout: f64) -> PyResult<Snapshot> {
+        let timeout = Duration::try_from_secs_f64(timeout).map_err(|_| {
+            PyValueError::new_err("timeout must be finite, nonnegative and representable")
+        })?;
+        let receipt = core::Receipt {
+            sequence: receipt.sequence,
+        };
+        Ok(Snapshot {
+            inner: py
+                .detach(|| self.inner.read_after(receipt, timeout))
+                .map_err(error)?,
+        })
+    }
+
+    #[pyo3(signature = (*, drain=true))]
+    fn stop(&self, py: Python<'_>, drain: bool) -> PyResult<()> {
+        py.detach(|| self.inner.stop(drain)).map_err(error)
+    }
+}
+
+/// Embedded Rust engine. Drive step() explicitly or keep a start() Processor.
 /// Blocking operations detach from Python so ingestion/queries can use other threads.
 #[pyclass(name = "Engine", module = "softsensor._native", frozen)]
 struct Engine {
@@ -295,6 +358,24 @@ impl Engine {
         })
     }
 
+    fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let engine = self.engine()?;
+        to_python(py, py.detach(|| engine.status()).map_err(error)?)
+    }
+
+    #[pyo3(signature = (*, interval=0.05, report_capacity=0))]
+    fn start(&self, py: Python<'_>, interval: f64, report_capacity: usize) -> PyResult<Processor> {
+        let engine = self.engine()?;
+        let interval = Duration::try_from_secs_f64(interval).map_err(|_| {
+            PyValueError::new_err("interval must be finite, positive and representable")
+        })?;
+        Ok(Processor {
+            inner: py
+                .detach(|| core::Processor::start_with_reports(engine, interval, report_capacity))
+                .map_err(error)?,
+        })
+    }
+
     #[pyo3(signature = (receipt, *, timeout=0.0))]
     fn read_after(&self, py: Python<'_>, receipt: &Receipt, timeout: f64) -> PyResult<Snapshot> {
         let engine = self.engine()?;
@@ -392,15 +473,30 @@ fn artifact_digest(code: &[u8]) -> String {
     core::artifact_digest(code)
 }
 
+#[pyfunction]
+fn build_info(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    to_python(
+        py,
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "debug_assertions": cfg!(debug_assertions),
+            "arch": std::env::consts::ARCH,
+            "os": std::env::consts::OS,
+        }),
+    )
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
+    module.add_class::<Processor>()?;
     module.add_class::<Receipt>()?;
     module.add_class::<Mutation>()?;
     module.add_class::<Snapshot>()?;
     module.add_class::<Reading>()?;
     module.add_function(wrap_pyfunction!(resolve_turtle, module)?)?;
     module.add_function(wrap_pyfunction!(artifact_digest, module)?)?;
+    module.add_function(wrap_pyfunction!(build_info, module)?)?;
     let py = module.py();
     module.add("EngineError", py.get_type::<EngineError>())?;
     module.add("ValidationError", py.get_type::<ValidationError>())?;

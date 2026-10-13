@@ -1,0 +1,60 @@
+// Read downward. Accepted updates become visible only at publication.
+canvas page 900 820
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param column_gap: Length = 28
+param step_gap: Length = 38
+style_set card fill:paper stroke:border stroke-width:1 corner-radius:0 color:ink
+style_set heading anchor:top align:left padding:16 font-size:18 font-weight:bold color:ink
+style_set body anchor:bottom align:left padding:16 font-size:17 line-height:25 color:ink
+
+define Step(action: Text, request: Text, readings: Text, snapshots: Text, spacing: Length) {
+  rectangle update use:card fill:wash stroke:ink stroke-width:1.5 corner-radius:16
+  rectangle source use:card
+  rectangle views use:card
+  text action_text in update action use:heading
+  text request_text in update request use:body
+  text source_heading in source "Current source rows" use:heading
+  text readings_text in source readings use:body
+  text views_heading in views "Room mean / snapshots" use:heading
+  text snapshots_text in views snapshots use:body
+  update.width == 260
+  source.width == 230
+  views.width == 270
+  same_height(update, source, views)
+  update.height == 126
+  row stage {
+    items update source views
+    gap spacing
+  }
+}
+
+accepted: Step("1. Accept first batch", "A@1s = 20\nB@2s = 30", "A@1s = absent\nB@2s = absent", "Room mean = absent\noriginal = not yet pinned", column_gap)
+published: Step("2. Publish epoch 1", "step()\nPin original snapshot", "A@1s = 20\nB@2s = 30", "Room mean@0s = 25\noriginal mean@0s = 25", column_gap)
+corrected: Step("3. Accept correction", "B@2s = 10\nSame observation key", "A@1s = 20\nB@2s = 30", "Room mean@0s = 25\noriginal mean@0s = 25", column_gap)
+republished: Step("4. Publish epoch 2", "step()\nPin corrected snapshot", "A@1s = 20\nB@2s = 10", "corrected mean@0s = 15\noriginal mean@0s = 25", column_gap)
+
+rectangle changes fill:paper stroke:border stroke-width:1 corner-radius:0 color:ink font-size:17 line-height:26
+label changes Epoch 2 publishes both replacements atomically.\nSource changes: retract B@2s = 30; insert B@2s = 10.\nDerived changes: retract mean@0s = 25; insert mean@0s = 15.
+
+column sequence {
+  items accepted.stage published.stage corrected.stage republished.stage changes
+  gap step_gap
+}
+constraint placement {
+  changes.width == accepted.stage.width
+  changes.height == 104
+  center(sequence, page)
+}
+
+edge first_publication accepted.update.south -> published.update.north
+edge accept_correction published.update.south -> corrected.update.north
+edge second_publication corrected.update.south -> republished.update.north
+
+// These arrows exist only on publication rows: acceptance alone changes no view.
+edge first_inputs published.update.east -> published.source.west
+edge first_result published.source.east -> published.views.west
+edge corrected_inputs republished.update.east -> republished.source.west
+edge corrected_result republished.source.east -> republished.views.west

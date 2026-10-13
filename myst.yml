@@ -1,0 +1,52 @@
+version: 1
+project:
+  id: softsensor-core
+  title: Softsensor Core
+  description: A small engine for keeping derived sensor streams correct as data and metadata change.
+  toc:
+    - file: docs/index.md
+    - title: Tutorials
+      children:
+        - file: docs/tutorials/first-soft-sensor.md
+        - file: docs/tutorials/live-dataflow.md
+    - title: How-to guides
+      children:
+        - file: docs/how-to/acquirium-integration.md
+        - file: benchmarks/README.md
+          title: Run load experiments
+        - file: docs/how-to/build-the-book.md
+    - title: Explanation
+      children:
+        - file: docs/explanation/how-the-engine-works.md
+        - file: docs/explanation/operators-and-dataflow.md
+        - file: docs/explanation/runtime-and-persistence.md
+        - file: CORE.md
+          title: The semantic core
+        - file: docs/explanation/design-history.md
+          children:
+            - file: DESIGN.md
+              title: Earlier architecture proposal
+            - file: docs/processing.md
+              title: Earlier processing contract
+            - file: docs/storage.md
+              title: Storage and archive proposal
+            - file: docs/milestone-1.md
+              title: Original acceptance milestone
+    - title: Reference
+      children:
+        - file: docs/reference/data-model.md
+        - file: docs/reference/repository-map.md
+        - file: docs/implementation.md
+          title: API and execution contracts
+        - file: docs/acquirium.md
+          title: Acquirium bridge contracts
+  exclude:
+    - .agents/**
+    - .venv/**
+    - docs/.venv/**
+    - target/**
+    - benchmarks/results/**
+site:
+  template: book-theme
+  options:
+    logo_text: Softsensor Core

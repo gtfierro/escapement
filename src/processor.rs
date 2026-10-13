@@ -1,0 +1,311 @@
+//! Optional background driving; the Engine still owns all durable semantics.
+use crate::*;
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Control {
+    stop: bool,
+    drain_through: Option<u64>,
+    error: Option<String>,
+    last_report: Option<EpochReport>,
+    running: bool,
+    stats: ProcessorStats,
+    reports: VecDeque<CompletedEpoch>,
+}
+
+/// Volatile counters for this driver lifetime, including plan/warmup epochs.
+#[derive(Clone, Default, Serialize)]
+pub struct ProcessorStats {
+    pub completed_epochs: u64,
+    pub failed_attempts: u64,
+    pub requests: u64,
+    pub source_mutations: u64,
+    pub changes: u64,
+    pub evaluated_groups: u64,
+    pub peak_workers: usize,
+    pub prepare_ms: f64,
+    pub compute_ms: f64,
+    pub publish_ms: f64,
+    pub total_ms: f64,
+    pub reports_dropped: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct CompletedEpoch {
+    /// Same monotonic origin as Processor::clock_ns(), sampled after step returns.
+    pub completed_ns: u64,
+    pub report: EpochReport,
+}
+
+#[derive(Serialize)]
+pub struct ProcessorStatus {
+    pub engine: EngineStatus,
+    pub running: bool,
+    pub error: Option<String>,
+    pub last_report: Option<EpochReport>,
+    pub stats: ProcessorStats,
+    pub report_capacity: usize,
+    pub reports_buffered: usize,
+    pub uptime_ns: u64,
+}
+
+/// One background driver per Engine. Failures pause the driver until retry().
+/// Drop stops after the current epoch; stop(true) also drains the accepted cut.
+/// Stop producers before draining. Do not also drive Engine::step() manually.
+pub struct Processor {
+    engine: Arc<Engine>,
+    control: Arc<(Mutex<Control>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    started: Instant,
+    report_capacity: usize,
+}
+
+impl Processor {
+    pub fn start(engine: Arc<Engine>, interval: Duration) -> Result<Self> {
+        Self::start_with_reports(engine, interval, 0)
+    }
+
+    /// Opt-in bounded timing history. A full buffer evicts the oldest report and
+    /// increments reports_dropped; it never blocks computation. Zero disables it.
+    pub fn start_with_reports(
+        engine: Arc<Engine>,
+        interval: Duration,
+        report_capacity: usize,
+    ) -> Result<Self> {
+        if interval.is_zero() {
+            return Err(invalid("processing interval must be positive"));
+        }
+        if engine.driver_active.swap(true, Ordering::AcqRel) {
+            return Err(Error::Busy);
+        }
+        let control = Arc::new((
+            Mutex::new(Control {
+                running: true,
+                ..Control::default()
+            }),
+            Condvar::new(),
+        ));
+        let shared = control.clone();
+        let owned = engine.clone();
+        let started = Instant::now();
+        let worker = thread::Builder::new()
+            .name("softsensor-processor".into())
+            .spawn(move || {
+                // Even an unexpected panic must wake waiters and release ownership.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drive(&owned, &shared, interval, started, report_capacity);
+                }));
+                let (lock, wake) = &*shared;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if outcome.is_err() {
+                    state.error = Some("background processor panicked".into());
+                }
+                state.running = false;
+                owned.driver_active.store(false, Ordering::Release);
+                wake.notify_all();
+            });
+        match worker {
+            Ok(worker) => Ok(Self {
+                engine,
+                control,
+                worker: Mutex::new(Some(worker)),
+                started,
+                report_capacity,
+            }),
+            Err(error) => {
+                engine.driver_active.store(false, Ordering::Release);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Optional prompt wake after submission. Polling also discovers submissions
+    /// made directly through Engine, including pending work from a previous run.
+    pub fn wake(&self) {
+        self.control.1.notify_all();
+    }
+
+    pub fn status(&self) -> Result<ProcessorStatus> {
+        let engine = self.engine.status()?;
+        let state = self.control.0.lock().map_err(|_| Error::Poisoned)?;
+        Ok(ProcessorStatus {
+            engine,
+            running: state.running,
+            error: state.error.clone(),
+            last_report: state.last_report.clone(),
+            stats: state.stats.clone(),
+            report_capacity: self.report_capacity,
+            reports_buffered: state.reports.len(),
+            uptime_ns: self.clock_ns(),
+        })
+    }
+
+    /// A shared Rust/Python monotonic clock for benchmark correlation.
+    pub fn clock_ns(&self) -> u64 {
+        self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// Drain the timing buffer. Counters remain cumulative. Not a durable feed;
+    /// use Engine::changes for durable consumer state.
+    pub fn take_reports(&self) -> Result<Vec<CompletedEpoch>> {
+        let mut state = self.control.0.lock().map_err(|_| Error::Poisoned)?;
+        Ok(state.reports.drain(..).collect())
+    }
+
+    /// Retry the same durable prefix after repairing its function/environment.
+    /// No accepted request is discarded or skipped.
+    pub fn retry(&self) -> Result<()> {
+        let mut state = self.control.0.lock().map_err(|_| Error::Poisoned)?;
+        if state.stop || !state.running {
+            return Err(invalid("processor is stopped"));
+        }
+        state.error = None;
+        self.control.1.notify_all();
+        Ok(())
+    }
+
+    /// Wait for publication, surfacing a paused failure immediately.
+    pub fn read_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
+        let started = Instant::now();
+        let (lock, wake) = &*self.control;
+        let mut state = lock.lock().map_err(|_| Error::Poisoned)?;
+        loop {
+            let snapshot = self.engine.snapshot()?;
+            if snapshot.applied >= receipt.sequence {
+                return Ok(snapshot);
+            }
+            if let Some(error) = &state.error {
+                return Err(Error::Execution(error.clone()));
+            }
+            if !state.running || started.elapsed() >= timeout {
+                return Err(Error::Pending(receipt.sequence));
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            state = wake
+                .wait_timeout(state, remaining)
+                .map_err(|_| Error::Poisoned)?
+                .0;
+        }
+    }
+
+    /// Drain at least the accepted frontier captured here, then join. An epoch
+    /// may also include later admissions; callers should stop producers first.
+    /// A failed prefix stops and returns an error without changing that prefix.
+    /// Computation already running finishes; this is not a cancellation API.
+    pub fn stop(&self, drain: bool) -> Result<()> {
+        let mut worker = self.worker.lock().map_err(|_| Error::Poisoned)?;
+        let target = if drain {
+            Some(self.engine.status()?.accepted)
+        } else {
+            None
+        };
+        {
+            let mut state = self.control.0.lock().map_err(|_| Error::Poisoned)?;
+            state.stop = true;
+            state.drain_through = target;
+            self.control.1.notify_all();
+        }
+        if let Some(worker) = worker.take() {
+            worker
+                .join()
+                .map_err(|_| Error::Execution("background processor panicked".into()))?;
+        }
+        if let Some(target) = target {
+            let status = self.status()?;
+            if status.engine.applied < target {
+                return Err(Error::Execution(
+                    status
+                        .error
+                        .unwrap_or_else(|| "processor stopped before draining".into()),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Processor {
+    fn drop(&mut self) {
+        let _ = self.stop(false);
+    }
+}
+
+fn drive(
+    engine: &Engine,
+    shared: &(Mutex<Control>, Condvar),
+    interval: Duration,
+    started: Instant,
+    report_capacity: usize,
+) {
+    let (lock, wake) = shared;
+    loop {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop {
+            if state.error.is_some() || state.drain_through.is_none() {
+                return;
+            }
+            match engine.status() {
+                Ok(status) if status.applied >= state.drain_through.unwrap() => return,
+                Ok(_) => {}
+                Err(error) => {
+                    state.error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        if state.error.is_some() {
+            drop(wake.wait(state).unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
+        drop(state);
+        let result = engine.step();
+        let completed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(Some(report)) => {
+                let stats = &mut state.stats;
+                stats.completed_epochs += 1;
+                stats.requests += report.requests as u64;
+                stats.source_mutations += report.source_mutations as u64;
+                stats.changes += report.changes as u64;
+                stats.evaluated_groups += report.evaluated_groups.values().sum::<usize>() as u64;
+                stats.peak_workers = stats.peak_workers.max(report.peak_workers);
+                stats.prepare_ms += report.timings.prepare_ms;
+                stats.compute_ms += report.timings.compute_ms;
+                stats.publish_ms += report.timings.publish_ms;
+                stats.total_ms += report.timings.total_ms;
+                if report_capacity > 0 {
+                    if state.reports.len() == report_capacity {
+                        state.reports.pop_front();
+                        state.stats.reports_dropped += 1;
+                    }
+                    state.reports.push_back(CompletedEpoch {
+                        completed_ns,
+                        report: report.clone(),
+                    });
+                }
+                state.last_report = Some(report);
+                wake.notify_all();
+            }
+            Ok(None) => {
+                if !state.stop {
+                    drop(
+                        wake.wait_timeout(state, interval)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            }
+            Err(error) => {
+                state.stats.failed_attempts += 1;
+                state.error = Some(error.to_string());
+                wake.notify_all();
+            }
+        }
+    }
+}

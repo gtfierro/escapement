@@ -11,12 +11,13 @@ The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every 
 | `submit(source, request_id, Request)` | Durable accepted receipt, independent of application. Identical normalized payload returns its original receipt; different payload at that identity fails. |
 | `step()` | Processes at most `epoch_requests` accepted requests as a contiguous prefix. Returns an epoch report, `None` when idle, or an error with no publication. One epoch can run at a time. |
 | `snapshot()` | An immutable, coherent committed epoch, including active plan and applied frontier. Owned snapshots survive subsequent commits. |
+| `status()` | Durable accepted/applied frontiers, epoch and pending-request count. |
 | `read_after(receipt, timeout)` | Waits for a driver to apply that receipt, then returns a committed snapshot. Does not run computation. Receipts are scoped to their database. |
 | `changes(epoch, ordinal, limit)` | Exclusive ordered cursor over complete signed rows. Start with `(0,0)`. Includes source and derived changes. |
 | `lineage(epoch)` | Per-operator groups evaluated, exact contributing observation keys/material revisions, definition/plan, and input/publication frontiers. |
 | `provenance(limit)` / `ack_provenance(id)` | Pending stable RDF projection records; acknowledge a prefix only after the graph sink has applied it. |
 
-A caller drives `step()` at its desired cadence. Ingestion and querying can continue on other threads while it computes; both wait briefly for local transactions. `max_pending_requests` provides backpressure. The current command driver is synchronous and has no automatic background processing.
+A caller can drive `step()` at its desired cadence or start an optional `Processor` with a shared `Arc<Engine>`. The Rust background driver processes pending work immediately at startup, polls when idle, and can be woken after submission. It pauses on failure until explicit retry, surfaces failures through its receipt wait/status APIs, and joins on shutdown with an optional drain to the accepted frontier. Only one Processor can own an engine at once; do not also call `step()` manually. Ingestion and querying can continue on other threads while it computes; both wait briefly for local transactions. `max_pending_requests` provides backpressure. The command driver remains synchronous.
 
 ```rust,no_run
 use softsensor_core::*;
@@ -97,6 +98,8 @@ uv run python -m unittest discover -s python -p test_client.py
 
 The separate `bindings/python` Cargo workspace member depends on the Rust core. `python/softsensor` supplies typed declaration helpers and type stubs; engine ownership, mutations, receipts, snapshots and readings are native PyO3 objects. The core crate itself has no Python dependency. [Maturin's mixed project configuration](https://www.maturin.rs/config.html) builds the extension as `softsensor._native` during `uv sync`.
 
+`Engine.start(interval=0.05)` returns a native background `Processor` with `status`, `wake`, `read_after`, `retry`, and `stop(drain=True)`. Its polling interval controls idle wakeups, not a hard latency bound or an event-time watermark. Keep the handle alive, then stop and release it before reopening the database. `Snapshot.query(stream, start=None, end=None, limit=10_000, descending=False)` uses ordered per-stream partitions for bounded half-open event-time reads. The [Acquirium bridge](acquirium.md) combines these APIs with numeric Arrow/Polars batch normalization and range export.
+
 ```sh
 uv sync --locked
 uv run --locked python examples/demo.py
@@ -129,7 +132,7 @@ Reading/mutation batches use native typed objects. Declaration/inspection dictio
 
 `Limits` enforces positive worker/epoch/backlog capacities, pending-request count, normalized request bytes, mutations per request, selected input rows per operator, affected groups per operator, and output rows per operator. The driver caps each command at 5 MiB. Python limits enforce elapsed timeout (kill and reap), per-file output/log byte bounds, result schema/keys, and single-thread Polars/BLAS defaults. File sizes are polled every 5 ms and checked after exit; transient disk overshoot is possible. Input Arrow is bounded by admitted request sizes and selected-row limits, not a separate input-byte limit.
 
-There is no hard OS memory limit, CPU quota, or native-function timeout. All current relations fit in RAM, snapshots can retain old partitions, changed stream partitions are copied, and a plan rebuild can be large. Storage commits currently write changed rows individually. Accepted historical inbox/feed/provenance storage grows without retention. These are explicit prototype limits; tiered history, spilling, retention, performance benchmarks, and bounded historical repair are subsequent work.
+There is no hard OS memory limit, CPU quota, or native-function timeout. All current relations fit in RAM, snapshots can retain old partitions, changed stream partitions are copied, and a plan rebuild can be large. Storage commits currently write changed rows individually. Accepted historical inbox/feed/provenance storage grows without retention. These are explicit prototype limits; tiered history, spilling, retention, and bounded historical repair are subsequent work. The [local benchmark harness](../benchmarks/README.md) measures the current implementation with seeded load, latency/frontier correlation, stage timings and correctness checks; no throughput target is claimed.
 
 A failed function blocks the prefix with no partial publication or silent skip. Durable accepted requests survive restart. Restore a missing artifact/environment or repair configuration before retry; a full administrative poison-request/repair workflow is not implemented. Recovery restarts unfinished computation rather than resuming staging. Local durability does not provide high availability or host-loss recovery.
 

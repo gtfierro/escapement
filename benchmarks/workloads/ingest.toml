@@ -1,0 +1,6 @@
+# Durable ingestion and publication baseline, with no derived operators.
+shape = "ingest"
+streams = 8
+batches = 100
+batch_size = 8
+rate_hz = 20.0

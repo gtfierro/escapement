@@ -1,6 +1,6 @@
 use crate::{Result, invalid};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
 /// Signed UTC nanoseconds, with deterministic sample identity within a timestamp.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -192,6 +192,36 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Half-open event-time range, ordered by (timestamp, sample key).
+    /// A bounded query reads only the selected stream's ordered partition.
+    pub fn query(
+        &self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: usize,
+        descending: bool,
+    ) -> Result<Vec<Reading>> {
+        if start.zip(end).is_some_and(|(start, end)| start > end) {
+            return Err(invalid("query start must not exceed end"));
+        }
+        let Some(rows) = self.streams.get(stream) else {
+            return Ok(Vec::new());
+        };
+        let lower = start.map_or(Bound::Unbounded, |t| Bound::Included((t, i64::MIN)));
+        let upper = end.map_or(Bound::Unbounded, |t| Bound::Excluded((t, i64::MIN)));
+        let range = rows.range((lower, upper));
+        Ok(if descending {
+            range
+                .rev()
+                .take(limit)
+                .map(|(_, row)| row.clone())
+                .collect()
+        } else {
+            range.take(limit).map(|(_, row)| row.clone()).collect()
+        })
+    }
+
     pub fn readings(&self, stream: &str) -> Vec<Reading> {
         self.streams
             .get(stream)
@@ -272,6 +302,31 @@ pub struct EpochReport {
     pub changes: usize,
     pub evaluated_groups: BTreeMap<String, usize>,
     pub peak_workers: usize,
+    #[serde(default)]
+    pub requests: usize,
+    #[serde(default)]
+    pub source_mutations: usize,
+    #[serde(default)]
+    pub timings: EpochTimings,
+    /// Per-operator work, including input selection/diff; excludes dependency wait.
+    #[serde(default)]
+    pub operator_ms: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EpochTimings {
+    pub prepare_ms: f64,
+    pub compute_ms: f64,
+    pub publish_ms: f64,
+    pub total_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub epoch: u64,
+    pub accepted: u64,
+    pub applied: u64,
+    pub pending_requests: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

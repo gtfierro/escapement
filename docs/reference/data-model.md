@@ -1,0 +1,112 @@
+# Data model and limits
+
+This page describes implemented types and bounds. The
+[architecture chapter](../explanation/how-the-engine-works.md) explains their
+purpose; [API contracts](../implementation.md) give the operational details.
+
+## Stored identities and declarations
+
+| Type | Fields or structure | Meaning |
+| --- | --- | --- |
+| `Key` | `stream: String`, `time: i64`, `sample: i64` | Logical observation identity; time is UTC nanoseconds |
+| `Value` | `value: f64`, `quality: u32` | Finite numeric data and application-defined quality |
+| `Reading` | key, data, material revision | Current source or derived row |
+| `Mutation` | `Put` or `Delete` at a key | Last accepted write wins; absent-key deletion is a no-op |
+| `Membership` | selection, stream, group, role, `valid_from`, optional `valid_to`, context | A stream's effective-time contribution; interval is half-open |
+| `GraphSnapshot` | revision, selector texts, normalized memberships | Frozen query results; empty selectors retain their declaration |
+| `Operator` | ID/version, inputs, output-port map, window, function | One computation instance with exclusive output-stream ownership |
+| `Plan` | ID, graph snapshot, operators | Complete active configuration; plan IDs are immutable |
+| `Receipt` | `sequence: u64` | Durable request acceptance position, scoped to one database |
+| `Snapshot` | epoch, applied frontier, plan, stream partitions | Immutable committed relations |
+
+Source material revisions identify the inbox sequence that last changed the row.
+Derived material revisions identify the publication epoch that last changed it.
+Semantic no-ops keep their previous revision. These are not one interchangeable
+clock or unlimited historical row versions.
+
+## In-memory structures
+
+The snapshot maps stream IDs to shared, ordered stream partitions. Each partition
+is an `Arc<BTreeMap<(time, sample), Reading>>`. A candidate shares unchanged
+partitions with the old snapshot; changing a partition copies it. Range reads use
+the selected stream's ordered keys.
+
+The compiled plan has an output-stream-to-owner map, predecessor sets, and child
+lists. The scheduler uses a ready queue, remaining-predecessor counts, and bounded
+worker slots. It merges staged predecessor results before scheduling a consumer.
+Groups within one operator are evaluated sequentially.
+
+## DuckDB tables
+
+| Table | Role |
+| --- | --- |
+| `state` | Schema version, committed epoch, applied frontier, next sequence, active plan |
+| `inbox` | Accepted payloads and unique `(source, request_id)` retry identities |
+| `readings` | Current keyed source and derived rows |
+| `stream_kinds` | Reserved source/derived identities |
+| `plans`, `definitions` | Immutable declaration digests |
+| `changes` | Ordered signed full-row changes, by epoch and ordinal |
+| `lineage` | Per-operator committed execution records |
+| `provenance` | Durable RDF outbox and projection acknowledgment |
+
+The authoritative implementation is `src/store.rs`. Schema migrations, feed
+retention, archived segments, and unlimited transaction-time travel are absent.
+
+## Function boundary
+
+Python input columns are `role`, `stream`, `event_time_ns`, `sample_key`, `value`,
+`quality`, and serialized metadata `context`. The function receives a frame and
+context envelope, and returns a dictionary containing every declared port. Each
+port is a complete result frame with this ordered schema:
+
+```python
+{"event_time_ns": pl.Int64, "sample_key": pl.Int64,
+ "value": pl.Float64, "quality": pl.UInt32}
+```
+
+Rows must use the group timestamp and unique sample keys. Empty ports are valid
+and retract old output. Missing/extra ports, nulls, nonfinite values, or invalid
+keys fail the epoch. The module digest pins bytes, not a fully hermetic Python
+dependency environment.
+
+## Default bounds
+
+| Bound | Default | Scope |
+| --- | --- | --- |
+| Worker slots | 4 | Parallel operator tasks |
+| Requests per epoch | 128 | Contiguous accepted prefix |
+| Pending requests | 10,000 | Durable accepted-minus-applied backlog |
+| Normalized request bytes | 4 MiB | One accepted request |
+| Mutations per request | 10,000 | Native mutation request |
+| Selected input rows | 1,000,000 | One operator evaluation |
+| Output rows | 1,000,000 | One operator evaluation |
+| Affected groups | 100,000 | One operator evaluation |
+| Python timeout | 30 seconds | One subprocess/group invocation |
+| Python output/log file bound | 16 MiB | Each checked worker file; polled and checked after exit |
+| Background idle poll | 50 ms | Default Python `Engine.start` and Acquirium wrapper |
+| Timing history capacity | 0 | Disabled by default; opt-in count of epoch reports |
+
+The Acquirium wrapper separately caps input batches at 10,000 rows before
+last-row-wins normalization. Benchmarks intentionally override several defaults;
+their `config.json` records the effective settings. Rust exposes the full `Limits`
+structure; the current Python constructor exposes workers, epoch requests, and
+pending-request capacity.
+
+There is no hard OS memory limit, native computation timeout, completion-latency
+guarantee, or automatic disk retention. Python file bounds may overshoot briefly
+between polls. Group-level execution timeouts do not bound a whole epoch.
+
+## Runtime diagnostics
+
+`Processor.status()` includes engine frontiers, running/error state, the last epoch
+report, cumulative `stats`, timing-buffer capacity/occupancy, and uptime. Stats
+count committed epochs, requests, normalized source mutations, signed changes,
+evaluated groups, failed attempts, peak workers, and stage times. They reset with
+the processor lifetime and are not persisted.
+
+Set `report_capacity` when starting the driver to retain a bounded timing history.
+`take_reports()` drains it; `clock_ns()` has the same monotonic origin as each
+report's `completed_ns`. A full buffer evicts its oldest report and increments
+`reports_dropped` without blocking computation. The
+[benchmark guide](../../benchmarks/README.md#measurements-and-files) defines every
+reported timing boundary.

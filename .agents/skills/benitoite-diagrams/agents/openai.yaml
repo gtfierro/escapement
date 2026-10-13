@@ -1,0 +1,4 @@
+interface:
+  display_name: "Benitoite Diagrams"
+  short_description: "Create constraint-based diagrams with Benitoite"
+  default_prompt: "Use $benitoite-diagrams to create a Benitoite diagram from my description."

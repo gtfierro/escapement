@@ -2,7 +2,7 @@ use crate::{plan::compile, scheduler, store::Store, *};
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -41,6 +41,7 @@ pub struct Engine {
     epoch: Mutex<()>,
     executor: Arc<dyn Executor>,
     limits: Limits,
+    pub(crate) driver_active: AtomicBool,
 }
 
 impl Engine {
@@ -59,6 +60,7 @@ impl Engine {
             epoch: Mutex::new(()),
             executor,
             limits,
+            driver_active: AtomicBool::new(false),
         })
     }
 
@@ -103,6 +105,20 @@ impl Engine {
         Ok(self.store()?.snapshot.clone())
     }
 
+    /// Durable admission/publication frontiers, read under the same store lock.
+    pub fn status(&self) -> Result<EngineStatus> {
+        let store = self.store()?;
+        let next: u64 = store
+            .db
+            .query_row("SELECT next_seq FROM state", [], |r| r.get(0))?;
+        Ok(EngineStatus {
+            epoch: store.snapshot.epoch,
+            accepted: next - 1,
+            applied: store.snapshot.applied,
+            pending_requests: next - 1 - store.snapshot.applied,
+        })
+    }
+
     /// Waits for the running driver to publish the receipt. It does not run work.
     pub fn read_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
         let start = Instant::now();
@@ -130,6 +146,7 @@ impl Engine {
         &self,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Option<EpochReport>> {
+        let started = Instant::now();
         let _epoch = self.epoch.try_lock().map_err(|_| Error::Busy)?;
         let (old, requests) = {
             let store = self.store()?;
@@ -141,6 +158,10 @@ impl Engine {
         if requests.is_empty() {
             return Ok(None);
         }
+        let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let compute_started = Instant::now();
+        let request_count = requests.len();
+        let mut source_mutations = 0;
         let mut candidate = old.clone();
         candidate.epoch = old
             .epoch
@@ -154,6 +175,7 @@ impl Engine {
             candidate.applied = sequence;
             match request {
                 Request::Mutations { mutations } => {
+                    source_mutations += mutations.len();
                     for mutation in mutations {
                         source_keys.insert(mutation.key().clone());
                         match mutation {
@@ -204,7 +226,7 @@ impl Engine {
             }
         }
         let changes = scheduler::diff(&old, &evaluated.snapshot);
-        let report = EpochReport {
+        let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
             applied: evaluated.snapshot.applied,
             changes: changes.len(),
@@ -214,7 +236,16 @@ impl Engine {
                 .map(|l| (l.operator.clone(), l.groups.len()))
                 .collect(),
             peak_workers: evaluated.peak_workers,
+            requests: request_count,
+            source_mutations,
+            operator_ms: evaluated.operator_ms,
+            timings: EpochTimings {
+                prepare_ms,
+                compute_ms: compute_started.elapsed().as_secs_f64() * 1000.0,
+                ..EpochTimings::default()
+            },
         };
+        let publish_started = Instant::now();
         self.store()?.publish(
             evaluated.snapshot,
             &changes,
@@ -222,6 +253,8 @@ impl Engine {
             rebuild,
             before_commit,
         )?;
+        report.timings.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
+        report.timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(Some(report))
     }
 

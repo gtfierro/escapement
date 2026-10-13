@@ -1,0 +1,71 @@
+// Compare two complete states; shape distinguishes data from operations.
+canvas page 1000 680
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param step_gap: Length = 46
+style_set data fill:paper stroke:border stroke-width:1 corner-radius:0 color:ink font-size:19 line-height:28
+style_set operation fill:wash stroke:ink stroke-width:1.5 corner-radius:16 color:ink font-size:19 line-height:28
+style_set plain fill:none stroke:none color:ink font-size:18 line-height:26
+
+define Data(content: Text, width: Length = 280, height: Length = 100) {
+  rectangle box use:data
+  label box content
+  box.width == width
+  box.height == height
+}
+define Operation(content: Text, width: Length = 280, height: Length = 80) {
+  rectangle box use:operation
+  label box content
+  box.width == width
+  box.height == height
+}
+old_x: Data("X[1]  BEFORE\nA@1s = 20\nB@2s = 30")
+new_x: Data("X[2]  AFTER\nA@1s = 20\nB@2s = 10")
+change: Operation("Apply ΔX[2]\n− REMOVE B@2s = 30\n+ INSERT B@2s = 10", 240, 100)
+old_f: Operation("F(X[1])\n(20 + 30) / 2 = 25")
+new_f: Operation("F(X[2])\n(20 + 10) / 2 = 15")
+old_y: Data("Y[1]  BEFORE\nmean@0s = 25", height: 80)
+new_y: Data("Y[2]  AFTER\nmean@0s = 15", height: 80)
+diff: Operation("D  Compare rows\nY[2] − Y[1]", 240)
+rectangle spacer use:plain
+changes: Data("ΔY[2]  OUTPUT CHANGES\n− REMOVE mean@0s = 25\n+ INSERT mean@0s = 15", 420, 110)
+rectangle key use:plain
+label key Square boxes hold data; rounded boxes perform operations.\nFollow each snapshot down through F; compare the two result rows at D.
+column before {
+  items old_x.box old_f.box old_y.box
+  gap step_gap
+}
+column update {
+  items change.box spacer diff.box
+  gap step_gap
+}
+column after {
+  items new_x.box new_f.box new_y.box
+  gap step_gap
+}
+row comparison {
+  items before update after
+  gap 50
+}
+column composition {
+  items comparison changes.box key
+  gap 38
+}
+constraint geometry {
+  spacer.width == change.box.width
+  spacer.height == old_f.box.height
+  key.width == comparison.width
+  key.height == 60
+  center(composition, page)
+}
+edge integrate_old old_x.box.east -> change.box.west
+edge integrate_new change.box.east -> new_x.box.west
+edge evaluate_old old_x.box.south -> old_f.box.north
+edge result_old old_f.box.south -> old_y.box.north
+edge evaluate_new new_x.box.south -> new_f.box.north
+edge result_new new_f.box.south -> new_y.box.north
+edge compare_old old_y.box.east -> diff.box.west
+edge compare_new new_y.box.west -> diff.box.east
+edge emit diff.box.south -> changes.box.north

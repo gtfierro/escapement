@@ -98,15 +98,10 @@ Shared reads are allowed. Overlapping input windows do not by themselves create 
 
 Under complete read/write declarations, deterministic functions, and isolated state, task effects commute: applying A then B has the same result as B then A. This is a conditional scheduling argument, not automatic verification of arbitrary Python. Conservative stream-level domains are sufficient first; partition/time domains expose more parallelism when sound declarations are available.
 
-```mermaid
-flowchart LR
-    S[Shared source snapshot] --> A[Room A transform]
-    S --> B[Room B transform]
-    A --> AA[Room A alarm]
-    B --> BA[Room B alarm]
-    A --> T[Building total]
-    B --> T
-```
+![The running example extended to two rooms: Room R mean changes from 25 to 15 and clears its alarm; Room S mean stays at 20. A building sum waits for both means before replacing 45 with 35. All branches publish together.](docs/_generated/diagrams/parallel-dag.svg)
+
+This figure is generated from [Benitoite source](docs/diagrams/parallel-dag.bon)
+by the [book build pipeline](docs/how-to/build-the-book.md).
 
 The two room transforms can run concurrently. Each alarm starts when its own producer completes. The building total waits for both room transforms, even if one returned an empty delta. No level-wide barrier is needed. Fixed-bucket or entity groups within one transform can also run in parallel when they own disjoint output keys and their declared input context is complete. Splitting an undeclared global aggregate by room is not valid.
 

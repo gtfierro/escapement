@@ -4,6 +4,7 @@ mod executor;
 pub mod graph;
 mod model;
 mod plan;
+mod processor;
 mod scheduler;
 mod store;
 
@@ -12,6 +13,7 @@ pub use executor::{Executor, NativeExecutor, PythonExecutor};
 pub use model::*;
 pub use plan::digest as artifact_digest;
 pub use plan::validate_plan;
+pub use processor::{CompletedEpoch, Processor, ProcessorStats, ProcessorStatus};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

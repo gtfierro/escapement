@@ -1,0 +1,62 @@
+// The same A/B rows appear before and after metadata selection and bucketing.
+canvas page 1000 880
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+style_set frame fill:#ffffff stroke:border stroke-width:2 corner-radius:0
+style_set heading fill:none stroke:none color:ink font-size:20 font-weight:bold
+style_set row fill:paper stroke:border stroke-width:1 corner-radius:0 color:ink font-size:18 font-family:monospace
+
+define Relation(title: Text, fields: Text, a: Text, b: Text, width: Length) {
+  rectangle box use:frame
+  rectangle heading use:heading
+  label heading title
+  rectangle header use:row fill:#ffffff
+  label header fields
+  rectangle first use:row
+  label first a
+  rectangle second use:row fill:paper
+  label second b
+  same_width(heading, header, first, second)
+  heading.width == width
+  heading.height == 30
+  header.height == 42
+  same_height(first, second)
+  first.height == 52
+  column rows {
+    items heading header first second
+    gap 10
+  }
+  pack(box, rows, padding: 16)
+}
+readings: Relation("Readings in X[2]", "stream    time    value", "A         1s       20", "B         2s       10", 350)
+members: Relation("Frozen memberships in X[2]", "stream  room  role     valid", "A       R     temp     t ≥ 0s", "B       R     temp     t ≥ 0s", 470)
+selected: Relation("Selected bucket  |  Room R / 0s ≤ time < 10s", "stream    time    role    value", "A         1s     temp     20", "B         2s     temp     10", 590)
+rectangle rule fill:none stroke:none color:ink font-size:18
+label rule Match the stream; check membership validity at the reading's event time.
+rectangle mean fill:wash stroke:ink stroke-width:1.5 corner-radius:16 color:ink font-size:19 line-height:28
+label mean Mean operator\n(20 + 10) / 2 = 15
+rectangle output fill:paper stroke:border stroke-width:1 color:ink font-size:19 line-height:28
+label output mean port → room-mean stream\nResult row — mean@0s = 15
+row inputs {
+  items readings.box members.box
+  gap 48
+}
+column composition {
+  items rule inputs selected.box mean output
+  gap 38
+}
+constraint placement {
+  rule.width == inputs.width
+  rule.height == 30
+  mean.width == 720
+  mean.height == 82
+  output.width == mean.width
+  output.height == 70
+  center(composition, page)
+}
+edge reading_rows readings.box.south -> selected.box.north(0.2)
+edge membership_rows members.box.south -> selected.box.north(0.8)
+edge evaluate selected.box.south -> mean.north
+edge emit mean.south -> output.north

@@ -1,0 +1,220 @@
+# Local load experiments
+
+These are small, repeatable experiments for the embedded engine and Acquirium
+wrapper. The [Acquirium paper, §6.5](https://gtf.fyi/papers/acquirium2026saka.pdf)
+motivates two axes: concurrent lightweight apps and composed chain depth. Here,
+fanout uses independent thresholds; chains use a sum followed by identity sums,
+rather than the paper's increments. Inputs are selected through real Brick
+Turtle/SPARQL. The paper measures individual app processing; these experiments
+measure durable receipt-frontier publication for an atomic DAG epoch, including
+local storage. Results are not directly comparable. Graph resolution/setup is
+timed separately; this is not a reproduction of the paper's graph-query study.
+
+Run commands from the repository root:
+
+```sh
+uv sync --locked
+uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.toml
+uv run --locked python -m benchmarks.run --config benchmarks/workloads/backfill.toml
+```
+
+Each run creates a fresh folder in `benchmarks/results/`. Use `--output PATH` to
+name it; existing folders are refused. The DuckDB database is temporary and is
+removed after the engine closes, including ordinary failures and Ctrl-C. Use
+`--keep-database` to retain `state.duckdb` inside the result folder. Results are
+always retained. Force-killing a process can leave temporary files behind.
+
+## Watch performance while generating data
+
+Add `--progress` for a live terminal line about once a second. For example, this
+generates 60 batches of 20 readings and targets 20 batches per second (400
+readings/second). Actual duration grows if generation or admission falls behind:
+
+```sh
+uv run --locked python -m benchmarks.run \
+  --config benchmarks/workloads/fanout.toml --progress \
+  --set batches=60 --set batch_size=20 --set rate_hz=20.0
+```
+
+The line reports accepted and rejected batch counts, pending requests, applied
+source rows per second, completed epochs, cumulative publication p95, and the last
+epoch's duration. Rates cover the interval since the previous line; counts and
+latency percentiles cover measured load since warmup ended. Publication latency
+uses actual commit timestamps, not the time the terminal line was printed.
+If timing reports are lost, the live percentile reads `invalid`. A final
+`[drained ...]` line appears even for runs shorter than one second; correctness
+verification and the final summary follow it.
+
+Progress is sampled by the load harness, so slow generation/admission can delay
+printing. Enablement is recorded in `environment.json`; terminal output adds
+measurement overhead. Leave `--progress` off for quiet comparison runs. The
+[live sensor demo](../examples/live/README.md) instead displays changing sensor
+results and metadata edits, rather than performance telemetry.
+
+To observe overload, use `workloads/burst.toml` with `--progress`,
+`--set rate_hz=0`, and `--set max_pending_requests=8`. The benchmark counts capacity
+rejections and continues without retrying those offered batches, so watch
+`rejected` alongside throughput. Results and detailed CSV/JSON files are saved
+after each run.
+
+## Workloads and sweeps
+
+| Config | Measures |
+| --- | --- |
+| `workloads/ingest.toml` | Durable ingestion/publication with no derived operators |
+| `workloads/fanout.toml` | Independent threshold branches; vary `width` and `workers` |
+| `workloads/chain.toml` | Dependent operators; vary `depth` |
+| `workloads/burst.toml` | Several batches offered together at a fixed average rate |
+| `workloads/backfill.toml` | Old timestamps and corrections to previously accepted keys |
+
+The source generator uses a fixed seed, nanosecond event times, and finite numeric
+values. Event time advances independently of the host clock. `late_every` shifts
+every Nth batch into older history; `correction_every` reuses the previous accepted
+batch's keys with new values. Corrections take precedence when both are due. The
+final oracle includes warmup, corrections, and accepted data only. Every source
+and terminal output relation must match it exactly for a run to pass.
+
+```sh
+# Sweep independent branches; every case/repeat gets a fresh Python process/DB.
+uv run --locked python -m benchmarks.sweep \
+  --config benchmarks/workloads/fanout.toml \
+  --dimension width --values 1,10,50,100,200 --repeats 3 \
+  --output benchmarks/results/fanout-sweep
+
+# Sweep dependent chain length.
+uv run --locked python -m benchmarks.sweep \
+  --config benchmarks/workloads/chain.toml \
+  --dimension depth --values 1,5,10,20 --repeats 3 \
+  --output benchmarks/results/chain-sweep
+
+# Equivalent Python functions. Start small: workers currently spawn per group.
+uv run --locked python -m benchmarks.run \
+  --config benchmarks/workloads/chain.toml \
+  --set 'backend="python"' --set depth=2 --set batches=10 \
+  --set warmup_batches=1 --set batch_size=1 --set streams=1 --set rate_hz=1.0
+
+# Offer batches as quickly as this producer can submit them, with a small inbox.
+uv run --locked python -m benchmarks.run \
+  --config benchmarks/workloads/burst.toml \
+  --set rate_hz=0 --set max_pending_requests=8
+
+uv run --locked python -m benchmarks.summarize benchmarks/results \
+  --output benchmarks/results/comparison.csv
+```
+
+`--set name=value` accepts TOML literals; strings need quotes as shown. See
+[`config.py`](config.py) for all defaults. `rate_hz` is **batches per second**;
+multiply by `batch_size` for the target offered row rate. Zero disables pacing.
+`burst_batches` controls how many requests share a deadline. `batches` bounds the
+experiment; `warmup_batches` are admitted and drained before timing starts.
+Unpaced runs have no offer deadlines; scheduling distributions are empty.
+
+Deadlines are fixed relative to the start of load. A late producer never resets
+the schedule to hide delay. There is one synchronous admission producer; this
+does not simulate unlimited concurrent clients. Capacity rejection drops that
+offered batch, records it, and continues without retry. An `ok` run may contain
+rejections: inspect acceptance, completion, achieved rates, scheduling slip and
+backlog together. A slow producer can miss its target without filling the inbox.
+
+## Measurements and files
+
+| Artifact | Contents |
+| --- | --- |
+| `config.json`, `environment.json` | Effective settings, seed, versions, native debug flag, host, source digest and Git state |
+| `metadata.ttl`, `plan.json` | Exact graph fixture, resolved memberships and DAG, including Python artifact digest |
+| `requests.csv` | Offered batch deadlines, call entry/return, acceptance/rejection, receipt sequence and completion |
+| `epochs.jsonl` | Committed epoch frontiers, counts, stage times, per-operator times and evaluated groups |
+| `backlog.csv` | Sampled accepted/applied frontiers and pending requests |
+| `summary.json` | Rates, p50/p95/p99/max latency, counts, drain time, CPU/RSS, disk size and correctness result |
+
+All request and completion timestamps use the **same Rust monotonic clock**.
+Completion is sampled just after `Engine.step()` returns, after commit. Reports
+are collected later; polling delay does not inflate publication timestamps.
+
+- `admission_ms`: wrapper call entry to receipt return; includes normalization
+  and durable inbox work. Accepted calls only; rejections remain in raw CSV.
+- `publication_ms`: wrapper call entry to the first committed epoch frontier
+  covering that receipt. It includes admission, waiting, computation and commit.
+  An epoch may supersede several writes to the same key; this is not a promise
+  that every intermediate value was emitted. Commit can precede receipt return.
+- `schedule_slip_ms`: intended offer deadline to wrapper call entry, including
+  generator cost and accumulated submission delay.
+- `scheduled_publication_ms`: intended deadline to publication, exposing delay
+  that a closed producer might otherwise hide.
+- `accepted_rows_per_load_s`: accepted input rows / actual offering interval.
+  `published_mutations_per_elapsed_s`: applied normalized source mutations /
+  offering-plus-observed-drain interval. These are not derived-output rates.
+- Runtime stage times are elapsed wall time. `prepare_ms` reads the prefix;
+  `compute_ms` applies requests, schedules/diffs the DAG; `publish_ms` includes
+  store-lock wait and transaction publication. `total_ms` covers the whole step.
+  Per-operator time includes input selection and diff, but excludes dependency
+  wait. Parallel operator times can sum to more than epoch compute time.
+
+Warmup/activation epochs are excluded from latency and runtime totals. Measured
+history still contains warmup data, intentionally. Percentiles use linear
+interpolation over individual requests, not averages of epoch percentiles.
+Backlog is sampled and may miss brief peaks. CPU deltas exclude setup, warmup and
+verification; parent CPU includes both engine and harness. Parent peak RSS is a
+process-lifetime high-water mark, including setup/warmup. Child peak RSS is the
+largest child, not simultaneous aggregate worker memory. Disk size is measured
+after closing DuckDB and before temporary cleanup.
+
+Timing collection uses a bounded runtime buffer. `report_capacity` defaults to
+4096; the harness drains it during pacing/admission/drain. Any overflow increments
+`reports_dropped`, invalidates all publication latency samples for that run, and
+makes the command exit unsuccessfully. Runtime counters still accumulate. Failed
+computations do not count as committed epochs; `failed_attempts` records them.
+Failures write partial results and return a nonzero exit code. `drain_timeout`
+bounds the polling wait, not shutdown of already-running native computation.
+
+The harness holds finite request/report/oracle lists until completion. Its memory,
+sampling and Python normalization costs are part of this embedded benchmark.
+The core currently holds all relations in RAM, scans selected histories and writes
+changed rows individually. This measures the current implementation, not a
+capacity guarantee or an archive/tiering implementation.
+
+## Build mode and interpretation
+
+Editable `uv sync` builds use **dev** mode. They are useful for smoke tests; compare
+performance with a consistently built release extension. `environment.json`
+records the compiled extension's `debug_assertions` flag, which is a build hint,
+not a complete compiler-options record. A release wheel uses the configured
+release profile:
+
+```sh
+uv build --wheel --out-dir /tmp/softsensor-bench-wheels
+uv pip install --reinstall /tmp/softsensor-bench-wheels/softsensor_core-*.whl
+# Use the installed wheel without uv restoring the editable dev installation.
+.venv/bin/python -m benchmarks.run --config benchmarks/workloads/fanout.toml
+```
+
+Keep the compiler/profile, hardware, seed, batch size, pacing, historical size,
+worker count and sampling settings with any comparison. Run repetitions on an
+otherwise idle machine. A width sweep changes the number of operators sharing a
+fixed sensor set; it does not increase source rate. A depth sweep keeps input rate
+fixed. Use the ingest baseline to see the storage/admission floor, and compare
+native/Python runs with the same DAG and data. The source digest describes files
+on disk; rebuild after Rust edits (`uv sync --locked --reinstall-package
+softsensor-core`) so the extension matches them.
+
+The first suite deliberately stays small: metadata redeployment under load,
+graph-model-size sweeps, long-lived retention, multiple producers and crash/restart
+load experiments can be added as separate workloads once these baselines are useful.
+
+## Runtime stats without this harness
+
+```python
+from softsensor.acquirium import AcquiriumProcessor
+
+with AcquiriumProcessor("sensors.duckdb", report_capacity=1024) as processor:
+    status = processor.status()
+    print(status["engine"]["pending_requests"], status["stats"])
+    reports = processor.take_reports()  # Drain diagnostic history; counters stay.
+    timestamp_ns = processor.clock_ns()  # Same origin as completed_ns in reports.
+```
+
+The native Python API also accepts `Engine.start(report_capacity=...)`; Rust uses
+`Processor::start_with_reports`. History is disabled by default (`0`), while
+counters and the latest epoch report remain available. Stats reset when a driver
+starts; they are not persisted or a substitute for the durable change feed. The
+buffer is bounded by report count; each report has one timing entry per operator.

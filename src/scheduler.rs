@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, mpsc},
     thread,
+    time::Instant,
 };
 
 type InputKey = (String, Key);
@@ -52,6 +53,7 @@ fn same_input(a: Option<&InputRow>, b: Option<&InputRow>) -> bool {
 struct TaskResult {
     streams: Snapshot,
     lineage: Lineage,
+    elapsed_ms: f64,
 }
 
 fn evaluate_node(
@@ -62,6 +64,7 @@ fn evaluate_node(
     rebuild: bool,
     limits: &Limits,
 ) -> Result<TaskResult> {
+    let started = Instant::now();
     let plan = candidate.plan.as_ref().expect("active plan");
     let unchanged = !rebuild
         && bindings(plan, op).iter().all(|m| {
@@ -207,6 +210,7 @@ fn evaluate_node(
     };
     let changed_rows = diff(&previous, &staged).len();
     Ok(TaskResult {
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         streams: staged,
         lineage: Lineage {
             epoch: candidate.epoch,
@@ -226,6 +230,7 @@ pub(crate) struct Evaluation {
     pub snapshot: Snapshot,
     pub lineage: Vec<Lineage>,
     pub peak_workers: usize,
+    pub operator_ms: BTreeMap<String, f64>,
 }
 
 pub(crate) fn evaluate(
@@ -240,6 +245,7 @@ pub(crate) fn evaluate(
             snapshot: candidate,
             lineage: Vec::new(),
             peak_workers: 0,
+            operator_ms: BTreeMap::new(),
         });
     };
     let compiled = compile(&plan)?;
@@ -252,6 +258,7 @@ pub(crate) fn evaluate(
     let (sender, receiver) = mpsc::channel();
     let mut lineage = Vec::new();
     let mut peak = 0;
+    let mut operator_ms = BTreeMap::new();
     thread::scope(|scope| -> Result<()> {
         let mut running = 0;
         let mut completed = 0;
@@ -285,6 +292,7 @@ pub(crate) fn evaluate(
             completed += 1;
             match result {
                 Ok(result) if failure.is_none() => {
+                    operator_ms.insert(plan.operators[index].id.clone(), result.elapsed_ms);
                     for (stream, rows) in result.streams.streams {
                         candidate.streams.insert(stream, rows);
                     }
@@ -318,6 +326,7 @@ pub(crate) fn evaluate(
         snapshot: candidate,
         lineage,
         peak_workers: peak,
+        operator_ms,
     })
 }
 

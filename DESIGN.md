@@ -1,6 +1,6 @@
 # Softsensor Core — proposed design
 
-Earlier architecture, 2026-10-12. The in-house choice remains, but [CORE.md](CORE.md) supersedes this document's per-binding scheduling and publication design with parallel computation inside atomic epochs. No engine has been implemented or benchmarked.
+Earlier architecture, 2026-10-12. The in-house choice remains, but [CORE.md](CORE.md) supersedes this document's per-binding scheduling and publication design with parallel computation inside atomic epochs. The text below preserves the proposal; the [implementation guide](docs/implementation.md) and [benchmark guide](benchmarks/README.md) describe the code and measurements now available.
 
 **Decision.** Build a single-node Rust service around an in-house durable scheduler that recomputes affected time windows. Expose the same core through Python bindings. Use Arrow batches for arbitrary Python/Polars transforms, DuckDB for local storage and SQL execution, and versioned archive manifests for S3/Parquet or PostgreSQL history. Native operators may later implement the same execution contract. Feldera, DBSP, and a general incremental SQL compiler are outside the implementation baseline.
 

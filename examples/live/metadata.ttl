@@ -1,0 +1,37 @@
+@prefix ex: <urn:demo:> .
+@prefix brick: <https://brickschema.org/schema/Brick#> .
+@prefix ref: <https://brickschema.org/schema/Brick/ref#> .
+
+ex:building a brick:Building .
+ex:room_r a brick:Room ; brick:isPartOf ex:building .
+ex:room_s a brick:Room ; brick:isPartOf ex:building .
+
+# Physical points and their stored stream references. The generator only knows
+# the stream IDs; this graph decides which room receives each sensor's readings.
+ex:sensor_r1 a brick:Temperature_Sensor ;
+    brick:hasLocation ex:room_r ;
+    ref:hasExternalReference <urn:demo:stream:r1> .
+
+ex:sensor_r2 a brick:Temperature_Sensor ;
+    brick:hasLocation ex:room_r ;
+    ref:hasExternalReference <urn:demo:stream:r2> .
+
+ex:sensor_s1 a brick:Temperature_Sensor ;
+    brick:hasLocation ex:room_s ;
+    ref:hasExternalReference <urn:demo:stream:s1> .
+
+# Derived points also have metadata. The hottest-room operator selects these
+# mean streams through SPARQL; the engine recognizes their producing operators.
+ex:room_r_mean a ex:RoomMean ;
+    brick:hasLocation ex:room_r ;
+    ref:hasExternalReference <urn:demo:derived:room-r-mean> .
+
+ex:room_s_mean a ex:RoomMean ;
+    brick:hasLocation ex:room_s ;
+    ref:hasExternalReference <urn:demo:derived:room-s-mean> .
+
+ex:hottest_room a ex:HottestRoom ;
+    ref:hasExternalReference <urn:demo:derived:hottest-room> .
+
+ex:high_temperature_alarm a ex:HighTemperatureAlarm ;
+    ref:hasExternalReference <urn:demo:derived:high-temperature-alarm> .
