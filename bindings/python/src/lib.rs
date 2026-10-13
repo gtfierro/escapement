@@ -71,6 +71,35 @@ impl Receipt {
     }
 }
 
+impl From<core::Receipt> for Receipt {
+    fn from(receipt: core::Receipt) -> Self {
+        Self {
+            sequence: receipt.sequence,
+        }
+    }
+}
+
+impl From<&Receipt> for core::Receipt {
+    fn from(receipt: &Receipt) -> Self {
+        Self {
+            sequence: receipt.sequence,
+        }
+    }
+}
+
+fn key(stream: String, time: i64, sample: i64) -> core::Key {
+    core::Key {
+        stream,
+        time,
+        sample,
+    }
+}
+
+fn timeout(seconds: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| PyValueError::new_err("timeout must be finite, nonnegative and representable"))
+}
+
 /// A source upsert or deletion, identified by stream, time and sample key.
 #[pyclass(name = "Mutation", module = "softsensor._native", frozen)]
 struct Mutation {
@@ -84,11 +113,7 @@ impl Mutation {
     fn put(stream: String, event_time_ns: i64, value: f64, sample_key: i64, quality: u32) -> Self {
         Self {
             inner: core::Mutation::Put {
-                key: core::Key {
-                    stream,
-                    time: event_time_ns,
-                    sample: sample_key,
-                },
+                key: key(stream, event_time_ns, sample_key),
                 data: core::Value { value, quality },
             },
         }
@@ -98,11 +123,7 @@ impl Mutation {
     fn delete(stream: String, event_time_ns: i64, sample_key: i64) -> Self {
         Self {
             inner: core::Mutation::Delete {
-                key: core::Key {
-                    stream,
-                    time: event_time_ns,
-                    sample: sample_key,
-                },
+                key: key(stream, event_time_ns, sample_key),
             },
         }
     }
@@ -168,11 +189,7 @@ impl Snapshot {
     #[pyo3(signature = (stream, event_time_ns, *, sample_key=0))]
     fn value(&self, stream: String, event_time_ns: i64, sample_key: i64) -> Option<f64> {
         self.inner
-            .get(&core::Key {
-                stream,
-                time: event_time_ns,
-                sample: sample_key,
-            })
+            .get(&key(stream, event_time_ns, sample_key))
             .map(|r| r.data.value)
     }
     #[pyo3(signature = (stream=None))]
@@ -238,12 +255,7 @@ impl Processor {
 
     #[pyo3(signature = (receipt, *, timeout=30.0))]
     fn read_after(&self, py: Python<'_>, receipt: &Receipt, timeout: f64) -> PyResult<Snapshot> {
-        let timeout = Duration::try_from_secs_f64(timeout).map_err(|_| {
-            PyValueError::new_err("timeout must be finite, nonnegative and representable")
-        })?;
-        let receipt = core::Receipt {
-            sequence: receipt.sequence,
-        };
+        let (receipt, timeout) = (receipt.into(), self::timeout(timeout)?);
         Ok(Snapshot {
             inner: py
                 .detach(|| self.inner.read_after(receipt, timeout))
@@ -321,9 +333,7 @@ impl Engine {
         let receipt = py
             .detach(|| engine.submit(&source, &request_id, core::Request::Mutations { mutations }))
             .map_err(error)?;
-        Ok(Receipt {
-            sequence: receipt.sequence,
-        })
+        Ok(receipt.into())
     }
 
     #[pyo3(signature = (request_id, plan, *, source="admin"))]
@@ -342,9 +352,7 @@ impl Engine {
                 engine.submit(source, &request_id, core::Request::Activate { plan })
             })
             .map_err(error)?;
-        Ok(Receipt {
-            sequence: receipt.sequence,
-        })
+        Ok(receipt.into())
     }
 
     fn step(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -381,12 +389,7 @@ impl Engine {
     #[pyo3(signature = (receipt, *, timeout=0.0))]
     fn read_after(&self, py: Python<'_>, receipt: &Receipt, timeout: f64) -> PyResult<Snapshot> {
         let engine = self.engine()?;
-        let timeout = Duration::try_from_secs_f64(timeout).map_err(|_| {
-            PyValueError::new_err("timeout must be finite, nonnegative and representable")
-        })?;
-        let receipt = core::Receipt {
-            sequence: receipt.sequence,
-        };
+        let (receipt, timeout) = (receipt.into(), self::timeout(timeout)?);
         Ok(Snapshot {
             inner: py
                 .detach(|| engine.read_after(receipt, timeout))
@@ -429,11 +432,7 @@ impl Engine {
         epoch: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
         let engine = self.engine()?;
-        let key = core::Key {
-            stream,
-            time: event_time_ns,
-            sample: sample_key,
-        };
+        let key = key(stream, event_time_ns, sample_key);
         to_python(
             py,
             py.detach(|| engine.explain(&key, epoch)).map_err(error)?,

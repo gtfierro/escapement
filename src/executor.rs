@@ -1,8 +1,8 @@
 use crate::*;
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use duckdb::arrow::{
-    array::{Array, ArrayRef, Float64Array, Int64Array, StringArray, UInt32Array},
-    datatypes::{DataType, Field, Schema},
+    array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringArray, UInt32Array},
+    datatypes::{DataType, Field, Float64Type, Int64Type, Schema, UInt32Type},
     record_batch::RecordBatch,
 };
 use std::{
@@ -204,13 +204,16 @@ impl Executor for PythonExecutor {
             .stderr(log)
             .spawn()?;
         let started = Instant::now();
-        let outcome = loop {
-            let oversized = ["output.arrow", "ports.json", "worker.log"]
+        let oversized = || {
+            ["output.arrow", "ports.json", "worker.log"]
                 .iter()
                 .any(|file| {
                     fs::metadata(temp.path().join(file))
                         .is_ok_and(|m| m.len() > self.max_output_bytes)
-                });
+                })
+        };
+        let outcome = loop {
+            let oversized = oversized();
             if oversized || started.elapsed() >= self.timeout {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -233,10 +236,9 @@ impl Executor for PythonExecutor {
                 }
             }
         }?;
-        for name in ["output.arrow", "ports.json", "worker.log"] {
-            if fs::metadata(temp.path().join(name)).is_ok_and(|m| m.len() > self.max_output_bytes) {
-                return Err(Error::Capacity("worker output bytes".into()));
-            }
+        // Files can grow between the last poll and the worker's exit.
+        if oversized() {
+            return Err(Error::Capacity("worker output bytes".into()));
         }
         if !outcome.success() {
             let mut log = String::new();
@@ -272,31 +274,12 @@ impl Executor for PythonExecutor {
             if batch.columns().iter().any(|array| array.null_count() != 0) {
                 return Err(invalid("null worker output"));
             }
-            let ports = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("checked schema");
-            let times = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("checked schema");
-            let samples = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("checked schema");
-            let values = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("checked schema");
-            let qualities = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .expect("checked schema");
+            // Types were checked against the schema above.
+            let ports = batch.column(0).as_string::<i32>();
+            let times = batch.column(1).as_primitive::<Int64Type>();
+            let samples = batch.column(2).as_primitive::<Int64Type>();
+            let values = batch.column(3).as_primitive::<Float64Type>();
+            let qualities = batch.column(4).as_primitive::<UInt32Type>();
             for index in 0..batch.num_rows() {
                 output
                     .get_mut(ports.value(index))

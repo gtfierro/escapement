@@ -49,7 +49,7 @@ Groups within one operator are evaluated sequentially.
 | `stream_kinds` | Reserved source/derived identities |
 | `plans`, `definitions` | Immutable declaration digests |
 | `epochs` | Applied frontier per published epoch |
-| `activations` | Every activated plan declaration and digest, by publishing epoch |
+| `activations` | Every activated plan declaration, by publishing epoch; `history` derives its digest |
 | `executions` | Operators that invoked their function per epoch, with group and changed-row counts |
 | `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal |
 

@@ -3,7 +3,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct CompiledPlan {
-    pub parents: Vec<BTreeSet<usize>>,
+    /// Distinct producer operators each operator reads from.
+    pub indegree: Vec<usize>,
     pub children: Vec<Vec<usize>>,
     pub owners: BTreeMap<String, usize>,
 }
@@ -175,7 +176,8 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
             children[parent].push(index);
         }
     }
-    let mut remaining: Vec<_> = parents.iter().map(BTreeSet::len).collect();
+    let indegree: Vec<_> = parents.iter().map(BTreeSet::len).collect();
+    let mut remaining = indegree.clone();
     let mut ready: Vec<_> = remaining
         .iter()
         .enumerate()
@@ -195,7 +197,7 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
         return Err(invalid("dataflow must be acyclic"));
     }
     Ok(CompiledPlan {
-        parents,
+        indegree,
         children,
         owners,
     })

@@ -73,6 +73,10 @@ impl Membership {
     pub fn contains(&self, t: i64) -> bool {
         t >= self.valid_from && self.valid_to.is_none_or(|end| t < end)
     }
+    /// Whether the half-open validity overlaps the inclusive range [start, end].
+    pub fn overlaps(&self, start: i64, end: i64) -> bool {
+        self.valid_from <= end && self.valid_to.is_none_or(|to| start < to)
+    }
 }
 
 /// Stream sets resolved outside the core, by selection handle. The core never
@@ -189,7 +193,8 @@ type StreamPartition = Arc<BTreeMap<(i64, i64), Reading>>;
 pub struct Snapshot {
     pub epoch: u64,
     pub applied: u64,
-    pub plan: Option<Plan>,
+    /// Shared: snapshots are cloned per task and per read.
+    pub plan: Option<Arc<Plan>>,
     /// Copy-on-write per-stream partitions. Worker snapshots share unchanged data.
     pub(crate) streams: BTreeMap<String, StreamPartition>,
 }
@@ -208,23 +213,36 @@ impl Snapshot {
         if start.zip(end).is_some_and(|(start, end)| start > end) {
             return Err(invalid("query start must not exceed end"));
         }
-        let Some(rows) = self.streams.get(stream) else {
-            return Ok(Vec::new());
-        };
-        let lower = start.map_or(Bound::Unbounded, |t| Bound::Included((t, i64::MIN)));
-        let upper = end.map_or(Bound::Unbounded, |t| Bound::Excluded((t, i64::MIN)));
-        let range = rows.range((lower, upper));
+        let range = self.range(stream, start, end);
         Ok(if descending {
-            range
-                .rev()
-                .take(limit)
-                .map(|(_, row)| row.clone())
-                .collect()
+            range.rev().take(limit).cloned().collect()
         } else {
-            range.take(limit).map(|(_, row)| row.clone()).collect()
+            range.take(limit).cloned().collect()
         })
     }
 
+    /// Readings of one stream with event time in [start, end), in key order.
+    pub fn range(
+        &self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> impl DoubleEndedIterator<Item = &Reading> {
+        let lower = start.map_or(Bound::Unbounded, |t| Bound::Included((t, i64::MIN)));
+        let upper = end.map_or(Bound::Unbounded, |t| Bound::Excluded((t, i64::MIN)));
+        self.streams
+            .get(stream)
+            .into_iter()
+            .flat_map(move |rows| rows.range((lower, upper)).map(|(_, row)| row))
+    }
+    /// Whether both snapshots share one stream's partition (or both lack it).
+    pub(crate) fn shares(&self, other: &Snapshot, stream: &str) -> bool {
+        match (self.streams.get(stream), other.streams.get(stream)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
     pub fn readings(&self, stream: &str) -> Vec<Reading> {
         self.streams
             .get(stream)
@@ -338,28 +356,22 @@ pub struct Derivation {
     pub memberships: Vec<Membership>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct EpochReport {
     pub epoch: u64,
     pub applied: u64,
     pub changes: usize,
-    pub evaluated_groups: BTreeMap<String, usize>,
     pub peak_workers: usize,
-    #[serde(default)]
     pub requests: usize,
-    #[serde(default)]
     pub source_mutations: usize,
-    #[serde(default)]
     pub timings: EpochTimings,
     /// Per-operator work, including input selection/diff; excludes dependency wait.
-    #[serde(default)]
     pub operator_ms: BTreeMap<String, f64>,
     /// Every operator of the active plan, including those with nothing to do.
-    #[serde(default)]
     pub executions: Vec<Execution>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct EpochTimings {
     pub prepare_ms: f64,
     pub compute_ms: f64,

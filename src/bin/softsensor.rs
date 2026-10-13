@@ -40,11 +40,13 @@ enum Command {
     },
 }
 
+const MAX_COMMAND_BYTES: u64 = 5 * 1024 * 1024;
+
 fn json<T: Serialize>(value: T) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(value)?)
 }
 fn snapshot(snapshot: Snapshot) -> Result<serde_json::Value> {
-    json(
+    Ok(
         serde_json::json!({"epoch": snapshot.epoch, "applied": snapshot.applied,
         "plan": snapshot.plan, "readings": snapshot.all_readings().collect::<Vec<_>>() }),
     )
@@ -90,12 +92,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut reader = stdin.lock();
     loop {
         let mut bytes = Vec::new();
-        let mut bounded = std::io::Read::take(&mut reader, 5 * 1024 * 1024 + 1);
+        let mut bounded = std::io::Read::take(&mut reader, MAX_COMMAND_BYTES + 1);
         let n = bounded.read_until(b'\n', &mut bytes)?;
         if n == 0 {
             break;
         }
-        if n > 5 * 1024 * 1024 {
+        if n as u64 > MAX_COMMAND_BYTES {
             return Err("command line exceeds 5 MiB".into());
         }
         let result = serde_json::from_slice::<Command>(&bytes)

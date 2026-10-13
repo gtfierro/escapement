@@ -1,7 +1,7 @@
 use crate::{
     plan::{bindings, compile},
     scheduler,
-    store::Store,
+    store::{self, Store},
     *,
 };
 use std::{
@@ -110,8 +110,11 @@ impl Engine {
                 validate_plan(plan)?;
             }
         }
+        // Serialize and hash before taking the store lock.
+        let payload = serde_json::to_string(&request)?;
+        let hash = store::request_digest(payload.as_bytes());
         self.store()?
-            .submit(source, request_id, &request, &self.limits)
+            .submit(source, request_id, &request, &payload, &hash, &self.limits)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -121,9 +124,7 @@ impl Engine {
     /// Durable admission/publication frontiers, read under the same store lock.
     pub fn status(&self) -> Result<EngineStatus> {
         let store = self.store()?;
-        let next: u64 = store
-            .db
-            .query_row("SELECT next_seq FROM state", [], |r| r.get(0))?;
+        let next = store.next_seq;
         Ok(EngineStatus {
             epoch: store.snapshot.epoch,
             accepted: next - 1,
@@ -181,7 +182,6 @@ impl Engine {
             .checked_add(1)
             .ok_or_else(|| invalid("epoch overflow"))?;
         let mut activated = false;
-        let mut source_keys = BTreeSet::new();
         // Apply the exact accepted prefix in order. Multiple plan activations in
         // one epoch resolve to its final plan; intermediate states stay invisible.
         for (sequence, request) in requests {
@@ -190,14 +190,19 @@ impl Engine {
                 Request::Mutations { mutations } => {
                     source_mutations += mutations.len();
                     for mutation in mutations {
-                        source_keys.insert(mutation.key().clone());
                         match mutation {
                             Mutation::Put { key, data } => {
-                                if candidate.get(&key).is_none_or(|old| old.data != data) {
+                                if candidate.get(&key).is_none_or(|row| row.data != data) {
+                                    // Writes that cancel within an epoch keep
+                                    // their last material revision.
+                                    let revision = old
+                                        .get(&key)
+                                        .filter(|row| row.data == data)
+                                        .map_or(sequence, |row| row.revision);
                                     candidate.put(Reading {
                                         key,
                                         data,
-                                        revision: sequence,
+                                        revision,
                                     });
                                 }
                             }
@@ -206,7 +211,7 @@ impl Engine {
                     }
                 }
                 Request::Activate { plan } => {
-                    candidate.plan = Some(plan);
+                    candidate.plan = Some(Arc::new(plan));
                     activated = true;
                 }
             }
@@ -215,38 +220,19 @@ impl Engine {
         if activated && let Some(plan) = &candidate.plan {
             // Redefined and removed operators lose their outputs, which also
             // handles changed ports and bucket geometry without stale keys.
-            let (operators, cleared) = scheduler::activation_changes(old.plan.as_ref(), plan);
+            let (operators, cleared) = scheduler::activation_changes(old.plan.as_deref(), plan);
             for stream in cleared {
                 candidate.streams.remove(&stream);
             }
             rebuilt = operators;
         }
-        let mut evaluated =
+        let evaluated =
             scheduler::evaluate(&old, candidate, &self.executor, &rebuilt, &self.limits)?;
-        // Several accepted writes can cancel within one epoch. A semantic no-op
-        // retains its last material revision, both in the cache and on disk.
-        for key in source_keys {
-            let Some(previous) = old.get(&key) else {
-                continue;
-            };
-            if evaluated
-                .snapshot
-                .get(&previous.key)
-                .is_some_and(|row| row.data == previous.data && row.revision != previous.revision)
-            {
-                evaluated.snapshot.put(previous.clone());
-            }
-        }
         let changes = scheduler::diff(&old, &evaluated.snapshot);
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
             applied: evaluated.snapshot.applied,
             changes: changes.len(),
-            evaluated_groups: evaluated
-                .executions
-                .iter()
-                .map(|e| (e.operator.clone(), e.groups))
-                .collect(),
             peak_workers: evaluated.peak_workers,
             requests: request_count,
             source_mutations,
@@ -283,22 +269,11 @@ impl Engine {
         if epoch > latest {
             return Err(invalid("epoch has not been published"));
         }
-        // The latest epoch is already in memory; history is replayed from disk.
-        let as_of = |streams: &[&str], start: i64, end: i64| -> Result<Snapshot> {
-            if epoch == latest {
-                Ok(store.snapshot.clone())
-            } else {
-                store.readings_as_of(streams, start, end, epoch)
-            }
-        };
+        let as_of = |streams: &[&str], start, end| store.readings_as_of(streams, start, end, epoch);
         let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key).cloned() else {
             return Ok(None);
         };
-        let plan = if epoch == latest {
-            store.snapshot.plan.clone()
-        } else {
-            store.plan_at(epoch)?
-        };
+        let plan = store.plan_at(epoch)?;
         let owner = plan
             .as_ref()
             .map(|plan| compile(plan).map(|compiled| compiled.owners.get(&key.stream).copied()))

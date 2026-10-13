@@ -148,7 +148,7 @@ impl Processor {
 
     /// A shared Rust/Python monotonic clock for benchmark correlation.
     pub fn clock_ns(&self) -> u64 {
-        self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+        elapsed_ns(self.started)
     }
 
     /// Drain the timing buffer. Counters remain cumulative. Not a durable feed;
@@ -265,7 +265,7 @@ fn drive(
         }
         drop(state);
         let result = engine.step();
-        let completed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let completed_ns = elapsed_ns(started);
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok(Some(report)) => {
@@ -274,7 +274,8 @@ fn drive(
                 stats.requests += report.requests as u64;
                 stats.source_mutations += report.source_mutations as u64;
                 stats.changes += report.changes as u64;
-                stats.evaluated_groups += report.evaluated_groups.values().sum::<usize>() as u64;
+                stats.evaluated_groups +=
+                    report.executions.iter().map(|e| e.groups).sum::<usize>() as u64;
                 stats.peak_workers = stats.peak_workers.max(report.peak_workers);
                 stats.prepare_ms += report.timings.prepare_ms;
                 stats.compute_ms += report.timings.compute_ms;
@@ -308,4 +309,8 @@ fn drive(
             }
         }
     }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }

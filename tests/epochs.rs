@@ -335,7 +335,15 @@ fn shared_sources_run_in_parallel_and_diamond_waits() {
     executor.done.lock().unwrap().clear();
     ingest(&engine, "second", vec![put(B, 3, 20.0), put(C, 1, 40.0)]);
     let report = engine.step().unwrap().unwrap();
-    assert_eq!(report.evaluated_groups["building"], 1);
+    let groups = |id: &str| {
+        report
+            .executions
+            .iter()
+            .find(|e| e.operator == id)
+            .unwrap()
+            .groups
+    };
+    assert_eq!(groups("building"), 1);
     assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
     assert_eq!(value(&engine.snapshot().unwrap(), TOTAL), Some(50.0));
 }
@@ -410,8 +418,8 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     let history_len = engine.history(0, 1000).unwrap().len();
     let receipt = ingest(&engine, "correction", vec![put(B, 3, 20.0)]);
     assert!(matches!(
-        engine.step_at_commit(|| Err(Error::InjectedFailure)),
-        Err(Error::InjectedFailure)
+        engine.step_at_commit(|| Err(Error::Execution("injected".into()))),
+        Err(Error::Execution(_))
     ));
     assert_eq!(engine.snapshot().unwrap().epoch, before.epoch);
     assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), feed_len);

@@ -9,8 +9,8 @@ use std::{
     time::Instant,
 };
 
-type InputKey = (String, Key);
-type InputRelation = BTreeMap<InputKey, InputRow>;
+/// Selected input rows keyed by (role, key).
+type InputRelation = BTreeMap<(String, Key), InputRow>;
 
 fn selected(
     snapshot: &Snapshot,
@@ -20,22 +20,17 @@ fn selected(
 ) -> Result<InputRelation> {
     let mut relation = BTreeMap::new();
     for m in memberships {
-        if let Some(rows) = snapshot.streams.get(&m.stream) {
-            let end = m.valid_to.map_or(std::ops::Bound::Unbounded, |t| {
-                std::ops::Bound::Excluded((t, i64::MIN))
-            });
-            for (_, row) in rows.range((std::ops::Bound::Included((m.valid_from, i64::MIN)), end)) {
-                relation.insert(
-                    (m.role.clone(), row.key.clone()),
-                    InputRow {
-                        role: m.role.clone(),
-                        reading: row.clone(),
-                        context: m.context.clone(),
-                    },
-                );
-                if relation.len() > limit {
-                    return Err(Error::Capacity(format!("operator {} input rows", op.id)));
-                }
+        for row in snapshot.range(&m.stream, Some(m.valid_from), m.valid_to) {
+            relation.insert(
+                (m.role.clone(), row.key.clone()),
+                InputRow {
+                    role: m.role.clone(),
+                    reading: row.clone(),
+                    context: m.context.clone(),
+                },
+            );
+            if relation.len() > limit {
+                return Err(Error::Capacity(format!("operator {} input rows", op.id)));
             }
         }
     }
@@ -65,14 +60,10 @@ pub(crate) fn group_memberships(
     memberships: &[Membership],
     group: i64,
 ) -> Vec<Membership> {
+    let (start, end) = group_span(&op.window, group);
     memberships
         .iter()
-        .filter(|m| match op.window {
-            Window::Pointwise => m.contains(group),
-            Window::Fixed { width_ns, .. } => {
-                m.valid_from < group + width_ns && m.valid_to.is_none_or(|end| group < end)
-            }
-        })
+        .filter(|m| m.overlaps(start, end))
         .cloned()
         .collect()
 }
@@ -147,15 +138,8 @@ fn evaluate_node(
         bindings(old.plan.as_ref().expect("kept operator has a plan"), op)
     };
     let rebound = !rebuild && previous != memberships;
-    let unchanged = !rebuild
-        && !rebound
-        && memberships.iter().all(|m| {
-            match (old.streams.get(&m.stream), candidate.streams.get(&m.stream)) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-        });
+    let unchanged =
+        !rebuild && !rebound && memberships.iter().all(|m| old.shares(candidate, &m.stream));
     let new_inputs = if unchanged {
         BTreeMap::new()
     } else {
@@ -170,7 +154,8 @@ fn evaluate_node(
     };
     let mut groups = BTreeSet::new();
     for key in old_inputs.keys().chain(new_inputs.keys()) {
-        if rebuild || !same_input(old_inputs.get(key), new_inputs.get(key)) {
+        // A rebuild has no old inputs, so every input row differs.
+        if !same_input(old_inputs.get(key), new_inputs.get(key)) {
             groups.insert(op.window.group(key.1.time)?);
         }
     }
@@ -179,7 +164,7 @@ fn evaluate_node(
         // re-evaluates groups with inputs or outputs whose memberships changed.
         let mut observed = BTreeSet::new();
         for stream in op.outputs.values() {
-            for row in old.readings(stream) {
+            for row in old.range(stream, None, None) {
                 observed.insert(op.window.group(row.key.time)?);
             }
         }
@@ -251,11 +236,8 @@ fn evaluate_node(
                 }
             }
             let previous: Vec<_> = staged
-                .streams
-                .get(stream)
-                .expect("owned stream")
-                .range((group, i64::MIN)..=(group, i64::MAX))
-                .map(|(_, row)| row.clone())
+                .range(stream, Some(group), group.checked_add(1))
+                .cloned()
                 .collect();
             for row in &previous {
                 if replacement.get(&row.key) != Some(&row.data) {
@@ -327,7 +309,7 @@ pub(crate) fn evaluate(
         });
     };
     let compiled = compile(&plan)?;
-    let mut pending: Vec<_> = compiled.parents.iter().map(BTreeSet::len).collect();
+    let mut pending = compiled.indegree.clone();
     let mut ready: VecDeque<_> = pending
         .iter()
         .enumerate()

@@ -30,8 +30,6 @@ pub enum Error {
     Execution(String),
     #[error("another epoch is running")]
     Busy,
-    #[error("injected failure before commit")]
-    InjectedFailure,
     #[error("internal synchronization failure")]
     Poisoned,
     #[error(transparent)]

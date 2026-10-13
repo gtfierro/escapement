@@ -1,10 +1,13 @@
 use crate::{plan::digest, *};
-use duckdb::{Connection, OptionalExt, params, params_from_iter, types::Value as Sql};
+use duckdb::{
+    Connection, OptionalExt, Row, Transaction, params, params_from_iter, types::Value as Sql,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     path::Path,
+    sync::Arc,
 };
 
 // DuckDB reclaims deleted rows only in tables without an index: a checkpoint
@@ -13,7 +16,7 @@ use std::{
 // their keys are unique by construction. DuckDB would not use a composite index
 // for retry lookups either, so retry identities are scanned and bounded by
 // rotating between two tables, dropping the older one.
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 /// Retry identities live in two generations, retries_0 and retries_1. When the
 /// current one holds a full window the older one is dropped and reused, so at
@@ -28,8 +31,67 @@ fn retries(generation: u64) -> String {
 }
 
 /// 128 bits of SHA-256: ample to tell a genuine retry from a reused ID.
-fn request_digest(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn request_digest(payload: &[u8]) -> Vec<u8> {
     Sha256::digest(payload)[..16].to_vec()
+}
+
+/// Decodes stream, event_time, sample, value, quality, revision from `first`.
+fn reading_at(row: &Row<'_>, first: usize) -> duckdb::Result<Reading> {
+    Ok(Reading {
+        key: Key {
+            stream: row.get(first)?,
+            time: row.get(first + 1)?,
+            sample: row.get(first + 2)?,
+        },
+        data: Value {
+            value: row.get(first + 3)?,
+            quality: row.get(first + 4)?,
+        },
+        revision: row.get(first + 5)?,
+    })
+}
+
+/// The plan active after `epoch` was published.
+fn load_plan(db: &Connection, epoch: u64) -> Result<Option<Plan>> {
+    let plan: Option<String> = db
+        .prepare_cached("SELECT plan FROM activations WHERE epoch<=? ORDER BY epoch DESC LIMIT 1")?
+        .query_row([epoch], |r| r.get(0))
+        .optional()?;
+    Ok(plan.map(|p| serde_json::from_str(&p)).transpose()?)
+}
+
+/// Records `digest` under `key` in `table`, rejecting a different earlier one.
+fn ensure_immutable(
+    tx: &Transaction<'_>,
+    table: &str,
+    key: &[&str],
+    digest: &str,
+    message: &str,
+) -> Result<()> {
+    let columns = ["id", "version"][..key.len()]
+        .iter()
+        .map(|c| format!("{c}=?"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let existing: Option<String> = tx
+        .query_row(
+            &format!("SELECT digest FROM {table} WHERE {columns}"),
+            params_from_iter(key),
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(previous) if previous != digest => Err(invalid(message)),
+        Some(_) => Ok(()),
+        None => {
+            let values = vec!["?"; key.len() + 1].join(", ");
+            tx.execute(
+                &format!("INSERT INTO {table} VALUES ({values})"),
+                params_from_iter(key.iter().copied().chain([digest])),
+            )?;
+            Ok(())
+        }
+    }
 }
 
 pub(crate) struct Store {
@@ -38,6 +100,8 @@ pub(crate) struct Store {
     // Committed stream_kinds rows. Admission checks ownership here instead of
     // issuing a lookup per mutation; only this Store writes the table.
     kinds: HashMap<String, &'static str>,
+    /// The next request sequence; requests through `next_seq - 1` are accepted.
+    pub next_seq: u64,
     retry_generation: u64,
     retry_count: usize,
     // A second Engine in the same process must not maintain a stale private cache.
@@ -97,8 +161,7 @@ impl Store {
             -- Provenance, by epoch: the applied frontier, every activated plan,
             -- and each operator that invoked its function. Append-only.
             CREATE TABLE IF NOT EXISTS epochs (epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL);
-            CREATE TABLE IF NOT EXISTS activations (
-                epoch UBIGINT NOT NULL, digest VARCHAR NOT NULL, plan VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS activations (epoch UBIGINT NOT NULL, plan VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS executions (
                 epoch UBIGINT NOT NULL, operator VARCHAR NOT NULL, version VARCHAR NOT NULL,
                 groups UBIGINT NOT NULL, changed_rows UBIGINT NOT NULL);
@@ -111,21 +174,16 @@ impl Store {
                 value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);",
             retries_0 = retries(0), retries_1 = retries(1)))?;
-        let (version, epoch, applied, retry_generation): (u32, u64, u64, u64) = db.query_row(
-            "SELECT schema_version, epoch, applied, retry_generation FROM state WHERE singleton=1",
+        let (version, epoch, applied, next_seq, retry_generation): (u32, u64, u64, u64, u64) = db
+            .query_row(
+            "SELECT schema_version, epoch, applied, next_seq, retry_generation
+                 FROM state WHERE singleton=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         if version != SCHEMA_VERSION {
             return Err(invalid("unsupported database schema"));
         }
-        let plan: Option<String> = db
-            .query_row(
-                "SELECT plan FROM activations ORDER BY epoch DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
         let retry_count: u64 = db.query_row(
             &format!("SELECT count(*) FROM retries_{}", retry_generation % 2),
             [],
@@ -134,29 +192,21 @@ impl Store {
         let mut snapshot = Snapshot {
             epoch,
             applied,
-            plan: plan.map(|p| serde_json::from_str(&p)).transpose()?,
+            plan: load_plan(&db, epoch)?.map(Arc::new),
             ..Snapshot::default()
         };
         {
             let mut statement = db.prepare("SELECT stream, event_time, sample, value, quality, revision FROM readings ORDER BY stream, event_time, sample")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                let key = Key {
-                    stream: row.get(0)?,
-                    time: row.get(1)?,
-                    sample: row.get(2)?,
-                };
-                if snapshot.get(&key).is_some() {
-                    return Err(invalid(format!("duplicate stored reading {key:?}")));
+                let reading = reading_at(row, 0)?;
+                if snapshot.get(&reading.key).is_some() {
+                    return Err(invalid(format!(
+                        "duplicate stored reading {:?}",
+                        reading.key
+                    )));
                 }
-                snapshot.put(Reading {
-                    key,
-                    data: Value {
-                        value: row.get(3)?,
-                        quality: row.get(4)?,
-                    },
-                    revision: row.get(5)?,
-                });
+                snapshot.put(reading);
             }
         }
         let mut kinds = HashMap::new();
@@ -176,29 +226,33 @@ impl Store {
             db,
             snapshot,
             kinds,
+            next_seq,
             retry_generation,
             retry_count: retry_count as usize,
             _owner: owner,
         })
     }
 
+    /// `payload` is the request's JSON and `hash` its `request_digest`, both
+    /// computed by the caller outside the store lock.
     pub fn submit(
         &mut self,
         source: &str,
         request_id: &str,
         request: &Request,
+        payload: &str,
+        hash: &[u8],
         limits: &Limits,
     ) -> Result<Receipt> {
-        let payload = serde_json::to_string(request)?;
-        let hash = request_digest(payload.as_bytes());
         let previous: Option<(u64, Vec<u8>)> = self
             .db
-            .query_row(
+            .prepare_cached(
                 "SELECT seq, digest FROM retries_0 WHERE source=? AND request_id=?
                  UNION ALL SELECT seq, digest FROM retries_1 WHERE source=? AND request_id=?",
-                params![source, request_id, source, request_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![source, request_id, source, request_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         if let Some((sequence, previous)) = previous {
             return if previous == hash {
@@ -210,12 +264,8 @@ impl Store {
         if payload.len() > limits.max_request_bytes {
             return Err(Error::Capacity("request bytes".into()));
         }
-        let (sequence, applied): (u64, u64) =
-            self.db
-                .query_row("SELECT next_seq, applied FROM state", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-        if sequence - applied > limits.max_pending_requests as u64 {
+        let sequence = self.next_seq;
+        if sequence - self.snapshot.applied > limits.max_pending_requests as u64 {
             return Err(Error::Capacity("pending requests".into()));
         }
         let next = sequence
@@ -244,34 +294,20 @@ impl Store {
                 }
             }
             Request::Activate { plan } => {
-                let plan_digest = digest(&serde_json::to_vec(plan)?);
-                let existing: Option<String> = tx
-                    .query_row("SELECT digest FROM plans WHERE id=?", [&plan.id], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                if existing.is_some_and(|previous| previous != plan_digest) {
-                    return Err(invalid("plan ID is immutable; use a new ID"));
-                }
-                tx.execute(
-                    "INSERT INTO plans VALUES (?, ?) ON CONFLICT DO NOTHING",
-                    params![plan.id, plan_digest],
+                ensure_immutable(
+                    &tx,
+                    "plans",
+                    &[&plan.id],
+                    &digest(&serde_json::to_vec(plan)?),
+                    "plan ID is immutable; use a new ID",
                 )?;
                 for operator in &plan.operators {
-                    let hash = digest(&serde_json::to_vec(operator)?);
-                    let existing: Option<String> = tx
-                        .query_row(
-                            "SELECT digest FROM definitions WHERE id=? AND version=?",
-                            params![operator.id, operator.version],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if existing.is_some_and(|previous| previous != hash) {
-                        return Err(invalid("operator version is immutable; use a new version"));
-                    }
-                    tx.execute(
-                        "INSERT INTO definitions VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                        params![operator.id, operator.version, hash],
+                    ensure_immutable(
+                        &tx,
+                        "definitions",
+                        &[&operator.id, &operator.version],
+                        &digest(&serde_json::to_vec(operator)?),
+                        "operator version is immutable; use a new version",
                     )?;
                     for stream in operator.outputs.values() {
                         reserve(stream, "derived")?;
@@ -310,6 +346,7 @@ impl Store {
         tx.execute("UPDATE state SET next_seq=? WHERE singleton=1", [next])?;
         tx.commit()?;
         self.kinds.extend(reserved);
+        self.next_seq = next;
         (self.retry_generation, self.retry_count) = (generation, count + 1);
         Ok(Receipt { sequence })
     }
@@ -317,7 +354,7 @@ impl Store {
     pub fn prefix(&self, limit: usize) -> Result<Vec<(u64, Request)>> {
         let mut statement = self
             .db
-            .prepare("SELECT seq, payload FROM pending WHERE seq>? ORDER BY seq LIMIT ?")?;
+            .prepare_cached("SELECT seq, payload FROM pending WHERE seq>? ORDER BY seq LIMIT ?")?;
         let mut rows = statement.query(params![self.snapshot.applied, limit as u64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
@@ -391,10 +428,9 @@ impl Store {
             params![snapshot.epoch, snapshot.applied],
         )?;
         if activated && let Some(plan) = &snapshot.plan {
-            let declaration = serde_json::to_string(plan)?;
             tx.execute(
-                "INSERT INTO activations VALUES (?, ?, ?)",
-                params![snapshot.epoch, digest(declaration.as_bytes()), declaration],
+                "INSERT INTO activations VALUES (?, ?)",
+                params![snapshot.epoch, serde_json::to_string(plan)?],
             )?;
         }
         // Operators with nothing to evaluate add no history.
@@ -423,7 +459,7 @@ impl Store {
 
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         // The redundant epoch>=? conjunct lets zone maps skip earlier epochs.
-        let mut statement = self.db.prepare(
+        let mut statement = self.db.prepare_cached(
             "SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality, revision
              FROM changes WHERE epoch>=? AND (epoch>? OR ordinal>?)
              ORDER BY epoch, ordinal LIMIT ?",
@@ -435,18 +471,7 @@ impl Store {
                 epoch: row.get(0)?,
                 ordinal: row.get(1)?,
                 weight: row.get(2)?,
-                row: Reading {
-                    key: Key {
-                        stream: row.get(3)?,
-                        time: row.get(4)?,
-                        sample: row.get(5)?,
-                    },
-                    data: Value {
-                        value: row.get(6)?,
-                        quality: row.get(7)?,
-                    },
-                    revision: row.get(8)?,
-                },
+                row: reading_at(row, 3)?,
             });
         }
         Ok(result)
@@ -474,12 +499,12 @@ impl Store {
         let index = |epoch: u64| (epoch - first) as usize;
         let mut statement = self
             .db
-            .prepare("SELECT epoch, digest, plan FROM activations WHERE epoch BETWEEN ? AND ?")?;
+            .prepare("SELECT epoch, plan FROM activations WHERE epoch BETWEEN ? AND ?")?;
         let mut rows = statement.query(params![first, last])?;
         while let Some(row) = rows.next()? {
-            let plan: String = row.get(2)?;
+            let plan: String = row.get(1)?;
             records[index(row.get(0)?)].activated = Some(Activation {
-                digest: row.get(1)?,
+                digest: digest(plan.as_bytes()),
                 plan: serde_json::from_str(&plan)?,
             });
         }
@@ -500,20 +525,16 @@ impl Store {
     }
 
     /// The plan active after `epoch` was published.
-    pub fn plan_at(&self, epoch: u64) -> Result<Option<Plan>> {
-        let plan: Option<String> = self
-            .db
-            .query_row(
-                "SELECT plan FROM activations WHERE epoch<=? ORDER BY epoch DESC LIMIT 1",
-                [epoch],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(plan.map(|p| serde_json::from_str(&p)).transpose()?)
+    pub fn plan_at(&self, epoch: u64) -> Result<Option<Arc<Plan>>> {
+        if epoch == self.snapshot.epoch {
+            return Ok(self.snapshot.plan.clone());
+        }
+        Ok(load_plan(&self.db, epoch)?.map(Arc::new))
     }
 
-    /// Readings of `streams` with event time in [start, end] as published by
-    /// `epoch`, replayed from the change feed.
+    /// Readings including those of `streams` with event time in [start, end]
+    /// as published by `epoch`. The latest epoch is in memory; earlier ones
+    /// are replayed from the change feed.
     pub fn readings_as_of(
         &self,
         streams: &[&str],
@@ -521,6 +542,9 @@ impl Store {
         end: i64,
         epoch: u64,
     ) -> Result<Snapshot> {
+        if epoch == self.snapshot.epoch {
+            return Ok(self.snapshot.clone());
+        }
         let mut snapshot = Snapshot::default();
         if streams.is_empty() {
             return Ok(snapshot);
@@ -535,23 +559,12 @@ impl Store {
         values.extend(streams.iter().map(|stream| Sql::Text((*stream).to_owned())));
         let mut rows = statement.query(params_from_iter(values))?;
         while let Some(row) = rows.next()? {
-            let key = Key {
-                stream: row.get(1)?,
-                time: row.get(2)?,
-                sample: row.get(3)?,
-            };
+            let reading = reading_at(row, 1)?;
             // Within an epoch a key's retraction precedes its insertion.
             if row.get::<_, i8>(0)? == -1 {
-                snapshot.delete(&key);
+                snapshot.delete(&reading.key);
             } else {
-                snapshot.put(Reading {
-                    key,
-                    data: Value {
-                        value: row.get(4)?,
-                        quality: row.get(5)?,
-                    },
-                    revision: row.get(6)?,
-                });
+                snapshot.put(reading);
             }
         }
         Ok(snapshot)
