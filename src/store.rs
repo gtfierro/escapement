@@ -13,13 +13,12 @@ use std::{
     sync::Arc,
 };
 
-// DuckDB reclaims deleted rows only in tables without an index: a checkpoint
-// merges sparse row groups, which an index's fixed row IDs prevent. Tables
-// that delete rows (pending, readings) therefore carry no index;
-// their keys are unique by construction. DuckDB would not use a composite index
-// for retry lookups either, so retry identities are scanned and bounded by
-// rotating between two tables, dropping the older one.
-const SCHEMA_VERSION: u32 = 5;
+// Current readings are not stored separately: they are the latest change of
+// each key in the append-only `changes` feed, folded on open. DuckDB reclaims
+// deleted rows only in tables without an index, so `pending`, the one table
+// that deletes rows, has none. Retry identities are bounded by rotating
+// between two tables and dropping the older one.
+const SCHEMA_VERSION: u32 = 6;
 
 /// Retry identities live in two generations, retries_0 and retries_1. When the
 /// current one holds a full window the older one is dropped and reused, so at
@@ -34,9 +33,15 @@ fn retries(generation: u64) -> String {
 }
 
 /// 128 bits of SHA-256: ample to tell a genuine retry from a reused ID.
-pub(crate) fn request_digest(payload: &[u8]) -> Vec<u8> {
-    Sha256::digest(payload)[..16].to_vec()
+pub(crate) fn request_digest(payload: &[u8]) -> [u8; 16] {
+    Sha256::digest(payload)[..16]
+        .try_into()
+        .expect("SHA-256 has 32 bytes")
 }
+
+/// One retry generation in memory: source -> request ID -> (sequence, digest).
+/// Lookups never touch the database; the tables only make it durable.
+type RetryIndex = HashMap<String, HashMap<String, (u64, [u8; 16])>>;
 
 /// Decodes stream, event_time, sample, value, quality, revision from `first`.
 fn reading_at(row: &Row<'_>, first: usize) -> duckdb::Result<Reading> {
@@ -106,6 +111,8 @@ pub(crate) struct Store {
     /// The next request sequence; requests through `next_seq - 1` are accepted.
     pub next_seq: u64,
     retry_generation: u64,
+    /// Generation `g` is `retries[g % 2]`, mirroring table `retries_{g % 2}`.
+    retries: [RetryIndex; 2],
     retry_count: usize,
     // A second Engine in the same process must not maintain a stale private cache.
     // DuckDB's own file lock already excludes other writer processes.
@@ -154,11 +161,6 @@ impl Store {
             CREATE TABLE IF NOT EXISTS {retries_1};
             -- Payloads are deleted once applied.
             CREATE TABLE IF NOT EXISTS pending (seq UBIGINT NOT NULL, payload VARCHAR NOT NULL);
-            -- Unique keys: publish deletes every retracted key before inserting,
-            -- and load checks. A key index would also be ~80% of this table.
-            CREATE TABLE IF NOT EXISTS readings (
-                stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
-                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
             -- Provenance, by epoch: the applied frontier, every activated plan,
@@ -174,8 +176,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS changes (
                 epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, weight TINYINT NOT NULL,
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
-                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
-            CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);",
+                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);",
             retries_0 = retries(0), retries_1 = retries(1)))?;
         let (version, epoch, applied, next_seq, retry_generation): (u32, u64, u64, u64, u64) = db
             .query_row(
@@ -187,11 +188,27 @@ impl Store {
         if version != SCHEMA_VERSION {
             return Err(invalid("unsupported database schema"));
         }
-        let retry_count: u64 = db.query_row(
-            &format!("SELECT count(*) FROM retries_{}", retry_generation % 2),
-            [],
-            |r| r.get(0),
-        )?;
+        let mut retries = [RetryIndex::new(), RetryIndex::new()];
+        let mut retry_count = 0;
+        for (table, index) in retries.iter_mut().enumerate() {
+            let mut statement = db.prepare(&format!(
+                "SELECT source, request_id, seq, digest FROM retries_{table}"
+            ))?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let digest: Vec<u8> = row.get(3)?;
+                let digest = digest
+                    .try_into()
+                    .map_err(|_| invalid("retry digest must be 16 bytes"))?;
+                index
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .insert(row.get(1)?, (row.get(2)?, digest));
+                if table as u64 == retry_generation % 2 {
+                    retry_count += 1;
+                }
+            }
+        }
         let mut snapshot = Snapshot {
             epoch,
             applied,
@@ -201,17 +218,15 @@ impl Store {
             snapshot.set_plan(Arc::new(plan))?;
         }
         {
-            let mut statement = db.prepare("SELECT stream, event_time, sample, value, quality, revision FROM readings ORDER BY stream, event_time, sample")?;
+            // Each key's current reading is its latest change, if an insertion.
+            let mut statement = db.prepare(
+                "SELECT stream, event_time, sample, value, quality, revision FROM changes
+                 QUALIFY row_number() OVER (PARTITION BY stream, event_time, sample
+                     ORDER BY epoch DESC, ordinal DESC) = 1 AND weight = 1",
+            )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                let reading = reading_at(row, 0)?;
-                if snapshot.get(&reading.key).is_some() {
-                    return Err(invalid(format!(
-                        "duplicate stored reading {:?}",
-                        reading.key
-                    )));
-                }
-                snapshot.put(reading);
+                snapshot.put(reading_at(row, 0)?);
             }
         }
         let mut kinds = HashMap::new();
@@ -233,7 +248,8 @@ impl Store {
             kinds,
             next_seq,
             retry_generation,
-            retry_count: retry_count as usize,
+            retries,
+            retry_count,
             _owner: owner,
         })
     }
@@ -246,19 +262,13 @@ impl Store {
         request_id: &str,
         request: &Request,
         payload: &str,
-        hash: &[u8],
+        hash: [u8; 16],
         limits: &Limits,
     ) -> Result<Receipt> {
-        let previous: Option<(u64, Vec<u8>)> = self
-            .db
-            .prepare_cached(
-                "SELECT seq, digest FROM retries_0 WHERE source=? AND request_id=?
-                 UNION ALL SELECT seq, digest FROM retries_1 WHERE source=? AND request_id=?",
-            )?
-            .query_row(params![source, request_id, source, request_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
+        let previous = self
+            .retries
+            .iter()
+            .find_map(|index| index.get(source)?.get(request_id).copied());
         if let Some((sequence, previous)) = previous {
             return if previous == hash {
                 Ok(Receipt { sequence })
@@ -342,7 +352,7 @@ impl Store {
         }
         tx.execute(
             &format!("INSERT INTO retries_{} VALUES (?, ?, ?, ?)", generation % 2),
-            params![sequence, source, request_id, hash],
+            params![sequence, source, request_id, &hash[..]],
         )?;
         tx.execute(
             "INSERT INTO pending VALUES (?, ?)",
@@ -352,6 +362,14 @@ impl Store {
         tx.commit()?;
         self.kinds.extend(reserved);
         self.next_seq = next;
+        let index = &mut self.retries[(generation % 2) as usize];
+        if generation != self.retry_generation {
+            index.clear();
+        }
+        index
+            .entry(source.to_owned())
+            .or_default()
+            .insert(request_id.to_owned(), (sequence, hash));
         (self.retry_generation, self.retry_count) = (generation, count + 1);
         Ok(Receipt { sequence })
     }
@@ -379,37 +397,6 @@ impl Store {
     ) -> Result<()> {
         let tx = self.db.transaction()?;
         // Rows are written in bulk: a statement per row dominated epoch time.
-        // diff emits at most one retraction then one insertion per key, so
-        // deleting every retracted key before inserting matches row order.
-        if changes.iter().any(|change| change.weight == -1) {
-            let mut staged = tx.appender_to_catalog_and_db("staged_deletes", "temp", "main")?;
-            for change in changes.iter().filter(|change| change.weight == -1) {
-                let key = &change.row.key;
-                staged.append_row(params![key.stream, key.time, key.sample])?;
-            }
-            staged.flush()?;
-            drop(staged);
-            tx.execute_batch(
-                "DELETE FROM readings USING staged_deletes d
-                    WHERE readings.stream=d.stream AND readings.event_time=d.event_time
-                    AND readings.sample=d.sample;
-                 DELETE FROM staged_deletes;",
-            )?;
-        }
-        let mut readings = tx.appender("readings")?;
-        for change in changes.iter().filter(|change| change.weight != -1) {
-            let key = &change.row.key;
-            readings.append_row(params![
-                key.stream,
-                key.time,
-                key.sample,
-                change.row.data.value,
-                change.row.data.quality,
-                change.row.revision
-            ])?;
-        }
-        readings.flush()?;
-        drop(readings);
         let mut log = tx.appender("changes")?;
         for change in changes {
             let row = &change.row;

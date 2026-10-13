@@ -202,22 +202,35 @@ fn evaluate_node(
         .values()
         .filter_map(|stream| Some((stream.clone(), inputs.get(stream)?.clone())))
         .collect();
-    let (mut input_count, mut output_count) = (0, 0);
+    let mut input_count = 0;
+    let mut inputs = Vec::with_capacity(groups.len());
     for &group in &groups {
         let rows = group_inputs(candidate, current, op, group, limits.max_input_rows)?;
         input_count += rows.len();
         if input_count > limits.max_input_rows {
             return Err(Error::Capacity(format!("operator {} input rows", op.id)));
         }
-        let input = GroupInput {
+        inputs.push(GroupInput {
             epoch: candidate.epoch,
             applied_through: candidate.applied,
             plan_id: plan.id.clone(),
             group,
             rows,
             memberships: group_memberships(op, current, group),
-        };
-        let output = executor.evaluate(op, &input)?;
+        });
+    }
+    // All of the operator's groups go to the executor at once, so a Python
+    // function pays process startup and import once per epoch, not per group.
+    let outputs = executor.evaluate_groups(op, &inputs)?;
+    if outputs.len() != inputs.len() {
+        return Err(invalid(format!(
+            "{} returned the wrong number of groups",
+            op.id
+        )));
+    }
+    let mut output_count = 0;
+    for (input, output) in inputs.iter().zip(outputs) {
+        let group = input.group;
         if output.keys().ne(op.outputs.keys()) {
             return Err(invalid(format!("{} returned wrong ports", op.id)));
         }

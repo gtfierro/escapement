@@ -48,17 +48,16 @@ Groups within one operator are evaluated sequentially.
 | `state` | Schema version, committed epoch, applied frontier, next sequence, retry generation |
 | `retries_0`, `retries_1` | `(source, request_id)` retry identities with 128-bit payload digests, in two generations |
 | `pending` | Payloads of accepted, not yet applied requests; deleted once applied |
-| `readings` | Current keyed source and derived rows; key uniqueness is checked on load, not indexed |
 | `stream_kinds` | Reserved source/derived identities |
 | `plans`, `definitions` | Immutable declaration digests |
 | `epochs` | Applied frontier per published epoch |
 | `activations` | Every activated plan declaration, by publishing epoch; `history` derives its digest |
 | `executions` | Operators that invoked their function per epoch, with group and changed-row counts |
-| `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal |
+| `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal. The complete history of every source and derived stream; current readings are each key's latest change, folded on open |
 
+Publication only appends, except for deleting applied `pending` payloads.
 DuckDB reclaims deleted rows at checkpoint only in tables without an index, so
-`pending` and `readings` have none; their keys are unique by
-construction. Retry identities rotate: once the current generation holds
+`pending` has none. Retry identities rotate: once the current generation holds
 `retry_window` identities (100,000 by default), the other table is dropped and
 becomes current. At least that many recent identities stay deduplicated; an
 older request ID is accepted again as a new request. The window must cover

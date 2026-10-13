@@ -146,55 +146,6 @@ fn applied_payloads_do_not_grow_the_database_file() {
     assert!(growth <= 2 << 20, "used space grew {growth} bytes");
 }
 
-/// Data blocks of one table: the drop in used blocks when it is dropped from
-/// a copy of the database. File size would also count reusable free blocks.
-fn table_bytes(path: &std::path::Path, table: &str) -> u64 {
-    let directory = tempfile::tempdir().unwrap();
-    let copy = directory.path().join("copy.duckdb");
-    std::fs::copy(path, &copy).unwrap();
-    let db = duckdb::Connection::open(&copy).unwrap();
-    let used = || -> u64 {
-        db.query_row(
-            "SELECT used_blocks * block_size FROM pragma_database_size()",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap() as u64
-    };
-    let before = used();
-    db.execute_batch(&format!("DROP TABLE {table}; CHECKPOINT;"))
-        .unwrap();
-    before - used()
-}
-
-#[test]
-fn rewritten_readings_do_not_grow_the_readings_table() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("data.duckdb");
-    let mut sizes = Vec::new();
-    for round in 0..2 {
-        let engine = open(&path);
-        if round == 0 {
-            engine
-                .submit("admin", "plan", Request::Activate { plan: plan(false) })
-                .unwrap();
-        }
-        // Every epoch corrects 100 source readings, which also re-evaluates
-        // their 20 buckets: each correction retracts a stored reading.
-        for index in 0..500 {
-            let value = f64::from(index % 7);
-            let mutations = (0..100).map(|minute| put(A, minute, value)).collect();
-            ingest(&engine, &format!("rewrite-{round}-{index}"), mutations);
-            engine.step().unwrap();
-        }
-        drop(engine);
-        sizes.push(table_bytes(&path, "readings"));
-    }
-    // ~160 live rows; each round retracts ~80k. DuckDB reclaims them only
-    // because the table has no index; with one, dead rows would take MBs.
-    assert!(sizes.iter().all(|&bytes| bytes <= 512 << 10), "{sizes:?}");
-}
-
 #[test]
 fn retry_identities_are_kept_for_a_bounded_window() {
     let directory = tempfile::tempdir().unwrap();
@@ -232,8 +183,12 @@ fn retry_identities_are_kept_for_a_bounded_window() {
             Err(Error::RetryConflict)
         ));
     }
-    // An identity older than the window is a new request.
-    assert!(ingest(&engine, "r-0", mutations(0)).sequence > receipts[29].sequence);
+    // Identities older than the window are new requests, whether they were
+    // rotated out before the restart or by this process since.
+    for index in [0, 14] {
+        let again = ingest(&engine, &format!("r-{index}"), mutations(index));
+        assert!(again.sequence > receipts[29].sequence, "r-{index}");
+    }
     drop(engine);
     let db = duckdb::Connection::open(&path).unwrap();
     let kept: i64 = db

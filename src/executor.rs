@@ -18,6 +18,14 @@ use std::{
 
 pub trait Executor: Send + Sync {
     fn evaluate(&self, operator: &Operator, input: &GroupInput) -> Result<Output>;
+    /// Evaluates one operator's groups for an epoch; outputs follow `inputs`.
+    /// The default evaluates each group on its own.
+    fn evaluate_groups(&self, operator: &Operator, inputs: &[GroupInput]) -> Result<Vec<Output>> {
+        inputs
+            .iter()
+            .map(|input| self.evaluate(operator, input))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -86,11 +94,14 @@ impl Executor for NativeExecutor {
     }
 }
 
-/// One isolated subprocess per group in this slice. Worker pooling can be added
-/// without changing the complete-group result contract.
+/// One isolated subprocess per operator per epoch: it imports the function
+/// once and evaluates every group the epoch affects. Worker pooling can be
+/// added without changing the complete-group result contract.
 pub struct PythonExecutor {
     pub python: PathBuf,
+    /// Allowance per group; a batch may take this times its group count.
     pub timeout: Duration,
+    /// Limit for each file a worker writes, including its log.
     pub max_output_bytes: u64,
 }
 
@@ -152,14 +163,22 @@ fn input_batch(rows: &[InputRow]) -> Result<RecordBatch> {
 
 impl Executor for PythonExecutor {
     fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+        let mut outputs = self.evaluate_groups(op, std::slice::from_ref(input))?;
+        Ok(outputs.pop().expect("one output per group"))
+    }
+
+    fn evaluate_groups(&self, op: &Operator, inputs: &[GroupInput]) -> Result<Vec<Output>> {
         let Function::Python {
             path,
             sha256,
             entrypoint,
         } = &op.function
         else {
-            return NativeExecutor.evaluate(op, input);
+            return NativeExecutor.evaluate_groups(op, inputs);
         };
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
         let code = fs::read(path)?;
         if crate::plan::digest(&code) != *sha256 {
             return Err(Error::Execution("Python artifact digest mismatch".into()));
@@ -170,31 +189,35 @@ impl Executor for PythonExecutor {
             temp.path().join("worker.py"),
             include_str!("../python/worker.py"),
         )?;
-        let batch = input_batch(&input.rows)?;
-        let mut writer = FileWriter::try_new(
-            File::create(temp.path().join("input.arrow"))?,
-            &batch.schema(),
-        )?;
-        writer.write(&batch)?;
-        writer.finish()?;
-        drop(writer);
-        // Rows travel only over Arrow. The finite context includes empty memberships.
-        let mut context = serde_json::to_value(input)?;
-        context
-            .as_object_mut()
-            .expect("group object")
-            .remove("rows");
-        context["operator"] = serde_json::to_value(op)?;
-        fs::write(
-            temp.path().join("context.json"),
-            serde_json::to_vec(&context)?,
-        )?;
+        let operator = serde_json::to_value(op)?;
+        for (index, input) in inputs.iter().enumerate() {
+            let batch = input_batch(&input.rows)?;
+            let mut writer = FileWriter::try_new(
+                File::create(temp.path().join(format!("input-{index}.arrow")))?,
+                &batch.schema(),
+            )?;
+            writer.write(&batch)?;
+            writer.finish()?;
+            drop(writer);
+            // Rows travel only over Arrow. The finite context includes empty memberships.
+            let mut context = serde_json::to_value(input)?;
+            context
+                .as_object_mut()
+                .expect("group object")
+                .remove("rows");
+            context["operator"] = operator.clone();
+            fs::write(
+                temp.path().join(format!("context-{index}.json")),
+                serde_json::to_vec(&context)?,
+            )?;
+        }
         let log_path = temp.path().join("worker.log");
         let log = File::create(&log_path)?;
         let mut child = Command::new(&self.python)
             .arg(temp.path().join("worker.py"))
             .arg(temp.path())
             .arg(entrypoint)
+            .arg(inputs.len().to_string())
             .env("POLARS_MAX_THREADS", "1")
             .env("OMP_NUM_THREADS", "1")
             .env("OPENBLAS_NUM_THREADS", "1")
@@ -204,17 +227,22 @@ impl Executor for PythonExecutor {
             .stderr(log)
             .spawn()?;
         let started = Instant::now();
+        let timeout = self.timeout.saturating_mul(inputs.len() as u32);
         let oversized = || {
-            ["output.arrow", "ports.json", "worker.log"]
-                .iter()
-                .any(|file| {
-                    fs::metadata(temp.path().join(file))
-                        .is_ok_and(|m| m.len() > self.max_output_bytes)
+            fs::read_dir(temp.path()).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    (name.starts_with("output") || name == "ports.json" || name == "worker.log")
+                        && entry
+                            .metadata()
+                            .is_ok_and(|m| m.len() > self.max_output_bytes)
                 })
+            })
         };
         let outcome = loop {
             let oversized = oversized();
-            if oversized || started.elapsed() >= self.timeout {
+            if oversized || started.elapsed() >= timeout {
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(Error::Execution(
@@ -250,50 +278,62 @@ impl Executor for PythonExecutor {
         if ports != op.outputs.keys().cloned().collect::<Vec<_>>() {
             return Err(invalid("worker omitted or added output ports"));
         }
-        let reader = FileReader::try_new(File::open(temp.path().join("output.arrow"))?, None)?;
-        let expected = [
-            ("port", DataType::Utf8),
-            ("event_time_ns", DataType::Int64),
-            ("sample_key", DataType::Int64),
-            ("value", DataType::Float64),
-            ("quality", DataType::UInt32),
-        ];
-        if reader.schema().fields().len() != expected.len()
-            || reader
-                .schema()
-                .fields()
-                .iter()
-                .zip(&expected)
-                .any(|(f, (name, ty))| f.name() != name || f.data_type() != ty)
-        {
-            return Err(invalid("worker result Arrow schema mismatch"));
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for index in 0..inputs.len() {
+            let file = File::open(temp.path().join(format!("output-{index}.arrow")))?;
+            outputs.push(read_output(FileReader::try_new(file, None)?, &ports)?);
         }
-        let mut output: Output = ports.into_iter().map(|port| (port, Vec::new())).collect();
-        for batch in reader {
-            let batch = batch?;
-            if batch.columns().iter().any(|array| array.null_count() != 0) {
-                return Err(invalid("null worker output"));
-            }
-            // Types were checked against the schema above.
-            let ports = batch.column(0).as_string::<i32>();
-            let times = batch.column(1).as_primitive::<Int64Type>();
-            let samples = batch.column(2).as_primitive::<Int64Type>();
-            let values = batch.column(3).as_primitive::<Float64Type>();
-            let qualities = batch.column(4).as_primitive::<UInt32Type>();
-            for index in 0..batch.num_rows() {
-                output
-                    .get_mut(ports.value(index))
-                    .ok_or_else(|| invalid("unknown output port"))?
-                    .push(OutputRow {
-                        time: times.value(index),
-                        sample: samples.value(index),
-                        data: Value {
-                            value: values.value(index),
-                            quality: qualities.value(index),
-                        },
-                    });
-            }
-        }
-        Ok(output)
+        Ok(outputs)
     }
+}
+
+/// Decodes one group's worker result, already checked for the right ports.
+fn read_output(reader: FileReader<File>, ports: &[String]) -> Result<Output> {
+    let expected = [
+        ("port", DataType::Utf8),
+        ("event_time_ns", DataType::Int64),
+        ("sample_key", DataType::Int64),
+        ("value", DataType::Float64),
+        ("quality", DataType::UInt32),
+    ];
+    if reader.schema().fields().len() != expected.len()
+        || reader
+            .schema()
+            .fields()
+            .iter()
+            .zip(&expected)
+            .any(|(f, (name, ty))| f.name() != name || f.data_type() != ty)
+    {
+        return Err(invalid("worker result Arrow schema mismatch"));
+    }
+    let mut output: Output = ports
+        .iter()
+        .map(|port| (port.clone(), Vec::new()))
+        .collect();
+    for batch in reader {
+        let batch = batch?;
+        if batch.columns().iter().any(|array| array.null_count() != 0) {
+            return Err(invalid("null worker output"));
+        }
+        // Types were checked against the schema above.
+        let ports = batch.column(0).as_string::<i32>();
+        let times = batch.column(1).as_primitive::<Int64Type>();
+        let samples = batch.column(2).as_primitive::<Int64Type>();
+        let values = batch.column(3).as_primitive::<Float64Type>();
+        let qualities = batch.column(4).as_primitive::<UInt32Type>();
+        for index in 0..batch.num_rows() {
+            output
+                .get_mut(ports.value(index))
+                .ok_or_else(|| invalid("unknown output port"))?
+                .push(OutputRow {
+                    time: times.value(index),
+                    sample: samples.value(index),
+                    data: Value {
+                        value: values.value(index),
+                        quality: qualities.value(index),
+                    },
+                });
+        }
+    }
+    Ok(output)
 }

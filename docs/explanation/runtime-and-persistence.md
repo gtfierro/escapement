@@ -25,8 +25,9 @@ candidate result. Follow both input and output arrows into the same transaction:
 there is no publication between correcting B and replacing its mean.
 ```
 
-DuckDB provides local transactions and persists accepted requests, current rows,
-plans, and feeds. Rust maintains the in-memory relations and schedules
+DuckDB provides local transactions and persists accepted requests, plans, and
+the append-only change feed; current rows are the feed's latest change per key,
+rebuilt in memory on open. Rust maintains the in-memory relations and schedules
 evaluation. DuckDB does not schedule the dataflow or execute its Python functions.
 
 The integrator resolves each selection into stream memberships before
@@ -79,7 +80,8 @@ time and file bounds.
 
 Workers do not own database connections or publish results. They return candidate
 rows to the evaluator. The current implementation starts one Python subprocess
-per group; pooling is future work. The subprocess is fault isolation, not a
+per operator per epoch, which evaluates all of that operator's affected groups;
+a persistent worker pool is future work. The subprocess is fault isolation, not a
 security sandbox or a fully hermetic dependency environment.
 
 ## A single transaction determines recovery

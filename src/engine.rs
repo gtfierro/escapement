@@ -113,7 +113,7 @@ impl Engine {
         let payload = serde_json::to_string(&request)?;
         let hash = store::request_digest(payload.as_bytes());
         self.store()?
-            .submit(source, request_id, &request, &payload, &hash, &self.limits)
+            .submit(source, request_id, &request, &payload, hash, &self.limits)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {

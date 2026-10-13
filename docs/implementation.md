@@ -1,6 +1,6 @@
 # First end-to-end slice
 
-The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every publication updates source rows, derived rows, active plan, signed change feed, provenance history, and applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart reconstructs current relations from the database and replays accepted, unapplied requests.
+The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart folds the change feed into current relations (each key's latest change, if an insertion) and replays accepted, unapplied requests.
 
 **Interfaces**
 
@@ -52,7 +52,7 @@ Effective-time membership is half-open. An activation diffs the new plan against
 
 Pointwise groups include all sample keys at a timestamp. Fixed buckets use floor relative to their UTC origin, including negative timestamps, with checked start/end arithmetic. Both contracts emit rows anchored at the group timestamp. Deterministic sample keys allow one-to-many results at that timestamp. Empty declared ports retract previous output. Missing/extra ports, duplicate keys, nonfinite values, nulls, and timestamps outside the group fail the epoch. There are no timer-created empty groups or rolling grids yet.
 
-Native examples implement per-sensor/equal-weight means, sums, and thresholds. `Executor` is the common pure evaluation boundary. `PythonExecutor` also dispatches native definitions; for Python it checks the module SHA256, copies those exact bytes into a private attempt directory, and exchanges Arrow IPC files with a subprocess. Use `artifact_digest()` when constructing a Python declaration. Every group invocation has its own process; no reply channel survives completion or timeout.
+Native examples implement per-sensor/equal-weight means, sums, and thresholds. `Executor` is the common pure evaluation boundary. `PythonExecutor` also dispatches native definitions; for Python it checks the module SHA256, copies those exact bytes into a private attempt directory, and exchanges Arrow IPC files with a subprocess. Use `artifact_digest()` when constructing a Python declaration. `Executor::evaluate_groups` receives all of an operator's affected groups for an epoch; the Python executor runs them in one subprocess that imports the module once, with a timeout of `timeout` per group. No reply channel survives completion or timeout.
 
 A Python function receives `(frame, context)` and returns `{port_name: pl.DataFrame}` for **every** declared port. Input columns are `role`, `stream`, `event_time_ns`, `sample_key`, `value`, `quality`, and serialized metadata `context`. The context envelope includes window/group declarations, effective memberships (including selected streams with no observations), frozen plan/graph, and diagnostic execution identifiers. Output schema, in order:
 
