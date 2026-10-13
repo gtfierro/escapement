@@ -3,7 +3,7 @@
 Use this guide when you have a deterministic numeric computation to port. The
 bridge exists; Acquirium's server has not been switched to this backend. Exact
 column, identity, deployment, and query contracts are in the
-[bridge reference](../acquirium.md).
+[bridge reference](../reference/acquirium.md).
 
 ## Declare the computation
 

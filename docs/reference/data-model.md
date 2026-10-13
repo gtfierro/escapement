@@ -1,8 +1,8 @@
 # Data model and limits
 
 This page describes implemented types and bounds. The
-[architecture chapter](../explanation/how-the-engine-works.md) explains their
-purpose; [API contracts](../implementation.md) give the operational details.
+[concepts chapters](../concepts/model.md) explain their purpose;
+[API contracts](api.md) give the operational details.
 
 ## Stored identities and declarations
 

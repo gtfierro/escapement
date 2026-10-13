@@ -3,8 +3,22 @@ project:
   id: softsensor-core
   title: Softsensor Core
   description: A small engine for keeping derived sensor streams correct as data and metadata change.
+  # Number figures across the whole book, as in a paper, so cross-chapter
+  # references are unambiguous.
+  numbering:
+    figure:
+      continue: true
   toc:
     - file: docs/index.md
+    - title: Concepts
+      children:
+        - file: docs/concepts/model.md
+        - file: docs/concepts/operators.md
+        - file: docs/concepts/epochs.md
+        - file: docs/concepts/storage.md
+    - title: Guide
+      children:
+        - file: docs/guide/using-the-engine.md
     - title: Tutorials
       children:
         - file: docs/tutorials/first-soft-sensor.md
@@ -15,22 +29,19 @@ project:
         - file: benchmarks/README.md
           title: Run load experiments
         - file: docs/how-to/build-the-book.md
-    - title: Explanation
-      children:
-        - file: docs/explanation/how-the-engine-works.md
-        - file: docs/explanation/operators-and-dataflow.md
-        - file: docs/explanation/runtime-and-persistence.md
-        - file: CORE.md
-          title: The semantic core
-        - file: docs/explanation/future-work.md
     - title: Reference
       children:
+        - file: docs/reference/api.md
+          title: API contracts
         - file: docs/reference/data-model.md
-        - file: docs/reference/repository-map.md
-        - file: docs/implementation.md
-          title: API and execution contracts
-        - file: docs/acquirium.md
+        - file: docs/reference/acquirium.md
           title: Acquirium bridge contracts
+        - file: docs/reference/repository-map.md
+    - title: Design
+      children:
+        - file: CORE.md
+          title: The semantic core
+        - file: docs/design/future-work.md
   exclude:
     - .agents/**
     - .venv/**

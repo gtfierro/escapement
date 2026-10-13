@@ -1,6 +1,6 @@
 # Acquirium integration
 
-The [numeric bridge](../python/softsensor/acquirium.py) embeds the Rust engine and
+The [numeric bridge](../../python/softsensor/acquirium.py) embeds the Rust engine and
 a Rust background processor, accepts Acquirium's normalized numeric batches, and
 returns Arrow time-series ranges. It has no Acquirium/Ray import dependency.
 The existing Acquirium checkout has not been modified or switched to this backend.
@@ -11,7 +11,7 @@ uv run --locked python -m examples.live
 uv run --locked python -m unittest discover -s python -p test_acquirium.py
 ```
 
-The [live example](../examples/live/README.md) separates a periodic sensor
+The [live example](../../examples/live/README.md) separates a periodic sensor
 generator, a DAG definition, Python/Polars functions and a terminal consumer.
 It executes real SPARQL against a Turtle fixture, selects both raw and derived
 streams, and demonstrates late readings, corrections and live metadata edits.
@@ -193,7 +193,7 @@ Two options for integrating Acquirium's query API:
 
 `epochs` exposes each epoch's provenance in the core's own types: the applied
 frontier, any activated plan with its digest, and the operators that ran. How to
-represent it in RDF is Acquirium's choice; [provenance_graph.py](../examples/provenance_graph.py)
+represent it in RDF is Acquirium's choice; [provenance_graph.py](../../examples/provenance_graph.py)
 is a reference rdflib mapping. A mirror stores its last epoch with what it wrote
 and resumes from it; records are immutable, so replays are harmless. Keep the
 mirror out of the source graphs that selections are resolved from, so provenance
@@ -205,7 +205,7 @@ It also includes volatile `stats` counters for committed requests/mutations,
 evaluated groups, stage timings and failed attempts. Set `report_capacity=1024`
 when opening to retain a bounded diagnostic history; `take_reports()` drains it
 and `clock_ns()` shares its monotonic timing origin. Buffer overflow increments
-`stats["reports_dropped"]`. The [benchmark harness](../benchmarks/README.md) uses
+`stats["reports_dropped"]`. The [benchmark harness](../../benchmarks/README.md) uses
 these APIs for load generation, latency measurement and correctness checks.
 A failing operator leaves the epoch unpublished and pauses automatic retries.
 `wait()` surfaces the failure. Repair the pinned artifact/environment and call

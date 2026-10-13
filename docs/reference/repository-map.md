@@ -25,7 +25,7 @@ another scheduler.
 | `examples/rdf_selection.py` | rdflib/SPARQL resolution of a selection into memberships |
 | `examples/provenance_graph.py` | Reference rdflib mirror of the `epochs` feed |
 | `benchmarks/` | Seeded workload generation, timing correlation, sweeps and result export |
-| `docs/`, `myst.yml` | Diátaxis book pages, existing design documents and navigation |
+| `docs/`, `myst.yml` | Book pages (concepts, guide, tutorials, how-to, reference, design) and navigation |
 | `docs/diagrams/`, `scripts/build_docs.py` | Editable Benitoite sources and checked SVG/book pipeline |
 
 ## Where to check a claim
@@ -44,4 +44,4 @@ another scheduler.
 
 These tests establish implementation evidence for the current slice. The
 [semantic core](../../CORE.md) states the conditional correctness argument; the
-[future-work page](../explanation/future-work.md) records planned extensions.
+[future-work page](../design/future-work.md) records planned extensions.

@@ -1,0 +1,125 @@
+// Figure 1: the system at a glance. Writers above, the engine in the middle,
+// readers below. Arrow labels name the API call that crosses each boundary.
+canvas page 1000 960
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param muted: Color = #5b6b7c
+param client_w: Length = 290
+param client_h: Length = 84
+style_set data fill:paper stroke:border stroke-width:1 color:ink font-size:17 line-height:24
+style_set operation fill:wash stroke:ink stroke-width:1.5 corner-radius:14 color:ink font-size:17 line-height:24
+style_set heading fill:none stroke:none color:ink font-size:17 font-weight:bold
+style_set call color:muted font-size:15 font-family:monospace
+
+define Client(content: Text) {
+  rectangle box use:data
+  label box content
+  box.width == client_w
+  box.height == client_h
+}
+
+gateway: Client("Sensor gateway\nreadings · corrections · deletes")
+integrator: Client("Integrator\nresolves selections to memberships")
+row writers {
+  items gateway.box integrator.box
+  gap 24
+}
+
+// The engine: a durable inbox, private evaluation, one commit, two stores.
+database inbox use:data anchor:bottom padding:12
+label inbox Durable inbox\naccepted requests not yet applied
+rectangle epoch use:operation
+label epoch Epoch\napply a prefix of requests · evaluate the\noperator DAG · diff old and new rows
+rectangle commit_bar fill:ink stroke:none color:paper font-size:16 font-weight:bold
+label commit_bar ATOMIC COMMIT
+rectangle snapshot use:data
+label snapshot Current snapshot\nin memory · immutable\nshared between epochs
+database log use:data anchor:bottom padding:12
+label log Change log  (DuckDB)\nsigned rows per epoch · plans · provenance
+row stores {
+  items snapshot log
+  gap 24
+  align bottom
+}
+column engine_body {
+  items inbox epoch commit_bar stores
+  gap 36
+}
+rectangle engine_title use:heading align:left
+label engine_title Engine
+column engine_stack {
+  items engine_title engine_body
+  gap 4
+  align left
+}
+rectangle engine_frame fill:none stroke:ink stroke-width:2
+
+applications: Client("Applications\nconsistent reads at one epoch")
+consumers: Client("Feed consumers\nsinks · provenance mirrors")
+debugging: Client("Debugging\nwhy does a row hold its value?")
+row readers {
+  items applications.box consumers.box debugging.box
+  gap 24
+}
+
+column composition {
+  items writers engine_frame readers
+  gap 100
+}
+constraint geometry {
+  // Writers, inbox, stores and readers share edges so every arrow is vertical.
+  inbox.width == writers.width
+  inbox.height == 112
+  epoch.width == 460
+  epoch.height == 96
+  commit_bar.width == stores.width
+  commit_bar.height == 30
+  snapshot.width == client_w
+  snapshot.height == 120
+  log.width == 2 * client_w + 24
+  log.height == 128
+  inbox.center.x == engine_body.center.x
+  engine_title.width == 100
+  engine_title.height == 26
+  pack(engine_frame, engine_stack, padding: 24)
+  engine_body.center.x == engine_stack.center.x
+  center(composition, page)
+}
+
+edge submit gateway.box.south -> inbox.north(?)
+label submit submit · ingest
+label_side submit left
+edge activate integrator.box.south -> inbox.north(?)
+label activate activate(plan)
+label_side activate right
+edge drive inbox.south -> epoch.north
+label drive step() · Processor
+label_side drive right
+edge publish epoch.south -> commit_bar.north
+edge to_snapshot commit_bar.south(?) -> snapshot.north
+edge to_log commit_bar.south(?) -> log.north
+edge read snapshot.south -> applications.box.north
+label read snapshot · query
+label_side read left
+edge feed log.south(?) -> consumers.box.north
+label feed changes · epochs
+label_side feed left
+edge explain log.south(?) -> debugging.box.north
+label explain explain · versions
+label_side explain right
+constraint ports {
+  submit.end.x == gateway.box.center.x
+  activate.end.x == integrator.box.center.x
+  to_snapshot.start.x == snapshot.center.x
+  to_log.start.x == log.center.x
+  feed.start.x == consumers.box.center.x
+  explain.start.x == debugging.box.center.x
+}
+style submit use:call
+style activate use:call
+style drive use:call
+style read use:call
+style feed use:call
+style explain use:call

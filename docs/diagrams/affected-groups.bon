@@ -1,0 +1,101 @@
+// Which groups one epoch re-evaluates. Columns are 10 s buckets of Room R's
+// mean; rows follow one epoch from changed keys to signed output changes.
+canvas page 1000 560
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param faint: Color = #a3adb8
+style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:15 line-height:21 font-family:monospace
+style_set key use:cell fill:wash font-family:sans-serif font-weight:bold align:left padding:12
+style_set head use:cell fill:wash font-weight:bold
+style_set skipped use:cell color:faint
+
+table buckets {
+  columns 1.25 1 1 1 1
+  row h_k h_b0 h_b1 h_b2 h_b3
+  row before_k before_b0 before_b1 before_b2 before_b3
+  row dx_k dx_b0 dx_b1 dx_b2 dx_b3
+  row after_k after_b0 after_b1 after_b2 after_b3
+  row eval_k eval_b0 eval_b1 eval_b2 eval_b3
+  row result_k result_b0 result_b1 result_b2 result_b3
+  row dy_k dy_b0 dy_b1 dy_b2 dy_b3
+}
+label h_k Room R mean
+label h_b0 [0s, 10s)
+label h_b1 [10s, 20s)
+label h_b2 [20s, 30s)
+label h_b3 [30s, 40s)
+label before_k Inputs before
+label before_b0 A@1s = 20\nB@2s = 30
+label before_b1 A@12s = 22
+label before_b2 none
+label before_b3 B@31s = 19
+label dx_k Changed keys
+label dx_b0 B@2s\n30 → 10
+label dx_b1 none
+label dx_b2 + A@25s = 21\nlate arrival
+label dx_b3 − B@31s\ndeletion
+label after_k Inputs after
+label after_b0 A@1s = 20\nB@2s = 10
+label after_b1 A@12s = 22
+label after_b2 A@25s = 21
+label after_b3 none
+label eval_k Evaluated?
+label eval_b0 yes
+label eval_b1 no
+label eval_b2 yes
+label eval_b3 yes
+label result_k Old → new result
+label result_b0 25 → 15
+label result_b1 22  (kept)
+label result_b2 none → 21
+label result_b3 19 → none
+label dy_k Output changes
+label dy_b0 − mean@0s = 25\n+ mean@0s = 15
+label dy_b1 none
+label dy_b2 + mean@20s = 21
+label dy_b3 − mean@30s = 19
+style h_k use:key
+style h_b0 use:head
+style h_b1 use:head
+style h_b2 use:head
+style h_b3 use:head
+style before_k use:key
+style before_b0 use:cell
+style before_b1 use:skipped
+style before_b2 use:cell
+style before_b3 use:cell
+style dx_k use:key
+style dx_b0 use:cell
+style dx_b1 use:skipped
+style dx_b2 use:cell
+style dx_b3 use:cell
+style after_k use:key
+style after_b0 use:cell
+style after_b1 use:skipped
+style after_b2 use:cell
+style after_b3 use:cell
+style eval_k use:key
+style eval_b0 use:cell
+style eval_b1 use:skipped
+style eval_b2 use:cell
+style eval_b3 use:cell
+style result_k use:key
+style result_b0 use:cell
+style result_b1 use:skipped
+style result_b2 use:cell
+style result_b3 use:cell
+style dy_k use:key
+style dy_b0 use:cell
+style dy_b1 use:skipped
+style dy_b2 use:cell
+style dy_b3 use:cell
+style eval_b0 font-weight:bold
+style eval_b2 font-weight:bold
+style eval_b3 font-weight:bold
+constraint geometry {
+  buckets.width == 940
+  buckets.height == 520
+  center(buckets, page)
+}

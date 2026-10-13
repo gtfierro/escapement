@@ -1,8 +1,10 @@
-# First end-to-end slice
+# API contracts
 
-The engine implements the atomic-epoch contract in [CORE.md](../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations from the `readings` view (each key's current version) and replays accepted, unapplied requests.
+This page states the exact contracts of the implemented API. For a guided tour, see [Using the engine](../guide/using-the-engine.md). For the ideas behind it, see the [concepts chapters](../concepts/model.md).
 
-**Interfaces**
+The engine implements the atomic-epoch contract in [CORE.md](../../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations from the `readings` view (each key's current version) and replays accepted, unapplied requests.
+
+## Interfaces
 
 `Engine::open(path, limits, executor)` opens one database owner. Share that `Engine` across threads with `Arc`; a second owner is rejected by a file lock, including within the same process. In-memory databases use `:memory:`. Dropping an engine releases ownership. Current schemas are versioned but migrations are not implemented.
 
@@ -46,9 +48,9 @@ Output streams are explicitly supplied stable IDs. Room-specific operator instan
 
 Source conflicts use **last accepted write**, applied in inbox order. Producer-revision arbitration is deferred. Requests reject repeated observation keys. A logical observation key is `(stream, signed UTC nanoseconds, sample_key)`; corrections retract the old complete row and insert the new one. Deleting an absent row is a no-op. Deleting the last input still evaluates and clears its previous output group. No-op writes, including writes that cancel within one epoch, retain their last material revision.
 
-**Selection and function contract**
+## Selection and function contract
 
-The core never evaluates a query. A selection is an opaque handle: the integrator resolves its declarative definition (SPARQL, Acquirium's query DSL, anything) into `Membership` rows and activates a plan carrying them with a revision. When metadata changes, it resolves again and activates the new memberships. The examples resolve Turtle with rdflib ([rdf_selection.py](../examples/rdf_selection.py)), and the Rust tests with Oxigraph; neither is a library dependency. [The fixture](../fixtures/building.ttl) uses Brick; the kernel has no Brick-specific vocabulary.
+The core never evaluates a query. A selection is an opaque handle: the integrator resolves its declarative definition (SPARQL, Acquirium's query DSL, anything) into `Membership` rows and activates a plan carrying them with a revision. When metadata changes, it resolves again and activates the new memberships. The examples resolve Turtle with rdflib ([rdf_selection.py](../../examples/rdf_selection.py)), and the Rust tests with Oxigraph; neither is a library dependency. [The fixture](../../fixtures/building.ttl) uses Brick; the kernel has no Brick-specific vocabulary.
 
 Effective-time membership is half-open. An activation diffs the new plan against the previous one. New or redefined operators are rebuilt over observed input groups plus old output groups; removed and redefined operators' outputs are cleared. Unchanged operators evaluate incrementally: a membership change re-evaluates exactly the groups whose input rows, context, or memberships changed, including history, since validity is effective time. Activation is atomic and can alter the dependency DAG. Multiple input requests or activations in one epoch resolve to its final plan; intermediate plans are not externally visible. Definitions and memberships are frozen during each computation.
 
@@ -63,26 +65,26 @@ A Python function receives `(frame, context)` and returns `{port_name: pl.DataFr
  "value": pl.Float64, "quality": pl.UInt32}
 ```
 
-See [the example functions](../python/transforms.py). Functions must use only declared group inputs, membership context, and immutable parameters for their semantic results. Epoch/receipt identifiers are diagnostic, and cannot be used to make an unchanged group's result vary. Hidden randomness, wall-clock reads, implicit live graph reads, network state, and global mutable state violate the contract. This is trusted code, not a security sandbox or automatic verification of Python locality. Module bytes are checked; the example runtime is pinned by `uv.lock`, while packaging a fully hermetic dependency artifact remains future work.
+See [the example functions](../../python/transforms.py). Functions must use only declared group inputs, membership context, and immutable parameters for their semantic results. Epoch/receipt identifiers are diagnostic, and cannot be used to make an unchanged group's result vary. Hidden randomness, wall-clock reads, implicit live graph reads, network state, and global mutable state violate the contract. This is trusted code, not a security sandbox or automatic verification of Python locality. Module bytes are checked; the example runtime is pinned by `uv.lock`, while packaging a fully hermetic dependency artifact remains future work.
 
-**Parallelism and provenance**
+## Parallelism and provenance
 
 The validated plan determines stream owners and predecessor edges, including derived streams selected through metadata. A bounded dependency-ready queue dispatches operator instances. Shared immutable sources are safe; ready tasks own disjoint output streams. Completion releases dependents even when an operator emitted no changes. No global level barrier is used. Groups within a single operator execute sequentially in this slice.
 
 Stream partitions are persistent ordered maps, so snapshots share history and a write copies only the path to its key. Each epoch tracks the keys it changes: source mutations, outputs an activation cleared, and every operator's output writes. An operator maps the changed keys of its input streams to groups, reads only those groups' time spans, and invokes its function for them; same-epoch upstream changes reach it before it runs. The epoch's signed changes compare old and new rows at the tracked keys. Work per epoch is therefore proportional to what changed, not to history. Changed memberships are the exception: an activation that moves them scans the operator's input history once to find affected groups. Native maintained aggregates and pooled Python workers are future optimizations behind the same contract.
 
-Provenance is recorded in the core's own terms and published through `epochs`: the plan is the structural provenance (operators, versions, declared reads and writes, memberships), and each epoch adds the operators that invoked their function with group and changed-row counts. Representing it in a graph is the integrator's choice. [provenance_graph.py](../examples/provenance_graph.py) is a reference rdflib adapter that mirrors the feed with content-derived IRIs and keeps its cursor in the graph, so replaying after a crash rewrites identical triples. A lagging mirror never affects the running plan.
+Provenance is recorded in the core's own terms and published through `epochs`: the plan is the structural provenance (operators, versions, declared reads and writes, memberships), and each epoch adds the operators that invoked their function with group and changed-row counts. Representing it in a graph is the integrator's choice. [provenance_graph.py](../../examples/provenance_graph.py) is a reference rdflib adapter that mirrors the feed with content-derived IRIs and keeps its cursor in the graph, so replaying after a crash rewrites identical triples. A lagging mirror never affects the running plan.
 
 Row-level lineage is not stored. `explain` recomputes row-level inputs from the plan active at an epoch and the change feed; for the latest epoch it reads the in-memory snapshot, and for older ones it reads the `versions` view for the group's input streams and time span as of that epoch. Python artifacts are identified by digest, not stored, so reproducing an old output also needs that module. Old/new source and derived rows remain in the durable feed. Applied request payloads are deleted, retry identities rotate within `retry_window`, and the feed and history are not pruned.
 
-**Local driver and Python client**
+## Local driver and Python client
 
 ```sh
 cargo build --locked
 target/debug/softsensor /tmp/sensors.duckdb .venv/bin/python
 ```
 
-Send one JSON command per line; responses are `{"ok":true,"result":...}` or `{"ok":false,"error":...}`. The driver supports submit, step, snapshot, read_after, changes, history, and explain. For example:
+Send one JSON command per line; responses are `{"ok":true,"result":...}` or `{"ok":false,"error":...}`. The driver supports `submit`, `step`, `snapshot`, `read_after`, `changes`, `epochs`, `query`, `versions`, and `explain`. For example:
 
 ```json
 {"command":"submit","source":"gateway","request_id":"1","request":{"kind":"mutations","mutations":[{"op":"put","key":{"stream":"urn:sensor:x","time":10},"data":{"value":21.5}}]}}
@@ -90,13 +92,13 @@ Send one JSON command per line; responses are `{"ok":true,"result":...}` or `{"o
 {"command":"snapshot"}
 ```
 
-The [Python client](../python/client.py) wraps this driver using the standard library. It is a synchronous local command client. Call `step()` before `read_after` in this single-command driver; it cannot publish another command while waiting for a receipt. A background network service remains deferred.
+The [Python client](../../python/client.py) wraps this driver using the standard library. It is a synchronous local command client. Call `step()` before `read_after` in this single-command driver; it cannot publish another command while waiting for a receipt. A background network service remains deferred.
 
 ```sh
 uv run python -m unittest discover -s python -p test_client.py
 ```
 
-**Embedded Python with PyO3**
+## Embedded Python with PyO3
 
 The separate `bindings/python` Cargo workspace member depends on the Rust core. `python/softsensor` supplies typed declaration helpers and type stubs; engine ownership, mutations, receipts, snapshots and readings are native PyO3 objects. The core crate itself has no Python dependency. [Maturin's mixed project configuration](https://www.maturin.rs/config.html) builds the extension as `softsensor._native` during `uv sync`.
 
@@ -108,7 +110,7 @@ uv run --locked python examples/demo.py
 uv run --locked python -m unittest discover -s python -p test_bindings.py
 ```
 
-The [commented Python demo](../examples/demo.py) declares the same five operators and runs the same eight acceptance steps as the [commented Rust demo](../examples/demo.rs). The sum of room temperatures is an illustrative join rather than a physical building-temperature aggregate. A minimal direct embedding needs no command-driver process:
+The [commented Python demo](../../examples/demo.py) declares the same five operators and runs the same eight acceptance steps as the [commented Rust demo](../../examples/demo.rs). The sum of room temperatures is an illustrative join rather than a physical building-temperature aggregate. A minimal direct embedding needs no command-driver process:
 
 ```python
 from softsensor import Engine, Mutation
@@ -130,11 +132,11 @@ with Engine("sensors.duckdb") as engine:
 
 Reading/mutation batches use native typed objects. Declaration/inspection dictionaries use JSON conversion internally; bulk zero-copy Python ingestion and Arrow query exports remain future work. The binding does not execute arbitrary callbacks under the calling interpreter: versioned Python transforms continue using the existing subprocess/Arrow execution boundary. Local editable installs and wheels both use the release Cargo profile; `uv run` rebuilds the extension when Rust sources change. To check bindings alongside core Rust code, run `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test` continues to default to the Rust core.
 
-**Bounds and remaining work**
+## Bounds and remaining work
 
 `Limits` enforces positive worker/epoch/backlog capacities, pending-request count, normalized request bytes, mutations per request, selected input rows per operator, affected groups per operator, and output rows per operator. The driver caps each command at 5 MiB. Python limits enforce elapsed timeout (kill and reap), per-file output/log byte bounds, result schema/keys, and single-thread Polars/BLAS defaults. File sizes are polled every 5 ms and checked after exit; transient disk overshoot is possible. Input Arrow is bounded by admitted request sizes and selected-row limits, not a separate input-byte limit.
 
-There is no hard OS memory limit, CPU quota, or native-function timeout. All current relations fit in RAM, snapshots share structure with their predecessors, and an activation that rebuilds operators or moves memberships scans their history. The change feed grows without retention. These are explicit prototype limits; tiered history, spilling, retention, and bounded historical repair are subsequent work. The [local benchmark harness](../benchmarks/README.md) measures the current implementation with seeded load, latency/frontier correlation, stage timings and correctness checks; no throughput target is claimed.
+There is no hard OS memory limit, CPU quota, or native-function timeout. All current relations fit in RAM, snapshots share structure with their predecessors, and an activation that rebuilds operators or moves memberships scans their history. The change feed grows without retention. These are explicit prototype limits; tiered history, spilling, retention, and bounded historical repair are subsequent work. The [local benchmark harness](../../benchmarks/README.md) measures the current implementation with seeded load, latency/frontier correlation, stage timings and correctness checks; no throughput target is claimed.
 
 A failed function blocks the prefix with no partial publication or silent skip. Durable accepted requests survive restart. Restore a missing artifact/environment or repair configuration before retry; a full administrative poison-request/repair workflow is not implemented. Recovery restarts unfinished computation rather than resuming staging. Local durability does not provide high availability or host-loss recovery.
 

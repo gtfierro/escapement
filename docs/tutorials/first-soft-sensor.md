@@ -6,7 +6,7 @@ the database. The function is native so you can first learn the engine's boundar
 without worker-process details.
 
 This is the runnable version of the book's
-[epoch example](../explanation/how-the-engine-works.md#put-numbers-into-the-equations):
+[running example](../concepts/model.md#the-example-in-numbers):
 A = 20 and B = 30 produce 25; correcting B to 10 produces 15.
 
 ## Prepare the environment
@@ -77,4 +77,5 @@ pinned old mean should remain 25.
 
 The lesson closes and reopens its DuckDB file to verify persistence. Its temporary
 directory is removed at the end of the script. Next, run a
-[live dataflow](live-dataflow.md) with Python functions and a background processor.
+[live dataflow](live-dataflow.md) with Python functions and a background processor,
+or read [using the engine](../guide/using-the-engine.md) for the rest of the API.

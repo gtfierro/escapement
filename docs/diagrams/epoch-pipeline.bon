@@ -1,0 +1,79 @@
+// The stages of one epoch (Engine::step), with what each produces for the
+// running correction. Only the last stage touches what readers can see.
+canvas page 1000 360
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param muted: Color = #5b6b7c
+param stage_w: Length = 180
+param stage_gap: Length = 20
+style_set operation fill:wash stroke:ink stroke-width:1.5 corner-radius:14 color:ink font-size:18 font-weight:bold
+style_set data fill:paper stroke:border stroke-width:1 color:ink font-size:16 line-height:23 font-family:monospace
+style_set band fill:none stroke:none color:muted font-size:17 font-style:italic
+
+define Stage(title: Text, detail: Text) {
+  rectangle op use:operation
+  label op title
+  rectangle data use:data
+  label data detail
+  op.width == stage_w
+  op.height == 56
+  data.width == stage_w
+  data.height == 168
+  column stack {
+    items op data
+    gap 26
+  }
+}
+
+take: Stage("1 · Take prefix", "request #3\nput B@2s = 10\n\n≤ 128 requests\nin inbox order")
+apply: Stage("2 · Apply", "candidate =\n epoch 1 snapshot\n+ B@2s = 10\n\nΔ = {B@2s}")
+evaluate: Stage("3 · Evaluate", "room-mean\n groups {0s}\n mean@0s = 15\n\nΔ += {mean@0s}")
+diff: Stage("4 · Diff", "per key in Δ\n− B@2s = 30\n+ B@2s = 10\n− mean@0s = 25\n+ mean@0s = 15")
+publish: Stage("5 · Commit", "one transaction\nappend changes\nepoch record\napplied = 3\nswap snapshot")
+style publish.op fill:ink color:paper stroke:ink corner-radius:0
+
+row stages {
+  items take.stack apply.stack evaluate.stack diff.stack publish.stack
+  gap stage_gap
+  align top
+}
+
+// Bands above the stages say who can observe each one.
+rectangle private_band use:band
+label private_band private to the epoch · readers still see epoch 1
+rectangle private_rule fill:ink stroke:none
+rectangle public_band use:band
+label public_band now visible
+rectangle public_rule fill:ink stroke:none
+constraint geometry {
+  private_rule.left == take.op.left
+  private_rule.right == diff.op.right
+  private_rule.height == 2
+  private_rule.bottom == stages.top - 14
+  private_band.left == private_rule.left
+  private_band.right == private_rule.right
+  private_band.height == 26
+  private_band.bottom == private_rule.top - 4
+  public_rule.left == publish.op.left
+  public_rule.right == publish.op.right
+  public_rule.height == 2
+  public_rule.bottom == private_rule.bottom
+  public_band.left == public_rule.left
+  public_band.right == public_rule.right
+  public_band.height == 26
+  public_band.bottom == public_rule.top - 4
+  stages.center.x == page.center.x
+  stages.bottom == page.bottom - 16
+}
+
+edge e1 take.op.east -> apply.op.west
+edge e2 apply.op.east -> evaluate.op.west
+edge e3 evaluate.op.east -> diff.op.west
+edge e4 diff.op.east -> publish.op.west
+edge d1 take.op.south -> take.data.north
+edge d2 apply.op.south -> apply.data.north
+edge d3 evaluate.op.south -> evaluate.data.north
+edge d4 diff.op.south -> diff.data.north
+edge d5 publish.op.south -> publish.data.north

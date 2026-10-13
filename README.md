@@ -1,77 +1,91 @@
 # Softsensor Core
 
-A small Rust engine that keeps derived IoT sensor streams synchronized with readings and knowledge-graph metadata. The first local end-to-end slice is implemented.
+A small embeddable engine that keeps derived sensor streams ("soft sensors")
+correct as their inputs change: late readings, corrections, deletions, and
+metadata edits that move sensors between groups. You declare each computation,
+its inputs, and the streams it owns. The engine stores readings, recomputes only
+the groups a change affects, and publishes inputs and outputs together in one
+atomic **epoch**. It is a Rust library with Python bindings. State is held in
+memory and persisted in DuckDB.
 
-The [documentation book](docs/index.md) organizes tutorials, how-to guides,
-explanation, and reference. Start with [How the engine works](docs/explanation/how-the-engine-works.md)
-for a high-level account with diagrams. Run `make docs` to check and render the
-Benitoite figures and build the Jupyter Book; see [build instructions](docs/how-to/build-the-book.md)
-for prerequisites and preview commands.
+**Read the [documentation book](docs/index.md).** Start with the
+[overview](docs/index.md), then the four concepts chapters
+([model](docs/concepts/model.md), [operators](docs/concepts/operators.md),
+[epochs](docs/concepts/epochs.md), [storage](docs/concepts/storage.md)) and the
+[API tour](docs/guide/using-the-engine.md). Run `make docs` to check and render
+the Benitoite figures and build the book; see the
+[build instructions](docs/how-to/build-the-book.md).
 
-The engine recomputes changed output groups, invokes deterministic native or Python/Polars functions, and publishes signed insertions and retractions in one atomic epoch. SQL, rolling windows and tiered history are subsequent milestones.
-
-**Run the slice**
+## Quick start
 
 ```sh
-uv sync --locked
-cargo test --locked -- --include-ignored
-cargo run --locked --example demo
+uv sync --locked            # builds the PyO3 extension (first build compiles DuckDB)
+uv run --locked python examples/first_soft_sensor.py
 ```
 
-The demo selects temperature sensors from a Brick RDF fixture, runs two room averages in parallel, feeds room alarms and a building aggregate, then applies corrections, a graph change, late input, deletions, and restart. It uses real Python/Polars workers over Arrow IPC and a temporary DuckDB database. Optional arguments are a fresh database path and a Python executable.
+```python
+from softsensor import Engine, Mutation
 
-The [Rust demo](examples/demo.rs) and its [plan declarations](examples/support/mod.rs) contain walkthrough comments. Run the same scenario from Python using the embedded PyO3 engine:
+with Engine("sensors.duckdb") as engine:
+    receipt = engine.ingest("gateway", "batch-1", [
+        Mutation.put("urn:sensor:temperature", 1_000_000_000, 21.5),
+    ])
+    engine.step()                                   # run one epoch
+    snapshot = engine.read_after(receipt)           # a snapshot that includes it
+    print(snapshot.value("urn:sensor:temperature", 1_000_000_000))
+```
+
+Declaring operators and plans is covered in
+[Using the engine](docs/guide/using-the-engine.md).
+
+## Examples and tests
 
 ```sh
-uv sync --locked
-uv run --locked python examples/demo.py
+cargo test --locked -- --include-ignored     # Rust suite plus the Python-dependent tests
+cargo run --locked --example demo            # eight-step correctness scenario in Rust
+uv run --locked python examples/demo.py      # the same scenario from Python
+uv run --locked python -m examples.live      # live RDF-selected DAG; Ctrl-C to stop
 uv run --locked python -m unittest discover -s python -p test_bindings.py
-```
-
-The [Python demo](examples/demo.py) defines the dataflow with typed `Plan`, `Operator`, window, selection, and function helpers. `uv sync` builds and installs the extension with maturin. Native engine calls release the GIL while Rust processes or waits; transform functions use the existing isolated Arrow workers. Editable installs and wheels both use the release Cargo profile, and `uv run` rebuilds the extension when Rust sources change.
-
-For Acquirium integration, the [numeric bridge](docs/acquirium.md) accepts normalized stream-reference batches and runs a Rust background processor. The [live example](examples/live/README.md) separates a sensor generator, an RDF/SPARQL-selected DAG, and a terminal consumer. Edit metadata while it runs to change stream membership and repair history:
-
-```sh
-uv run --locked python -m examples.live
 uv run --locked python -m unittest discover -s python -p test_acquirium.py
 ```
 
-The live example runs until Ctrl-C. Use `--ticks 12 --interval 0.25` for a finite run, or `--database /tmp/softsensor-live.duckdb` to retain history across runs.
+The [demos](examples/demo.rs) select temperature sensors from a Brick RDF
+fixture, run two room means in parallel, feed alarms and a building sum, then
+apply corrections, a graph change, late input, deletions, and a restart. The
+[live example](examples/live/README.md) separates a generator, an RDF-selected
+DAG, Python/Polars functions, and a consumer. Use `--ticks 12 --interval 0.25`
+for a finite run.
+
+`cargo test` alone runs the Rust-only suite. The Python-dependent tests are
+ignored unless requested and need `uv sync`. Dependencies are pinned in
+`Cargo.lock` and `uv.lock`. This slice was tested with Rust 1.99 and Python 3.13
+on macOS.
 
 The [load experiments](benchmarks/README.md) provide seeded fanout, chain, burst,
-backfill and ingestion workloads, fresh-process sweeps, CSV/JSON measurements,
-and final-result checks. Runtime timing history is opt-in and bounded:
+backfill, and ingestion workloads, with sweeps and result checks:
 
 ```sh
 uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.toml
 ```
 
-`cargo test` alone runs the Rust-only suite; the four Python tests require `uv sync` and are explicitly ignored unless requested. Dependencies are pinned in `Cargo.lock` and `uv.lock`. Bundled DuckDB requires a C++ toolchain and makes the first build substantial. This slice was tested with Rust 1.99 and Python 3.13 on macOS.
-
-The [implementation guide](docs/implementation.md) describes the Rust API, Python client, command driver, enforced bounds, and current limitations. This is a local correctness prototype; all current readings fit in memory and no throughput target is claimed.
-
-The selected baseline is the [smaller semantic core](CORE.md): DBSP-style signed changes, recompute-and-diff output groups, and one atomic epoch for the DAG. A versioned dependency/provenance graph drives parallel execution of ready operators and disjoint output groups. Independent component commits are a later extension; initially a slow or failed operator delays epoch publication. CORE.md takes precedence over the earlier per-binding scheduler design.
-
-**Design documents**
+## Design documents
 
 | Document | Purpose |
 | --- | --- |
-| [Semantic core and parallel execution](CORE.md) | Current baseline: change algebra, epoch commit, provenance, and independence conditions |
-| [Implemented slice and usage](docs/implementation.md) | Runnable interfaces, contracts, validation, and limits |
-| [Acquirium integration](docs/acquirium.md) | Numeric bridge, background processing, server hooks and migration boundaries |
-| [Decisions and future work](docs/explanation/future-work.md) | Why an in-house engine, and contracts for rolling windows, tiered history, completeness and upgrades |
+| [Semantic core](CORE.md) | The selected baseline: change algebra, epoch commit, provenance, and the conditions for parallel execution |
+| [API contracts](docs/reference/api.md) | Exact interfaces, validation, bounds, and limitations |
+| [Acquirium bridge](docs/reference/acquirium.md) | Numeric bridge, background processing, server hooks, and migration boundaries |
+| [Decisions and future work](docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows, tiered history, completeness, and upgrades |
 
-**Baseline scope**
+## Scope
 
-Implemented: one database owner; embeddable Rust core with PyO3 Python bindings and typed declaration helpers; an optional Rust background processor with failure/retry status and draining shutdown; a numeric Acquirium bridge with Arrow range reads; a synchronous Python client for the local command driver; fixed declared output ports with stable stream IDs; pointwise and fixed-bucket transforms; effective-time graph membership; corrections and deletes; durable inbox; parallel operator computation; atomic whole-epoch publication; incremental re-activation when only memberships change; a durable per-epoch provenance feed (`epochs`) and row-level `explain`.
+This is a local correctness prototype. All current state fits in memory, one
+process owns one database, and no throughput target is claimed. The core never
+runs metadata queries: callers resolve selections into memberships (the examples
+use rdflib) and mirror the provenance feed into their own graph. Next steps
+include rolling windows, SQL operators, pooled Python workers, tiered history,
+and a network service; see [future work](docs/design/future-work.md).
 
-DuckDB supplies local transactions. Arrow is the Python batch boundary. The core never runs metadata queries: callers resolve selections into memberships (the examples use rdflib) and mirror the provenance feed into their own graph. Python workers do not write the database. The intended archive order is S3/Parquet followed by PostgreSQL; neither is implemented yet.
-
-Next: Acquirium's durable ingestion relay/deployment controller/query routing, indexed affected-input reads, pooled workers, SQL and finite rolling grids, a network service, and tiered storage. Deferred: distributed execution, a general incremental SQL compiler, automatically inferred Python dependencies, arbitrary mutable Python state, unbounded dynamic output creation, independently committed components, unlimited transaction-time travel, and high availability.
-
-**Invariant**
-
-For fixed resolved inputs, binding history, and transformation version, processing corrections in different batches must converge to full recomputation of the same result. Retry and restart must preserve this result. Comparisons use the declared numeric tolerance where floating arithmetic is involved.
-
-Workload scale is unknown. The design defines correctness and admission limits; throughput, restart time, and completion-latency targets require measurement.
+**Invariant.** For fixed resolved inputs, membership history, and operator
+versions, applying corrections in any batching or order converges to a full
+recomputation of the same result, and retry and restart preserve it.

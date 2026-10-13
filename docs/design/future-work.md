@@ -2,8 +2,8 @@
 
 This page records why the engine is built the way it is, and the contracts that
 planned extensions must keep. The [semantic core](../../CORE.md) defines the
-current model; [How the engine works](how-the-engine-works.md) and the
-[API contracts](../implementation.md) describe what exists today.
+current model; the [concepts chapters](../concepts/model.md) and the
+[API contracts](../reference/api.md) describe what exists today.
 
 ## Why an in-house engine
 

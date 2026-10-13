@@ -53,7 +53,7 @@ the room buckets whose memberships moved, and their dependents, are recomputed.
 The example deliberately applies graph membership from event time zero. This
 exercise therefore reinterprets retained history. A prospective move needs old
 and new effective-time intervals; see the
-[bridge contract](../acquirium.md#metadata-and-deployment).
+[bridge contract](../reference/acquirium.md#metadata-and-deployment).
 
 ## Keep the database
 
