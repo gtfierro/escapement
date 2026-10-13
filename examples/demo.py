@@ -7,9 +7,10 @@ import argparse
 from pathlib import Path
 import tempfile
 
+from rdf_selection import resolve_turtle
 from softsensor import (
     Engine, FixedBucket, Mutation, Operator, Plan, Pointwise,
-    PythonFunction, Selection, Streams, resolve_turtle,
+    PythonFunction, Selection, Streams,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,9 +37,9 @@ SELECT ?stream ?group ?role WHERE {
 
 
 def make_plan(turtle: str) -> Plan:
-    # This calls the real Rust SPARQL adapter. The graph determines which sensors
-    # each room reads, with membership effective from BASE, even for older data.
-    graph = resolve_turtle("G1", "room-temperature", turtle, QUERY, BASE)
+    # Resolve the selection with SPARQL, as Acquirium would; the engine only
+    # sees the memberships, effective from BASE even for older data.
+    bindings = resolve_turtle("G1", "room-temperature", turtle, QUERY, BASE)
     module = ROOT / "python/transforms.py"
     mean = PythonFunction.from_file(module, "room_mean")
     alarm = PythonFunction.from_file(module, "alarm")
@@ -93,7 +94,7 @@ def make_plan(turtle: str) -> Plan:
 
     return Plan(
         id="P1",
-        graph=graph,
+        bindings=bindings,
         operators=[room_r_mean, room_s_mean, room_r_alarm, room_s_alarm, building_sum],
     )
 
@@ -156,14 +157,14 @@ def run(database: Path):
         print("restart preserved the complete epoch")
 
         # 5. Move B to S in RDF and re-resolve effective membership from 10:00.
-        # A new plan ID activates the metadata revision. Operator code/output
-        # identities are unchanged, but the historical room bucket is repaired.
+        # A new plan ID activates the new memberships. Operators are unchanged,
+        # so only groups whose memberships moved are recomputed, history included.
         moved = turtle.replace(
             "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:R .",
             "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:S .",
         )
-        graph = resolve_turtle("G2", "room-temperature", moved, QUERY, BASE)
-        updated_plan = Plan(id="P2", graph=graph, operators=plan.operators)
+        bindings = resolve_turtle("G2", "room-temperature", moved, QUERY, BASE)
+        updated_plan = Plan(id="P2", bindings=bindings, operators=plan.operators)
         metadata_receipt = engine.activate("plan-2", updated_plan)
         engine.step()
         repaired = engine.read_after(metadata_receipt)
@@ -203,11 +204,12 @@ def run(database: Path):
         assert after_delete_last.value(R_ALARM, BASE) is None
         print("delete-last: room=None, alarm=None")
 
-        # A graph sink would apply these versioned RDF records idempotently, then
-        # acknowledge their IDs. Inspecting the outbox leaves delivery pending.
-        outbox = engine.provenance()
-        assert outbox
-        print(f"{len(outbox)} durable provenance records; final epoch={after_delete_last.epoch}")
+        # Each epoch's provenance (activated plans, operators that ran) was
+        # committed with its values. A graph mirror would follow this feed.
+        history = engine.history()
+        assert len(history) == after_delete_last.epoch
+        activations = sum(record["activated"] is not None for record in history)
+        print(f"{len(history)} epochs of provenance, {activations} plan activations")
     print("All eight steps passed through PyO3 + RDF + Python/Polars + DuckDB.")
 
 

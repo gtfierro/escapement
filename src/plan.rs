@@ -39,7 +39,7 @@ pub(crate) fn bindings(plan: &Plan, op: &Operator) -> Vec<Membership> {
                 role,
             } => {
                 result.extend(
-                    plan.graph
+                    plan.bindings
                         .memberships
                         .iter()
                         .filter(|m| {
@@ -54,8 +54,8 @@ pub(crate) fn bindings(plan: &Plan, op: &Operator) -> Vec<Membership> {
 }
 
 pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
-    if plan.id.is_empty() || plan.graph.revision.is_empty() {
-        return Err(invalid("plan and graph IDs must be nonempty"));
+    if plan.id.is_empty() {
+        return Err(invalid("plan ID must be nonempty"));
     }
     let mut ids = BTreeSet::new();
     let mut owners = BTreeMap::new();
@@ -95,7 +95,7 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
                     group,
                     role,
                 } => {
-                    if !plan.graph.selectors.contains_key(selection)
+                    if !plan.bindings.selections.contains_key(selection)
                         || group.is_empty()
                         || group.starts_with("_:")
                     {
@@ -141,12 +141,12 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
         }
     }
     let mut membership_ids = BTreeMap::<_, Vec<&Membership>>::new();
-    for m in &plan.graph.memberships {
+    for m in &plan.bindings.memberships {
         if m.stream.is_empty()
             || m.group.is_empty()
             || m.group.starts_with("_:")
             || m.role.is_empty()
-            || !plan.graph.selectors.contains_key(&m.selection)
+            || !plan.bindings.selections.contains_key(&m.selection)
             || m.valid_to.is_some_and(|end| end <= m.valid_from)
         {
             return Err(invalid("invalid effective-time membership"));

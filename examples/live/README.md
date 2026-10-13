@@ -35,7 +35,8 @@ driver, and the consumer reads on the main thread. They share one database owner
 This uses the Acquirium batch adapter locally; no Acquirium server, Ray cluster,
 broker, or network transport is required. Stream IDs are readable demo URIs;
 Acquirium supplies its canonical registered references in a real integration.
-The Turtle/SPARQL selection actually executes in Rust.
+The Turtle/SPARQL selection runs in rdflib, outside the engine, which only receives
+the resulting memberships.
 
 At batch 6, the generator delivers an event from twelve seconds before startup.
 At batch 9, it corrects the first r1 observation to 15 C. Watch earlier buckets
@@ -57,7 +58,7 @@ activates a new immutable plan. The sensor moves to room S and retained buckets
 are recomputed through the DAG. Invalid RDF/declarations keep the previous plan
 and print an error; another edit retries deployment.
 
-This deliberately applies each graph snapshot from event time zero, repairing all
+This deliberately applies each resolution from event time zero, repairing all
 retained history. Prospective changes require effective-time intervals; see
 [the integration guide](../../docs/acquirium.md). Function code is pinned by digest;
 live reload here applies to RDF, not Python modules.

@@ -29,10 +29,12 @@ DuckDB provides local transactions and persists accepted requests, current rows,
 plans, and feeds. Rust maintains the in-memory relations and schedules
 evaluation. DuckDB does not schedule the dataflow or execute its Python functions.
 
-An RDF adapter resolves stream memberships before deployment. The supplied
-Turtle/SPARQL adapter uses Oxigraph; the execution kernel does not depend on Brick
-or ASHRAE 223 vocabulary. Ontology inference and detection of graph changes belong
-to the application. The live example supplies its own metadata-file watcher.
+The integrator resolves each selection into stream memberships before
+deployment; the core receives the result under the selection's handle and never
+runs a query. Queries, ontology inference and detection of metadata changes
+belong to the application, which activates new memberships when they change.
+The examples resolve Turtle with rdflib; the live example supplies its own
+metadata-file watcher. The kernel has no Brick or ASHRAE 223 vocabulary.
 
 ## The inbox separates acceptance from completion
 
@@ -83,7 +85,7 @@ security sandbox or a fully hermetic dependency environment.
 ## A single transaction determines recovery
 
 Publication commits source and derived rows, the active plan, signed changes,
-provenance outbox records, and the applied frontier together. If the process
+the epoch's provenance record, and the applied frontier together. If the process
 stops before commit, the old snapshot remains authoritative and the accepted
 prefix can run again. After commit, the applied frontier prevents another
 application of that prefix.
@@ -98,12 +100,15 @@ replacement plan is not a general repair mechanism: an earlier failed prefix
 may block it. Graceful shutdown can drain accepted work, but there is no hard
 deadline for interrupting an already-running native function.
 
-## External delivery uses feeds and acknowledgments
+## External delivery uses cursor feeds
 
-The change feed exposes committed signed rows to consumers. The provenance outbox
-exposes RDF generated from the authoritative plan and committed execution records.
-An external projector writes those records idempotently, then acknowledges them.
-Its delay does not change the running plan or automatically refresh selectors.
+Two append-only feeds share the epoch cursor. `changes` exposes committed signed
+rows; `history` exposes each epoch's provenance in the core's own types: the
+applied frontier, any activated plan, and the operators that ran. A consumer, such
+as a graph mirror, stores the last epoch it wrote in the same transaction as what
+it wrote, and resumes from there. Records are immutable, so a replay rewrites the
+same content; the core needs no acknowledgments and serves any number of
+consumers. A lagging consumer does not affect the running plan.
 
 Acquirium needs the corresponding durable relay on the ingestion side. Writing
 its source store and then this engine in separate calls leaves a crash gap. A

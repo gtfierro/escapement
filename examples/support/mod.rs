@@ -1,6 +1,15 @@
 #![allow(dead_code)]
+use oxigraph::{
+    io::RdfFormat,
+    model::Term,
+    sparql::{QueryResults, SparqlEvaluator},
+    store::Store,
+};
 use softsensor_core::*;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub const MINUTE: i64 = 60_000_000_000;
 // Signed UTC nanoseconds: 600 minutes after Unix epoch = 1970-01-01 10:00 UTC.
@@ -28,10 +37,90 @@ SELECT ?stream ?group ?role WHERE {
     BIND(\"temperature\" AS ?role)
 }";
 
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}
+
+/// Resolve a selection the way an integrator would: run its SPARQL query over
+/// metadata and freeze the rows as memberships. The core only sees the result.
+/// The query must SELECT URI-valued ?stream and ?group and a ?role. Optional
+/// ?valid_from/?valid_to are integer UTC nanoseconds; other variables become
+/// transform-visible context.
+pub fn resolve_turtle(
+    revision: &str,
+    selection: &str,
+    turtle: &str,
+    query: &str,
+    default_valid_from: i64,
+) -> Result<Bindings> {
+    let store = Store::new().map_err(|e| invalid(e.to_string()))?;
+    store
+        .load_from_reader(RdfFormat::Turtle, turtle.as_bytes())
+        .map_err(|e| invalid(e.to_string()))?;
+    let prepared = SparqlEvaluator::new()
+        .parse_query(query)
+        .map_err(|e| invalid(e.to_string()))?;
+    let QueryResults::Solutions(solutions) = prepared
+        .on_store(&store)
+        .execute()
+        .map_err(|e| invalid(e.to_string()))?
+    else {
+        return Err(invalid("selector must be SELECT"));
+    };
+    let mut memberships = BTreeSet::new();
+    for solution in solutions {
+        let row = solution.map_err(|e| invalid(e.to_string()))?;
+        let uri = |name| -> Result<String> {
+            match row.get(name) {
+                Some(Term::NamedNode(n)) => Ok(n.as_str().to_owned()),
+                _ => Err(invalid(format!("{name} must be a stable URI"))),
+            }
+        };
+        let text = |name| -> Result<Option<String>> {
+            match row.get(name) {
+                None => Ok(None),
+                Some(Term::Literal(v)) => Ok(Some(v.value().to_owned())),
+                Some(Term::NamedNode(v)) => Ok(Some(v.as_str().to_owned())),
+                _ => Err(invalid(format!("blank node in {name}"))),
+            }
+        };
+        let number = |name| -> Result<Option<i64>> {
+            text(name)?
+                .map(|v| {
+                    v.parse()
+                        .map_err(|_| invalid(format!("{name} must be integer nanoseconds")))
+                })
+                .transpose()
+        };
+        let mut context = BTreeMap::new();
+        for (variable, _) in row.iter() {
+            let name = variable.as_str();
+            if !["stream", "group", "role", "valid_from", "valid_to"].contains(&name)
+                && let Some(value) = text(name)?
+            {
+                context.insert(name.to_owned(), value);
+            }
+        }
+        memberships.insert(Membership {
+            selection: selection.to_owned(),
+            stream: uri("stream")?,
+            group: uri("group")?,
+            role: text("role")?.ok_or_else(|| invalid("missing role"))?,
+            valid_from: number("valid_from")?.unwrap_or(default_valid_from),
+            valid_to: number("valid_to")?,
+            context,
+        });
+    }
+    Ok(Bindings {
+        selections: BTreeMap::from([(selection.to_owned(), revision.to_owned())]),
+        memberships: memberships.into_iter().collect(),
+    })
+}
+
 pub fn plan(python: bool) -> Plan {
-    // BASE is the assumed validity start of this graph snapshot. Changing the
-    // graph with the same validity start explicitly repairs historical buckets.
-    let graph = graph::resolve_turtle("G1", "room-temperature", TURTLE, QUERY, BASE).unwrap();
+    // BASE is the assumed validity start of these memberships. Changing them
+    // with the same validity start explicitly repairs historical buckets.
+    let bindings = resolve_turtle("G1", "room-temperature", TURTLE, QUERY, BASE).unwrap();
     let code = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/transforms.py");
     let hash = artifact_digest(&std::fs::read(&code).unwrap());
     // The module digest freezes the implementation; editing it requires a new
@@ -96,7 +185,7 @@ pub fn plan(python: bool) -> Plan {
     // The scheduler infers edges from declared stream ownership, not Vec order.
     Plan {
         id: "P1".into(),
-        graph,
+        bindings,
         operators: vec![
             mean("R-mean", ROOM_R, R),
             mean("S-mean", ROOM_S, S),
@@ -152,7 +241,7 @@ pub fn graph_without_b(mut plan: Plan) -> Plan {
         "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:R .",
         "ex:B a brick:Temperature_Sensor ; brick:hasLocation ex:S .",
     );
-    plan.graph = graph::resolve_turtle("G2", "room-temperature", &turtle, QUERY, BASE).unwrap();
+    plan.bindings = resolve_turtle("G2", "room-temperature", &turtle, QUERY, BASE).unwrap();
     // B now contributes to S. Effective-time repair also removes its earlier
     // contribution to R's existing 10:00 bucket; new readings are not required.
     plan

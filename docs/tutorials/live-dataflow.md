@@ -46,9 +46,9 @@ uv run --locked python -m examples.live --metadata /tmp/softsensor-live.ttl
 ```
 
 In the copy, change `ex:sensor_r2` from `brick:hasLocation ex:room_r` to
-`brick:hasLocation ex:room_s`. Save it. The runner resolves a new graph snapshot and
-activates a new plan. Historical means and dependent results are recomputed under
-the new membership.
+`brick:hasLocation ex:room_s`. Save it. The runner resolves the selection again and
+activates a plan with the new memberships. The operators are unchanged, so only
+the room buckets whose memberships moved, and their dependents, are recomputed.
 
 The example deliberately applies graph membership from event time zero. This
 exercise therefore reinterprets retained history. A prospective move needs old

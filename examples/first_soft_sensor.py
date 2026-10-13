@@ -2,7 +2,8 @@
 from pathlib import Path
 import tempfile
 
-from softsensor import Engine, FixedBucket, Mutation, Operator, Plan, Selection, resolve_turtle
+from rdf_selection import resolve_turtle
+from softsensor import Engine, FixedBucket, Mutation, Operator, Plan, Selection
 
 SECOND = 1_000_000_000
 SENSOR_A = "urn:lesson:sensor-a"
@@ -25,8 +26,9 @@ SELECT ?stream ?group ?role WHERE {
 
 
 def run(database):
-    # Query RDF once, then freeze the resolved memberships in a plan.
-    graph = resolve_turtle("graph-1", "room-sensors", METADATA, QUERY, 0)
+    # Query RDF once, then freeze the resolved memberships in a plan. The
+    # engine never runs the query; it only sees which streams belong where.
+    bindings = resolve_turtle("graph-1", "room-sensors", METADATA, QUERY, 0)
     room_mean = Operator(
         id="room-mean",
         inputs=[Selection("room-sensors", ROOM, "temperature")],
@@ -34,7 +36,7 @@ def run(database):
         window=FixedBucket(width_ns=10 * SECOND),
         function={"kind": "mean", "port": "mean", "per_stream": False},
     )
-    plan = Plan(id="plan-1", graph=graph, operators=[room_mean])
+    plan = Plan(id="plan-1", bindings=bindings, operators=[room_mean])
 
     with Engine(database) as engine:
         engine.activate("deploy-1", plan)

@@ -57,10 +57,12 @@ reading's event time. Grouping then answers **which time bucket?** Here 1s and 2
 both fall in `[0s, 10s)`, so one function call receives the values 20 and 10. The
 operator's `mean` port maps that call's result to the stable room-mean stream.
 
-Changing past membership reinterprets past readings. A prospective move instead
-preserves the old interval and adds a new interval beginning at the move time.
-The adapter freezes query results before activation; functions do not query a
-changing live graph during evaluation.
+A selection is a handle. The integrator, not the engine, runs its query and
+supplies the resulting memberships in the plan; when metadata changes it supplies
+new ones, and the engine diffs them. Changing past membership reinterprets past
+readings. A prospective move instead preserves the old interval and adds a new
+interval beginning at the move time. Functions never query a changing live graph
+during evaluation.
 
 ## A group bounds one recomputation
 
@@ -88,8 +90,10 @@ output is how the function says the alarm has cleared.
 
 This is the present optimization boundary. Changed operators currently compare
 complete selected histories to identify affected groups; unchanged shared stream
-partitions can skip that work. Plan activation conservatively rebuilds all active
-operators and clears removed outputs. Indexed input lookup and maintained
+partitions can skip that work. Plan activation rebuilds only new or redefined
+operators and clears removed outputs; an operator whose definition is unchanged
+treats new memberships like changed input, re-evaluating just the groups whose
+rows or memberships differ. Indexed input lookup and maintained
 aggregates can improve efficiency without changing the complete-result interface.
 
 ## The plan composes operators
@@ -137,12 +141,12 @@ parallel evaluation sound. The engine validates declarations; it does not prove
 that arbitrary Python obeys them.
 
 The same validated plan describes structural provenance: everything that may
-affect an operator. Execution lineage records how many groups each operator
-evaluated and which input streams it read in a committed epoch. An observed lineage edge is not a complete dependency
-declaration; an empty selection can acquire inputs after a metadata change.
-Row-level lineage is recomputed on demand: `explain` returns the exact rows and
-memberships a reading's group was evaluated with at an epoch.
+affect an operator. Each epoch's history records which operators ran, how many
+groups they evaluated and how many rows they changed. An operator that ran is not
+a complete dependency declaration; an empty selection can acquire inputs after a
+metadata change. Row-level lineage is recomputed on demand: `explain` returns the
+exact rows and memberships a reading's group was evaluated with at an epoch.
 
-For worker execution, graph projection, and recovery, continue with
+For worker execution, provenance feeds, and recovery, continue with
 [Runtime and persistence](runtime-and-persistence.md). For exact schemas, use the
 [data-model reference](../reference/data-model.md).

@@ -13,7 +13,6 @@ another scheduler.
 | `src/scheduler.rs` | Affected groups, ready tasks, staged relations, recompute and diff |
 | `src/executor.rs` | Native functions and bounded subprocess/Arrow execution |
 | `src/processor.rs` | Background driving, pause/retry, receipt waits, shutdown and volatile stats |
-| `src/graph.rs` | Turtle/SPARQL normalization and RDF plan/lineage generation |
 | `src/bin/softsensor.rs` | Synchronous local JSON command driver |
 | `bindings/python/src/lib.rs` | PyO3 objects and GIL-releasing Rust calls |
 | `python/softsensor/__init__.py` | Typed data-only declarations and native API exports |
@@ -23,6 +22,8 @@ another scheduler.
 | `examples/first_soft_sensor.py` | First book lesson: native graph-selected mean, correction and reopen |
 | `examples/demo.py`, `examples/demo.rs` | Eight-step correctness scenario with real Python functions |
 | `examples/live/` | Separate generator, RDF-selected DAG, functions, consumer and runner |
+| `examples/rdf_selection.py` | rdflib/SPARQL resolution of a selection into memberships |
+| `examples/provenance_graph.py` | Reference rdflib mirror of the `history` feed |
 | `benchmarks/` | Seeded workload generation, timing correlation, sweeps and result export |
 | `docs/`, `myst.yml` | Diátaxis book pages, existing design documents and navigation |
 | `docs/diagrams/`, `scripts/build_docs.py` | Editable Benitoite sources and checked SVG/book pipeline |

@@ -13,7 +13,7 @@ window, stable output stream references, and a versioned function. Each output
 stream must have one owner.
 
 Resolve inputs with Acquirium's graph tooling. Convert the resolved results into
-`stream`, `group`, and `role` bindings, then call `graph_from_bindings`. Use the
+`stream`, `group`, and `role` columns, then call `bindings_from_frame`. Use the
 canonical external `ref_uri` as each stream ID. A point/property URI is not
 necessarily its storage reference.
 
@@ -60,8 +60,9 @@ The source-store outbox is integration work still to be implemented.
 
 Either route registered derived references to `processor.timeseries(...)`, or
 project the signed change feed into the existing time-series store. A projection
-must apply retractions and persist its cursor with the sink update. Use the RDF
-outbox for structural provenance, with idempotent writes and acknowledgments.
+must apply retractions and persist its cursor with the sink update. Mirror
+`history` into a provenance graph the same way: store the last epoch with the
+written triples, and keep that graph separate from the metadata selections read.
 
 Capture one snapshot for related reads. Check `status()` for pending work and
 paused failures. Repair a failed artifact/environment before calling `retry()`;

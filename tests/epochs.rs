@@ -105,19 +105,30 @@ fn correction_membership_deletion_and_restart() {
         feed.iter()
             .any(|c| c.weight == -1 && c.row.key.stream == RA && c.row.data.value == 26.0)
     );
-    let outbox = engine.provenance(1000).unwrap();
-    let rdf = oxigraph::store::Store::new().unwrap();
-    for record in &outbox {
-        rdf.load_from_reader(oxigraph::io::RdfFormat::NTriples, record.triples.as_bytes())
-            .unwrap();
-    }
-    assert!(outbox.iter().any(|r| r.triples.contains("readsStream")));
-    let last = outbox.last().unwrap().id;
-    engine.ack_provenance(last).unwrap();
-    engine.ack_provenance(last).unwrap();
-    assert!(engine.provenance(10).unwrap().is_empty());
+    // One history record per epoch, surviving restart: two activations, and
+    // the alarm's retraction recorded as a change by its operator.
+    let history = engine.history(0, 1000).unwrap();
+    let epoch = engine.snapshot().unwrap().epoch;
+    assert_eq!(
+        history.iter().map(|r| r.epoch).collect::<Vec<_>>(),
+        (1..=epoch).collect::<Vec<_>>()
+    );
+    let plans: Vec<_> = history
+        .iter()
+        .filter_map(|r| r.activated.as_ref())
+        .collect();
+    assert_eq!(
+        plans.iter().map(|a| a.plan.id.as_str()).collect::<Vec<_>>(),
+        ["P1", "P2"]
+    );
+    assert_ne!(plans[0].digest, plans[1].digest);
+    assert!(history.iter().any(|r| {
+        r.executions
+            .iter()
+            .any(|e| e.operator == "R-alarm" && e.changed_rows > 0)
+    }));
     drop(engine);
-    assert!(open(&path, 2).provenance(10).unwrap().is_empty());
+    assert_eq!(open(&path, 2).history(0, 1000).unwrap(), history);
 }
 
 // Independent oracle: regroup every source reading from scratch, with no engine
@@ -127,7 +138,7 @@ fn oracle(source: &BTreeMap<Key, f64>, plan: &Plan) -> BTreeMap<Key, f64> {
     let mut room_buckets = BTreeMap::<(String, i64), BTreeMap<String, Vec<f64>>>::new();
     for (key, value) in source {
         let mut seen = std::collections::BTreeSet::new();
-        for m in &plan.graph.memberships {
+        for m in &plan.bindings.memberships {
             if key.stream == m.stream
                 && key.time >= m.valid_from
                 && m.valid_to.is_none_or(|end| key.time < end)
@@ -224,8 +235,10 @@ fn randomized_incremental_matches_serial_and_full_recompute() {
         }
         if index % 13 == 0 {
             plan.id = format!("P-{index}");
-            plan.graph.revision = format!("G-{index}");
-            for m in &mut plan.graph.memberships {
+            plan.bindings
+                .selections
+                .insert("room-temperature".into(), format!("G-{index}"));
+            for m in &mut plan.bindings.memberships {
                 if m.stream == B {
                     m.group = if index % 2 == 0 { ROOM_S } else { ROOM_R }.into();
                     m.valid_from = BASE + (index % 7) * MINUTE;
@@ -302,14 +315,14 @@ fn shared_sources_run_in_parallel_and_diamond_waits() {
     let mut plan = plan(false);
     // Two room operators share raw A, but own disjoint outputs.
     let mut shared = plan
-        .graph
+        .bindings
         .memberships
         .iter()
         .find(|m| m.stream == A)
         .unwrap()
         .clone();
     shared.group = ROOM_S.into();
-    plan.graph.memberships.push(shared);
+    plan.bindings.memberships.push(shared);
     engine
         .submit("admin", "plan", Request::Activate { plan })
         .unwrap();
@@ -394,7 +407,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     setup(&engine);
     let before = engine.snapshot().unwrap();
     let feed_len = engine.changes(0, 0, 1000).unwrap().len();
-    let provenance_len = engine.provenance(1000).unwrap().len();
+    let history_len = engine.history(0, 1000).unwrap().len();
     let receipt = ingest(&engine, "correction", vec![put(B, 3, 20.0)]);
     assert!(matches!(
         engine.step_at_commit(|| Err(Error::InjectedFailure)),
@@ -402,7 +415,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     ));
     assert_eq!(engine.snapshot().unwrap().epoch, before.epoch);
     assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), feed_len);
-    assert_eq!(engine.provenance(1000).unwrap().len(), provenance_len);
+    assert_eq!(engine.history(0, 1000).unwrap().len(), history_len);
     drop(engine);
     let engine = open(&path, 4);
     assert_eq!(value(&engine.snapshot().unwrap(), R), Some(26.0));
@@ -411,7 +424,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
         value(&engine.read_after(receipt, Duration::ZERO).unwrap(), R),
         Some(21.0)
     );
-    assert_eq!(report.lineage.len(), 5);
+    assert_eq!(report.executions.len(), 5);
 }
 
 #[test]
@@ -425,7 +438,12 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
     ingest(&engine, "down", vec![put(A, 1, 20.0)]);
     let report = engine.step().unwrap().unwrap();
     assert_eq!(report.changes, 0);
-    assert!(report.lineage.iter().all(|record| record.changed_rows == 0));
+    assert!(
+        report
+            .executions
+            .iter()
+            .all(|record| record.changed_rows == 0)
+    );
     assert_eq!(
         engine
             .snapshot()
@@ -442,7 +460,7 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
         .unwrap();
     let report = engine.step().unwrap().unwrap();
     assert_eq!(report.changes, 0);
-    let rebuilt_lineage = report.lineage;
+    let rebuilt_lineage = report.executions;
     assert_eq!(rebuilt_lineage.len(), 5);
     assert!(
         rebuilt_lineage
@@ -543,20 +561,42 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
     let mut snapshots = vec![engine.snapshot().unwrap()];
     // Corrections, late data, a deletion and a membership change all alter
     // which rows a group sees, so history differs from the latest state.
+    // A sensor without readings joining room R changes only the memberships
+    // R's mean sees, not its rows; that group must still be re-evaluated.
+    let mut idle = graph_without_b(plan(false));
+    idle.id = "P3".into();
+    let mut joined = idle
+        .bindings
+        .memberships
+        .iter()
+        .find(|m| m.group == ROOM_R)
+        .unwrap()
+        .clone();
+    joined.stream = "urn:example:D".into();
+    idle.bindings.memberships.push(joined);
+    let mutations = |mutations| Request::Mutations { mutations };
     let steps = [
-        ("sensors", "correct", vec![put(B, 3, 20.0), put(C, 4, 90.0)]),
-        ("sensors", "delete", vec![delete(A, 1)]),
-        ("admin", "regraph", Vec::new()),
-        ("sensors", "more", vec![put(B, 4, 50.0), put(A, 7, 10.0)]),
-    ];
-    for (source, id, mutations) in steps {
-        let request = if mutations.is_empty() {
+        (
+            "sensors",
+            "correct",
+            mutations(vec![put(B, 3, 20.0), put(C, 4, 90.0)]),
+        ),
+        ("sensors", "delete", mutations(vec![delete(A, 1)])),
+        (
+            "admin",
+            "regraph",
             Request::Activate {
                 plan: graph_without_b(plan(false)),
-            }
-        } else {
-            Request::Mutations { mutations }
-        };
+            },
+        ),
+        ("admin", "idle-sensor", Request::Activate { plan: idle }),
+        (
+            "sensors",
+            "more",
+            mutations(vec![put(B, 4, 50.0), put(A, 7, 10.0)]),
+        ),
+    ];
+    for (source, id, request) in steps {
         engine.submit(source, id, request).unwrap();
         engine.step().unwrap();
         snapshots.push(engine.snapshot().unwrap());
@@ -565,6 +605,8 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
     drop(engine);
     let engine = open();
     let recorded = recording.inputs.lock().unwrap().clone();
+    assert!(recorded.contains_key(&("R-mean".to_owned(), BASE, 5)));
+    assert!(!recorded.contains_key(&("S-mean".to_owned(), BASE, 5)));
     let json = |rows: &[InputRow]| serde_json::to_value(rows).unwrap();
     let mut derived = 0;
     for snapshot in &snapshots {
@@ -591,11 +633,21 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
                 .expect("group was evaluated");
             assert_eq!(json(&derivation.rows), json(&input.rows));
             assert_eq!(derivation.memberships, input.memberships);
-            assert_eq!(derivation.plan_id, input.plan_id);
-            assert_eq!(derivation.graph_revision, input.graph_revision);
+            // An unchanged group keeps its evaluation across activations that
+            // leave its operator as is, so only the epoch's own plan is named.
+            let active = engine
+                .history(0, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.epoch <= snapshot.epoch)
+                .filter_map(|r| r.activated)
+                .next_back()
+                .unwrap();
+            assert_eq!(derivation.plan_id, active.plan.id);
         }
     }
-    assert!(derived >= 5 * snapshots.len() - 2);
+    // Both room means and the building total exist at every epoch.
+    assert!(derived >= 3 * snapshots.len());
     // B left room R at epoch 4; history still shows it as an input there.
     let room = Key::new(R, BASE);
     let inputs = |epoch| -> Vec<String> {

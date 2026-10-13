@@ -54,8 +54,7 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
             assert_eq!(engine.snapshot().unwrap().epoch, 1);
             assert_eq!(value(&engine.snapshot().unwrap(), R), Some(25.0));
             assert_eq!(engine.changes(0, 0, 1000).unwrap().len(), original_changes);
-            let outbox = engine.provenance(1000).unwrap();
-            assert!(outbox.iter().all(|record| record.epoch < 2));
+            assert_eq!(engine.history(0, 1000).unwrap().len(), 1);
             engine.step().unwrap();
         } else {
             assert!(engine.step().unwrap().is_none());
@@ -63,14 +62,23 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         assert_eq!(engine.snapshot().unwrap().epoch, 2);
         assert_eq!(engine.snapshot().unwrap().applied, receipt.sequence);
         assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
-        // Only the 2 operators whose outputs the correction changed are recorded.
-        let executions = engine
-            .provenance(1000)
-            .unwrap()
-            .into_iter()
-            .filter(|record| record.epoch == 2)
+        // The correction re-evaluates R's mean, its alarm and the building
+        // total; the alarm stays clear, so only two operators changed rows.
+        let history = engine.history(1, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        let ran: Vec<_> = history[0]
+            .executions
+            .iter()
+            .map(|e| e.operator.as_str())
+            .collect();
+        assert_eq!(ran, ["R-alarm", "R-mean", "building"]);
+        let changed = history[0]
+            .executions
+            .iter()
+            .filter(|e| e.changed_rows > 0)
             .count();
-        assert_eq!(executions, 2);
+        assert_eq!(changed, 2);
+        assert_eq!(history[0].applied_through, receipt.sequence);
     }
 }
 
@@ -245,33 +253,42 @@ fn retry_identities_are_kept_for_a_bounded_window() {
 }
 
 #[test]
-fn outbox_ids_stay_monotonic_across_acknowledgment_and_restart() {
+fn history_pages_resume_from_any_epoch_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data.duckdb");
     let mut engine = open(&path);
     engine
         .submit("admin", "plan", Request::Activate { plan: plan(false) })
         .unwrap();
-    let mut last = 0;
-    for index in 0..300 {
+    for index in 0..40 {
         let value = if index % 2 == 0 { 21.0 } else { 20.0 };
         ingest(&engine, &format!("flip-{index}"), vec![put(A, 1, value)]);
+        if index == 20 {
+            let moved = graph_without_b(plan(false));
+            engine
+                .submit("admin", "moved", Request::Activate { plan: moved })
+                .unwrap();
+        }
         engine.step().unwrap();
-        let outbox = engine.provenance(1000).unwrap();
-        assert!(!outbox.is_empty());
-        assert!(outbox.iter().all(|record| record.id > last));
-        last = outbox.last().unwrap().id;
-        engine.ack_provenance(last).unwrap();
-        // Restart midway: IDs continue from state, not from remaining rows.
-        if index == 150 {
+        if index == 25 {
             drop(engine);
             engine = open(&path);
         }
     }
-    assert!(last > 300);
-    assert!(engine.provenance(1000).unwrap().is_empty());
-    engine.ack_provenance(last).unwrap();
-    assert!(engine.ack_provenance(last + 1).is_err());
+    let full = engine.history(0, 1000).unwrap();
+    assert_eq!(full.len(), 40);
+    assert_eq!(full.iter().filter(|r| r.activated.is_some()).count(), 2);
+    assert!(full.iter().all(|r| !r.executions.is_empty()));
+    // A consumer resumes from the last epoch it stored, in any page size.
+    let (mut cursor, mut paged) = (0, Vec::new());
+    for _ in 0..=full.len() {
+        let page = engine.history(cursor, 7).unwrap();
+        let Some(last) = page.last() else { break };
+        cursor = last.epoch;
+        paged.extend(page);
+    }
+    assert_eq!(paged, full);
+    assert!(engine.history(cursor, 7).unwrap().is_empty());
 }
 
 #[test]

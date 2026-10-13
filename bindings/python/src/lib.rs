@@ -410,15 +410,13 @@ impl Engine {
         )
     }
 
-    #[pyo3(signature = (*, limit=1000))]
-    fn provenance(&self, py: Python<'_>, limit: usize) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (*, epoch=0, limit=1000))]
+    fn history(&self, py: Python<'_>, epoch: u64, limit: usize) -> PyResult<Py<PyAny>> {
         let engine = self.engine()?;
-        to_python(py, py.detach(|| engine.provenance(limit)).map_err(error)?)
-    }
-
-    fn ack_provenance(&self, py: Python<'_>, id: u64) -> PyResult<()> {
-        let engine = self.engine()?;
-        py.detach(|| engine.ack_provenance(id)).map_err(error)
+        to_python(
+            py,
+            py.detach(|| engine.history(epoch, limit)).map_err(error)?,
+        )
     }
 
     #[pyo3(signature = (stream, event_time_ns, *, sample_key=0, epoch=None))]
@@ -468,24 +466,6 @@ impl Engine {
     }
 }
 
-/// Run the same Rust RDF/SPARQL adapter used by the Rust demo.
-#[pyfunction]
-fn resolve_turtle(
-    py: Python<'_>,
-    revision: String,
-    selection: String,
-    turtle: String,
-    query: String,
-    default_valid_from: i64,
-) -> PyResult<Py<PyAny>> {
-    let graph = py
-        .detach(|| {
-            core::graph::resolve_turtle(&revision, &selection, &turtle, &query, default_valid_from)
-        })
-        .map_err(error)?;
-    to_python(py, graph)
-}
-
 #[pyfunction]
 fn artifact_digest(code: &[u8]) -> String {
     core::artifact_digest(code)
@@ -512,7 +492,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Mutation>()?;
     module.add_class::<Snapshot>()?;
     module.add_class::<Reading>()?;
-    module.add_function(wrap_pyfunction!(resolve_turtle, module)?)?;
     module.add_function(wrap_pyfunction!(artifact_digest, module)?)?;
     module.add_function(wrap_pyfunction!(build_info, module)?)?;
     let py = module.py();

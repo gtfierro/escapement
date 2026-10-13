@@ -114,15 +114,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             value(&engine.snapshot()?, RA)
         );
     }
-    // Structural plan provenance and actual execution lineage were committed
-    // alongside the values. A graph sink would write these records idempotently,
-    // then call ack_provenance(); inspecting them does not acknowledge delivery.
-    let outbox = engine.provenance(1000)?;
-    assert!(!outbox.is_empty());
+    // Each epoch's provenance (activated plans, operators that ran) was
+    // committed alongside the values. A graph mirror would follow this feed.
+    let history = engine.history(0, 1000)?;
+    assert_eq!(history.len() as u64, engine.snapshot()?.epoch);
     println!(
-        "{} durable provenance records; final epoch={}",
-        outbox.len(),
-        engine.snapshot()?.epoch
+        "{} epochs of provenance, {} plan activations",
+        history.len(),
+        history.iter().filter(|r| r.activated.is_some()).count()
     );
     println!("All eight acceptance steps passed using RDF + Python/Polars + DuckDB.");
     Ok(())

@@ -1,8 +1,4 @@
-use crate::{
-    graph::{lineage_triples, plan_triples},
-    plan::digest,
-    *,
-};
+use crate::{plan::digest, *};
 use duckdb::{Connection, OptionalExt, params, params_from_iter, types::Value as Sql};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,11 +9,11 @@ use std::{
 
 // DuckDB reclaims deleted rows only in tables without an index: a checkpoint
 // merges sparse row groups, which an index's fixed row IDs prevent. Tables
-// that delete rows (pending, provenance, readings) therefore carry no index;
+// that delete rows (pending, readings) therefore carry no index;
 // their keys are unique by construction. DuckDB would not use a composite index
 // for retry lookups either, so retry identities are scanned and bounded by
 // rotating between two tables, dropping the older one.
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
 /// Retry identities live in two generations, retries_0 and retries_1. When the
 /// current one holds a full window the older one is dropped and reused, so at
@@ -84,8 +80,8 @@ impl Store {
         db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS state (
             singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
             epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL,
-            next_provenance UBIGINT NOT NULL, retry_generation UBIGINT NOT NULL);
-            INSERT INTO state SELECT 1, {SCHEMA_VERSION}, 0, 0, 1, 1, 0
+            retry_generation UBIGINT NOT NULL);
+            INSERT INTO state SELECT 1, {SCHEMA_VERSION}, 0, 0, 1, 0
                 WHERE NOT EXISTS (SELECT 1 FROM state);
             CREATE TABLE IF NOT EXISTS {retries_0};
             CREATE TABLE IF NOT EXISTS {retries_1};
@@ -98,9 +94,14 @@ impl Store {
                 value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
-            -- Every activated declaration, by the epoch that published it, so a
-            -- historical reading can be explained with the plan that produced it.
-            CREATE TABLE IF NOT EXISTS activations (epoch UBIGINT NOT NULL, plan VARCHAR NOT NULL);
+            -- Provenance, by epoch: the applied frontier, every activated plan,
+            -- and each operator that invoked its function. Append-only.
+            CREATE TABLE IF NOT EXISTS epochs (epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL);
+            CREATE TABLE IF NOT EXISTS activations (
+                epoch UBIGINT NOT NULL, digest VARCHAR NOT NULL, plan VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS executions (
+                epoch UBIGINT NOT NULL, operator VARCHAR NOT NULL, version VARCHAR NOT NULL,
+                groups UBIGINT NOT NULL, changed_rows UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
             -- Append-only in (epoch, ordinal) order by the single writer, so no key
             -- index is needed: zone maps prune cursor reads on the sorted epochs.
@@ -108,9 +109,6 @@ impl Store {
                 epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, weight TINYINT NOT NULL,
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
                 value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
-            -- Outbox only: rows are deleted once the RDF projection acknowledges them.
-            CREATE TABLE IF NOT EXISTS provenance (
-                id UBIGINT NOT NULL, epoch UBIGINT NOT NULL, triples VARCHAR NOT NULL);
             CREATE TEMP TABLE staged_deletes (stream VARCHAR, event_time BIGINT, sample BIGINT);",
             retries_0 = retries(0), retries_1 = retries(1)))?;
         let (version, epoch, applied, retry_generation): (u32, u64, u64, u64) = db.query_row(
@@ -333,8 +331,8 @@ impl Store {
         &mut self,
         snapshot: Snapshot,
         changes: &[Change],
-        lineage: &[Lineage],
-        plan_changed: bool,
+        executions: &[Execution],
+        activated: bool,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
@@ -388,40 +386,33 @@ impl Store {
         log.flush()?;
         drop(log);
         tx.execute("DELETE FROM pending WHERE seq<=?", [snapshot.applied])?;
-        // Acknowledged rows are deleted, so the next ID is kept in state.
-        let mut outbox_id: u64 = tx.query_row(
-            "SELECT next_provenance FROM state WHERE singleton=1",
-            [],
-            |r| r.get(0),
+        tx.execute(
+            "INSERT INTO epochs VALUES (?, ?)",
+            params![snapshot.epoch, snapshot.applied],
         )?;
-        let mut provenance = tx.appender("provenance")?;
-        let mut outbox = |triples: String| -> Result<()> {
-            provenance.append_row(params![outbox_id, snapshot.epoch, triples])?;
-            outbox_id = outbox_id
-                .checked_add(1)
-                .ok_or_else(|| invalid("outbox sequence overflow"))?;
-            Ok(())
-        };
-        if plan_changed && let Some(plan) = &snapshot.plan {
-            outbox(plan_triples(plan, snapshot.epoch)?)?;
+        if activated && let Some(plan) = &snapshot.plan {
+            let declaration = serde_json::to_string(plan)?;
             tx.execute(
-                "INSERT INTO activations VALUES (?, ?)",
-                params![snapshot.epoch, serde_json::to_string(plan)?],
+                "INSERT INTO activations VALUES (?, ?, ?)",
+                params![snapshot.epoch, digest(declaration.as_bytes()), declaration],
             )?;
         }
-        // Plan triples already declare reads/writes; record only executions
-        // that changed outputs, so idle operators add no graph volume.
-        for record in lineage.iter().filter(|record| record.changed_rows > 0) {
-            outbox(lineage_triples(
-                record,
-                snapshot.plan.as_ref().expect("lineage has active plan"),
-            )?)?;
+        // Operators with nothing to evaluate add no history.
+        let mut ran = tx.appender("executions")?;
+        for execution in executions.iter().filter(|e| e.groups > 0) {
+            ran.append_row(params![
+                snapshot.epoch,
+                execution.operator,
+                execution.version,
+                execution.groups as u64,
+                execution.changed_rows as u64
+            ])?;
         }
-        provenance.flush()?;
-        drop(provenance);
+        ran.flush()?;
+        drop(ran);
         tx.execute(
-            "UPDATE state SET epoch=?, applied=?, next_provenance=? WHERE singleton=1",
-            params![snapshot.epoch, snapshot.applied, outbox_id],
+            "UPDATE state SET epoch=?, applied=? WHERE singleton=1",
+            params![snapshot.epoch, snapshot.applied],
         )?;
         // Used by recovery tests at the actual transaction boundary, after writes.
         before_commit()?;
@@ -461,35 +452,51 @@ impl Store {
         Ok(result)
     }
 
-    pub fn provenance(&self, limit: usize) -> Result<Vec<ProvenanceRecord>> {
+    pub fn history(&self, after: u64, limit: usize) -> Result<Vec<EpochRecord>> {
+        let mut records = Vec::new();
         let mut statement = self
             .db
-            .prepare("SELECT id, epoch, triples FROM provenance ORDER BY id LIMIT ?")?;
-        let mut rows = statement.query([limit as u64])?;
-        let mut result = Vec::new();
+            .prepare("SELECT epoch, applied FROM epochs WHERE epoch>? ORDER BY epoch LIMIT ?")?;
+        let mut rows = statement.query(params![after, limit as u64])?;
         while let Some(row) = rows.next()? {
-            result.push(ProvenanceRecord {
-                id: row.get(0)?,
-                epoch: row.get(1)?,
-                triples: row.get(2)?,
+            records.push(EpochRecord {
+                epoch: row.get(0)?,
+                applied_through: row.get(1)?,
+                activated: None,
+                executions: Vec::new(),
             });
         }
-        Ok(result)
-    }
-
-    pub fn ack_provenance(&self, id: u64) -> Result<()> {
-        // Any issued ID is a valid cursor, so repeated acknowledgments are no-ops.
-        let next: u64 = self.db.query_row(
-            "SELECT next_provenance FROM state WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if id == 0 || id >= next {
-            return Err(invalid("unknown provenance cursor"));
+        let Some(last) = records.last().map(|record| record.epoch) else {
+            return Ok(records);
+        };
+        // Epochs are contiguous from 1, so a record's index follows from its epoch.
+        let first = records[0].epoch;
+        let index = |epoch: u64| (epoch - first) as usize;
+        let mut statement = self
+            .db
+            .prepare("SELECT epoch, digest, plan FROM activations WHERE epoch BETWEEN ? AND ?")?;
+        let mut rows = statement.query(params![first, last])?;
+        while let Some(row) = rows.next()? {
+            let plan: String = row.get(2)?;
+            records[index(row.get(0)?)].activated = Some(Activation {
+                digest: row.get(1)?,
+                plan: serde_json::from_str(&plan)?,
+            });
         }
-        self.db
-            .execute("DELETE FROM provenance WHERE id<=?", [id])?;
-        Ok(())
+        let mut statement = self.db.prepare(
+            "SELECT epoch, operator, version, groups, changed_rows FROM executions
+             WHERE epoch BETWEEN ? AND ? ORDER BY epoch, operator",
+        )?;
+        let mut rows = statement.query(params![first, last])?;
+        while let Some(row) = rows.next()? {
+            records[index(row.get(0)?)].executions.push(Execution {
+                operator: row.get(1)?,
+                version: row.get(2)?,
+                groups: row.get::<_, u64>(3)? as usize,
+                changed_rows: row.get::<_, u64>(4)? as usize,
+            });
+        }
+        Ok(records)
     }
 
     /// The plan active after `epoch` was published.

@@ -2,10 +2,9 @@
 import hashlib
 from pathlib import Path
 
-from softsensor import (
-    FixedBucket, Operator, Plan, Pointwise, PythonFunction, Selection, Streams,
-    resolve_turtle,
-)
+from softsensor import FixedBucket, Operator, Plan, Pointwise, PythonFunction, Selection, Streams
+
+from ..rdf_selection import resolve_turtle
 
 DIRECTORY = Path(__file__).resolve().parent
 WINDOW_NS = 10_000_000_000  # Ten-second UTC buckets for a visible live demo.
@@ -41,7 +40,7 @@ def build_plan(metadata: str) -> Plan:
     # Actually execute SPARQL against Turtle. Content-based IDs make repeated
     # deployments of the same metadata safe across restarts.
     revision = hashlib.sha256(metadata.encode()).hexdigest()
-    graph = resolve_turtle(revision, "room-streams", metadata, QUERY, 0)
+    bindings = resolve_turtle(revision, "room-streams", metadata, QUERY, 0)
     module = DIRECTORY / "transforms.py"
     mean_function = PythonFunction.from_file(module, "mean_temperature")
     hottest_function = PythonFunction.from_file(module, "hottest_room")
@@ -85,6 +84,6 @@ def build_plan(metadata: str) -> Plan:
     )
     return Plan(
         id=f"live-{revision}",
-        graph=graph,
+        bindings=bindings,
         operators=[room_r_mean, room_s_mean, hottest, alarm],
     )

@@ -1,7 +1,6 @@
 //! Atomic epochs over keyed time-series relations. See CORE.md for the contract.
 mod engine;
 mod executor;
-pub mod graph;
 mod model;
 mod plan;
 mod processor;

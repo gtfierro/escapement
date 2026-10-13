@@ -75,11 +75,14 @@ impl Membership {
     }
 }
 
+/// Stream sets resolved outside the core, by selection handle. The core never
+/// evaluates the declarative query behind a selection: the integrator resolves
+/// it into memberships and activates a plan with new ones when it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct GraphSnapshot {
-    pub revision: String,
-    /// Named selector text is retained even if it currently matches no streams.
-    pub selectors: BTreeMap<String, String>,
+pub struct Bindings {
+    /// Selection handle -> integrator revision of its current resolution. A
+    /// handle is declared even while it currently matches no streams.
+    pub selections: BTreeMap<String, String>,
     pub memberships: Vec<Membership>,
 }
 
@@ -164,7 +167,7 @@ pub struct Operator {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub id: String,
-    pub graph: GraphSnapshot,
+    pub bindings: Bindings,
     pub operators: Vec<Operator>,
 }
 
@@ -266,7 +269,6 @@ pub struct GroupInput {
     pub epoch: u64,
     pub applied_through: u64,
     pub plan_id: String,
-    pub graph_revision: String,
     pub group: i64,
     pub rows: Vec<InputRow>,
     /// Includes selected streams with no readings in this group.
@@ -282,19 +284,37 @@ pub struct OutputRow {
 
 pub type Output = BTreeMap<String, Vec<OutputRow>>;
 
-/// Stream-level summary of one operator execution. It is reported, not stored:
-/// row-level inputs can be recomputed from the plan and the change feed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Lineage {
-    pub epoch: u64,
-    pub plan_id: String,
+/// One operator's work in an epoch. Row-level inputs are recomputed on demand
+/// by `Engine::explain`; declared reads and writes are in the plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Execution {
     pub operator: String,
     pub version: String,
-    pub input_epoch: u64,
-    pub applied_through: u64,
+    /// Groups whose function was invoked.
     pub groups: usize,
-    pub input_streams: Vec<String>,
+    /// Output rows inserted or retracted.
     pub changed_rows: usize,
+}
+
+/// A plan as activated, with the core's canonical digest of its declaration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Activation {
+    pub digest: String,
+    pub plan: Plan,
+}
+
+/// The durable provenance of one published epoch, in the core's own terms.
+/// Records are immutable, so a consumer mirroring them elsewhere can replay
+/// from its last stored epoch and write the same thing again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EpochRecord {
+    pub epoch: u64,
+    /// Last request sequence applied by this epoch.
+    pub applied_through: u64,
+    /// Present when this epoch activated a plan.
+    pub activated: Option<Activation>,
+    /// Operators that invoked their function, by operator ID.
+    pub executions: Vec<Execution>,
 }
 
 /// Why a reading held its value at an epoch; see `Engine::explain`.
@@ -311,7 +331,6 @@ pub struct Explanation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Derivation {
     pub plan_id: String,
-    pub graph_revision: String,
     pub operator: String,
     pub version: String,
     pub group: i64,
@@ -335,8 +354,9 @@ pub struct EpochReport {
     /// Per-operator work, including input selection/diff; excludes dependency wait.
     #[serde(default)]
     pub operator_ms: BTreeMap<String, f64>,
+    /// Every operator of the active plan, including those with nothing to do.
     #[serde(default)]
-    pub lineage: Vec<Lineage>,
+    pub executions: Vec<Execution>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -353,11 +373,4 @@ pub struct EngineStatus {
     pub accepted: u64,
     pub applied: u64,
     pub pending_requests: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ProvenanceRecord {
-    pub id: u64,
-    pub epoch: u64,
-    pub triples: String,
 }

@@ -4,8 +4,8 @@ These are small, repeatable experiments for the embedded engine and Acquirium
 wrapper. The [Acquirium paper, §6.5](https://gtf.fyi/papers/acquirium2026saka.pdf)
 motivates two axes: concurrent lightweight apps and composed chain depth. Here,
 fanout uses independent thresholds; chains use a sum followed by identity sums,
-rather than the paper's increments. Inputs are selected through real Brick
-Turtle/SPARQL. The paper measures individual app processing; these experiments
+rather than the paper's increments. Inputs are selection memberships, as an
+integrator's resolved metadata query would supply them. The paper measures individual app processing; these experiments
 measure durable receipt-frontier publication for an atomic DAG epoch, including
 local storage. Results are not directly comparable. Graph resolution/setup is
 timed separately; this is not a reproduction of the paper's graph-query study.
@@ -122,15 +122,11 @@ backlog together. A slow producer can miss its target without filling the inbox.
 | Artifact | Contents |
 | --- | --- |
 | `config.json`, `environment.json` | Effective settings, seed, versions, native debug flag, host, source digest and Git state |
-| `metadata.ttl`, `plan.json` | Exact graph fixture, resolved memberships and DAG, including Python artifact digest |
+| `plan.json` | Selection memberships and DAG, including Python artifact digest |
 | `requests.csv` | Offered batch deadlines, call entry/return, acceptance/rejection, receipt sequence and completion |
 | `epochs.jsonl` | Committed epoch frontiers, counts, stage times, per-operator times and evaluated groups |
 | `backlog.csv` | Sampled accepted/applied frontiers and pending requests |
 | `summary.json` | Rates, p50/p95/p99/max latency, counts, drain time, CPU/RSS, disk size and correctness result |
-
-The harness stands in for the RDF projection: each sample reads the provenance
-outbox and acknowledges it, so storage reflects a deployment whose graph sink
-keeps up. `provenance_records_acknowledged` counts the records it consumed.
 
 All request and completion timestamps use the **same Rust monotonic clock**.
 Completion is sampled just after `Engine.step()` returns, after commit. Reports

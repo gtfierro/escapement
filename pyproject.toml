@@ -27,3 +27,8 @@ cache-keys = [
     { file = "src/**/*.rs" },
     { file = "bindings/python/src/**/*.rs" },
 ]
+
+[dependency-groups]
+dev = [
+    "rdflib>=7.1,<8",
+]

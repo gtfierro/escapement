@@ -18,26 +18,27 @@ import pyarrow.compute as pc
 from . import ClosedError, Engine, Mutation, Plan, Processor, Receipt, Snapshot
 
 
-def graph_from_bindings(
+def bindings_from_frame(
     *,
-    revision: str,
     selection: str,
-    query: str,
-    bindings: pl.DataFrame,
+    revision: str,
+    frame: pl.DataFrame,
     valid_from_ns: int,
     valid_to_ns: int | None = None,
     context_columns: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Freeze Acquirium-resolved stream/group/role rows into a graph snapshot.
+    """Freeze one selection's resolved stream/group/role rows as plan bindings.
 
-    Rename ref_uri to stream and entity/alias columns to group/role beforehand.
-    Bounds apply to all rows and are half-open in event time. Empty results keep
-    the selector so a future graph revision can activate new memberships.
-    Rust validates/deduplicates these declarations when the plan is activated.
+    Acquirium runs the selection's query; the core only sees this result, under
+    the selection handle. ``revision`` names the resolution, e.g. a graph
+    source version. Rename ref_uri to stream and entity/alias columns to
+    group/role beforehand. Bounds apply to all rows and are half-open in event
+    time. An empty frame keeps the handle declared so a later resolution can add
+    memberships. Rust validates/deduplicates these when the plan is activated.
     """
     required = {"stream", "group", "role", *context_columns}
-    if not required.issubset(bindings.columns):
-        raise ValueError(f"missing binding columns: {sorted(required - set(bindings.columns))}")
+    if not required.issubset(frame.columns):
+        raise ValueError(f"missing binding columns: {sorted(required - set(frame.columns))}")
     _timestamp_bound(valid_from_ns)
     if valid_to_ns is not None:
         _timestamp_bound(valid_to_ns)
@@ -45,7 +46,7 @@ def graph_from_bindings(
             raise ValueError("membership end must be after start")
 
     memberships = []
-    for row in bindings.iter_rows(named=True):
+    for row in frame.iter_rows(named=True):
         for column in ("stream", "group", "role"):
             if not isinstance(row[column], str) or not row[column]:
                 raise ValueError(f"binding {column} must be a nonempty string")
@@ -62,7 +63,7 @@ def graph_from_bindings(
             "valid_to": valid_to_ns,
             "context": context,
         })
-    return {"revision": revision, "selectors": {selection: query}, "memberships": memberships}
+    return {"selections": {selection: revision}, "memberships": memberships}
 
 
 def _timestamp_bound(value: int) -> None:
@@ -220,15 +221,11 @@ class AcquiriumProcessor:
             self._ensure_open()
             return self._engine.changes(epoch=epoch, ordinal=ordinal, limit=limit)
 
-    def provenance(self, *, limit: int = 1000) -> list[dict[str, Any]]:
+    def history(self, *, epoch: int = 0, limit: int = 1000) -> list[dict[str, Any]]:
+        """Provenance records of epochs published after ``epoch``, oldest first."""
         with self._gate:
             self._ensure_open()
-            return self._engine.provenance(limit=limit)
-
-    def ack_provenance(self, id: int) -> None:
-        with self._gate:
-            self._ensure_open()
-            self._engine.ack_provenance(id)
+            return self._engine.history(epoch=epoch, limit=limit)
 
     def explain(self, ref_uri: str, event_time_ns: int, *, epoch: int | None = None) -> dict[str, Any] | None:
         """Recompute the inputs behind one reading as of an epoch (default: latest)."""

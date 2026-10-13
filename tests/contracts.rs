@@ -25,9 +25,9 @@ fn rejects_cycles_conflicting_outputs_and_ambiguous_context() {
     }];
     assert!(validate_plan(&p).is_err());
     let mut p = plan(false);
-    let mut m = p.graph.memberships[0].clone();
+    let mut m = p.bindings.memberships[0].clone();
     m.context.insert("unit".into(), "K".into());
-    p.graph.memberships.push(m);
+    p.bindings.memberships.push(m);
     assert!(validate_plan(&p).is_err());
 }
 
@@ -90,7 +90,10 @@ fn admission_identity_limits_and_reserved_ownership_are_durable() {
         .is_err()
     );
     let mut reuse = plan(false);
-    reuse.graph.revision = "changed".into();
+    reuse
+        .bindings
+        .selections
+        .insert("room-temperature".into(), "changed".into());
     assert!(
         e.submit("admin", "changed", Request::Activate { plan: reuse })
             .is_err()
@@ -313,14 +316,14 @@ fn empty_selector_can_gain_inputs_at_next_plan_boundary() {
     let directory = tempfile::tempdir().unwrap();
     let e = engine(&directory, Limits::default());
     let mut p = plan(false);
-    p.graph.memberships.clear();
+    p.bindings.memberships.clear();
     e.submit("admin", "empty", Request::Activate { plan: p.clone() })
         .unwrap();
     ingest(&e, "before-selection", vec![put(A, 1, 42.0)]);
     e.step().unwrap();
     assert!(e.snapshot().unwrap().readings(R).is_empty());
     p.id = "resolved".into();
-    p.graph = plan(false).graph;
+    p.bindings = plan(false).bindings;
     e.submit("admin", "resolved", Request::Activate { plan: p })
         .unwrap();
     e.step().unwrap();

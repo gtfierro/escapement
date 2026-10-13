@@ -10,13 +10,13 @@ from typing import Any, Mapping, Sequence
 from ._native import (
     BusyError, CapacityError, ClosedError, Engine, EngineError, ExecutionError,
     Mutation, PendingError, Processor, Reading, Receipt, RetryConflictError, Snapshot,
-    ValidationError, artifact_digest, build_info, resolve_turtle,
+    ValidationError, artifact_digest, build_info,
 )
 
 
 @dataclass(frozen=True)
 class Selection:
-    """One role in one entity group resolved by a named graph selector."""
+    """One role in one entity group of a selection handle's memberships."""
     selection: str
     group: str
     role: str
@@ -91,20 +91,24 @@ class Operator:
 
 @dataclass(frozen=True)
 class Plan:
-    """Complete graph snapshot and dataflow; activate under a new immutable ID."""
+    """Operators plus the memberships each selection handle currently resolves to.
+
+    Activate under a new immutable ID. Re-activating with changed memberships
+    recomputes only the groups they affect; changed operators are rebuilt.
+    """
     id: str
-    graph: Mapping[str, Any]
+    bindings: Mapping[str, Any]
     operators: Sequence[Operator]
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "graph": dict(self.graph),
+        return {"id": self.id, "bindings": dict(self.bindings),
                 "operators": [operator.to_dict() for operator in self.operators]}
 
 
 __all__ = [
     "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Plan", "Operator",
     "Selection", "Streams", "FixedBucket", "Pointwise", "PythonFunction",
-    "resolve_turtle", "artifact_digest", "build_info", "EngineError", "ValidationError",
+    "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",
     "ExecutionError", "ClosedError",
 ]

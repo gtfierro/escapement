@@ -11,7 +11,7 @@ from softsensor import (
     BusyError, ClosedError, Engine, ExecutionError, FixedBucket, Mutation,
     Operator, Plan, PythonFunction, Selection,
 )
-from softsensor.acquirium import AcquiriumProcessor, graph_from_bindings
+from softsensor.acquirium import AcquiriumProcessor, bindings_from_frame
 
 SENSOR = "urn:acquirium#sensor-ref"
 OUTPUT = "urn:acquirium#output-ref"
@@ -23,11 +23,10 @@ MINUTE = 60_000_000_000
 def make_plan(bindings=None, id="P1", function=None):
     if bindings is None:
         bindings = pl.DataFrame({"stream": [SENSOR], "group": [GROUP], "role": ["temperature"]})
-    graph = graph_from_bindings(
-        revision=id, selection="temperatures", query="SELECT ?stream ?group ?role WHERE { ... }",
-        bindings=bindings, valid_from_ns=BASE,
+    resolved = bindings_from_frame(
+        selection="temperatures", revision=id, frame=bindings, valid_from_ns=BASE,
     )
-    return Plan(id=id, graph=graph, operators=[Operator(
+    return Plan(id=id, bindings=resolved, operators=[Operator(
         id="tank-mean", inputs=[Selection("temperatures", GROUP, "temperature")],
         outputs={"mean": OUTPUT}, window=FixedBucket(5 * MINUTE),
         function=function or {"kind": "mean", "port": "mean", "per_stream": False},
@@ -73,10 +72,10 @@ class AcquiriumTest(unittest.TestCase):
                 changes = processor.changes()
                 self.assertTrue(any(change["weight"] == -1 and change["row"]["key"]["stream"] == OUTPUT
                                     for change in changes))
-                provenance = processor.provenance()
-                self.assertTrue(any("usedStream" in record["triples"] for record in provenance))
-                processor.ack_provenance(provenance[-1]["id"])
-                self.assertEqual(processor.provenance(), [])
+                history = processor.history()
+                self.assertEqual(history[0]["activated"]["plan"]["id"], "P1")
+                self.assertTrue(all(run["operator"] == "tank-mean"
+                                    for record in history[1:] for run in record["executions"]))
             with AcquiriumProcessor(path) as processor:
                 self.assertEqual(processor.timeseries(OUTPUT)["value"].to_pylist(), [27])
                 empty = pl.DataFrame(schema={"stream": pl.String, "group": pl.String, "role": pl.String})
@@ -198,14 +197,15 @@ def mean(frame, context):
     def test_empty_bindings_and_explicit_membership_time_bounds(self):
         bindings = pl.DataFrame({"stream": [SENSOR], "group": [GROUP], "role": ["temperature"],
                                  "unit": ["urn:unit:degC"]})
-        graph = graph_from_bindings(revision="G1", selection="temperature", query="query",
-                                    bindings=bindings, valid_from_ns=BASE, valid_to_ns=BASE + MINUTE,
-                                    context_columns=["unit"])
-        self.assertEqual(graph["memberships"][0]["context"], {"unit": "urn:unit:degC"})
-        self.assertEqual(graph["memberships"][0]["valid_to"], BASE + MINUTE)
+        resolved = bindings_from_frame(selection="temperature", revision="G1", frame=bindings,
+                                       valid_from_ns=BASE, valid_to_ns=BASE + MINUTE,
+                                       context_columns=["unit"])
+        self.assertEqual(resolved["selections"], {"temperature": "G1"})
+        self.assertEqual(resolved["memberships"][0]["context"], {"unit": "urn:unit:degC"})
+        self.assertEqual(resolved["memberships"][0]["valid_to"], BASE + MINUTE)
         with self.assertRaises(ValueError):
-            graph_from_bindings(revision="G2", selection="temperature", query="query",
-                                bindings=bindings, valid_from_ns=BASE, valid_to_ns=BASE)
+            bindings_from_frame(selection="temperature", revision="G2", frame=bindings,
+                                valid_from_ns=BASE, valid_to_ns=BASE)
 
 
 if __name__ == "__main__":

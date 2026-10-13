@@ -105,8 +105,8 @@ impl Engine {
                 }
             }
             Request::Activate { plan } => {
-                plan.graph.memberships.sort();
-                plan.graph.memberships.dedup();
+                plan.bindings.memberships.sort();
+                plan.bindings.memberships.dedup();
                 validate_plan(plan)?;
             }
         }
@@ -180,7 +180,7 @@ impl Engine {
             .epoch
             .checked_add(1)
             .ok_or_else(|| invalid("epoch overflow"))?;
-        let mut rebuild = false;
+        let mut activated = false;
         let mut source_keys = BTreeSet::new();
         // Apply the exact accepted prefix in order. Multiple plan activations in
         // one epoch resolve to its final plan; intermediate states stay invisible.
@@ -207,23 +207,22 @@ impl Engine {
                 }
                 Request::Activate { plan } => {
                     candidate.plan = Some(plan);
-                    rebuild = true;
+                    activated = true;
                 }
             }
         }
-        if rebuild {
-            // Clear old and new ownership domains. This also handles removed
-            // operators/ports and changes to bucket geometry without stale keys.
-            let mut outputs = BTreeSet::new();
-            for plan in old.plan.iter().chain(candidate.plan.iter()) {
-                outputs.extend(compile(plan)?.owners.into_keys());
-            }
-            for stream in outputs {
+        let mut rebuilt = BTreeSet::new();
+        if activated && let Some(plan) = &candidate.plan {
+            // Redefined and removed operators lose their outputs, which also
+            // handles changed ports and bucket geometry without stale keys.
+            let (operators, cleared) = scheduler::activation_changes(old.plan.as_ref(), plan);
+            for stream in cleared {
                 candidate.streams.remove(&stream);
             }
+            rebuilt = operators;
         }
         let mut evaluated =
-            scheduler::evaluate(&old, candidate, &self.executor, rebuild, &self.limits)?;
+            scheduler::evaluate(&old, candidate, &self.executor, &rebuilt, &self.limits)?;
         // Several accepted writes can cancel within one epoch. A semantic no-op
         // retains its last material revision, both in the cache and on disk.
         for key in source_keys {
@@ -244,15 +243,15 @@ impl Engine {
             applied: evaluated.snapshot.applied,
             changes: changes.len(),
             evaluated_groups: evaluated
-                .lineage
+                .executions
                 .iter()
-                .map(|l| (l.operator.clone(), l.groups))
+                .map(|e| (e.operator.clone(), e.groups))
                 .collect(),
             peak_workers: evaluated.peak_workers,
             requests: request_count,
             source_mutations,
             operator_ms: evaluated.operator_ms,
-            lineage: evaluated.lineage.clone(),
+            executions: evaluated.executions.clone(),
             timings: EpochTimings {
                 prepare_ms,
                 compute_ms: compute_started.elapsed().as_secs_f64() * 1000.0,
@@ -263,8 +262,8 @@ impl Engine {
         self.store()?.publish(
             evaluated.snapshot,
             &changes,
-            &evaluated.lineage,
-            rebuild,
+            &evaluated.executions,
+            activated,
             before_commit,
         )?;
         report.timings.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
@@ -318,13 +317,13 @@ impl Engine {
         let memberships = bindings(&plan, op);
         let streams: Vec<&str> = memberships.iter().map(|m| m.stream.as_str()).collect();
         let inputs = as_of(&streams, start, end)?;
-        let rows = scheduler::group_rows(&inputs, &plan, op, group, self.limits.max_input_rows)?;
+        let rows =
+            scheduler::group_rows(&inputs, &memberships, op, group, self.limits.max_input_rows)?;
         Ok(Some(Explanation {
             epoch,
             reading,
             derivation: Some(Derivation {
                 plan_id: plan.id.clone(),
-                graph_revision: plan.graph.revision.clone(),
                 operator: op.id.clone(),
                 version: op.version.clone(),
                 group,
@@ -338,12 +337,10 @@ impl Engine {
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         self.store()?.changes(epoch, ordinal, limit)
     }
-    /// Write these stable records idempotently to a graph, then acknowledge its ID.
-    /// Generated provenance never feeds selectors implicitly.
-    pub fn provenance(&self, limit: usize) -> Result<Vec<ProvenanceRecord>> {
-        self.store()?.provenance(limit)
-    }
-    pub fn ack_provenance(&self, id: u64) -> Result<()> {
-        self.store()?.ack_provenance(id)
+    /// Provenance of epochs published after `epoch`, oldest first. To mirror
+    /// it elsewhere, store the last epoch written in the same transaction as
+    /// the records; after a crash, resume from it and rewrite the same records.
+    pub fn history(&self, epoch: u64, limit: usize) -> Result<Vec<EpochRecord>> {
+        self.store()?.history(epoch, limit)
     }
 }

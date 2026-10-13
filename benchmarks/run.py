@@ -31,7 +31,6 @@ class Collector:
         self.reports = []
         self.samples = []
         self.progress = None
-        self.acknowledged = 0
 
     def poll(self, *, force=False):
         self.reports.extend(self.processor.take_reports())
@@ -40,21 +39,12 @@ class Collector:
             status = self.processor.status()
             self.samples.append({"clock_ns": now, **status["engine"]})
             self.next_sample_ns = now + self.interval_ns
-            self.acknowledge()
             if status["error"]:
                 raise RuntimeError(status["error"])
             if self.progress is not None:
                 self.progress(status, now, self.reports)
             return status
         return None
-
-    def acknowledge(self):
-        # Stand in for the RDF projection: a deployment acknowledges provenance
-        # once it is written, so the outbox stays near empty.
-        records = self.processor.provenance(limit=10_000)
-        if records:
-            self.processor.ack_provenance(records[-1]["id"])
-            self.acknowledged += len(records)
 
     def sleep_until(self, deadline_ns):
         # Poll during pacing rather than accumulating reports for the whole run.
@@ -77,7 +67,6 @@ class Collector:
             accounted = target == 0 or (last is not None and last["applied"] >= target)
             if status["engine"]["pending_requests"] == 0 and accounted:
                 self.reports.extend(self.processor.take_reports())
-                self.acknowledge()
                 return status
             if self.processor.clock_ns() >= deadline:
                 raise TimeoutError(f"drain exceeded {timeout}s; pending requests remain")
@@ -152,9 +141,8 @@ def run(config, output, *, keep_database=False, progress=False):
     disk_bytes = 0
     try:
         started = time.perf_counter()
-        plan, metadata, terminals = build(config)
+        plan, terminals = build(config)
         setup["graph_and_plan_ms"] = (time.perf_counter() - started) * 1000
-        (output / "metadata.ttl").write_text(metadata)
         write_json(output / "plan.json", plan.to_dict())
         processor = AcquiriumProcessor(
             database, workers=config.workers, epoch_requests=config.epoch_requests,
@@ -178,7 +166,6 @@ def run(config, output, *, keep_database=False, progress=False):
         baseline = processor.status()["stats"]
         collector.reports.clear()
         collector.samples.clear()
-        collector.acknowledged = 0
         collector.next_sample_ns = 0
         start_usage = usage()
         origin = processor.clock_ns()
@@ -293,7 +280,6 @@ def run(config, output, *, keep_database=False, progress=False):
         "epoch_total_ms": distribution([item["report"]["timings"]["total_ms"] for item in reports]),
         "runtime": stats, "setup": setup, "resources": resources,
         "database_bytes_after_close": disk_bytes, "database_retained": keep_database,
-        "provenance_records_acknowledged": collector.acknowledged if collector else 0,
         "final_engine": last_status["engine"] if last_status else None,
     }
     fields = ["batch", "rows", "scheduled_ns", "started_ns", "returned_ns", "sequence", "rejected", "completed_ns"]

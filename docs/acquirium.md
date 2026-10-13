@@ -123,7 +123,7 @@ Keep inference/query building in Acquirium. Normalize results to `stream`, `grou
 
 ```python
 import polars as pl
-from softsensor.acquirium import graph_from_bindings
+from softsensor.acquirium import bindings_from_frame
 
 data = query.data()  # Lazy DataObject; metadata uses resolved bindings.
 metadata = data.metadata(include_ref_uris=True)
@@ -132,16 +132,19 @@ bindings = metadata.select(
     pl.col("entity__tank").alias("group"),
     pl.col("data_alias").alias("role"),
 )
-graph = graph_from_bindings(
-    revision="source-generation-42",
+resolved = bindings_from_frame(
     selection="tank-inputs",
-    query=query.to_sparql(),
-    bindings=bindings,
+    revision="source-generation-42",
+    frame=bindings,
     valid_from_ns=effective_start_ns,
 )
 ```
 
-Alias names depend on the query. Each operator `Selection` names the selector,
+The core never sees `query`: Acquirium owns it and keeps it with the selection
+handle (`tank-inputs`). When `source_version` changes, rerun it and activate a plan
+with the new memberships; operators left unchanged recompute only the groups the
+new memberships affect. Alias names depend on the query. Each operator `Selection`
+names the handle,
 entity group and role. Optional `context_columns` preserve annotations as strings;
 the bridge does not convert units. Fetch any additional unit metadata from
 Acquirium, then validate units or convert explicitly in the versioned function.
@@ -158,7 +161,7 @@ Effective time is explicit. Reusing the historical start with new memberships
 repairs old groups. For prospective changes, carry old memberships with closed
 `valid_to` intervals plus new memberships starting at the change time. A graph
 containing only the new memberships loses old event-time context.
-`graph_from_bindings` creates one common interval; callers can combine interval
+`bindings_from_frame` creates one common interval; callers can combine interval
 rows and multiple named selectors into a complete graph. Empty selections remain
 declared and clear old selected outputs on activation.
 
@@ -182,11 +185,14 @@ Two options for integrating Acquirium's query API:
   and lookahead to the next epoch can identify completion. Existing `emit_outputs`
   only writes values and cannot apply this feed safely.
 
-`provenance` / `ack_provenance` expose the durable RDF outbox; acknowledged records
-are deleted from the core, so the graph is their long-term home. Project idempotently
-to an engine-owned named graph, then acknowledge. Separate it from authoritative
-source graphs to avoid selector refresh loops. Automated graph projection and
-source-generation filtering are still Acquirium integration work.
+`history` exposes each epoch's provenance in the core's own types: the applied
+frontier, any activated plan with its digest, and the operators that ran. How to
+represent it in RDF is Acquirium's choice; [provenance_graph.py](../examples/provenance_graph.py)
+is a reference rdflib mapping. A mirror stores its last epoch with what it wrote
+and resumes from it; records are immutable, so replays are harmless. Keep the
+mirror out of the source graphs that selections are resolved from, so provenance
+writes do not count as metadata changes and trigger re-resolution. That
+provenance graph, and the mirror loop, are still Acquirium integration work.
 
 `status()` reports frontiers, backlog, last epoch, running state and paused error.
 It also includes volatile `stats` counters for committed requests/mutations,

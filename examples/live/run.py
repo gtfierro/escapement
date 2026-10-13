@@ -23,7 +23,7 @@ def deploy(processor: AcquiriumProcessor, metadata: str) -> None:
     receipt = processor.activate(request_id, plan)
     processor.wait(receipt)
     print("[metadata] Resolved stream memberships:", flush=True)
-    for membership in plan.graph["memberships"]:
+    for membership in plan.bindings["memberships"]:
         if membership["role"] == "temperature":
             print(f"  {membership['stream']} -> {membership['group']}", flush=True)
 

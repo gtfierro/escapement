@@ -25,7 +25,7 @@ Readings(stream, event_time, sample_key, value, quality)
 Membership(stream, group, role, valid_from, valid_to, context)
 ```
 
-A graph adapter resolves SPARQL results into Membership. This adapter retains graph revision provenance; the core does not evaluate RDF. The logical selected relation joins readings to membership on stream and event-time validity. A graph change and a sensor correction both change this relation.
+The integrator resolves each selection (SPARQL or otherwise) into Membership rows and supplies them under the selection's handle with a revision; the core never evaluates queries or RDF. Re-resolving and activating new memberships recomputes only the groups they affect. The logical selected relation joins readings to membership on stream and event-time validity. A graph change and a sensor correction both change this relation.
 
 For a changed membership interval, affected historical readings must be discoverable by stream and time. This work can be large; representing the change algebraically does not make it cheap. Canonicalize duplicate matches and declare role cardinality so multiple graph paths do not accidentally multiply a reading's contribution.
 
@@ -69,7 +69,7 @@ A query sees a committed epoch. `read(after=receipt)` waits until that receipt's
 
 **The provenance graph is also the execution plan.**
 
-Persist the dataflow's structural provenance in the metadata graph. Represent operator instances, input and output ports, streams or partitions, selection definitions, immutable code/model versions, metadata context, and temporal dependency bounds. A template such as "room average" is distinct from its instances for Room A and Room B. Scheduling uses resolved instances and their declared read/write domains.
+Record the dataflow's structural provenance so it can be mirrored into the metadata graph. Represent operator instances, input and output ports, streams or partitions, selection definitions, immutable code/model versions, metadata context, and temporal dependency bounds. A template such as "room average" is distinct from its instances for Room A and Room B. Scheduling uses resolved instances and their declared read/write domains.
 
 There are two kinds of provenance:
 
@@ -80,7 +80,7 @@ There are two kinds of provenance:
 
 Observed execution lineage alone cannot prove independence. An empty selection, a sensor currently contributing no readings, or an absence condition can acquire a dependency after a metadata edit. Preserve selection definitions and conservatively re-resolve them at plan boundaries. Missing RDF edges are not evidence that dependencies do not exist; the engine's validated declaration contract supplies the completeness assumption.
 
-Compile the scheduler adjacency/index structures and the RDF structural representation from the same validated plan. Workers receive one immutable plan ID and cannot query a changing live graph implicitly. Keep the durable plan in the engine catalog and project it to RDF with a versioned, idempotent outbox, as with other metadata writes. A lagging graph projection is visible as such; it does not replace the active scheduler plan.
+Compile the scheduler adjacency/index structures from the validated plan. Workers receive one immutable plan ID and cannot query a changing live graph implicitly. Keep the durable plan in the engine catalog and publish provenance as an immutable per-epoch feed in the core's own types; the integrator mirrors it into its graph idempotently, choosing the representation. A lagging mirror is visible as such; it does not replace the active scheduler plan.
 
 Record execution lineage per committed batch or output range, with observation-level derivations optional. This keeps provenance storage proportional to useful computation records rather than necessarily adding triples for every internal arithmetic operation. Emitting lineage into the graph must not recursively trigger selection changes unless that lineage is explicitly a declared selection input for a subsequent plan/epoch.
 

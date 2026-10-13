@@ -44,7 +44,9 @@ the output is stored at event time zero.
 
 Open [the lesson source](../../examples/first_soft_sensor.py). The Turtle says both
 sensors belong to the same room. The query produces the stream, group, and role
-columns that the engine needs. `resolve_turtle` freezes them in a graph snapshot.
+columns that the engine needs. `resolve_turtle`, a small rdflib helper in the
+examples, freezes them as the plan's bindings. The engine itself never runs the
+query; it only sees which streams belong to which room.
 
 The `Selection` names that query result, the room, and the `temperature` input
 role. The operator owns one output stream, `urn:lesson:room-mean`. Its ten-second

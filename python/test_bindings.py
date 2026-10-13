@@ -10,22 +10,22 @@ import unittest
 from softsensor import (
     CapacityError, ClosedError, Engine, FixedBucket, Mutation, Operator, PendingError,
     Plan, PythonFunction, RetryConflictError, Selection, ValidationError,
-    artifact_digest, resolve_turtle,
+    artifact_digest,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-QUERY = """PREFIX brick: <https://brickschema.org/schema/Brick#>
-SELECT ?stream ?group ?role WHERE {
- ?stream a brick:Temperature_Sensor ; brick:hasLocation ?group .
- BIND("temperature" AS ?role)
-}"""
 
 
 def plan(python=False):
-    graph = resolve_turtle("G1", "temperature", (ROOT / "fixtures/building.ttl").read_text(), QUERY, 0)
+    # Static memberships, as an integrator's resolved selection would supply.
+    memberships = [{"selection": "temperature", "stream": f"urn:example:{sensor}",
+                    "group": f"urn:example:{room}", "role": "temperature",
+                    "valid_from": 0, "valid_to": None, "context": {}}
+                   for sensor, room in (("A", "R"), ("B", "R"), ("C", "S"))]
+    bindings = {"selections": {"temperature": "G1"}, "memberships": memberships}
     function = (PythonFunction.from_file(ROOT / "python/transforms.py", "room_mean")
                 if python else {"kind": "mean", "port": "mean", "per_stream": True})
-    return Plan("P1", graph, [Operator(
+    return Plan("P1", bindings, [Operator(
         id="mean", inputs=[Selection("temperature", "urn:example:R", "temperature")],
         outputs={"mean": "urn:mean"}, window=FixedBucket(300), function=function,
     )])
@@ -92,15 +92,13 @@ class BindingsTest(unittest.TestCase):
                 copy = pinned.plan
                 copy["id"] = "mutated"
                 self.assertEqual(engine.snapshot().plan["id"], "P1")
-                # Lineage is reported per epoch, not stored.
-                lineage, = report["lineage"]
-                self.assertEqual(lineage["operator"], "mean")
-                self.assertEqual(lineage["input_streams"], ["urn:example:A", "urn:example:B"])
-                outbox = engine.provenance()
-                self.assertTrue(any("readsStream" in record["triples"] for record in outbox))
-                self.assertTrue(any("usedStream" in record["triples"] for record in outbox))
-                engine.ack_provenance(outbox[-1]["id"])
-                self.assertEqual(engine.provenance(), [])
+                execution, = report["executions"]
+                self.assertEqual((execution["operator"], execution["groups"]), ("mean", 1))
+                # The same epoch's durable provenance: the activation and the run.
+                record, = engine.history()
+                self.assertEqual(record["activated"]["plan"]["id"], "P1")
+                self.assertEqual(record["executions"], [execution])
+                self.assertEqual(engine.history(epoch=record["epoch"]), [])
                 corrected = engine.ingest("source", "correct", [Mutation.put("urn:example:B", 63, 20)])
                 engine.step()
                 self.assertEqual(engine.read_after(corrected).value("urn:mean", 0), 21)
@@ -147,8 +145,6 @@ class BindingsTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 engine.activate("bad-plan", invalid)
         self.assertEqual(artifact_digest(b"module"), hashlib.sha256(b"module").hexdigest())
-        with self.assertRaises(ValidationError):
-            resolve_turtle("G1", "bad", "", "ASK {}", 0)
 
 
 if __name__ == "__main__":

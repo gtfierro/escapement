@@ -1,18 +1,9 @@
-"""Two paper-inspired DAG shapes with real metadata-selected source inputs."""
+"""Two paper-inspired DAG shapes over selection-bound source inputs."""
 from pathlib import Path
 
-from softsensor import Operator, Plan, Pointwise, PythonFunction, Selection, Streams, resolve_turtle
+from softsensor import Operator, Plan, Pointwise, PythonFunction, Selection, Streams
 
 GROUP = "urn:bench:equipment"
-QUERY = """
-PREFIX brick: <https://brickschema.org/schema/Brick#>
-PREFIX ref: <https://brickschema.org/schema/Brick/ref#>
-SELECT ?stream ?group ?role WHERE {
-    ?point a brick:Temperature_Sensor ; brick:hasLocation ?group ;
-        ref:hasExternalReference ?stream .
-    BIND("value" AS ?role)
-}
-"""
 
 
 def source_stream(index):
@@ -22,15 +13,13 @@ def source_stream(index):
 def build(config):
     # Fanout selects one sensor for each independent threshold. A chain's first
     # node selects all sensors; later nodes depend on their predecessor's output.
-    triples = []
-    for index in range(config.streams):
-        group = f"urn:bench:group:{index}" if config.shape == "fanout" else GROUP
-        triples.append(f"<urn:bench:point:{index}> a brick:Temperature_Sensor ; "
-                       f"brick:hasLocation <{group}> ; "
-                       f"ref:hasExternalReference <{source_stream(index)}> .")
-    metadata = ("@prefix brick: <https://brickschema.org/schema/Brick#> .\n"
-                "@prefix ref: <https://brickschema.org/schema/Brick/ref#> .\n" + "\n".join(triples))
-    graph = resolve_turtle("benchmark", "sensors", metadata, QUERY, 0)
+    # Memberships are what an integrator's resolved metadata query would supply.
+    memberships = [{
+        "selection": "sensors", "stream": source_stream(index),
+        "group": f"urn:bench:group:{index}" if config.shape == "fanout" else GROUP,
+        "role": "value", "valid_from": 0, "valid_to": None, "context": {},
+    } for index in range(config.streams)]
+    bindings = {"selections": {"sensors": "benchmark"}, "memberships": memberships}
     operators = []
     terminals = []
     count = config.width if config.shape == "fanout" else config.depth
@@ -60,7 +49,7 @@ def build(config):
         previous = output
     if config.shape == "chain":
         terminals.append(previous)
-    return Plan("benchmark", graph, operators), metadata, terminals
+    return Plan("benchmark", bindings, operators), terminals
 
 
 def verify(processor, config, expected, terminals):
