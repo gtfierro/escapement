@@ -125,7 +125,7 @@ with Engine("sensors.duckdb") as engine:
 
 `PendingError` inherits `TimeoutError`; `ValidationError` and `RetryConflictError` inherit `ValueError`. Capacity, busy, execution and closed errors inherit `EngineError`/`RuntimeError`. Timeouts are nonnegative finite seconds, while event timestamps remain integer nanoseconds. Retry receipts and feed cursors remain scoped to their database.
 
-Reading/mutation batches use native typed objects. Declaration/inspection dictionaries use JSON conversion internally; bulk zero-copy Python ingestion and Arrow query exports remain future work. The binding does not execute arbitrary callbacks under the calling interpreter: versioned Python transforms continue using the existing subprocess/Arrow execution boundary. Local editable installs use the dev Cargo profile to share the Rust demo's build artifacts; wheel builds use release. To check bindings alongside core Rust code, run `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test` continues to default to the Rust core.
+Reading/mutation batches use native typed objects. Declaration/inspection dictionaries use JSON conversion internally; bulk zero-copy Python ingestion and Arrow query exports remain future work. The binding does not execute arbitrary callbacks under the calling interpreter: versioned Python transforms continue using the existing subprocess/Arrow execution boundary. Local editable installs and wheels both use the release Cargo profile; `uv run` rebuilds the extension when Rust sources change. To check bindings alongside core Rust code, run `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test` continues to default to the Rust core.
 
 **Bounds and remaining work**
 

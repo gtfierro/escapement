@@ -13,6 +13,17 @@ build-backend = "maturin"
 manifest-path = "bindings/python/Cargo.toml"
 python-source = "python"
 module-name = "softsensor._native"
-# Reuse the Rust demo's dev build for local editable installs. Wheel builds keep
-# maturin's release default; this avoids rebuilding bundled DuckDB on uv sync.
-editable-profile = "dev"
+# Editable installs (uv sync / uv run) build in release so local benchmarks and
+# Python tests measure optimized code. Rust edits rebuild more slowly than dev.
+editable-profile = "release"
+
+[tool.uv]
+# Rebuild the editable extension when Rust sources change, not only pyproject.toml.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "bindings/python/Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "bindings/python/src/**/*.rs" },
+]

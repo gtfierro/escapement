@@ -28,7 +28,7 @@ uv run --locked python examples/demo.py
 uv run --locked python -m unittest discover -s python -p test_bindings.py
 ```
 
-The [Python demo](examples/demo.py) defines the dataflow with typed `Plan`, `Operator`, window, selection, and function helpers. `uv sync` builds and installs the extension with maturin. Native engine calls release the GIL while Rust processes or waits; transform functions use the existing isolated Arrow workers. Editable installs reuse the dev Cargo profile; wheel builds use the release profile.
+The [Python demo](examples/demo.py) defines the dataflow with typed `Plan`, `Operator`, window, selection, and function helpers. `uv sync` builds and installs the extension with maturin. Native engine calls release the GIL while Rust processes or waits; transform functions use the existing isolated Arrow workers. Editable installs and wheels both use the release Cargo profile, and `uv run` rebuilds the extension when Rust sources change.
 
 For Acquirium integration, the [numeric bridge](docs/acquirium.md) accepts normalized stream-reference batches and runs a Rust background processor. The [live example](examples/live/README.md) separates a sensor generator, an RDF/SPARQL-selected DAG, and a terminal consumer. Edit metadata while it runs to change stream membership and repair history:
 
