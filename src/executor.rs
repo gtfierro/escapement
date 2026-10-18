@@ -200,6 +200,7 @@ impl Executor for PythonExecutor {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
+        let prepared = Instant::now();
         let code = fs::read(path)?;
         if crate::plan::digest(&code) != *sha256 {
             return Err(Error::Execution("Python artifact digest mismatch".into()));
@@ -254,6 +255,13 @@ impl Executor for PythonExecutor {
                     max_output_bytes: self.max_output_bytes,
                 },
                 deadline,
+                PythonJobTiming {
+                    operator: op.id.clone(),
+                    epoch: inputs[0].epoch,
+                    groups: inputs.len(),
+                    prepare_ms: prepared.elapsed().as_secs_f64() * 1000.0,
+                    ..PythonJobTiming::default()
+                },
             )?;
             lease.run(temp.path(), entrypoint, inputs.len(), deadline)?;
             Some(lease)

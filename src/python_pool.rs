@@ -1,4 +1,5 @@
 //! Bounded, synchronous leases over persistent trusted Python processes.
+use crate::python_telemetry::{self, Telemetry};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,7 +7,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -25,6 +30,11 @@ pub struct PythonWorkerStats {
     pub idle: usize,
     pub active: usize,
     pub peak_active: usize,
+    pub queued: usize,
+    pub peak_queued: usize,
+    pub oldest_queue_age_ms: f64,
+    pub queue_timeouts: u64,
+    pub telemetry: crate::PythonPoolTelemetry,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -43,6 +53,7 @@ pub(crate) struct Settings {
 
 #[derive(Default)]
 struct State {
+    waiting: std::collections::BTreeMap<u64, Instant>,
     idle: Vec<Worker>,
     total: usize,
     generation: u64,
@@ -53,6 +64,8 @@ struct State {
 pub(crate) struct PythonPool {
     state: Mutex<State>,
     changed: Condvar,
+    telemetry: Arc<Mutex<Telemetry>>,
+    next_request: AtomicU64,
 }
 
 impl PythonPool {
@@ -62,6 +75,13 @@ impl PythonPool {
             resident: state.total,
             idle: state.idle.len(),
             active: state.total - state.idle.len(),
+            queued: state.waiting.len(),
+            oldest_queue_age_ms: state
+                .waiting
+                .values()
+                .map(|start| start.elapsed().as_secs_f64() * 1000.0)
+                .fold(0.0, f64::max),
+            telemetry: python_telemetry::lock(&self.telemetry).snapshot(state.total),
             ..state.stats.clone()
         }
     }
@@ -87,12 +107,20 @@ impl PythonPool {
         code: &[u8],
         settings: Settings,
         deadline: Instant,
+        job: crate::PythonJobTiming,
     ) -> Result<Lease<'_>> {
         if settings.capacity == 0 || settings.max_jobs == 0 || settings.max_age.is_zero() {
             return Err(crate::invalid(
                 "Python pool and recycling limits must be positive",
             ));
         }
+        let arrived = Instant::now();
+        python_telemetry::lock(&self.telemetry).request(job.prepare_ms);
+        let mut ticket = QueueTicket {
+            pool: self,
+            id: self.next_request.fetch_add(1, Ordering::Relaxed),
+            queued: false,
+        };
         let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
         loop {
             // Age/job limits are checked even when the artifact matches.
@@ -115,12 +143,19 @@ impl PythonPool {
                 state.stats.reused += 1;
                 state.stats.peak_active =
                     state.stats.peak_active.max(state.total - state.idle.len());
+                ticket.release(&mut state);
+                let mut job = job;
+                job.queue_wait_ms = arrived.elapsed().as_secs_f64() * 1000.0;
+                python_telemetry::lock(&self.telemetry).waited(job.queue_wait_ms);
+                python_telemetry::lock(&self.telemetry).busy(worker.child.id());
                 return Ok(Lease {
                     pool: self,
                     worker: Some(worker),
                     healthy: false,
                     settings,
                     generation: state.generation,
+                    job,
+                    running: Instant::now(),
                 });
             }
             if state.total >= settings.capacity && !state.idle.is_empty() {
@@ -139,18 +174,39 @@ impl PythonPool {
                 state.stats.peak_active =
                     state.stats.peak_active.max(state.total - state.idle.len());
                 let generation = state.generation;
+                ticket.release(&mut state);
+                let mut job = job;
+                job.queue_wait_ms = arrived.elapsed().as_secs_f64() * 1000.0;
+                job.cold_worker = true;
+                python_telemetry::lock(&self.telemetry).waited(job.queue_wait_ms);
                 drop(state);
-                let worker = Worker::spawn(key, code, settings.max_output_bytes, deadline);
+                let cold_started = Instant::now();
+                let worker = Worker::spawn(
+                    key,
+                    code,
+                    settings.max_output_bytes,
+                    deadline,
+                    self.telemetry.clone(),
+                );
+                job.cold_start_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
+                python_telemetry::lock(&self.telemetry).startup(
+                    worker.as_ref().ok().map(|w| w.child.id()),
+                    job.cold_start_ms,
+                    worker.is_ok(),
+                );
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 match worker {
                     Ok(worker) => {
                         state.stats.spawned += 1;
+                        python_telemetry::lock(&self.telemetry).busy(worker.child.id());
                         return Ok(Lease {
                             pool: self,
                             worker: Some(worker),
                             healthy: false,
                             settings,
                             generation,
+                            job,
+                            running: Instant::now(),
                         });
                     }
                     Err(error) => {
@@ -161,8 +217,16 @@ impl PythonPool {
                     }
                 }
             }
+            if !ticket.queued {
+                state.waiting.insert(ticket.id, arrived);
+                ticket.queued = true;
+                state.stats.peak_queued = state.stats.peak_queued.max(state.waiting.len());
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                state.stats.queue_timeouts += 1;
+                python_telemetry::lock(&self.telemetry)
+                    .waited(arrived.elapsed().as_secs_f64() * 1000.0);
                 return Err(Error::Execution(
                     "worker timeout waiting for pool lease".into(),
                 ));
@@ -176,12 +240,38 @@ impl PythonPool {
     }
 }
 
+struct QueueTicket<'a> {
+    pool: &'a PythonPool,
+    id: u64,
+    queued: bool,
+}
+impl QueueTicket<'_> {
+    fn release(&mut self, state: &mut State) {
+        state.waiting.remove(&self.id);
+        self.queued = false;
+    }
+}
+impl Drop for QueueTicket<'_> {
+    fn drop(&mut self) {
+        if self.queued {
+            self.pool
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiting
+                .remove(&self.id);
+        }
+    }
+}
+
 pub(crate) struct Lease<'a> {
     pool: &'a PythonPool,
     worker: Option<Worker>,
     healthy: bool,
     settings: Settings,
     generation: u64,
+    job: crate::PythonJobTiming,
+    running: Instant,
 }
 
 impl Lease<'_> {
@@ -231,6 +321,11 @@ impl Drop for Lease<'_> {
         let Some(worker) = self.worker.take() else {
             return;
         };
+        self.job.execution_ms = self.running.elapsed().as_secs_f64() * 1000.0;
+        self.job.service_ms = self.job.prepare_ms + self.job.execution_ms;
+        self.job.total_ms = self.job.service_ms + self.job.queue_wait_ms + self.job.cold_start_ms;
+        self.job.returned = self.healthy;
+        python_telemetry::lock(&self.pool.telemetry).finished(worker.child.id(), self.job.clone());
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.healthy && self.generation == state.generation && !worker.expired(self.settings) {
             state.idle.push(worker);
@@ -268,10 +363,17 @@ struct Worker {
     directory: tempfile::TempDir,
     born: Instant,
     jobs: u64,
+    telemetry: Arc<Mutex<Telemetry>>,
 }
 
 impl Worker {
-    fn spawn(key: Key, code: &[u8], max_bytes: u64, deadline: Instant) -> Result<Self> {
+    fn spawn(
+        key: Key,
+        code: &[u8],
+        max_bytes: u64,
+        deadline: Instant,
+        telemetry: Arc<Mutex<Telemetry>>,
+    ) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("function.py"), code)?;
         fs::write(
@@ -297,6 +399,7 @@ impl Worker {
             command.process_group(0);
         }
         let mut child = command.spawn()?;
+        python_telemetry::lock(&telemetry).starting(child.id(), key.digest.clone());
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -328,6 +431,7 @@ impl Worker {
         let reader = match reader {
             Ok(reader) => reader,
             Err(error) => {
+                python_telemetry::lock(&telemetry).remove(child.id());
                 terminate(&mut child);
                 return Err(error.into());
             }
@@ -341,6 +445,7 @@ impl Worker {
             directory,
             born: Instant::now(),
             jobs: 0,
+            telemetry,
         };
         let root = worker.directory.path().to_path_buf();
         let ready = worker.response(&root, max_bytes, deadline)?;
@@ -400,6 +505,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        python_telemetry::lock(&self.telemetry).remove(self.child.id());
         terminate(&mut self.child);
         drop(self.stdin.take());
         drop(self.replies.take()); // Release a reader blocked on the bounded channel.
@@ -433,4 +539,48 @@ fn terminate(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_timeout_removes_waiter_without_claiming_a_worker_job() {
+        let pool = PythonPool::default();
+        // Model a reserved slot whose worker is still initializing elsewhere.
+        pool.state.lock().unwrap().total = 1;
+        let result = pool.acquire(
+            Key {
+                python: PathBuf::from("unused"),
+                digest: "unused".into(),
+            },
+            b"",
+            Settings {
+                capacity: 1,
+                max_jobs: 10,
+                max_age: Duration::from_secs(60),
+                max_output_bytes: 4096,
+            },
+            Instant::now() + Duration::from_millis(10),
+            crate::PythonJobTiming::default(),
+        );
+        assert!(
+            matches!(result, Err(Error::Execution(message)) if message.contains("waiting for pool lease"))
+        );
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.queued, stats.peak_queued, stats.queue_timeouts),
+            (0, 1, 1)
+        );
+        assert_eq!(stats.oldest_queue_age_ms, 0.0);
+        assert_eq!(stats.telemetry.lease_requests, 1);
+        assert_eq!(stats.telemetry.queue_wait.count, 1);
+        assert_eq!(stats.telemetry.total.count, 0);
+        assert_eq!(
+            stats.telemetry.returned_jobs + stats.telemetry.failed_jobs,
+            0
+        );
+        assert!(!stats.telemetry.rss_complete);
+    }
 }

@@ -271,8 +271,40 @@ fn warm_workers_reuse_module_across_entrypoints_and_reap_on_close() {
         (stats.spawned, stats.reused, stats.resident, stats.idle),
         (1, 2, 1, 1)
     );
+    let telemetry = &stats.telemetry;
+    assert_eq!(
+        (
+            telemetry.lease_requests,
+            telemetry.returned_jobs,
+            telemetry.failed_jobs
+        ),
+        (3, 3, 0)
+    );
+    assert_eq!(
+        (
+            telemetry.cold_start.count,
+            telemetry.cold_service.count,
+            telemetry.warm_service.count
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!((stats.queued, stats.oldest_queue_age_ms), (0, 0.0));
+    assert_eq!(telemetry.workers.len(), 1);
+    let worker = &telemetry.workers[0];
+    assert_eq!((worker.state.as_str(), worker.jobs), ("idle", 3));
+    let job = worker.last_job.as_ref().unwrap();
+    assert!(!job.cold_worker && job.returned);
+    assert_eq!(job.groups, 1);
+    assert_eq!(job.service_ms, job.prepare_ms + job.execution_ms);
+    assert_eq!(
+        job.total_ms,
+        job.service_ms + job.queue_wait_ms + job.cold_start_ms
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(telemetry.rss_complete && telemetry.rss_bytes.unwrap() > 0);
     let pids = imports(&directory);
     assert_eq!(pids.len(), 1);
+    assert_eq!(worker.pid, pids[0]);
     drop(e);
     #[cfg(unix)]
     assert_reaped(pids[0]);
@@ -307,8 +339,34 @@ fn pool_replication_is_bounded_under_wide_native_scheduling() {
     e.submit("admin", "plan", Request::Activate { plan: p })
         .unwrap();
     ingest(&e, "data", vec![put(A, 1, 20.0)]);
-    e.step().unwrap();
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| e.step().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = e.python_worker_stats().unwrap();
+            assert!(stats.resident <= 2);
+            if stats.queued > 0 && stats.oldest_queue_age_ms > 0.0 {
+                break;
+            }
+            assert!(!step.is_finished(), "did not observe pool waiting");
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        step.join().unwrap();
+    });
     let stats = e.python_worker_stats().unwrap();
+    assert!(stats.peak_queued > 0);
+    assert_eq!((stats.queued, stats.oldest_queue_age_ms), (0, 0.0));
+    assert_eq!(
+        (
+            stats.telemetry.lease_requests,
+            stats.telemetry.returned_jobs
+        ),
+        (8, 8)
+    );
+    assert_eq!(stats.telemetry.queue_wait.count, 8);
+    assert_eq!(stats.telemetry.workers.len(), 2);
+    assert_eq!(stats.telemetry.warm_service.count, 6);
     assert_eq!(
         (
             stats.spawned,
@@ -368,7 +426,10 @@ fn failed_warm_epochs_discard_processes_and_retry_without_partial_publication() 
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(e.snapshot().unwrap().applied, frontier.applied);
         assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
-        assert_eq!(e.python_worker_stats().unwrap().resident, 0);
+        let stats = e.python_worker_stats().unwrap();
+        assert_eq!(stats.resident, 0);
+        assert_eq!((stats.queued, stats.oldest_queue_age_ms), (0, 0.0));
+        assert!(stats.telemetry.workers.is_empty());
         assert_eq!(ingest(&e, "correction", vec![put(A, 1, 30.0)]), receipt);
         #[cfg(unix)]
         assert_reaped(pid);
@@ -508,4 +569,32 @@ fn new_artifact_versions_evict_old_modules_under_the_same_resident_bound() {
     assert_eq!(e.python_worker_stats().unwrap().resident, 1);
     #[cfg(unix)]
     assert_reaped(old_pid);
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn failed_model_initialization_is_counted_without_leaking_registry_or_slot() {
+    let directory = tempfile::tempdir().unwrap();
+    let p = custom_plan(
+        &directory,
+        "raise RuntimeError('model initialization failed')\ndef run(frame,ctx): return {}\n",
+    );
+    let e = Engine::open(
+        directory.path().join("startup.duckdb"),
+        Limits::default(),
+        Arc::new(PythonExecutor::new(python())),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p })
+        .unwrap();
+    ingest(&e, "input", vec![put(A, 1, 20.0)]);
+    assert!(e.step().is_err());
+    let stats = e.python_worker_stats().unwrap();
+    assert_eq!((stats.resident, stats.queued, stats.spawned), (0, 0, 0));
+    assert_eq!(stats.telemetry.startup_failures, 1);
+    assert_eq!(stats.telemetry.cold_start.count, 1);
+    assert_eq!(stats.telemetry.total.count, 0);
+    assert!(stats.telemetry.workers.is_empty());
+    assert_eq!(stats.telemetry.rss_bytes, Some(0));
+    assert_eq!(e.snapshot().unwrap().applied, 0);
 }

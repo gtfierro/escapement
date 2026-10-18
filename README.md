@@ -88,9 +88,11 @@ This is a local correctness prototype. All current state fits in memory, one
 process owns one database, and no throughput target is claimed. The core never
 runs metadata queries: callers turn metadata into each operator's input list
 (the examples use rdflib) and mirror the provenance feed into their own graph. Next steps
-include rolling windows, SQL operators, pooled Python workers, tiered history,
+include rolling windows, SQL operators, tiered history,
 and a network service; see [future work](docs/design/future-work.md).
 
 **Invariant.** For fixed source readings, input lists, and operator
 versions, applying corrections in any batching or order converges to a full
 recomputation of the same result, and retry and restart preserve it.
+
+Python functions use a bounded warm worker pool. See [worker diagnostics](docs/python-workers.md) for timing, queue, and RSS definitions.
