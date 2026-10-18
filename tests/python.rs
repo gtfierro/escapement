@@ -199,3 +199,312 @@ fn worker_output_row_and_byte_limits_are_enforced() {
         assert_eq!(e.snapshot().unwrap().epoch, 0);
     }
 }
+
+// PID/import recording is diagnostic test instrumentation, not a supported
+// side-effect contract for production pure functions.
+fn diagnostic_code(directory: &tempfile::TempDir) -> String {
+    let imports = serde_json::to_string(&directory.path().join("imports.txt")).unwrap();
+    let flag = serde_json::to_string(&directory.path().join("flag")).unwrap();
+    format!(
+        "{PRELUDE}\nimport os,time,pathlib\nIMPORTS=pathlib.Path({imports})\nFLAG=pathlib.Path({flag})\nwith IMPORTS.open('a') as f: f.write(str(os.getpid())+'\\n')\ndef run(frame,ctx):\n    mode=FLAG.read_text() if FLAG.exists() else ''\n    if mode=='exception': raise RuntimeError('diagnostic failure')\n    if mode=='crash': os._exit(23)\n    if mode=='timeout': time.sleep(10)\n    if mode=='protocol':\n        import __main__\n        __main__._protocol.write(b'bad reply\\n')\n    if mode=='log': print('x'*10000)\n    if mode=='malformed': return {{}}\n    print('job', ctx['epoch'])\n    os.write(1,b'native stdout\\n')\n    rows=[] if frame.is_empty() else [(ctx['group'],0,float('nan') if mode=='nan' else float(frame['value'].mean()),0)]\n    port=next(iter(ctx['operator']['outputs']))\n    return {{port:pl.DataFrame(rows,schema=SCHEMA,orient='row')}}\ndef other(frame,ctx):\n    return run(frame,ctx)\n"
+    )
+}
+
+fn imports(directory: &tempfile::TempDir) -> Vec<u32> {
+    std::fs::read_to_string(directory.path().join("imports.txt"))
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_reaped(pid: u32) {
+    assert!(
+        !std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success(),
+        "worker {pid} survived cleanup"
+    );
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn warm_workers_reuse_module_across_entrypoints_and_reap_on_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut p = custom_plan(&directory, &diagnostic_code(&directory));
+    let mut executor = PythonExecutor::new(python());
+    executor.pool_size = 1;
+    let e = Engine::open(
+        directory.path().join("warm.duckdb"),
+        Limits::default(),
+        Arc::new(executor),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p.clone() })
+        .unwrap();
+    for index in 0..3 {
+        ingest(
+            &e,
+            &format!("input-{index}"),
+            vec![put(A, 1, 20.0 + index as f64)],
+        );
+        if index == 1 {
+            p.id = "P2".into();
+            p.operators[0].version = "2".into();
+            if let Function::Python { entrypoint, .. } = &mut p.operators[0].function {
+                *entrypoint = "other".into();
+            }
+            e.submit("admin", "entrypoint", Request::Activate { plan: p.clone() })
+                .unwrap();
+        }
+        e.step().unwrap();
+        assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0 + index as f64));
+    }
+    let stats = e.python_worker_stats().unwrap();
+    assert_eq!(
+        (stats.spawned, stats.reused, stats.resident, stats.idle),
+        (1, 2, 1, 1)
+    );
+    let pids = imports(&directory);
+    assert_eq!(pids.len(), 1);
+    drop(e);
+    #[cfg(unix)]
+    assert_reaped(pids[0]);
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn pool_replication_is_bounded_under_wide_native_scheduling() {
+    let directory = tempfile::tempdir().unwrap();
+    let code = diagnostic_code(&directory)
+        .replace("    print('job'", "    time.sleep(0.05)\n    print('job'");
+    let mut p = custom_plan(&directory, &code);
+    let op = p.operators.pop().unwrap();
+    for index in 0..8 {
+        let mut copy = op.clone();
+        copy.id = format!("copy-{index}");
+        copy.outputs
+            .insert("mean".into(), format!("urn:copy-{index}"));
+        p.operators.push(copy);
+    }
+    let mut executor = PythonExecutor::new(python());
+    executor.pool_size = 2;
+    let e = Engine::open(
+        directory.path().join("wide.duckdb"),
+        Limits {
+            workers: 8,
+            ..Limits::default()
+        },
+        Arc::new(executor),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p })
+        .unwrap();
+    ingest(&e, "data", vec![put(A, 1, 20.0)]);
+    e.step().unwrap();
+    let stats = e.python_worker_stats().unwrap();
+    assert_eq!(
+        (
+            stats.spawned,
+            stats.reused,
+            stats.resident,
+            stats.peak_active
+        ),
+        (2, 6, 2, 2)
+    );
+    assert_eq!(imports(&directory).len(), 2);
+    let snapshot = e.snapshot().unwrap();
+    for index in 0..8 {
+        assert_eq!(
+            snapshot.readings(&format!("urn:copy-{index}"))[0]
+                .data
+                .value,
+            20.0
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn failed_warm_epochs_discard_processes_and_retry_without_partial_publication() {
+    for mode in [
+        "exception",
+        "crash",
+        "timeout",
+        "log",
+        "malformed",
+        "nan",
+        "protocol",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let p = custom_plan(&directory, &diagnostic_code(&directory));
+        let mut executor = PythonExecutor::new(python());
+        executor.pool_size = 1;
+        executor.timeout = Duration::from_secs(2);
+        executor.max_output_bytes = 4096;
+        let e = Engine::open(
+            directory.path().join("retry.duckdb"),
+            Limits::default(),
+            Arc::new(executor),
+        )
+        .unwrap();
+        e.submit("admin", "plan", Request::Activate { plan: p })
+            .unwrap();
+        ingest(&e, "initial", vec![put(A, 1, 20.0)]);
+        e.step().unwrap();
+        let frontier = e.snapshot().unwrap();
+        let pid = imports(&directory)[0];
+        std::fs::write(directory.path().join("flag"), mode).unwrap();
+        let receipt = ingest(&e, "correction", vec![put(A, 1, 30.0)]);
+        let started = Instant::now();
+        assert!(e.step().is_err(), "accepted {mode}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(e.snapshot().unwrap().applied, frontier.applied);
+        assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
+        assert_eq!(e.python_worker_stats().unwrap().resident, 0);
+        assert_eq!(ingest(&e, "correction", vec![put(A, 1, 30.0)]), receipt);
+        #[cfg(unix)]
+        assert_reaped(pid);
+        std::fs::remove_file(directory.path().join("flag")).unwrap();
+        e.step().unwrap();
+        assert_eq!(value(&e.snapshot().unwrap(), R), Some(30.0));
+        assert_eq!(imports(&directory).len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn worker_job_and_age_limits_recycle_warm_instances() {
+    for age_limited in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let p = custom_plan(&directory, &diagnostic_code(&directory));
+        let mut executor = PythonExecutor::new(python());
+        executor.pool_size = 1;
+        if age_limited {
+            executor.max_worker_age = Duration::from_nanos(1);
+        } else {
+            executor.max_worker_jobs = 2;
+        }
+        let e = Engine::open(
+            directory.path().join("recycle.duckdb"),
+            Limits::default(),
+            Arc::new(executor),
+        )
+        .unwrap();
+        e.submit("admin", "plan", Request::Activate { plan: p })
+            .unwrap();
+        for index in 0..3 {
+            ingest(
+                &e,
+                &format!("input-{index}"),
+                vec![put(A, 1, 20.0 + index as f64)],
+            );
+            e.step().unwrap();
+        }
+        let pids = imports(&directory);
+        assert_eq!(pids.len(), if age_limited { 3 } else { 2 });
+        #[cfg(unix)]
+        assert_reaped(pids[0]);
+    }
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn warm_cache_never_bypasses_artifact_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let code = diagnostic_code(&directory);
+    let p = custom_plan(&directory, &code);
+    let e = Engine::open(
+        directory.path().join("digest.duckdb"),
+        Limits::default(),
+        Arc::new(PythonExecutor::new(python())),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p })
+        .unwrap();
+    ingest(&e, "initial", vec![put(A, 1, 20.0)]);
+    e.step().unwrap();
+    std::fs::write(directory.path().join("function.py"), "changed").unwrap();
+    ingest(&e, "correction", vec![put(A, 1, 30.0)]);
+    assert!(
+        matches!(e.step(), Err(Error::Execution(message)) if message.contains("digest mismatch"))
+    );
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
+    assert_eq!(e.python_worker_stats().unwrap().resident, 0);
+    std::fs::write(directory.path().join("function.py"), code).unwrap();
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(30.0));
+    assert_eq!(imports(&directory).len(), 2);
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn fresh_execution_remains_available_for_control_measurements() {
+    let directory = tempfile::tempdir().unwrap();
+    let p = custom_plan(&directory, &diagnostic_code(&directory));
+    let mut executor = PythonExecutor::new(python());
+    executor.pool_size = 0;
+    let e = Engine::open(
+        directory.path().join("fresh.duckdb"),
+        Limits::default(),
+        Arc::new(executor),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p })
+        .unwrap();
+    for index in 0..2 {
+        ingest(
+            &e,
+            &format!("input-{index}"),
+            vec![put(A, 1, 20.0 + index as f64)],
+        );
+        e.step().unwrap();
+    }
+    assert_eq!(imports(&directory).len(), 2);
+    assert_eq!(e.python_worker_stats().unwrap().resident, 0);
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn new_artifact_versions_evict_old_modules_under_the_same_resident_bound() {
+    let directory = tempfile::tempdir().unwrap();
+    let code = diagnostic_code(&directory);
+    let mut p = custom_plan(&directory, &code);
+    let mut executor = PythonExecutor::new(python());
+    executor.pool_size = 1;
+    let e = Engine::open(
+        directory.path().join("versions.duckdb"),
+        Limits::default(),
+        Arc::new(executor),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p.clone() })
+        .unwrap();
+    ingest(&e, "data", vec![put(A, 1, 20.0)]);
+    e.step().unwrap();
+    let old_pid = imports(&directory)[0];
+    let new_code = code.replace(
+        "float(frame['value'].mean())",
+        "float(frame['value'].mean())+5.0",
+    );
+    std::fs::write(directory.path().join("function.py"), &new_code).unwrap();
+    p.id = "P2".into();
+    p.operators[0].version = "2".into();
+    if let Function::Python { sha256, .. } = &mut p.operators[0].function {
+        *sha256 = artifact_digest(new_code.as_bytes());
+    }
+    e.submit("admin", "new-version", Request::Activate { plan: p })
+        .unwrap();
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(25.0));
+    assert_eq!(imports(&directory).len(), 2);
+    assert_eq!(e.python_worker_stats().unwrap().resident, 1);
+    #[cfg(unix)]
+    assert_reaped(old_pid);
+}

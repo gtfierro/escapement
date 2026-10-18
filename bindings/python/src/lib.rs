@@ -1,4 +1,5 @@
 //! Thin Python ownership/conversion layer; all epoch semantics remain in Rust.
+use escapement_core as core;
 use pyo3::{
     create_exception,
     exceptions::{PyOSError, PyRuntimeError, PyTimeoutError, PyValueError},
@@ -6,7 +7,6 @@ use pyo3::{
     types::PyDict,
 };
 use serde::Serialize;
-use escapement_core as core;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -338,12 +338,16 @@ impl Engine {
 #[pymethods]
 impl Engine {
     #[new]
-    #[pyo3(signature = (path, *, python=None, workers=4, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000))]
+    #[allow(clippy::too_many_arguments)] // Public keyword-only engine configuration.
+    #[pyo3(signature = (path, *, python=None, workers=4, python_pool_size=None, python_max_worker_jobs=10_000, python_max_worker_age=1800.0, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000))]
     fn new(
         py: Python<'_>,
         path: PathBuf,
         python: Option<PathBuf>,
         workers: usize,
+        python_pool_size: Option<usize>,
+        python_max_worker_jobs: u64,
+        python_max_worker_age: f64,
         epoch_requests: usize,
         max_pending_requests: usize,
         retry_window: usize,
@@ -359,10 +363,19 @@ impl Engine {
             retry_window,
             ..core::Limits::default()
         };
+        let max_age = Duration::try_from_secs_f64(python_max_worker_age)
+            .map_err(|_| PyValueError::new_err("Python worker age must be finite and positive"))?;
+        if max_age.is_zero() || python_max_worker_jobs == 0 {
+            return Err(PyValueError::new_err(
+                "Python worker recycling limits must be positive",
+            ));
+        }
+        let mut executor = core::PythonExecutor::new(python);
+        executor.pool_size = python_pool_size.unwrap_or(workers);
+        executor.max_worker_jobs = python_max_worker_jobs;
+        executor.max_worker_age = max_age;
         let engine = py
-            .detach(|| {
-                core::Engine::open(path, limits, Arc::new(core::PythonExecutor::new(python)))
-            })
+            .detach(|| core::Engine::open(path, limits, Arc::new(executor)))
             .map_err(error)?;
         Ok(Self {
             inner: Mutex::new(Some(Arc::new(engine))),
@@ -408,6 +421,10 @@ impl Engine {
         let engine = self.engine()?;
         let report = py.detach(|| engine.step()).map_err(error)?;
         to_python(py, report)
+    }
+
+    fn python_worker_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, self.engine()?.python_worker_stats())
     }
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<Snapshot> {

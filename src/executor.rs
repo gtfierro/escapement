@@ -17,6 +17,12 @@ use std::{
 };
 
 pub trait Executor: Send + Sync {
+    /// Discard execution-local caches after an unpublished epoch fails.
+    fn reset(&self) {}
+    fn python_worker_stats(&self) -> Option<PythonWorkerStats> {
+        None
+    }
+
     fn evaluate(&self, operator: &Operator, input: &GroupInput) -> Result<Output>;
     /// Evaluates one operator's groups for an epoch; outputs follow `inputs`.
     /// The default evaluates each group on its own.
@@ -94,15 +100,19 @@ impl Executor for NativeExecutor {
     }
 }
 
-/// One isolated subprocess per operator per epoch: it imports the function
-/// once and evaluates every group the epoch affects. Worker pooling can be
-/// added without changing the complete-group result contract.
+/// Pure Python functions in bounded, reusable subprocesses. Artifact bytes are
+/// checked on every invocation; replicas share no mutable Python memory.
 pub struct PythonExecutor {
     pub python: PathBuf,
     /// Allowance per group; a batch may take this times its group count.
     pub timeout: Duration,
     /// Limit for each file a worker writes, including its log.
     pub max_output_bytes: u64,
+    /// Global resident process bound; zero selects isolated fresh execution.
+    pub pool_size: usize,
+    pub max_worker_jobs: u64,
+    pub max_worker_age: Duration,
+    pool: crate::python_pool::PythonPool,
 }
 
 impl PythonExecutor {
@@ -111,6 +121,10 @@ impl PythonExecutor {
             python: python.into(),
             timeout: Duration::from_secs(30),
             max_output_bytes: 16 * 1024 * 1024,
+            pool_size: 4,
+            max_worker_jobs: 10_000,
+            max_worker_age: Duration::from_secs(1800),
+            pool: crate::python_pool::PythonPool::default(),
         }
     }
 }
@@ -162,6 +176,13 @@ fn input_batch(rows: &[InputRow]) -> Result<RecordBatch> {
 }
 
 impl Executor for PythonExecutor {
+    fn reset(&self) {
+        self.pool.reset();
+    }
+    fn python_worker_stats(&self) -> Option<PythonWorkerStats> {
+        Some(self.pool.stats())
+    }
+
     fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
         let mut outputs = self.evaluate_groups(op, std::slice::from_ref(input))?;
         Ok(outputs.pop().expect("one output per group"))
@@ -184,11 +205,13 @@ impl Executor for PythonExecutor {
             return Err(Error::Execution("Python artifact digest mismatch".into()));
         }
         let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("function.py"), code)?;
-        fs::write(
-            temp.path().join("worker.py"),
-            include_str!("../python/worker.py"),
-        )?;
+        if self.pool_size == 0 {
+            fs::write(temp.path().join("function.py"), &code)?;
+            fs::write(
+                temp.path().join("worker.py"),
+                include_str!("../python/worker.py"),
+            )?;
+        }
         let operator = serde_json::to_value(op)?;
         for (index, input) in inputs.iter().enumerate() {
             let batch = input_batch(&input.rows)?;
@@ -211,67 +234,95 @@ impl Executor for PythonExecutor {
                 serde_json::to_vec(&context)?,
             )?;
         }
-        let log_path = temp.path().join("worker.log");
-        let log = File::create(&log_path)?;
-        let mut child = Command::new(&self.python)
-            .arg(temp.path().join("worker.py"))
-            .arg(temp.path())
-            .arg(entrypoint)
-            .arg(inputs.len().to_string())
-            .env("POLARS_MAX_THREADS", "1")
-            .env("OMP_NUM_THREADS", "1")
-            .env("OPENBLAS_NUM_THREADS", "1")
-            .env("MKL_NUM_THREADS", "1")
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
-        let started = Instant::now();
-        let timeout = self.timeout.saturating_mul(inputs.len() as u32);
-        let oversized = || {
-            fs::read_dir(temp.path()).is_ok_and(|entries| {
-                entries.flatten().any(|entry| {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    (name.starts_with("output") || name == "ports.json" || name == "worker.log")
-                        && entry
-                            .metadata()
-                            .is_ok_and(|m| m.len() > self.max_output_bytes)
-                })
-            })
+        let mut lease = if self.pool_size > 0 {
+            let timeout = self
+                .timeout
+                .saturating_mul(u32::try_from(inputs.len()).unwrap_or(u32::MAX));
+            let deadline = Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| invalid("worker timeout overflow"))?;
+            let mut lease = self.pool.acquire(
+                crate::python_pool::Key {
+                    python: self.python.clone(),
+                    digest: sha256.clone(),
+                },
+                &code,
+                crate::python_pool::Settings {
+                    capacity: self.pool_size,
+                    max_jobs: self.max_worker_jobs,
+                    max_age: self.max_worker_age,
+                    max_output_bytes: self.max_output_bytes,
+                },
+                deadline,
+            )?;
+            lease.run(temp.path(), entrypoint, inputs.len(), deadline)?;
+            Some(lease)
+        } else {
+            None
         };
-        let outcome = loop {
-            let oversized = oversized();
-            if oversized || started.elapsed() >= timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(Error::Execution(
-                    if oversized {
-                        "worker output byte limit"
-                    } else {
-                        "worker timeout"
-                    }
-                    .into(),
-                ));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(error) => {
+        if lease.is_none() {
+            let log_path = temp.path().join("worker.log");
+            let log = File::create(&log_path)?;
+            let mut child = Command::new(&self.python)
+                .arg(temp.path().join("worker.py"))
+                .arg(temp.path())
+                .arg(entrypoint)
+                .arg(inputs.len().to_string())
+                .env("POLARS_MAX_THREADS", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .env("OPENBLAS_NUM_THREADS", "1")
+                .env("MKL_NUM_THREADS", "1")
+                .stdin(Stdio::null())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()?;
+            let started = Instant::now();
+            let timeout = self.timeout.saturating_mul(inputs.len() as u32);
+            let oversized = || {
+                fs::read_dir(temp.path()).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        (name.starts_with("output") || name == "ports.json" || name == "worker.log")
+                            && entry
+                                .metadata()
+                                .is_ok_and(|m| m.len() > self.max_output_bytes)
+                    })
+                })
+            };
+            let outcome = loop {
+                let oversized = oversized();
+                if oversized || started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(error.into());
+                    break Err(Error::Execution(
+                        if oversized {
+                            "worker output byte limit"
+                        } else {
+                            "worker timeout"
+                        }
+                        .into(),
+                    ));
                 }
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(error.into());
+                    }
+                }
+            }?;
+            // Files can grow between the last poll and the worker's exit.
+            if oversized() {
+                return Err(Error::Capacity("worker output bytes".into()));
             }
-        }?;
-        // Files can grow between the last poll and the worker's exit.
-        if oversized() {
-            return Err(Error::Capacity("worker output bytes".into()));
-        }
-        if !outcome.success() {
-            let mut log = String::new();
-            let _ = File::open(log_path)?.take(4000).read_to_string(&mut log);
-            return Err(Error::Execution(log));
+            if !outcome.success() {
+                let mut log = String::new();
+                let _ = File::open(log_path)?.take(4000).read_to_string(&mut log);
+                return Err(Error::Execution(log));
+            }
         }
         let ports: Vec<String> =
             serde_json::from_slice(&fs::read(temp.path().join("ports.json"))?)?;
@@ -282,6 +333,9 @@ impl Executor for PythonExecutor {
         for index in 0..inputs.len() {
             let file = File::open(temp.path().join(format!("output-{index}.arrow")))?;
             outputs.push(read_output(FileReader::try_new(file, None)?, &ports)?);
+        }
+        if let Some(lease) = &mut lease {
+            lease.keep();
         }
         Ok(outputs)
     }

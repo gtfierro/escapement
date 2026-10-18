@@ -56,7 +56,13 @@ class Pointwise:
 
 @dataclass(frozen=True)
 class PythonFunction:
-    """Immutable module bytes + entrypoint. Editing the module requires redeploy."""
+    """Pure function identified by immutable module bytes and entrypoint.
+
+    Warm processes may retain immutable models and transparent caches. Results
+    must be independent of invocation order, replica choice, and process lifetime.
+    Editing the module requires redeploy. Helpers/dependencies still use the
+    configured shared interpreter; this is not a hermetic bundle descriptor.
+    """
     path: str
     sha256: str
     entrypoint: str

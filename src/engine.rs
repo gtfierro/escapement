@@ -124,6 +124,11 @@ impl Engine {
         Ok(self.store()?.snapshot.clone())
     }
 
+    /// Process-local diagnostic counters; not durable execution state.
+    pub fn python_worker_stats(&self) -> Option<PythonWorkerStats> {
+        self.executor.python_worker_stats()
+    }
+
     /// Durable admission/publication frontiers, read under the same store lock.
     pub fn status(&self) -> Result<EngineStatus> {
         let store = self.store()?;
@@ -237,7 +242,14 @@ impl Engine {
                 }
             }
         }
-        let evaluated = scheduler::evaluate(&old, candidate, delta, &self.executor, &self.limits)?;
+        let evaluated =
+            match scheduler::evaluate(&old, candidate, delta, &self.executor, &self.limits) {
+                Ok(evaluated) => evaluated,
+                Err(error) => {
+                    self.executor.reset();
+                    return Err(error);
+                }
+            };
         let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta);
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
@@ -255,13 +267,17 @@ impl Engine {
             },
         };
         let publish_started = Instant::now();
-        self.store()?.publish(
+        let publication = self.store()?.publish(
             evaluated.snapshot,
             &changes,
             &evaluated.executions,
             activated,
             before_commit,
-        )?;
+        );
+        if let Err(error) = publication {
+            self.executor.reset();
+            return Err(error);
+        }
         report.timings.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
         report.timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(Some(report))
