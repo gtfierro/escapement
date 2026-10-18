@@ -54,7 +54,10 @@ logs rather than the reply pipe. These are trusted processes, not security sandb
 
 Timeouts include waiting for a pool slot and cold initialization. Timeout,
 crash, malformed control/output, or output/log overflow kills and reaps the
-leased process. Any failed computation or publication also resets idle workers;
+leased process. On Unix the worker owns a process group, which is killed before
+reaping so forked children cannot hold the protocol pipe open during cleanup.
+Functions remain trusted; this is not a sandbox for detached descendants.
+Any failed computation or publication also resets idle workers;
 in-flight old-generation leases cannot reenter the pool. Native source/derived
 publication stays atomic, and retry starts the unpublished prefix with fresh
 processes. The scheduler finishes outstanding jobs before resetting a failed

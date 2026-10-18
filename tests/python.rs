@@ -206,7 +206,7 @@ fn diagnostic_code(directory: &tempfile::TempDir) -> String {
     let imports = serde_json::to_string(&directory.path().join("imports.txt")).unwrap();
     let flag = serde_json::to_string(&directory.path().join("flag")).unwrap();
     format!(
-        "{PRELUDE}\nimport os,time,pathlib\nIMPORTS=pathlib.Path({imports})\nFLAG=pathlib.Path({flag})\nwith IMPORTS.open('a') as f: f.write(str(os.getpid())+'\\n')\ndef run(frame,ctx):\n    mode=FLAG.read_text() if FLAG.exists() else ''\n    if mode=='exception': raise RuntimeError('diagnostic failure')\n    if mode=='crash': os._exit(23)\n    if mode=='timeout': time.sleep(10)\n    if mode=='protocol':\n        import __main__\n        __main__._protocol.write(b'bad reply\\n')\n    if mode=='log': print('x'*10000)\n    if mode=='malformed': return {{}}\n    print('job', ctx['epoch'])\n    os.write(1,b'native stdout\\n')\n    rows=[] if frame.is_empty() else [(ctx['group'],0,float('nan') if mode=='nan' else float(frame['value'].mean()),0)]\n    port=next(iter(ctx['operator']['outputs']))\n    return {{port:pl.DataFrame(rows,schema=SCHEMA,orient='row')}}\ndef other(frame,ctx):\n    return run(frame,ctx)\n"
+        "{PRELUDE}\nimport os,time,pathlib\nIMPORTS=pathlib.Path({imports})\nFLAG=pathlib.Path({flag})\nwith IMPORTS.open('a') as f: f.write(str(os.getpid())+'\\n')\ndef run(frame,ctx):\n    mode=FLAG.read_text() if FLAG.exists() else ''\n    if mode=='exception': raise RuntimeError('diagnostic failure')\n    if mode=='crash': os._exit(23)\n    if mode=='timeout': time.sleep(10)\n    if mode=='fork_timeout':\n        if hasattr(os,'fork'): os.fork()\n        time.sleep(10)\n    if mode=='protocol':\n        import __main__\n        __main__._protocol.write(b'bad reply\\n')\n    if mode=='log': print('x'*10000)\n    if mode=='malformed': return {{}}\n    print('job', ctx['epoch'])\n    os.write(1,b'native stdout\\n')\n    rows=[] if frame.is_empty() else [(ctx['group'],0,float('nan') if mode=='nan' else float(frame['value'].mean()),0)]\n    port=next(iter(ctx['operator']['outputs']))\n    return {{port:pl.DataFrame(rows,schema=SCHEMA,orient='row')}}\ndef other(frame,ctx):\n    return run(frame,ctx)\n"
     )
 }
 
@@ -337,6 +337,7 @@ fn failed_warm_epochs_discard_processes_and_retry_without_partial_publication() 
         "exception",
         "crash",
         "timeout",
+        "fork_timeout",
         "log",
         "malformed",
         "nan",

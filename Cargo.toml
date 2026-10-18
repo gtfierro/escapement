@@ -11,6 +11,7 @@ default-members = ["."]
 resolver = "3"
 
 [dependencies]
+libc = "0.2"
 duckdb = { version = "=1.4.4", features = ["bundled"] }
 arrow-ipc = "=56.2.1"
 serde = { version = "1", features = ["derive", "rc"] }

@@ -582,6 +582,7 @@ dependencies = [
  "arrow-ipc",
  "duckdb",
  "imbl",
+ "libc",
  "oxigraph",
  "serde",
  "serde_json",

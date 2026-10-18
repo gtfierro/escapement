@@ -279,7 +279,8 @@ impl Worker {
             include_str!("../python/worker.py"),
         )?;
         let log = File::create(directory.path().join("worker.log"))?;
-        let mut child = Command::new(&key.python)
+        let mut command = Command::new(&key.python);
+        command
             .arg(directory.path().join("worker.py"))
             .arg("--pool")
             .arg(directory.path())
@@ -289,8 +290,13 @@ impl Worker {
             .env("MKL_NUM_THREADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log)
-            .spawn()?;
+            .stderr(log);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -322,8 +328,7 @@ impl Worker {
         let reader = match reader {
             Ok(reader) => reader,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate(&mut child);
                 return Err(error.into());
             }
         };
@@ -389,17 +394,13 @@ impl Worker {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if self.child.try_wait()?.is_some() {
-                return Err(self.log_error(directory, "worker exited"));
-            }
         }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate(&mut self.child);
         drop(self.stdin.take());
         drop(self.replies.take()); // Release a reader blocked on the bounded channel.
         if let Some(reader) = self.reader.take() {
@@ -417,4 +418,19 @@ pub(crate) fn oversized(directory: &Path, max_bytes: u64) -> bool {
                 && entry.metadata().is_ok_and(|m| m.len() > max_bytes)
         })
     })
+}
+
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // Each worker starts its own process group. Do not reap it before this
+        // point: keeping its PID reserved prevents signaling a reused group ID.
+        // Forked children may hold the protocol descriptor open after the parent
+        // exits; kill the group before joining the reply reader.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
