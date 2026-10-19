@@ -450,7 +450,7 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
     let path = directory.path().join("data.duckdb");
     let engine = open(&path, 4);
     setup(&engine);
-    let before: Vec<_> = engine.snapshot().unwrap().all_readings().cloned().collect();
+    let before: Vec<_> = engine.snapshot().unwrap().all_readings().collect();
     ingest(&engine, "up", vec![put(A, 1, 99.0)]);
     ingest(&engine, "down", vec![put(A, 1, 20.0)]);
     let report = engine.step().unwrap().unwrap();
@@ -466,7 +466,6 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
             .snapshot()
             .unwrap()
             .all_readings()
-            .cloned()
             .collect::<Vec<_>>(),
         before
     );
@@ -489,7 +488,6 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
             .snapshot()
             .unwrap()
             .all_readings()
-            .cloned()
             .collect::<Vec<_>>(),
         before
     );
@@ -499,7 +497,6 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
             .snapshot()
             .unwrap()
             .all_readings()
-            .cloned()
             .collect::<Vec<_>>(),
         before
     );
@@ -626,7 +623,7 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
                 .explain(&reading.key, Some(snapshot.epoch))
                 .unwrap()
                 .unwrap();
-            assert_eq!(&explanation.reading, reading);
+            assert_eq!(explanation.reading, reading);
             let Some(derivation) = explanation.derivation else {
                 assert!([A, B, C].contains(&reading.key.stream.as_str()));
                 continue;

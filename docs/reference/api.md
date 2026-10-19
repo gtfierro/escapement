@@ -2,7 +2,7 @@
 
 This page states the exact contracts of the implemented API. For a guided tour, see [Using the engine](../guide/using-the-engine.md). For the ideas behind it, see the [concepts chapters](../concepts/model.md).
 
-The engine implements the atomic-epoch contract in [CORE.md](../../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations from the `readings` view (each key's current version) and replays accepted, unapplied requests.
+The engine implements the atomic-epoch contract in [CORE.md](../../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations (each key's current version) by replaying `changes`, and replays accepted, unapplied requests.
 
 ## Interfaces
 

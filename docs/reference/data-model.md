@@ -56,7 +56,7 @@ Groups within one operator are evaluated sequentially.
 | `executions` | Operators that invoked their function per epoch, with group and changed-row counts |
 | `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal: the complete history of every source and derived stream |
 | `versions` (view) | Every version of every reading from `changes`: its row plus `since_epoch` and `until_epoch` (the epoch of the key's next change; NULL while current) |
-| `readings` (view) | The current version of every reading: `versions` where `until_epoch` is NULL. Loaded into memory on open |
+| `readings` (view) | The current version of every reading: `versions` where `until_epoch` is NULL. Open builds the same rows in memory by replaying `changes` |
 
 Publication only appends, except for deleting applied `pending` payloads.
 DuckDB reclaims deleted rows at checkpoint only in tables without an index, so

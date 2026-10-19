@@ -185,9 +185,178 @@ pub struct Receipt {
     pub sequence: u64,
 }
 
-/// One stream's rows by (time, sample). A persistent map: clones are O(1) and
-/// writes copy only the path to the changed key, so snapshots share history.
-type Partition = imbl::OrdMap<(i64, i64), Reading>;
+/// A reading without its key: partitions are keyed by stream and (time,
+/// sample), so storing the stream name in every row would repeat it per row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row {
+    pub data: Value,
+    pub revision: u64,
+}
+
+impl Row {
+    pub(crate) fn reading(&self, stream: &str, (time, sample): (i64, i64)) -> Reading {
+        Reading {
+            key: Key {
+                stream: stream.to_owned(),
+                time,
+                sample,
+            },
+            data: self.data.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+type Slot = (i64, i64);
+
+/// One stream's rows by (time, sample). Rows loaded on open form a sorted,
+/// shared base that is never modified; later writes go to a persistent map
+/// over it (None deletes a base row). Clones are O(1) and writes copy only
+/// the path to the changed key, so snapshots share history. The base is
+/// packed: a persistent map's leaves fill only half way when built in order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Partition {
+    base: Arc<Vec<(Slot, Row)>>,
+    overlay: imbl::OrdMap<Slot, Option<Row>>,
+}
+
+impl Partition {
+    /// `base` must be sorted by slot without duplicates.
+    pub(crate) fn from_sorted(base: Vec<(Slot, Row)>) -> Self {
+        debug_assert!(base.windows(2).all(|w| w[0].0 < w[1].0));
+        Self {
+            base: Arc::new(base),
+            overlay: imbl::OrdMap::new(),
+        }
+    }
+    fn base_get(&self, slot: &Slot) -> Option<&Row> {
+        let i = self.base.binary_search_by(|(s, _)| s.cmp(slot)).ok()?;
+        Some(&self.base[i].1)
+    }
+    pub(crate) fn get(&self, slot: &Slot) -> Option<&Row> {
+        match self.overlay.get(slot) {
+            Some(row) => row.as_ref(),
+            None => self.base_get(slot),
+        }
+    }
+    pub(crate) fn insert(&mut self, slot: Slot, row: Row) {
+        self.overlay.insert(slot, Some(row));
+    }
+    pub(crate) fn remove(&mut self, slot: &Slot) -> bool {
+        if self.get(slot).is_none() {
+            return false;
+        }
+        if self.base_get(slot).is_some() {
+            self.overlay.insert(*slot, None);
+        } else {
+            self.overlay.remove(slot);
+        }
+        true
+    }
+    pub(crate) fn range(
+        &self,
+        bounds: (Bound<Slot>, Bound<Slot>),
+    ) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
+        let start = match bounds.0 {
+            Bound::Included(s) => self.base.partition_point(|(k, _)| *k < s),
+            Bound::Excluded(s) => self.base.partition_point(|(k, _)| *k <= s),
+            Bound::Unbounded => 0,
+        };
+        let end = match bounds.1 {
+            Bound::Included(s) => self.base.partition_point(|(k, _)| *k <= s),
+            Bound::Excluded(s) => self.base.partition_point(|(k, _)| *k < s),
+            Bound::Unbounded => self.base.len(),
+        };
+        Merge {
+            base: &self.base[start..end.max(start)],
+            overlay: self.overlay.range(bounds),
+            front: None,
+            back: None,
+        }
+    }
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
+        self.range((Bound::Unbounded, Bound::Unbounded))
+    }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &Slot> {
+        self.iter().map(|(slot, _)| slot)
+    }
+}
+
+/// A partition's rows in slot order from both ends: overlay entries replace
+/// base rows with the same slot, and None entries hide them.
+struct Merge<'a, I> {
+    base: &'a [(Slot, Row)],
+    overlay: I,
+    // An overlay entry taken from one end but not yet yielded.
+    front: Option<(&'a Slot, &'a Option<Row>)>,
+    back: Option<(&'a Slot, &'a Option<Row>)>,
+}
+
+impl<'a, I> Iterator for Merge<'a, I>
+where
+    I: DoubleEndedIterator<Item = (&'a Slot, &'a Option<Row>)>,
+{
+    type Item = (&'a Slot, &'a Row);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let entry = self
+                .front
+                .take()
+                .or_else(|| self.overlay.next())
+                .or_else(|| self.back.take());
+            let Some((slot, row)) = entry else {
+                let ((slot, row), rest) = self.base.split_first()?;
+                self.base = rest;
+                return Some((slot, row));
+            };
+            if let Some(((first, row), rest)) = self.base.split_first()
+                && first <= slot
+            {
+                self.base = rest;
+                if first < slot {
+                    self.front = Some(entry.expect("overlay entry"));
+                    return Some((first, row));
+                }
+            }
+            if let Some(row) = row {
+                return Some((slot, row));
+            }
+        }
+    }
+}
+
+impl<'a, I> DoubleEndedIterator for Merge<'a, I>
+where
+    I: DoubleEndedIterator<Item = (&'a Slot, &'a Option<Row>)>,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            let entry = self
+                .back
+                .take()
+                .or_else(|| self.overlay.next_back())
+                .or_else(|| self.front.take());
+            let Some((slot, row)) = entry else {
+                let ((slot, row), rest) = self.base.split_last()?;
+                self.base = rest;
+                return Some((slot, row));
+            };
+            if let Some(((last, row), rest)) = self.base.split_last()
+                && last >= slot
+            {
+                self.base = rest;
+                if last > slot {
+                    self.back = Some(entry.expect("overlay entry"));
+                    return Some((last, row));
+                }
+            }
+            if let Some(row) = row {
+                return Some((slot, row));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -216,9 +385,9 @@ impl Snapshot {
         }
         let range = self.range(stream, start, end);
         Ok(if descending {
-            range.rev().take(limit).cloned().collect()
+            range.rev().take(limit).collect()
         } else {
-            range.take(limit).cloned().collect()
+            range.take(limit).collect()
         })
     }
 
@@ -228,39 +397,59 @@ impl Snapshot {
         stream: &str,
         start: Option<i64>,
         end: Option<i64>,
-    ) -> impl DoubleEndedIterator<Item = &Reading> {
+    ) -> impl DoubleEndedIterator<Item = Reading> {
+        self.rows(stream, start, end)
+            .map(move |(slot, row)| row.reading(stream, *slot))
+    }
+    /// Like `range`, without materializing each row's key.
+    pub(crate) fn rows(
+        &self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> impl DoubleEndedIterator<Item = (&(i64, i64), &Row)> {
         let lower = start.map_or(Bound::Unbounded, |t| Bound::Included((t, i64::MIN)));
         let upper = end.map_or(Bound::Unbounded, |t| Bound::Excluded((t, i64::MIN)));
         self.streams
             .get(stream)
             .into_iter()
-            .flat_map(move |rows| rows.range((lower, upper)).map(|(_, row)| row))
+            .flat_map(move |rows| rows.range((lower, upper)))
     }
     pub fn readings(&self, stream: &str) -> Vec<Reading> {
-        self.range(stream, None, None).cloned().collect()
+        self.range(stream, None, None).collect()
     }
-    pub fn all_readings(&self) -> impl Iterator<Item = &Reading> {
-        self.streams.values().flat_map(|rows| rows.values())
+    pub fn all_readings(&self) -> impl Iterator<Item = Reading> {
+        self.streams.iter().flat_map(|(stream, rows)| {
+            rows.iter()
+                .map(move |(slot, row)| row.reading(stream, *slot))
+        })
     }
-    pub fn get(&self, key: &Key) -> Option<&Reading> {
+    pub fn get(&self, key: &Key) -> Option<Reading> {
+        self.row(key)
+            .map(|row| row.reading(&key.stream, (key.time, key.sample)))
+    }
+    pub(crate) fn row(&self, key: &Key) -> Option<&Row> {
         self.streams.get(&key.stream)?.get(&(key.time, key.sample))
     }
     pub(crate) fn put(&mut self, reading: Reading) {
         let slot = (reading.key.time, reading.key.sample);
+        let row = Row {
+            data: reading.data,
+            revision: reading.revision,
+        };
         match self.streams.get_mut(&reading.key.stream) {
-            Some(rows) => rows.insert(slot, reading),
+            Some(rows) => rows.insert(slot, row),
             None => self
                 .streams
-                .entry(reading.key.stream.clone())
+                .entry(reading.key.stream)
                 .or_default()
-                .insert(slot, reading),
-        };
+                .insert(slot, row),
+        }
     }
     pub(crate) fn delete(&mut self, key: &Key) -> bool {
         self.streams
             .get_mut(&key.stream)
-            .and_then(|rows| rows.remove(&(key.time, key.sample)))
-            .is_some()
+            .is_some_and(|rows| rows.remove(&(key.time, key.sample)))
     }
     /// Activates `plan`, compiling its scheduling structures once.
     pub(crate) fn set_plan(&mut self, plan: Arc<Plan>) -> Result<()> {
@@ -421,4 +610,85 @@ pub struct EngineStatus {
     pub accepted: u64,
     pub applied: u64,
     pub pending_requests: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(revision: u64) -> Row {
+        Row {
+            data: Value::new(revision as f64),
+            revision,
+        }
+    }
+
+    /// Overlay writes over a loaded base read the same as one ordered map,
+    /// from either end and interleaved, over every bound.
+    #[test]
+    fn partition_merges_base_and_overlay() {
+        let mut expected = BTreeMap::new();
+        let base: Vec<_> = (0..40)
+            .step_by(2)
+            .map(|t| ((t, 0), row(t as u64)))
+            .collect();
+        expected.extend(base.iter().cloned());
+        let mut partition = Partition::from_sorted(base);
+        let mut seed = 7u64;
+        for step in 0..200 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let slot = (((seed >> 33) % 44) as i64 - 2, 0);
+            if seed.is_multiple_of(3) {
+                assert_eq!(partition.remove(&slot), expected.remove(&slot).is_some());
+            } else {
+                partition.insert(slot, row(100 + step));
+                expected.insert(slot, row(100 + step));
+            }
+        }
+        let bounds = |t: i64| {
+            [
+                Bound::Included((t, 0)),
+                Bound::Excluded((t, 0)),
+                Bound::Unbounded,
+            ]
+        };
+        for lower in -3..45 {
+            for upper in lower..46 {
+                for range in bounds(lower)
+                    .into_iter()
+                    .flat_map(|l| bounds(upper).map(move |u| (l, u)))
+                {
+                    // BTreeMap rejects this empty range; Snapshot never forms it.
+                    if matches!(range, (Bound::Excluded(l), Bound::Excluded(u)) if l == u) {
+                        continue;
+                    }
+                    let want: Vec<_> = expected.range(range).collect();
+                    let forward: Vec<_> = partition.range(range).collect();
+                    assert_eq!(forward, want);
+                    let mut backward: Vec<_> = partition.range(range).rev().collect();
+                    backward.reverse();
+                    assert_eq!(backward, want);
+                    // Alternate ends: front, back, front, ...
+                    let mut it = partition.range(range);
+                    let (mut front, mut back) = (Vec::new(), Vec::new());
+                    for i in 0.. {
+                        let next = if i % 2 == 0 {
+                            it.next()
+                        } else {
+                            it.next_back()
+                        };
+                        match next {
+                            Some(item) if i % 2 == 0 => front.push(item),
+                            Some(item) => back.push(item),
+                            None => break,
+                        }
+                    }
+                    front.extend(back.into_iter().rev());
+                    assert_eq!(front, want);
+                }
+            }
+        }
+    }
 }

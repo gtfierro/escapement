@@ -250,12 +250,7 @@ impl Snapshot {
                 .into_iter()
                 .map(Reading::from)
                 .collect(),
-            None => self
-                .inner
-                .all_readings()
-                .cloned()
-                .map(Reading::from)
-                .collect(),
+            None => self.inner.all_readings().map(Reading::from).collect(),
         })
     }
 

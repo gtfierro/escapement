@@ -37,7 +37,7 @@ pub(crate) fn group_inputs(
                 (m.role.clone(), row.key.clone()),
                 InputRow {
                     role: m.role.clone(),
-                    reading: row.clone(),
+                    reading: row,
                     context: m.context.clone(),
                 },
             );
@@ -134,19 +134,19 @@ fn affected_groups(
     let mut observed = BTreeSet::new();
     for (stream, members) in &by_stream {
         let rebound = members.0 != members.1;
-        for row in old
-            .range(stream, None, None)
-            .chain(candidate.range(stream, None, None))
+        for (&(time, _), _) in old
+            .rows(stream, None, None)
+            .chain(candidate.rows(stream, None, None))
         {
-            if valid(members, row.key.time) {
-                let group = op.window.group(row.key.time)?;
+            if valid(members, time) {
+                let group = op.window.group(time)?;
                 if rebound { &mut groups } else { &mut observed }.insert(group);
             }
         }
     }
     for stream in op.outputs.values() {
-        for row in old.range(stream, None, None) {
-            observed.insert(op.window.group(row.key.time)?);
+        for (&(time, _), _) in old.rows(stream, None, None) {
+            observed.insert(op.window.group(time)?);
         }
     }
     for group in observed {
@@ -261,8 +261,15 @@ fn evaluate_node(
                 }
             }
             let previous: Vec<_> = staged
-                .range(stream, Some(group), group.checked_add(1))
-                .map(|row| (row.key.clone(), row.data.clone()))
+                .rows(stream, Some(group), group.checked_add(1))
+                .map(|(&(time, sample), row)| {
+                    let key = Key {
+                        stream: stream.clone(),
+                        time,
+                        sample,
+                    };
+                    (key, row.data.clone())
+                })
                 .collect();
             for (key, data) in previous {
                 if replacement.get(&key) != Some(&data) {
@@ -271,11 +278,11 @@ fn evaluate_node(
                 }
             }
             for (key, data) in replacement {
-                if staged.get(&key).is_none_or(|row| row.data != data) {
+                if staged.row(&key).is_none_or(|row| row.data != data) {
                     // A rebuilt but unchanged row keeps its material revision,
                     // matching the durable relation and avoiding fictitious lineage.
                     let revision = old
-                        .get(&key)
+                        .row(&key)
                         .filter(|row| row.data == data)
                         .map_or(candidate.epoch, |row| row.revision);
                     record(&mut changed, &key);
@@ -440,8 +447,8 @@ pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Vec<Chan
                 time,
                 sample,
             };
-            let before = old.get(&key);
-            let after = new.get(&key);
+            let before = old.row(&key);
+            let after = new.row(&key);
             if before.map(|r| &r.data) == after.map(|r| &r.data) {
                 continue;
             }
@@ -451,7 +458,7 @@ pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Vec<Chan
                         epoch: new.epoch,
                         ordinal: changes.len() as u64,
                         weight,
-                        row: row.clone(),
+                        row: row.reading(stream, (time, sample)),
                     });
                 }
             }

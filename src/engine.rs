@@ -201,11 +201,11 @@ impl Engine {
                     for mutation in mutations {
                         match mutation {
                             Mutation::Put { key, data } => {
-                                if candidate.get(&key).is_none_or(|row| row.data != data) {
+                                if candidate.row(&key).is_none_or(|row| row.data != data) {
                                     // Writes that cancel within an epoch keep
                                     // their last material revision.
                                     let revision = old
-                                        .get(&key)
+                                        .row(&key)
                                         .filter(|row| row.data == data)
                                         .map_or(sequence, |row| row.revision);
                                     scheduler::record(&mut delta, &key);
@@ -296,7 +296,7 @@ impl Engine {
             return Err(invalid("epoch has not been published"));
         }
         let as_of = |streams: &[&str], start, end| store.readings_as_of(streams, start, end, epoch);
-        let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key).cloned() else {
+        let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key) else {
             return Ok(None);
         };
         let plan = store.plan_at(epoch)?;

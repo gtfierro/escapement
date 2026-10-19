@@ -48,8 +48,8 @@ everything else, as [](#fig-storage) shows.
 The running example on disk. `changes` is the only table holding readings.
 `versions` pairs each insertion with the epoch of the same key's next change
 (SQL `lead()`), giving the interval `[since, until)` during which that value was
-current. `readings`, the rows still current, is what a restart loads into
-memory. Any past epoch is a filter on the same view.
+current. `readings` holds the rows still current. Any past epoch is a filter on
+the same view.
 ```
 
 So **a reading as of epoch E** is the version with `since ≤ E` and `until`
@@ -68,9 +68,11 @@ The other tables are small bookkeeping:
 | `plans`, `definitions` | digests that keep plan IDs and operator versions immutable |
 | `epochs`, `activations`, `executions` | the provenance of each epoch (below) |
 
-Opening a database loads the `readings` view and the latest plan into memory.
-Requests still in `pending` are simply the next epoch's input. Recovery needs
-no replay log and no checkpoint.
+Opening a database loads the current rows and the latest plan into memory. It
+gets those rows by scanning `changes` once in feed order and keeping each key's
+last change, which gives what `readings` would without its window's sort over
+all of history. Requests still in `pending` are simply the next epoch's input.
+Recovery needs no separate replay log and no checkpoint.
 
 ## Reading history
 

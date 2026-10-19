@@ -1,4 +1,5 @@
 use crate::{
+    model::{self, Partition},
     plan::{CompiledPlan, compile, digest},
     *,
 };
@@ -7,7 +8,7 @@ use duckdb::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     path::Path,
     sync::Arc,
@@ -15,7 +16,7 @@ use std::{
 
 // Current readings are not stored separately: the `versions` and `readings`
 // views derive every version, and the current one, from the append-only
-// `changes` feed. Open loads `readings`; historical reads query `versions`. DuckDB reclaims
+// `changes` feed. Open replays `changes`; historical reads query `versions`. DuckDB reclaims
 // deleted rows only in tables without an index, so `pending`, the one table
 // that deletes rows, has none. Retry identities are bounded by rotating
 // between two tables and dropping the older one.
@@ -102,6 +103,103 @@ fn ensure_immutable(
             Ok(())
         }
     }
+}
+
+/// Current rows from applying the change feed in (epoch, ordinal) order, or
+/// None if the scan returned rows out of that order.
+fn replay(db: &Connection, order: &str) -> Result<Option<BTreeMap<String, Partition>>> {
+    use duckdb::arrow::{
+        array::AsArray,
+        datatypes::{Float64Type, Int8Type, Int64Type, UInt32Type, UInt64Type},
+    };
+    // Each stream's feed rows, in feed order; None deletes. Sized up front
+    // so that history is not held at up to twice its size while it grows.
+    type Feed = Vec<((i64, i64), Option<model::Row>)>;
+    let mut streams: HashMap<String, Feed> = HashMap::new();
+    {
+        let mut statement = db.prepare("SELECT stream, count(*) FROM changes GROUP BY stream")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let count: u64 = row.get(1)?;
+            streams.insert(row.get(0)?, Vec::with_capacity(count as usize));
+        }
+    }
+    let sql = format!(
+        "SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality, revision
+         FROM changes{order}"
+    );
+    // Streamed: a materialized result would hold all of history again.
+    // Streaming needs the result schema up front, so take it from an empty run.
+    let schema = db
+        .prepare(&format!("{sql} LIMIT 0"))?
+        .query_arrow([])?
+        .get_schema();
+    let mut statement = db.prepare(&sql)?;
+    let mut last: Option<(u64, u64)> = None;
+    for batch in statement.stream_arrow([], schema)? {
+        let column = |i: usize| batch.column(i).as_ref();
+        let (epoch, ordinal) = (
+            column(0).as_primitive::<UInt64Type>(),
+            column(1).as_primitive::<UInt64Type>(),
+        );
+        let weight = column(2).as_primitive::<Int8Type>();
+        let stream = column(3)
+            .as_string_opt::<i32>()
+            .ok_or_else(|| invalid("unexpected stream column type"))?;
+        let (time, sample) = (
+            column(4).as_primitive::<Int64Type>(),
+            column(5).as_primitive::<Int64Type>(),
+        );
+        let value = column(6).as_primitive::<Float64Type>();
+        let quality = column(7).as_primitive::<UInt32Type>();
+        let revision = column(8).as_primitive::<UInt64Type>();
+        // Feed rows interleave few streams, so remember the last one's rows.
+        let mut current: Option<(&str, &mut Vec<_>)> = None;
+        for i in 0..batch.num_rows() {
+            let position = (epoch.value(i), ordinal.value(i));
+            if last.is_some_and(|last| last >= position) {
+                return Ok(None);
+            }
+            last = Some(position);
+            let name = stream.value(i);
+            let rows = match current.take() {
+                Some((previous, rows)) if previous == name => rows,
+                _ => streams
+                    .get_mut(name)
+                    .ok_or_else(|| invalid("change feed changed while opening"))?,
+            };
+            let row = (weight.value(i) > 0).then(|| model::Row {
+                data: Value {
+                    value: value.value(i),
+                    quality: quality.value(i),
+                },
+                revision: revision.value(i),
+            });
+            rows.push(((time.value(i), sample.value(i)), row));
+            current = Some((name, rows));
+        }
+    }
+    let mut partitions = BTreeMap::new();
+    for (stream, mut feed) in streams {
+        // Stable, so each slot's rows stay in feed order and the last is current.
+        feed.sort_by_key(|(slot, _)| *slot);
+        let mut base = Vec::with_capacity(feed.len());
+        let mut feed = feed.into_iter().peekable();
+        while let Some((slot, row)) = feed.next() {
+            if feed.peek().is_some_and(|(next, _)| *next == slot) {
+                continue;
+            }
+            if let Some(row) = row {
+                base.push((slot, row));
+            }
+        }
+        // Streams whose every reading was deleted have no partition in memory.
+        if !base.is_empty() {
+            base.shrink_to_fit();
+            partitions.insert(stream, Partition::from_sorted(base));
+        }
+    }
+    Ok(Some(partitions))
 }
 
 pub(crate) struct Store {
@@ -229,15 +327,14 @@ impl Store {
         if let Some(plan) = load_plan(&db, epoch)? {
             snapshot.set_plan(Arc::new(plan))?;
         }
-        {
-            let mut statement = db.prepare(
-                "SELECT stream, event_time, sample, value, quality, revision FROM readings",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                snapshot.put(reading_at(row, 0)?);
-            }
-        }
+        // Replaying the feed is far cheaper than the `readings` view, whose
+        // window sorts all of history. The single writer appends in (epoch,
+        // ordinal) order, which a plain scan returns; sort only if it did not.
+        snapshot.streams = match replay(&db, "")? {
+            Some(streams) => streams,
+            None => replay(&db, " ORDER BY epoch, ordinal")?
+                .ok_or_else(|| invalid("change feed has duplicate positions"))?,
+        };
         let mut kinds = HashMap::new();
         {
             let mut statement = db.prepare("SELECT stream, kind FROM stream_kinds")?;
