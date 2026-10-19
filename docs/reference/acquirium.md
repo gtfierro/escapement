@@ -228,5 +228,5 @@ has no hard deadline.
    representative history; set admission/retention bounds before expanding.
 
 All current relations still fit in RAM; the change feed is unpruned.
-Tiered history, affected-input indexing, pooled workers, rolling windows, SQL and
+Tiered history, affected-input indexing, pooled workers, SQL and
 trained-model artifacts remain subsequent work.

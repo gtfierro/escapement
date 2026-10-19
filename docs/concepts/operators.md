@@ -76,12 +76,23 @@ input apart, such as `measured` and `setpoint`. Listing the same stream twice
 under one role adds nothing, because its rows are keyed by role and reading.
 Listing it under two roles delivers each of its readings once per role.
 
-**Grouping** bounds a function call. Two windows exist today:
+**Grouping** bounds a function call. Three windows exist today:
 
 | Window | One group holds | Output time |
 | --- | --- | --- |
 | `Pointwise()` | all input rows at one exact event time | that time |
 | `FixedBucket(width_ns, origin_ns=0)` | rows in a half-open bucket `[start, start + width)` | the bucket start |
+| `Rolling(lookback_ns, step_ns, lookahead_ns=0, origin_ns=0)` | rows in the inclusive span `[t − lookback, t + lookahead]` | `t`, on the grid `origin + k·step` |
+
+Rolling groups overlap, so one reading belongs to every group from
+`t − lookahead` through `t + lookback`, and a correction there repairs all of
+them. With a ten-minute lookback, no lookahead and a one-minute grid, a noon
+correction repairs 12:00 through 12:10 (eleven groups), which read input from
+11:50 through 12:10. Chained rolling operators add their spans: a three-minute
+trailing operator fed by that one repairs 12:00 through 12:13. A grid point
+whose span has no rows is not evaluated, and one whose rows all went away is
+evaluated with none and its output retracted. Both span ends are inclusive;
+match Polars or SQL window closure to that rather than to a library default.
 
 ## The function contract
 

@@ -25,7 +25,7 @@ pub(crate) fn group_inputs(
     group: i64,
     limit: usize,
 ) -> Result<Vec<InputRow>> {
-    let (start, end) = group_span(&op.window, group);
+    let (start, end) = op.window.span(group);
     let mut relation = BTreeMap::new();
     for m in declared.iter().filter(|m| m.overlaps(start, end)) {
         let upper = match (end.checked_add(1), m.valid_to) {
@@ -55,20 +55,12 @@ pub(crate) fn inputs_in_group(
     declared: &[Input],
     group: i64,
 ) -> Vec<Input> {
-    let (start, end) = group_span(&op.window, group);
+    let (start, end) = op.window.span(group);
     declared
         .iter()
         .filter(|m| m.overlaps(start, end))
         .cloned()
         .collect()
-}
-
-/// Inclusive event-time range of a group. Window::group checked the end fits.
-pub(crate) fn group_span(window: &Window, group: i64) -> (i64, i64) {
-    match *window {
-        Window::Pointwise => (group, group),
-        Window::Fixed { width_ns, .. } => (group, group + (width_ns - 1)),
-    }
 }
 
 /// Output streams an activation clears: those of removed and redefined
@@ -97,11 +89,17 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
     cleared
 }
 
-/// The groups an operator must re-evaluate. Data changes affect the groups of
-/// changed input keys. Changed inputs also affect every group with a row
-/// of a rebound stream, and every observed group whose inputs differ,
-/// since functions see their inputs even for streams without rows. A new or
-/// redefined operator has no previous inputs, so all its groups qualify.
+/// The groups an operator must re-evaluate. Data changes affect every group
+/// whose span holds a changed input key: one for pointwise and fixed windows,
+/// each overlapping one for rolling windows. Changed inputs also affect every
+/// group with a row of a rebound stream, and every observed group whose
+/// inputs differ, since functions see their inputs even for streams without
+/// rows. Existing outputs are observed groups, so a group whose inputs all
+/// went away is still evaluated and its outputs retracted. A new or redefined
+/// operator has no previous inputs, so all its groups qualify.
+///
+/// Fails past `limit` groups, checked while the set is built because one
+/// rolling reading can affect many.
 fn affected_groups(
     old: &Snapshot,
     candidate: &Snapshot,
@@ -109,7 +107,9 @@ fn affected_groups(
     previous: &[Input],
     current: &[Input],
     inputs: &Delta,
+    limit: usize,
 ) -> Result<BTreeSet<i64>> {
+    let full = || Error::Capacity(format!("operator {} groups", op.id));
     let mut by_stream = BTreeMap::<&str, (Vec<&Input>, Vec<&Input>)>::new();
     for m in previous {
         by_stream.entry(&m.stream).or_default().0.push(m);
@@ -124,7 +124,10 @@ fn affected_groups(
     for (stream, members) in &by_stream {
         for &(time, _) in inputs.get(*stream).into_iter().flatten() {
             if valid(members, time) {
-                groups.insert(op.window.group(time)?);
+                groups.extend(op.window.groups(time)?);
+                if groups.len() > limit {
+                    return Err(full());
+                }
             }
         }
     }
@@ -139,19 +142,29 @@ fn affected_groups(
             .chain(candidate.rows(stream, None, None))
         {
             if valid(members, time) {
-                let group = op.window.group(time)?;
-                if rebound { &mut groups } else { &mut observed }.insert(group);
+                let affected = op.window.groups(time)?;
+                if rebound {
+                    groups.extend(affected);
+                    if groups.len() > limit {
+                        return Err(full());
+                    }
+                } else {
+                    observed.extend(affected);
+                }
             }
         }
     }
     for stream in op.outputs.values() {
         for (&(time, _), _) in old.rows(stream, None, None) {
-            observed.insert(op.window.group(time)?);
+            observed.extend(op.window.anchor(time)?);
         }
     }
     for group in observed {
         if inputs_in_group(op, previous, group) != inputs_in_group(op, current, group) {
             groups.insert(group);
+            if groups.len() > limit {
+                return Err(full());
+            }
         }
     }
     Ok(groups)
@@ -189,10 +202,15 @@ fn evaluate_node(
                 .then(|| compiled.inputs[old_index].as_slice())
         })
         .unwrap_or_default();
-    let groups = affected_groups(old, candidate, op, previous, current, inputs)?;
-    if groups.len() > limits.max_groups_per_operator {
-        return Err(Error::Capacity(format!("operator {} groups", op.id)));
-    }
+    let groups = affected_groups(
+        old,
+        candidate,
+        op,
+        previous,
+        current,
+        inputs,
+        limits.max_groups_per_operator,
+    )?;
     let mut staged = Snapshot::default();
     for stream in op.outputs.values() {
         staged.streams.insert(

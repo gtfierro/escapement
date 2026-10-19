@@ -80,7 +80,7 @@ uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.to
 | [Semantic core](CORE.md) | The selected baseline: change algebra, epoch commit, provenance, and the conditions for parallel execution |
 | [API contracts](docs/reference/api.md) | Exact interfaces, validation, bounds, and limitations |
 | [Acquirium bridge](docs/reference/acquirium.md) | Numeric bridge, background processing, server hooks, and migration boundaries |
-| [Decisions and future work](docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows, tiered history, completeness, and upgrades |
+| [Decisions and future work](docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows (now implemented), tiered history, completeness, and upgrades |
 
 ## Scope
 
@@ -88,7 +88,7 @@ This is a local correctness prototype. All current state fits in memory, one
 process owns one database, and no throughput target is claimed. The core never
 runs metadata queries: callers turn metadata into each operator's input list
 (the examples use rdflib) and mirror the provenance feed into their own graph. Next steps
-include rolling windows, SQL operators, tiered history,
+include SQL operators, tiered history,
 and a network service; see [future work](docs/design/future-work.md).
 
 **Invariant.** For fixed source readings, input lists, and operator

@@ -47,6 +47,24 @@ class FixedBucket:
 
 
 @dataclass(frozen=True)
+class Rolling:
+    """Overlapping windows on the grid ``origin_ns + k * step_ns``.
+
+    The group at ``t`` reads the inclusive span ``[t - lookback_ns,
+    t + lookahead_ns]`` and emits at ``t``. A correction at ``x`` repairs every
+    group from ``x - lookahead_ns`` through ``x + lookback_ns``.
+    """
+    lookback_ns: int
+    step_ns: int
+    lookahead_ns: int = 0
+    origin_ns: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "rolling", "step_ns": self.step_ns, "origin_ns": self.origin_ns,
+                "lookback_ns": self.lookback_ns, "lookahead_ns": self.lookahead_ns}
+
+
+@dataclass(frozen=True)
 class Pointwise:
     """Read inputs and emit outputs at the same event timestamp."""
 
@@ -88,7 +106,7 @@ class Operator:
     id: str
     inputs: Sequence[Input]
     outputs: Mapping[str, str]
-    window: FixedBucket | Pointwise
+    window: FixedBucket | Rolling | Pointwise
     function: PythonFunction | Mapping[str, Any]
     version: str = "1"
 
@@ -116,7 +134,7 @@ class Plan:
 
 __all__ = [
     "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
-    "Input", "FixedBucket", "Pointwise", "PythonFunction",
+    "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction",
     "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",
     "ExecutionError", "ClosedError",

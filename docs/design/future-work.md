@@ -33,9 +33,10 @@ counts, rates and history size were unknown, so no throughput target is claimed.
 
 ## Rolling windows
 
-Pointwise and fixed-bucket operators exist. A rolling operator would emit on a grid
-`t = origin + k·step` with inclusive input support `[t−L, t+A]` (lookback `L`,
-lookahead `A`). Its affected-group method follows from that geometry:
+Implemented as `Window::Rolling`; see the [operators chapter](../concepts/operators.md).
+A rolling operator emits on a grid `t = origin + k·step` with inclusive input
+support `[t−L, t+A]` (lookback `L`, lookahead `A`). Its affected-group method
+follows from that geometry:
 
 - A dirty input range `[a, b)` affects grid outputs in `[a−A, b+L)`.
 - Evaluating outputs `[u, v)` needs input context `[u−L, v+A)`, filtered per output

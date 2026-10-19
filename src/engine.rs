@@ -311,8 +311,10 @@ impl Engine {
             }));
         };
         let op = &plan.operators[index];
-        let group = op.window.group(key.time)?;
-        let (start, end) = scheduler::group_span(&op.window, group);
+        let Some(group) = op.window.anchor(key.time)? else {
+            return Err(invalid("reading is not on its operator's grid"));
+        };
+        let (start, end) = op.window.span(group);
         let declared = &compiled.inputs[index];
         let streams: Vec<&str> = declared.iter().map(|m| m.stream.as_str()).collect();
         let inputs = as_of(&streams, start, end)?;

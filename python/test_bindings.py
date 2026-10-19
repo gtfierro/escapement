@@ -9,7 +9,7 @@ import unittest
 
 from escapement import (
     CapacityError, ClosedError, Engine, FixedBucket, Mutation, Operator, PendingError,
-    Input, Plan, PythonFunction, RetryConflictError, ValidationError,
+    Input, Plan, PythonFunction, RetryConflictError, Rolling, ValidationError,
     artifact_digest,
 )
 
@@ -107,6 +107,38 @@ class BindingsTest(unittest.TestCase):
                 self.assertEqual(engine.snapshot().readings("urn:mean"), [])
                 self.assertTrue(any(change["weight"] == -1 and change["row"]["key"]["stream"] == "urn:mean"
                                     for change in engine.changes()))
+
+    def test_rolling_python_function_repairs_overlapping_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            function = PythonFunction.from_file(ROOT / "python/transforms.py", "building_sum")
+            p = Plan("rolling", [Operator(
+                id="trailing-sum", inputs=[Input("urn:example:A", "x")],
+                outputs={"total": "urn:trailing"}, function=function,
+                window=Rolling(lookback_ns=3, step_ns=1),
+            )])
+            with Engine(Path(directory) / "sensors.duckdb") as engine:
+                engine.activate("deploy", p)
+                engine.ingest("source", "initial",
+                              [Mutation.put("urn:example:A", t, t) for t in range(10)])
+                engine.step()
+                snapshot = engine.snapshot()
+                # The group at 5 reads [2, 5]; the last reading at 9 is still read at 12.
+                self.assertEqual(snapshot.value("urn:trailing", 5), 2 + 3 + 4 + 5)
+                self.assertEqual(snapshot.value("urn:trailing", 12), 9)
+                self.assertIsNone(snapshot.value("urn:trailing", 13))
+                engine.ingest("source", "correct", [Mutation.put("urn:example:A", 4, 40)])
+                report = engine.step()
+                execution, = report["executions"]
+                self.assertEqual(execution["groups"], 4)  # groups 4 through 7
+                self.assertEqual(engine.snapshot().value("urn:trailing", 5), 2 + 3 + 40 + 5)
+                self.assertEqual(engine.snapshot().value("urn:trailing", 8), 5 + 6 + 7 + 8)
+            with self.assertRaises(ValidationError):
+                with Engine(Path(directory) / "bad.duckdb") as engine:
+                    engine.activate("bad", Plan("bad", [Operator(
+                        id="bad", inputs=[Input("urn:example:A", "x")],
+                        outputs={"total": "urn:bad"}, function=function,
+                        window=Rolling(lookback_ns=3, step_ns=0),
+                    )]))
 
     def test_wait_releases_gil_so_another_python_thread_can_publish(self):
         with Engine(":memory:") as engine:

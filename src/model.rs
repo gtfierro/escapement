@@ -105,20 +105,80 @@ impl Input {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Window {
     Pointwise,
-    Fixed { width_ns: i64, origin_ns: i64 },
+    Fixed {
+        width_ns: i64,
+        origin_ns: i64,
+    },
+    /// Emits on the grid `origin + k·step`; the group at `t` reads the
+    /// inclusive span `[t − lookback, t + lookahead]`, so groups overlap.
+    Rolling {
+        step_ns: i64,
+        origin_ns: i64,
+        lookback_ns: i64,
+        lookahead_ns: i64,
+    },
+}
+
+/// The groups `first, first + step, …`, `count` of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Groups {
+    first: i64,
+    step: i64,
+    count: u64,
+}
+
+impl Iterator for Groups {
+    type Item = i64;
+    fn next(&mut self) -> Option<i64> {
+        if self.count == 0 {
+            return None;
+        }
+        let group = self.first;
+        self.count -= 1;
+        // Window::groups checked that the last group fits.
+        self.first = self.first.wrapping_add(self.step);
+        Some(group)
+    }
 }
 
 impl Window {
-    pub fn group(&self, t: i64) -> Result<i64> {
+    pub fn validate(&self) -> Result<()> {
         match *self {
-            Self::Pointwise => Ok(t),
+            Self::Pointwise => Ok(()),
+            Self::Fixed { width_ns, .. } if width_ns <= 0 => {
+                Err(invalid("bucket width must be positive"))
+            }
+            Self::Fixed { .. } => Ok(()),
+            Self::Rolling { step_ns, .. } if step_ns <= 0 => {
+                Err(invalid("rolling step must be positive"))
+            }
+            Self::Rolling {
+                lookback_ns,
+                lookahead_ns,
+                ..
+            } if lookback_ns < 0 || lookahead_ns < 0 => Err(invalid(
+                "rolling lookback and lookahead must not be negative",
+            )),
+            Self::Rolling { .. } => Ok(()),
+        }
+    }
+
+    /// The groups whose span holds event time `t`: one for pointwise and fixed
+    /// windows; for rolling ones every grid point in `[t − lookahead,
+    /// t + lookback]`, none when `t` falls in a gap between spans.
+    pub fn groups(&self, t: i64) -> Result<Groups> {
+        self.validate()?;
+        let single = |first| Groups {
+            first,
+            step: 1,
+            count: 1,
+        };
+        match *self {
+            Self::Pointwise => Ok(single(t)),
             Self::Fixed {
                 width_ns,
                 origin_ns,
             } => {
-                if width_ns <= 0 {
-                    return Err(invalid("bucket width must be positive"));
-                }
                 let bucket = i128::from(origin_ns)
                     + (i128::from(t) - i128::from(origin_ns)).div_euclid(i128::from(width_ns))
                         * i128::from(width_ns);
@@ -126,8 +186,70 @@ impl Window {
                 start
                     .checked_add(width_ns)
                     .ok_or_else(|| invalid("bucket end overflow"))?;
-                Ok(start)
+                Ok(single(start))
             }
+            Self::Rolling {
+                step_ns,
+                origin_ns,
+                lookback_ns,
+                lookahead_ns,
+            } => {
+                let (step, origin) = (i128::from(step_ns), i128::from(origin_ns));
+                let low = i128::from(t) - i128::from(lookahead_ns) - origin;
+                let high = i128::from(t) + i128::from(lookback_ns) - origin;
+                // Grid indexes: the first at or after `low`, the last at or before `high`.
+                let first = -(-low).div_euclid(step);
+                let last = high.div_euclid(step);
+                if last < first {
+                    return Ok(Groups {
+                        first: 0,
+                        step: step_ns,
+                        count: 0,
+                    });
+                }
+                let at = |k: i128| i64::try_from(origin + k * step).ok();
+                let (Some(start), Some(_)) = (at(first), at(last)) else {
+                    return Err(invalid("rolling group overflow"));
+                };
+                Ok(Groups {
+                    first: start,
+                    step: step_ns,
+                    count: u64::try_from(last - first + 1).expect("nonnegative count"),
+                })
+            }
+        }
+    }
+
+    /// The group an output row at `t` belongs to. Outputs are anchored at
+    /// their group, but rows written under an older geometry may not be: a
+    /// fixed window snaps them to their bucket, and a rolling window has no
+    /// group for a time off its grid.
+    pub fn anchor(&self, t: i64) -> Result<Option<i64>> {
+        match *self {
+            Self::Rolling {
+                step_ns, origin_ns, ..
+            } => Ok(
+                ((i128::from(t) - i128::from(origin_ns)) % i128::from(step_ns) == 0).then_some(t),
+            ),
+            _ => Ok(self.groups(t)?.next()),
+        }
+    }
+
+    /// Inclusive event-time span of a group's inputs. Rolling spans saturate
+    /// at the ends of time, where there are no readings to miss.
+    pub fn span(&self, group: i64) -> (i64, i64) {
+        match *self {
+            Self::Pointwise => (group, group),
+            // Window::groups checked the end fits.
+            Self::Fixed { width_ns, .. } => (group, group + (width_ns - 1)),
+            Self::Rolling {
+                lookback_ns,
+                lookahead_ns,
+                ..
+            } => (
+                group.saturating_sub(lookback_ns),
+                group.saturating_add(lookahead_ns),
+            ),
         }
     }
 }

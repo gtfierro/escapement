@@ -62,11 +62,7 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
                 return Err(invalid("output ports need unique stream ownership"));
             }
         }
-        if let Window::Fixed { width_ns, .. } = op.window
-            && width_ns <= 0
-        {
-            return Err(invalid("bucket width must be positive"));
-        }
+        op.window.validate()?;
         // A stream may appear more than once in one role, for example after
         // it moves away and back, but never with two contexts at one time.
         let mut seen = BTreeMap::<_, Vec<&Input>>::new();

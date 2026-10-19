@@ -217,22 +217,60 @@ fn request_and_computation_limits_fail_without_partial_publication() {
 }
 
 #[test]
+fn rolling_groups_are_the_grid_points_whose_inclusive_span_holds_a_time() {
+    let rolling = |step_ns, origin_ns, lookback_ns, lookahead_ns| Window::Rolling {
+        step_ns,
+        origin_ns,
+        lookback_ns,
+        lookahead_ns,
+    };
+    let groups = |w: &Window, t| -> Vec<i64> { w.groups(t).unwrap().collect() };
+    // Lookback 10, step 5: a reading at 12 is in the spans of 15, 20 (and not 25).
+    let trailing = rolling(5, 0, 10, 0);
+    assert_eq!(groups(&trailing, 12), [15, 20]);
+    // Both span edges are inclusive: 10 is read by groups 10, 15 and 20.
+    assert_eq!(groups(&trailing, 10), [10, 15, 20]);
+    assert_eq!(trailing.span(20), (10, 20));
+    assert_eq!(groups(&trailing, -3), [0, 5]);
+    // Lookahead shifts the support forward: [t-2, t+3] around grid points.
+    let centered = rolling(5, 1, 2, 3);
+    assert_eq!(groups(&centered, 10), [11]);
+    assert_eq!(groups(&centered, 9), [6, 11]);
+    assert_eq!(centered.span(11), (9, 14));
+    // A step longer than the span leaves gaps no group reads.
+    let sparse = rolling(10, 0, 2, 0);
+    assert_eq!(groups(&sparse, 5), Vec::<i64>::new());
+    assert_eq!(groups(&sparse, 9), [10]);
+    // Groups past the ends of time are refused, spans saturate.
+    assert!(trailing.groups(i64::MAX).is_err());
+    assert_eq!(trailing.span(i64::MIN + 3), (i64::MIN, i64::MIN + 3));
+    for bad in [
+        rolling(0, 0, 1, 0),
+        rolling(1, 0, -1, 0),
+        rolling(1, 0, 0, -1),
+    ] {
+        assert!(matches!(bad.validate(), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
 fn buckets_use_floor_half_open_edges_and_checked_arithmetic() {
     let window = Window::Fixed {
         width_ns: 5,
         origin_ns: 0,
     };
-    assert_eq!(window.group(-1).unwrap(), -5);
-    assert_eq!(window.group(0).unwrap(), 0);
-    assert_eq!(window.group(4).unwrap(), 0);
-    assert_eq!(window.group(5).unwrap(), 5);
-    assert!(window.group(i64::MAX).is_err());
-    assert!(window.group(i64::MIN).is_err());
+    let one = |w: &Window, t| -> Vec<i64> { w.groups(t).unwrap().collect() };
+    assert_eq!(one(&window, -1), [-5]);
+    assert_eq!(one(&window, 0), [0]);
+    assert_eq!(one(&window, 4), [0]);
+    assert_eq!(one(&window, 5), [5]);
+    assert!(window.groups(i64::MAX).is_err());
+    assert!(window.groups(i64::MIN).is_err());
     let shifted = Window::Fixed {
         width_ns: 5,
         origin_ns: 2,
     };
-    assert_eq!(shifted.group(1).unwrap(), -3);
+    assert_eq!(one(&shifted, 1), [-3]);
     let directory = tempfile::tempdir().unwrap();
     let e = engine(&directory, Limits::default());
     e.submit("admin", "plan", Request::Activate { plan: plan(false) })

@@ -115,7 +115,7 @@ operator execution, atomic publication in DuckDB, history queries, provenance
 feeds, a background processor, and a numeric
 [Acquirium bridge](reference/acquirium.md).
 
-Not yet implemented: rolling windows, SQL operators, pooled Python workers,
+Not yet implemented: SQL operators, pooled Python workers,
 tiered or archived history, a network service, and independently committing
 parts of the DAG. [Decisions and future work](design/future-work.md) records the
 contracts those extensions must keep.
