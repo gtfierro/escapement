@@ -236,7 +236,13 @@ def run(config, output, *, keep_database=False, progress=False):
     stats = {}
     if baseline is not None and last_status is not None:
         stats = {name: value - baseline[name] for name, value in last_status["stats"].items()
-                 if name != "peak_workers"}
+                 if name not in ("peak_workers", "operators")}
+        # Per-operator totals, less what each operator had done by the baseline.
+        before = baseline["operators"]
+        stats["operators"] = {
+            operator: {key: value - before.get(operator, {}).get(key, 0) for key, value in totals.items()}
+            for operator, totals in last_status["stats"]["operators"].items()
+        }
         stats["peak_workers"] = max((item["report"]["peak_workers"] for item in reports), default=0)
     dropped = stats.get("reports_dropped", 0)
     correlate(requests, reports, reports_dropped=dropped)
