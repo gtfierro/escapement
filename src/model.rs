@@ -264,6 +264,16 @@ pub enum Function {
     Sum {
         port: String,
     },
+    Max {
+        port: String,
+    },
+    Min {
+        port: String,
+    },
+    /// Number of input rows in the window; nothing for a window with none.
+    Count {
+        port: String,
+    },
     Threshold {
         port: String,
         above: f64,

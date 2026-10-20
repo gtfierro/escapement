@@ -69,6 +69,26 @@ impl Executor for NativeExecutor {
                 (!input.rows.is_empty())
                     .then(|| input.rows.iter().map(|r| r.reading.data.value).sum()),
             ),
+            Function::Max { port } => (
+                port,
+                input
+                    .rows
+                    .iter()
+                    .map(|r| r.reading.data.value)
+                    .reduce(f64::max),
+            ),
+            Function::Min { port } => (
+                port,
+                input
+                    .rows
+                    .iter()
+                    .map(|r| r.reading.data.value)
+                    .reduce(f64::min),
+            ),
+            Function::Count { port } => (
+                port,
+                (!input.rows.is_empty()).then_some(input.rows.len() as f64),
+            ),
             Function::Threshold { port, above } => {
                 if input.rows.len() > 1 {
                     return Err(invalid("threshold expects at most one row per group"));

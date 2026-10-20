@@ -92,6 +92,9 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
         match &op.function {
             Function::Mean { port, .. }
             | Function::Sum { port }
+            | Function::Max { port }
+            | Function::Min { port }
+            | Function::Count { port }
             | Function::Threshold { port, .. } => {
                 if op.outputs.len() != 1 || !op.outputs.contains_key(port) {
                     return Err(invalid("native function requires its single declared port"));

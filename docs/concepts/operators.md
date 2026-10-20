@@ -14,22 +14,29 @@ An operator has four parts:
 | --- | --- | --- |
 | **Inputs** | A list of streams, each with a role and an event-time validity interval | `urn:sensor:a` and `urn:sensor:b` as `temperature` |
 | **Window** | How rows are grouped for one function call | fixed 10-second buckets |
-| **Function** | What a call computes: native (`mean`, `sum`, `threshold`) or a Python entry point pinned by SHA-256 | `mean` |
+| **Function** | What a call computes: native (`mean`, `sum`, `max`, `min`, `count`, `threshold`) or a Python entry point pinned by SHA-256 | `mean` |
 | **Outputs** | Port names, each mapped to a stream the operator exclusively owns | port `mean` → `urn:room:r:mean` |
 
 In Python:
 
 ```python
-from escapement import FixedBucket, Input, Operator
+from escapement import FixedBucket, Input, Native, Operator
 
 room_mean = Operator(
     id="room-mean",
     inputs=[Input("urn:sensor:a", "temperature"), Input("urn:sensor:b", "temperature")],
     outputs={"mean": "urn:room:r:mean"},
     window=FixedBucket(width_ns=10 * 1_000_000_000),
-    function={"kind": "mean", "port": "mean", "per_stream": False},
+    function=Native.mean("mean"),
 )
 ```
+
+Native functions write one value per window to their single port. `mean`,
+`sum`, `max`, `min` and `count` read every input row in the window and write
+nothing for a window with none; `Native.mean(port, per_stream=True)` averages
+each stream first. `Native.threshold(port, above)` expects at most one row and
+passes its value through when it is above `above`. They run in the engine
+process, with no Python worker.
 
 An operator's ID and version name an immutable **definition**: its window,
 function, and outputs. Changing any of those requires a new version, and the

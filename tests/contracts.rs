@@ -540,3 +540,41 @@ fn operator_parameters_are_part_of_its_immutable_definition() {
         .insert(String::new(), serde_json::json!(1));
     assert!(validate_plan(&empty).is_err());
 }
+
+#[test]
+fn native_max_min_and_count_cover_a_window_and_retract_when_it_empties() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    let operator = |id: &str, function: Function| Operator {
+        id: id.into(),
+        version: "1".into(),
+        parameters: BTreeMap::new(),
+        inputs: vec![Input::new(A, "x"), Input::new(B, "x")],
+        outputs: BTreeMap::from([("out".into(), format!("urn:derived:{id}"))]),
+        window: Window::Pointwise,
+        function,
+    };
+    let p = Plan {
+        id: "extrema".into(),
+        operators: vec![
+            operator("max", Function::Max { port: "out".into() }),
+            operator("min", Function::Min { port: "out".into() }),
+            operator("count", Function::Count { port: "out".into() }),
+        ],
+    };
+    e.submit("admin", "extrema", Request::Activate { plan: p })
+        .unwrap();
+    ingest(&e, "readings", vec![put(A, 0, 20.0), put(B, 0, -30.0)]);
+    e.step().unwrap();
+    let snapshot = e.snapshot().unwrap();
+    assert_eq!(value(&snapshot, "urn:derived:max"), Some(20.0));
+    assert_eq!(value(&snapshot, "urn:derived:min"), Some(-30.0));
+    assert_eq!(value(&snapshot, "urn:derived:count"), Some(2.0));
+
+    ingest(&e, "remove", vec![delete(A, 0), delete(B, 0)]);
+    e.step().unwrap();
+    let snapshot = e.snapshot().unwrap();
+    for id in ["max", "min", "count"] {
+        assert_eq!(value(&snapshot, &format!("urn:derived:{id}")), None);
+    }
+}

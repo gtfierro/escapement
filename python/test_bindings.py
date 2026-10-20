@@ -8,7 +8,7 @@ import time
 import unittest
 
 from escapement import (
-    CapacityError, ClosedError, Engine, FixedBucket, Mutation, Operator, PendingError,
+    CapacityError, ClosedError, Engine, FixedBucket, Mutation, Native, Operator, PendingError,
     Input, Plan, PythonFunction, RetryConflictError, Rolling, ValidationError,
     artifact_digest,
 )
@@ -139,6 +139,31 @@ class BindingsTest(unittest.TestCase):
                         outputs={"total": "urn:bad"}, function=function,
                         window=Rolling(lookback_ns=3, step_ns=0),
                     )]))
+
+    def test_native_builtins_over_a_rolling_window(self):
+        functions = {"max": Native.max("out"), "min": Native.min("out"),
+                     "count": Native.count("out"), "sum": Native.sum("out")}
+        self.assertEqual(Native.threshold("out", 3).to_dict(),
+                         {"kind": "threshold", "port": "out", "above": 3})
+        self.assertEqual(Native.mean("out").to_dict(),
+                         {"kind": "mean", "port": "out", "per_stream": False})
+        p = Plan("builtins", [Operator(
+            id=name, inputs=[Input("urn:example:A", "x")], outputs={"out": f"urn:{name}"},
+            function=function, window=Rolling(lookback_ns=3, step_ns=1),
+        ) for name, function in functions.items()])
+        with Engine(":memory:") as engine:
+            engine.activate("deploy", p)
+            engine.ingest("source", "initial",
+                          [Mutation.put("urn:example:A", t, (-1) ** t * t) for t in range(10)])
+            engine.step()
+            snapshot = engine.snapshot()
+            # The window at 5 reads 2, -3, 4, -5.
+            self.assertEqual(snapshot.value("urn:max", 5), 4)
+            self.assertEqual(snapshot.value("urn:min", 5), -5)
+            self.assertEqual(snapshot.value("urn:count", 5), 4)
+            self.assertEqual(snapshot.value("urn:sum", 5), -2)
+            self.assertEqual(snapshot.value("urn:count", 12), 1)
+            self.assertIsNone(snapshot.value("urn:count", 13))
 
     def test_wait_releases_gil_so_another_python_thread_can_publish(self):
         with Engine(":memory:") as engine:

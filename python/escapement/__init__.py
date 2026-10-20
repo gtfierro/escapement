@@ -106,6 +106,53 @@ class PythonFunction:
 
 
 @dataclass(frozen=True)
+class Native:
+    """A built-in function writing one value per window to ``port``.
+
+    ``mean``, ``sum``, ``max``, ``min`` and ``count`` read every input row in
+    the window, and produce nothing for a window with none. ``threshold``
+    expects at most one row and passes its value through when it is above
+    ``above``. ``per_stream`` (mean only) averages each stream first.
+    """
+    kind: str
+    port: str
+    above: float | None = None
+    per_stream: bool = False
+
+    @classmethod
+    def mean(cls, port: str, *, per_stream: bool = False) -> "Native":
+        return cls("mean", port, per_stream=per_stream)
+
+    @classmethod
+    def sum(cls, port: str) -> "Native":
+        return cls("sum", port)
+
+    @classmethod
+    def max(cls, port: str) -> "Native":
+        return cls("max", port)
+
+    @classmethod
+    def min(cls, port: str) -> "Native":
+        return cls("min", port)
+
+    @classmethod
+    def count(cls, port: str) -> "Native":
+        return cls("count", port)
+
+    @classmethod
+    def threshold(cls, port: str, above: float) -> "Native":
+        return cls("threshold", port, above=above)
+
+    def to_dict(self) -> dict[str, Any]:
+        function: dict[str, Any] = {"kind": self.kind, "port": self.port}
+        if self.kind == "mean":
+            function["per_stream"] = self.per_stream
+        if self.kind == "threshold":
+            function["above"] = self.above
+        return function
+
+
+@dataclass(frozen=True)
 class Operator:
     """A deterministic function with its inputs, window and owned outputs.
 
@@ -118,12 +165,13 @@ class Operator:
     inputs: Sequence[Input]
     outputs: Mapping[str, str]
     window: FixedBucket | Rolling | Pointwise
-    function: PythonFunction | Mapping[str, Any]
+    function: PythonFunction | Native | Mapping[str, Any]
     version: str = "1"
     parameters: Mapping[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        function = self.function.to_dict() if isinstance(self.function, PythonFunction) else dict(self.function)
+        function = (self.function.to_dict() if isinstance(self.function, (PythonFunction, Native))
+                    else dict(self.function))
         operator = {"id": self.id, "version": self.version,
                     "inputs": [item.to_dict() for item in self.inputs],
                     "outputs": dict(self.outputs), "window": self.window.to_dict(),
@@ -149,7 +197,7 @@ class Plan:
 
 __all__ = [
     "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
-    "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction",
+    "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction", "Native",
     "SCHEMA", "emit", "emit_windows", "empty",
     "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",
