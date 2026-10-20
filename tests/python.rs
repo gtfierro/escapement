@@ -101,6 +101,7 @@ fn custom_plan(directory: &tempfile::TempDir, code: &str) -> Plan {
         path: path.to_string_lossy().into_owned(),
         sha256: artifact_digest(code.as_bytes()),
         entrypoint: "run".into(),
+        batch: false,
     };
     p
 }
@@ -597,4 +598,127 @@ fn failed_model_initialization_is_counted_without_leaking_registry_or_slot() {
     assert!(stats.telemetry.workers.is_empty());
     assert_eq!(stats.telemetry.rss_bytes, Some(0));
     assert_eq!(e.snapshot().unwrap().applied, 0);
+}
+
+const WINDOW_MEAN: &str = "def run(frame, ctx):\n    if frame.is_empty():\n        return {'mean': pl.DataFrame(schema=SCHEMA)}\n    return {'mean': pl.DataFrame({'event_time_ns': [ctx['group']], 'sample_key': [0], 'value': [frame['value'].mean()], 'quality': [0]}, schema=SCHEMA)}\n";
+// One call for every affected window; `group` says which window each row is for.
+const BATCH_MEAN: &str = "def run(frame, ctx):\n    assert frame['group'].is_in([w['group'] for w in ctx['windows']]).all()\n    out = frame.group_by('group').agg(pl.col('value').mean()).select(\n        pl.col('group').alias('event_time_ns'), pl.lit(0).alias('sample_key'), 'value', pl.lit(0).alias('quality'))\n    return {'mean': out.cast(SCHEMA)}\n";
+
+/// The room-mean operator over overlapping two-minute windows every minute.
+fn rolling_plan(directory: &std::path::Path, code: Option<(&str, bool)>) -> Plan {
+    let mut p = plan(false);
+    p.operators.truncate(1);
+    p.operators[0].window = Window::Rolling {
+        step_ns: MINUTE,
+        origin_ns: 0,
+        lookback_ns: 2 * MINUTE,
+        lookahead_ns: 0,
+    };
+    // The Python functions weight observations equally, so the native
+    // comparison does too.
+    p.operators[0].function = Function::Mean {
+        port: "mean".into(),
+        per_stream: false,
+    };
+    if let Some((code, batch)) = code {
+        let path = directory.join(if batch { "batch.py" } else { "window.py" });
+        let code = format!("{PRELUDE}{code}");
+        std::fs::write(&path, &code).unwrap();
+        p.operators[0].function = Function::Python {
+            path: path.to_string_lossy().into_owned(),
+            sha256: artifact_digest(code.as_bytes()),
+            entrypoint: "run".into(),
+            batch,
+        };
+    }
+    p
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
+    let directory = tempfile::tempdir().unwrap();
+    let engines: Vec<_> = [
+        Some((WINDOW_MEAN, false)),
+        Some((BATCH_MEAN, true)),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, code)| {
+        let executor: Arc<dyn Executor> = if code.is_some() {
+            Arc::new(PythonExecutor::new(python()))
+        } else {
+            Arc::new(NativeExecutor)
+        };
+        let e = Engine::open(
+            directory.path().join(format!("{index}.duckdb")),
+            Limits::default(),
+            executor,
+        )
+        .unwrap();
+        e.submit(
+            "admin",
+            "plan",
+            Request::Activate {
+                plan: rolling_plan(directory.path(), code),
+            },
+        )
+        .unwrap();
+        e
+    })
+    .collect();
+    let steps = [
+        vec![put(A, 0, 20.0), put(A, 1, 22.0), put(B, 1, 30.0), put(A, 5, 24.0)],
+        // A correction repairs every overlapping window that read it.
+        vec![put(A, 1, 40.0)],
+        // Late data on a window edge.
+        vec![put(B, -2, 10.0), put(B, 3, 26.0)],
+        // Deleting the only readings near minute 5 empties those windows,
+        // which must retract their outputs.
+        vec![delete(A, 5)],
+    ];
+    for (index, mutations) in steps.into_iter().enumerate() {
+        let mut results = Vec::new();
+        for e in &engines {
+            ingest(e, &format!("step-{index}"), mutations.clone());
+            e.step().unwrap();
+            results.push(
+                e.snapshot()
+                    .unwrap()
+                    .all_readings()
+                    .map(|r| (r.key.clone(), r.data.clone()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert!(results[0].len() > 6, "step {index} produced too little to compare");
+        assert_eq!(results[0], results[1], "batch differs at step {index}");
+        assert_eq!(results[0], results[2], "per-window differs from native at step {index}");
+    }
+}
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn batch_rows_outside_affected_windows_never_publish() {
+    let directory = tempfile::tempdir().unwrap();
+    let off_window = "def run(frame, ctx):\n    t = max(w['group'] for w in ctx['windows']) + 1\n    return {'mean': pl.DataFrame({'event_time_ns': [t], 'sample_key': [0], 'value': [1.0], 'quality': [0]}, schema=SCHEMA)}\n";
+    let e = Engine::open(
+        directory.path().join("data.duckdb"),
+        Limits::default(),
+        Arc::new(PythonExecutor::new(python())),
+    )
+    .unwrap();
+    e.submit(
+        "admin",
+        "plan",
+        Request::Activate {
+            plan: rolling_plan(directory.path(), Some((off_window, true))),
+        },
+    )
+    .unwrap();
+    ingest(&e, "reading", vec![put(A, 1, 20.0)]);
+    let error = e.step().unwrap_err().to_string();
+    assert!(error.contains("not at an affected window"), "{error}");
+    assert_eq!(e.snapshot().unwrap().epoch, 0);
+    assert!(e.changes(0, 0, 10).unwrap().is_empty());
 }

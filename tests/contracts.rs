@@ -407,6 +407,7 @@ fn one_to_many_results_replace_complete_groups_across_ports() {
         path: "fixture.py".into(),
         sha256: "0".repeat(64),
         entrypoint: "expand".into(),
+        batch: false,
     };
     e.submit("admin", "plan", Request::Activate { plan: p })
         .unwrap();
@@ -486,4 +487,20 @@ fn roles_name_input_sets_and_a_stream_may_take_two_roles() {
         rows,
         [("x", A), ("x", B), ("y", A)].map(|(r, s)| (r.to_owned(), s.to_owned()))
     );
+}
+
+#[test]
+fn python_batch_flag_is_omitted_when_false_so_existing_plans_keep_their_form() {
+    let function = |batch| Function::Python {
+        path: "fixture.py".into(),
+        sha256: "0".repeat(64),
+        entrypoint: "run".into(),
+        batch,
+    };
+    let plain = serde_json::to_value(function(false)).unwrap();
+    assert!(plain.get("batch").is_none());
+    assert_eq!(serde_json::from_value::<Function>(plain).unwrap(), function(false));
+    let batch = serde_json::to_value(function(true)).unwrap();
+    assert_eq!(batch["batch"], true);
+    assert_eq!(serde_json::from_value::<Function>(batch).unwrap(), function(true));
 }

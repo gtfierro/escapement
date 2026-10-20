@@ -80,19 +80,28 @@ class PythonFunction:
     must be independent of invocation order, replica choice, and process lifetime.
     Editing the module requires redeploy. Helpers/dependencies still use the
     configured shared interpreter; this is not a hermetic bundle descriptor.
+
+    With ``batch=True`` the entrypoint is called once per job with every
+    affected window's rows, tagged by a ``group`` column, and ``context``
+    lists the windows under ``"windows"``. It returns rows for all windows;
+    a window it returns nothing for is retracted.
     """
     path: str
     sha256: str
     entrypoint: str
+    batch: bool = False
 
     @classmethod
-    def from_file(cls, path: str | Path, entrypoint: str) -> "PythonFunction":
+    def from_file(cls, path: str | Path, entrypoint: str, *, batch: bool = False) -> "PythonFunction":
         path = Path(path).resolve()
-        return cls(str(path), artifact_digest(path.read_bytes()), entrypoint)
+        return cls(str(path), artifact_digest(path.read_bytes()), entrypoint, batch)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "python", "path": self.path,
-                "sha256": self.sha256, "entrypoint": self.entrypoint}
+        function = {"kind": "python", "path": self.path,
+                    "sha256": self.sha256, "entrypoint": self.entrypoint}
+        if self.batch:
+            function["batch"] = True
+        return function
 
 
 @dataclass(frozen=True)

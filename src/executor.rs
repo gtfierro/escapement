@@ -129,8 +129,10 @@ impl PythonExecutor {
     }
 }
 
-fn input_batch(rows: &[InputRow]) -> Result<RecordBatch> {
-    let schema = Arc::new(Schema::new(vec![
+/// Input rows as Arrow. `groups`, one per row, adds the `group` column that
+/// tells a batch function which window each row belongs to.
+fn input_batch(rows: &[&InputRow], groups: Option<Vec<i64>>) -> Result<RecordBatch> {
+    let mut fields = vec![
         Field::new("role", DataType::Utf8, false),
         Field::new("stream", DataType::Utf8, false),
         Field::new("event_time_ns", DataType::Int64, false),
@@ -138,12 +140,16 @@ fn input_batch(rows: &[InputRow]) -> Result<RecordBatch> {
         Field::new("value", DataType::Float64, false),
         Field::new("quality", DataType::UInt32, false),
         Field::new("context", DataType::Utf8, false),
-    ]));
+    ];
+    if groups.is_some() {
+        fields.push(Field::new("group", DataType::Int64, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
     let contexts: Vec<_> = rows
         .iter()
         .map(|r| serde_json::to_string(&r.context))
         .collect::<std::result::Result<_, _>>()?;
-    let arrays: Vec<ArrayRef> = vec![
+    let mut arrays: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from(
             rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
         )),
@@ -172,7 +178,88 @@ fn input_batch(rows: &[InputRow]) -> Result<RecordBatch> {
         )),
         Arc::new(StringArray::from(contexts)),
     ];
+    if let Some(groups) = groups {
+        arrays.push(Arc::new(Int64Array::from(groups)));
+    }
     Ok(RecordBatch::try_new(schema, arrays)?)
+}
+
+/// A window's finite context: everything but its rows, which travel over Arrow,
+/// including inputs without rows.
+fn window_context(input: &GroupInput) -> Result<serde_json::Value> {
+    let mut context = serde_json::to_value(input)?;
+    context
+        .as_object_mut()
+        .expect("group object")
+        .remove("rows");
+    Ok(context)
+}
+
+/// One worker job per window: its rows, and its context with the operator.
+fn window_job(
+    input: &GroupInput,
+    operator: &serde_json::Value,
+) -> Result<(RecordBatch, serde_json::Value)> {
+    let rows: Vec<_> = input.rows.iter().collect();
+    let mut context = window_context(input)?;
+    context["operator"] = operator.clone();
+    Ok((input_batch(&rows, None)?, context))
+}
+
+/// One worker job for every window. A row read by several overlapping windows
+/// appears once per window; `windows` lists each window's context in order.
+fn batch_job(
+    inputs: &[GroupInput],
+    operator: &serde_json::Value,
+) -> Result<(RecordBatch, serde_json::Value)> {
+    let rows: Vec<_> = inputs.iter().flat_map(|input| &input.rows).collect();
+    let groups = inputs
+        .iter()
+        .flat_map(|input| std::iter::repeat_n(input.group, input.rows.len()))
+        .collect();
+    let windows = inputs
+        .iter()
+        .map(window_context)
+        .collect::<Result<Vec<_>>>()?;
+    let context = serde_json::json!({
+        "epoch": inputs[0].epoch,
+        "applied_through": inputs[0].applied_through,
+        "plan_id": inputs[0].plan_id,
+        "operator": operator,
+        "windows": windows,
+    });
+    Ok((input_batch(&rows, Some(groups))?, context))
+}
+
+/// Assigns a batch job's output rows to their windows by timestamp; a window
+/// with no rows retracts its outputs, as an empty per-window result does.
+fn split_windows(output: Output, inputs: &[GroupInput]) -> Result<Vec<Output>> {
+    let index: BTreeMap<i64, usize> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| (input.group, i))
+        .collect();
+    let mut outputs: Vec<Output> = inputs
+        .iter()
+        .map(|_| {
+            output
+                .keys()
+                .map(|port| (port.clone(), Vec::new()))
+                .collect()
+        })
+        .collect();
+    for (port, rows) in output {
+        for row in rows {
+            let &window = index
+                .get(&row.time)
+                .ok_or_else(|| invalid("batch output row is not at an affected window"))?;
+            outputs[window]
+                .get_mut(&port)
+                .expect("ports match")
+                .push(row);
+        }
+    }
+    Ok(outputs)
 }
 
 impl Executor for PythonExecutor {
@@ -193,6 +280,7 @@ impl Executor for PythonExecutor {
             path,
             sha256,
             entrypoint,
+            batch,
         } = &op.function
         else {
             return NativeExecutor.evaluate_groups(op, inputs);
@@ -214,25 +302,25 @@ impl Executor for PythonExecutor {
             )?;
         }
         let operator = serde_json::to_value(op)?;
-        for (index, input) in inputs.iter().enumerate() {
-            let batch = input_batch(&input.rows)?;
+        let jobs = if *batch {
+            vec![batch_job(inputs, &operator)?]
+        } else {
+            inputs
+                .iter()
+                .map(|input| window_job(input, &operator))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (index, (rows, context)) in jobs.iter().enumerate() {
             let mut writer = FileWriter::try_new(
                 File::create(temp.path().join(format!("input-{index}.arrow")))?,
-                &batch.schema(),
+                &rows.schema(),
             )?;
-            writer.write(&batch)?;
+            writer.write(rows)?;
             writer.finish()?;
             drop(writer);
-            // Rows travel only over Arrow. The finite context includes inputs without rows.
-            let mut context = serde_json::to_value(input)?;
-            context
-                .as_object_mut()
-                .expect("group object")
-                .remove("rows");
-            context["operator"] = operator.clone();
             fs::write(
                 temp.path().join(format!("context-{index}.json")),
-                serde_json::to_vec(&context)?,
+                serde_json::to_vec(context)?,
             )?;
         }
         let mut lease = if self.pool_size > 0 {
@@ -263,7 +351,7 @@ impl Executor for PythonExecutor {
                     ..PythonJobTiming::default()
                 },
             )?;
-            lease.run(temp.path(), entrypoint, inputs.len(), deadline)?;
+            lease.run(temp.path(), entrypoint, jobs.len(), deadline)?;
             Some(lease)
         } else {
             None
@@ -275,7 +363,7 @@ impl Executor for PythonExecutor {
                 .arg(temp.path().join("worker.py"))
                 .arg(temp.path())
                 .arg(entrypoint)
-                .arg(inputs.len().to_string())
+                .arg(jobs.len().to_string())
                 .env("POLARS_MAX_THREADS", "1")
                 .env("OMP_NUM_THREADS", "1")
                 .env("OPENBLAS_NUM_THREADS", "1")
@@ -337,10 +425,13 @@ impl Executor for PythonExecutor {
         if ports != op.outputs.keys().cloned().collect::<Vec<_>>() {
             return Err(invalid("worker omitted or added output ports"));
         }
-        let mut outputs = Vec::with_capacity(inputs.len());
-        for index in 0..inputs.len() {
+        let mut outputs = Vec::with_capacity(jobs.len());
+        for index in 0..jobs.len() {
             let file = File::open(temp.path().join(format!("output-{index}.arrow")))?;
             outputs.push(read_output(FileReader::try_new(file, None)?, &ports)?);
+        }
+        if *batch {
+            outputs = split_windows(outputs.pop().expect("one batch job"), inputs)?;
         }
         if let Some(lease) = &mut lease {
             lease.keep();

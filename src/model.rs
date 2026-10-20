@@ -273,6 +273,11 @@ pub enum Function {
         path: String,
         sha256: String,
         entrypoint: String,
+        /// Call the entrypoint once per job with every affected window's rows,
+        /// tagged by a `group` column, instead of once per window. Omitted
+        /// when false, so existing declarations keep their serialized form.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        batch: bool,
     },
 }
 

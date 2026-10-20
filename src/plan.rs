@@ -102,6 +102,7 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
                 path,
                 sha256,
                 entrypoint,
+                ..
             } => {
                 if sha256.len() != 64
                     || !sha256.bytes().all(|c| c.is_ascii_hexdigit())

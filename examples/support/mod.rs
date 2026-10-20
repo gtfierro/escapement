@@ -156,6 +156,7 @@ pub fn plan(python: bool) -> Plan {
                 path: code.to_string_lossy().into_owned(),
                 sha256: hash.clone(),
                 entrypoint: entry.into(),
+                batch: false,
             }
         } else {
             native

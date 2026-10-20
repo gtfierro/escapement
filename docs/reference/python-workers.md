@@ -12,6 +12,28 @@ SHA-256-identified module once and serve subsequent jobs, including different
 entrypoints in that module. Multiple replicas serve independent ready operators.
 There is no group chunking, adaptive scaling, or overlapping epoch publication.
 
+## Batch functions
+
+By default the worker calls the function once per affected group. A function
+declared with `PythonFunction.from_file(path, entrypoint, batch=True)` (Rust:
+`Function::Python { batch: true, .. }`) is called once per invocation instead:
+
+- `frame` holds every affected group's rows with an extra Int64 `group`
+  column. A row read by several overlapping rolling groups appears once per
+  group.
+- `context["windows"]` lists each affected group's context in order, including
+  groups with no rows, alongside `context["operator"]`, `epoch`,
+  `applied_through`, and `plan_id`.
+- The function returns one frame per port covering all groups. Each row must
+  sit at an affected group's timestamp; any other row fails the epoch. A group
+  with no returned rows is retracted, as an empty per-group result is.
+
+Batching removes per-group Arrow files, context copies and calls, so pointwise
+and rolling operators with many affected groups can compute in one vectorized
+pass. `batch` is part of the function, so switching modes is a new definition
+and rebuilds the operator's history. The flag is omitted from serialized
+declarations when false.
+
 ## Configuration
 
 `Engine(path, workers=4, python_pool_size=None,
