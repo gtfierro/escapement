@@ -689,6 +689,8 @@ fn preview_counts_the_groups_and_rows_the_activation_evaluates() {
     e.submit("admin", "p2", Request::Activate { plan: next })
         .unwrap();
     let report = e.step().unwrap().unwrap();
+    // Downstream operators also repair the times R-mean's rebuilt rows move
+    // to, which only running it shows.
     for op in preview.operators.iter().filter(|op| !op.downstream) {
         let execution = report
             .executions

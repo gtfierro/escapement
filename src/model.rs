@@ -782,14 +782,16 @@ pub enum OperatorChange {
 pub struct OperatorPreview {
     pub id: String,
     pub change: OperatorChange,
-    /// Groups the activation itself re-evaluates.
+    /// Groups the activation re-evaluates: those its own change affects, and
+    /// those reading rows a redefined or removed upstream operator clears.
     pub groups: usize,
-    /// Input rows those groups read.
+    /// Input rows those groups read, counted from the published rows.
     pub input_rows: usize,
-    /// Current output rows the activation clears before re-evaluating.
+    /// Current output rows cleared and recomputed; identical recomputed rows
+    /// publish no change.
     pub cleared_rows: usize,
-    /// Reads an operator that is re-evaluated or cleared, so it also repairs
-    /// whichever of its groups those results change; that work is not counted.
+    /// Reads an operator that is re-evaluated or cleared. It also repairs any
+    /// other group whose inputs that recomputation changes, which is not counted.
     pub downstream: bool,
 }
 

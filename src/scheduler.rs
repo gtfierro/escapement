@@ -171,8 +171,8 @@ fn affected_groups(
 }
 
 /// The work activating `plan` on `old` starts, without running functions:
-/// each operator's directly affected groups as `evaluate` would find them
-/// with no source changes, and which operators read a changed result.
+/// each operator's affected groups as `evaluate` would find them with no
+/// source changes, and which operators read a changed result.
 pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<PlanPreview> {
     let mut candidate = old.clone();
     candidate.set_plan(Arc::new(plan))?;
@@ -228,9 +228,11 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
             .filter_map(|s| Some((s.to_owned(), delta.get(s)?.clone())))
             .collect();
         let groups = affected_groups(old, &candidate, op, inputs, current, &streams, usize::MAX)?;
+        // Read from the published rows: an operator downstream of a cleared
+        // one reads its results again once they are recomputed.
         let mut input_rows = 0;
         for &group in &groups {
-            input_rows += group_inputs(&candidate, current, op, group, usize::MAX)?.len();
+            input_rows += group_inputs(old, current, op, group, usize::MAX)?.len();
         }
         within_limits &=
             groups.len() <= limits.max_groups_per_operator && input_rows <= limits.max_input_rows;
