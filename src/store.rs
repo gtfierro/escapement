@@ -72,6 +72,36 @@ fn load_plan(db: &Connection, epoch: u64) -> Result<Option<Plan>> {
 }
 
 /// Records `digest` under `key` in `table`, rejecting a different earlier one.
+/// Plan IDs and operator definitions are immutable, and outputs must not be
+/// source streams.
+fn check_plan(
+    tx: &Transaction<'_>,
+    plan: &Plan,
+    reserve: &mut dyn FnMut(&str, &'static str) -> Result<()>,
+) -> Result<()> {
+    ensure_immutable(
+        tx,
+        "plans",
+        &[&plan.id],
+        &digest(&serde_json::to_vec(plan)?),
+        "plan ID is immutable; use a new ID",
+    )?;
+    for operator in &plan.operators {
+        ensure_immutable(
+            tx,
+            "definitions",
+            &[&operator.id, &operator.version],
+            // Inputs may change under one version; see plan::definition.
+            &digest(&serde_json::to_vec(&crate::plan::definition(operator))?),
+            "operator version is immutable; use a new version",
+        )?;
+        for stream in operator.outputs.values() {
+            reserve(stream, "derived")?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_immutable(
     tx: &Transaction<'_>,
     table: &str,
@@ -360,6 +390,26 @@ impl Store {
         })
     }
 
+    /// The checks `submit` makes before accepting `plan`, rolled back.
+    pub fn check_activation(&mut self, plan: &Plan) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let kinds = &self.kinds;
+        let mut reserved = HashMap::new();
+        // Dropping the transaction rolls back the definitions it recorded.
+        check_plan(&tx, plan, &mut |stream, kind| match reserved
+            .get(stream)
+            .or_else(|| kinds.get(stream))
+        {
+            Some(previous) if *previous != kind => Err(invalid(format!(
+                "stream {stream} has conflicting source/derived ownership"
+            ))),
+            _ => {
+                reserved.insert(stream.to_owned(), kind);
+                Ok(())
+            }
+        })
+    }
+
     /// `payload` is the request's JSON and `hash` its `request_digest`, both
     /// computed by the caller outside the store lock.
     pub fn submit(
@@ -414,28 +464,7 @@ impl Store {
                     reserve(&mutation.key().stream, "source")?;
                 }
             }
-            Request::Activate { plan } => {
-                ensure_immutable(
-                    &tx,
-                    "plans",
-                    &[&plan.id],
-                    &digest(&serde_json::to_vec(plan)?),
-                    "plan ID is immutable; use a new ID",
-                )?;
-                for operator in &plan.operators {
-                    ensure_immutable(
-                        &tx,
-                        "definitions",
-                        &[&operator.id, &operator.version],
-                        // Inputs may change under one version; see plan::definition.
-                        &digest(&serde_json::to_vec(&crate::plan::definition(operator))?),
-                        "operator version is immutable; use a new version",
-                    )?;
-                    for stream in operator.outputs.values() {
-                        reserve(stream, "derived")?;
-                    }
-                }
-            }
+            Request::Activate { plan } => check_plan(&tx, plan, &mut reserve)?,
         }
         if !reserved.is_empty() {
             let mut insert = tx.prepare("INSERT INTO stream_kinds VALUES (?, ?)")?;

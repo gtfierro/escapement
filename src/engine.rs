@@ -103,21 +103,26 @@ impl Engine {
                     }
                 }
             }
-            Request::Activate { plan } => {
-                // Input order is not meaningful; a canonical order keeps
-                // the plan's digest stable.
-                for op in &mut plan.operators {
-                    op.inputs.sort();
-                    op.inputs.dedup();
-                }
-                validate_plan(plan)?;
-            }
+            Request::Activate { plan } => normalize_plan(plan)?,
         }
         // Serialize and hash before taking the store lock.
         let payload = serde_json::to_string(&request)?;
         let hash = store::request_digest(payload.as_bytes());
         self.store()?
             .submit(source, request_id, &request, &payload, hash, &self.limits)
+    }
+
+    /// What activating `plan` would do, without accepting it or running any
+    /// function. Fails as `submit` would for an invalid plan, a changed
+    /// definition under an existing version, or conflicting stream ownership.
+    pub fn preview(&self, mut plan: Plan) -> Result<PlanPreview> {
+        normalize_plan(&mut plan)?;
+        let snapshot = {
+            let mut store = self.store()?;
+            store.check_activation(&plan)?;
+            store.snapshot.clone()
+        };
+        scheduler::preview(&snapshot, plan, &self.limits)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -388,4 +393,13 @@ impl Engine {
         }
         self.store()?.versions(&[stream], range, None)
     }
+}
+
+/// Input order is not meaningful; a canonical order keeps the plan's digest stable.
+fn normalize_plan(plan: &mut Plan) -> Result<()> {
+    for op in &mut plan.operators {
+        op.inputs.sort();
+        op.inputs.dedup();
+    }
+    validate_plan(plan)
 }

@@ -578,3 +578,124 @@ fn native_max_min_and_count_cover_a_window_and_retract_when_it_empties() {
         assert_eq!(value(&snapshot, &format!("urn:derived:{id}")), None);
     }
 }
+
+#[test]
+fn preview_reports_each_operators_direct_work_without_accepting_the_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit("admin", "p1", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(
+        &e,
+        "readings",
+        vec![put(A, 1, 20.0), put(B, 1, 30.0), put(C, 1, 40.0)],
+    );
+    e.step().unwrap();
+    let summary = |preview: &PlanPreview| -> Vec<(String, OperatorChange, usize, usize, usize, bool)> {
+        preview
+            .operators
+            .iter()
+            .map(|op| {
+                let OperatorPreview {
+                    id,
+                    change,
+                    groups,
+                    input_rows,
+                    cleared_rows,
+                    downstream,
+                } = op.clone();
+                (id, change, groups, input_rows, cleared_rows, downstream)
+            })
+            .collect()
+    };
+    let row = |id: &str, change, groups, input_rows, cleared_rows, downstream| {
+        (id.to_owned(), change, groups, input_rows, cleared_rows, downstream)
+    };
+    use OperatorChange::*;
+
+    let mut same = plan(false);
+    same.id = "same".into();
+    let preview = e.preview(same).unwrap();
+    assert!(preview.within_limits && preview.removed.is_empty());
+    assert!(preview.operators.iter().all(|op| op.change == Unchanged
+        && op.groups == 0
+        && !op.downstream));
+
+    // B moves from R to S: both means repair their one bucket, and everything
+    // reading them may follow.
+    let mut rebound = summary(&e.preview(graph_without_b(plan(false))).unwrap());
+    rebound.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        rebound,
+        [
+            row("R-alarm", Unchanged, 0, 0, 0, true),
+            row("R-mean", Rebound, 1, 1, 0, false),
+            row("S-alarm", Unchanged, 0, 0, 0, true),
+            row("S-mean", Rebound, 1, 2, 0, false),
+            row("building", Unchanged, 0, 0, 0, true),
+        ]
+    );
+
+    // A new definition of R-mean, without S-alarm: R-mean is cleared and
+    // rebuilt at its readings' minute and its old output's 10:00, and
+    // S-alarm's alarm is retracted.
+    let mut redefined = plan(false);
+    redefined.id = "redefined".into();
+    redefined.operators[0].version = "2".into();
+    redefined.operators[0].window = Window::Pointwise;
+    redefined.operators.retain(|op| op.id != "S-alarm");
+    let preview = e.preview(redefined.clone()).unwrap();
+    assert_eq!(preview.operators[0].id, "R-mean");
+    assert_eq!(summary(&preview)[0], row("R-mean", Redefined, 2, 2, 1, false));
+    assert_eq!(
+        preview.removed,
+        [RemovedOperator {
+            id: "S-alarm".into(),
+            retracted_rows: 1
+        }]
+    );
+
+    // Nothing was accepted: the epoch and inbox are unchanged, and version 2
+    // of R-mean can still be defined differently.
+    assert_eq!(e.status().unwrap().accepted, 2);
+    redefined.operators[0].window = Window::Fixed {
+        width_ns: MINUTE,
+        origin_ns: 0,
+    };
+    e.submit("admin", "redefined", Request::Activate { plan: redefined.clone() })
+        .unwrap();
+    // A changed definition under an existing version fails as submit would.
+    redefined.id = "conflict".into();
+    redefined.operators[0].window = Window::Pointwise;
+    assert!(e.preview(redefined).is_err());
+}
+
+#[test]
+fn preview_counts_the_groups_and_rows_the_activation_evaluates() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit("admin", "p1", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(
+        &e,
+        "readings",
+        vec![put(A, 1, 20.0), put(B, 1, 30.0), put(C, 7, 40.0)],
+    );
+    e.step().unwrap();
+    let mut next = graph_without_b(plan(false));
+    next.operators[0].version = "2".into();
+    next.operators[0].window = Window::Pointwise;
+    let preview = e.preview(next.clone()).unwrap();
+    e.submit("admin", "p2", Request::Activate { plan: next })
+        .unwrap();
+    let report = e.step().unwrap().unwrap();
+    for op in preview.operators.iter().filter(|op| !op.downstream) {
+        let execution = report
+            .executions
+            .iter()
+            .find(|execution| execution.operator == op.id)
+            .unwrap();
+        assert_eq!(op.groups, execution.groups, "{}", op.id);
+        assert_eq!(op.input_rows, report.operator_input_rows[&op.id], "{}", op.id);
+    }
+}

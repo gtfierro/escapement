@@ -412,6 +412,16 @@ impl Engine {
         Ok(receipt.into())
     }
 
+    /// What activating `plan` would do, as a dict, without accepting it.
+    fn preview(&self, py: Python<'_>, plan: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let engine = self.engine()?;
+        let json = declaration_json(plan)?;
+        let preview = py
+            .detach(|| -> core::Result<_> { engine.preview(serde_json::from_str(&json)?) })
+            .map_err(error)?;
+        to_python(py, preview)
+    }
+
     fn step(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let engine = self.engine()?;
         let report = py.detach(|| engine.step()).map_err(error)?;

@@ -170,6 +170,105 @@ fn affected_groups(
     Ok(groups)
 }
 
+/// The work activating `plan` on `old` starts, without running functions:
+/// each operator's directly affected groups as `evaluate` would find them
+/// with no source changes, and which operators read a changed result.
+pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<PlanPreview> {
+    let mut candidate = old.clone();
+    candidate.set_plan(Arc::new(plan))?;
+    let plan = candidate.plan.clone().expect("plan");
+    let compiled = candidate.compiled.clone().expect("compiled plan");
+    let mut delta = Delta::new();
+    let mut cleared = BTreeMap::new();
+    for stream in cleared_streams(old.plan.as_deref(), &plan) {
+        if let Some(rows) = candidate.streams.remove(&stream) {
+            let keys: BTreeSet<_> = rows.keys().copied().collect();
+            cleared.insert(stream.clone(), keys.len());
+            delta.insert(stream, keys);
+        }
+    }
+    let previous: BTreeMap<&str, (&Operator, &[Input])> = old
+        .plan
+        .iter()
+        .zip(&old.compiled)
+        .flat_map(|(plan, compiled)| {
+            plan.operators
+                .iter()
+                .zip(&compiled.inputs)
+                .map(|(op, inputs)| (op.id.as_str(), (op, inputs.as_slice())))
+        })
+        .collect();
+    // Streams whose rows the activation changes or may change.
+    let mut changing: BTreeSet<&str> = cleared.keys().map(String::as_str).collect();
+    let mut operators = Vec::new();
+    let mut within_limits = true;
+    let mut pending = compiled.indegree.clone();
+    let mut ready: VecDeque<_> = (0..pending.len()).filter(|&i| pending[i] == 0).collect();
+    while let Some(index) = ready.pop_front() {
+        let op = &plan.operators[index];
+        let current = &compiled.inputs[index];
+        let before = previous.get(op.id.as_str());
+        let (change, inputs) = match before {
+            None => (OperatorChange::New, &[][..]),
+            Some((old_op, _)) if !crate::plan::same_definition(old_op, op) => {
+                (OperatorChange::Redefined, &[][..])
+            }
+            Some((_, inputs)) if *inputs != current.as_slice() => {
+                (OperatorChange::Rebound, *inputs)
+            }
+            Some((_, inputs)) => (OperatorChange::Unchanged, *inputs),
+        };
+        let read = current
+            .iter()
+            .chain(before.map(|(_, inputs)| *inputs).into_iter().flatten())
+            .map(|m| m.stream.as_str());
+        let downstream = read.clone().any(|stream| changing.contains(stream));
+        let streams: Delta = read
+            .chain(op.outputs.values().map(String::as_str))
+            .filter_map(|s| Some((s.to_owned(), delta.get(s)?.clone())))
+            .collect();
+        let groups = affected_groups(old, &candidate, op, inputs, current, &streams, usize::MAX)?;
+        let mut input_rows = 0;
+        for &group in &groups {
+            input_rows += group_inputs(&candidate, current, op, group, usize::MAX)?.len();
+        }
+        within_limits &=
+            groups.len() <= limits.max_groups_per_operator && input_rows <= limits.max_input_rows;
+        if !groups.is_empty() || downstream {
+            changing.extend(op.outputs.values().map(String::as_str));
+        }
+        operators.push(OperatorPreview {
+            id: op.id.clone(),
+            change,
+            groups: groups.len(),
+            input_rows,
+            cleared_rows: op.outputs.values().filter_map(|s| cleared.get(s)).sum(),
+            downstream,
+        });
+        for &child in &compiled.children[index] {
+            pending[child] -= 1;
+            if pending[child] == 0 {
+                ready.push_back(child);
+            }
+        }
+    }
+    let removed = previous
+        .iter()
+        .filter(|(id, _)| !compiled.index.contains_key(**id))
+        .map(|(id, (op, _))| RemovedOperator {
+            id: (*id).to_owned(),
+            retracted_rows: op.outputs.values().filter_map(|s| cleared.get(s)).sum(),
+        })
+        .collect();
+    Ok(PlanPreview {
+        plan_id: plan.id.clone(),
+        epoch: old.epoch,
+        operators,
+        removed,
+        within_limits,
+    })
+}
+
 struct TaskResult {
     streams: Snapshot,
     changed: Delta,

@@ -748,6 +748,58 @@ pub struct EpochTimings {
     pub total_ms: f64,
 }
 
+/// What activating a plan would do to the operators of the published
+/// snapshot, computed without running any function.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlanPreview {
+    pub plan_id: String,
+    /// The published epoch the preview read. Requests accepted but not yet
+    /// applied, including other activations, are not included.
+    pub epoch: u64,
+    /// Every operator of the plan, in dependency order.
+    pub operators: Vec<OperatorPreview>,
+    /// Operators of the active plan that the plan drops.
+    pub removed: Vec<RemovedOperator>,
+    /// Whether every operator's direct work fits `max_groups_per_operator`
+    /// and `max_input_rows`. Downstream work may still exceed them.
+    pub within_limits: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorChange {
+    /// Not in the active plan.
+    New,
+    /// A different definition under its ID: its history is rebuilt.
+    Redefined,
+    /// The same definition with different inputs: only the groups the change
+    /// touches are recomputed.
+    Rebound,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OperatorPreview {
+    pub id: String,
+    pub change: OperatorChange,
+    /// Groups the activation itself re-evaluates.
+    pub groups: usize,
+    /// Input rows those groups read.
+    pub input_rows: usize,
+    /// Current output rows the activation clears before re-evaluating.
+    pub cleared_rows: usize,
+    /// Reads an operator that is re-evaluated or cleared, so it also repairs
+    /// whichever of its groups those results change; that work is not counted.
+    pub downstream: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemovedOperator {
+    pub id: String,
+    /// Current output rows the activation retracts.
+    pub retracted_rows: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub epoch: u64,

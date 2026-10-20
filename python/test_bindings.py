@@ -165,6 +165,27 @@ class BindingsTest(unittest.TestCase):
             self.assertEqual(snapshot.value("urn:count", 12), 1)
             self.assertIsNone(snapshot.value("urn:count", 13))
 
+    def test_preview_reports_a_rebuild_without_accepting_it(self):
+        with Engine(":memory:") as engine:
+            engine.activate("deploy", plan())
+            engine.ingest("source", "initial", [Mutation.put("urn:example:A", 10, 20)])
+            engine.step()
+            redefined = plan()
+            redefined = Plan("P2", [Operator(
+                id="mean", version="2", inputs=redefined.operators[0].inputs,
+                outputs={"mean": "urn:mean"}, window=FixedBucket(60), function=Native.mean("mean"),
+            )])
+            preview = engine.preview(redefined)
+            self.assertEqual(preview["operators"], [{
+                "id": "mean", "change": "redefined", "groups": 1, "input_rows": 1,
+                "cleared_rows": 1, "downstream": False,
+            }])
+            self.assertEqual((preview["plan_id"], preview["removed"], preview["within_limits"]),
+                             ("P2", [], True))
+            self.assertEqual(engine.status()["accepted"], 2)
+            with self.assertRaises(ValidationError):
+                engine.preview(Plan("P1", redefined.operators))
+
     def test_wait_releases_gil_so_another_python_thread_can_publish(self):
         with Engine(":memory:") as engine:
             receipt = engine.ingest("source", "one", [Mutation.put("urn:sensor:x", 10, 20)])
