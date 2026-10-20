@@ -116,9 +116,10 @@ that answer against the stored rows. This one rule gives three behaviors:
   stored, nothing is published, and downstream operators find no changed input.
 
 A Python function receives a Polars frame (`role`, `stream`, `event_time_ns`,
-`sample_key`, `value`, `quality`) and a `context` dictionary holding the group
-start, the inputs valid in the group, and the operator declaration. It returns a
-frame per port:
+`sample_key`, `value`, `quality`) and a `context` dictionary holding the
+window's timestamp (`window_ns`), the inputs valid in the window, the
+operator's `parameters`, and the operator declaration. It returns a frame per
+port:
 
 ```python
 import polars as pl
@@ -130,7 +131,7 @@ def mean_temperature(frame, context):
     if frame.is_empty():
         return {"mean": pl.DataFrame(schema=SCHEMA)}       # retracts any old mean
     return {"mean": pl.DataFrame({
-        "event_time_ns": [context["group"]], "sample_key": [0],
+        "event_time_ns": [context["window_ns"]], "sample_key": [0],
         "value": [frame["value"].mean()], "quality": [0],
     }, schema=SCHEMA)}
 ```

@@ -14,7 +14,7 @@ def result_frame(value, context):
     if value is None:
         return pl.DataFrame(schema=SCHEMA)
     return pl.DataFrame({
-        "event_time_ns": [context["group"]],
+        "event_time_ns": [context["window_ns"]],
         "sample_key": [0],
         "value": [float(value)],
         "quality": [0],

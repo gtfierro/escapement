@@ -8,7 +8,7 @@ SCHEMA = {"event_time_ns": pl.Int64, "sample_key": pl.Int64,
 def result(value, context):
     if value is None:
         return {"out": pl.DataFrame(schema=SCHEMA)}
-    frame = pl.DataFrame({"event_time_ns": [context["group"]], "sample_key": [0],
+    frame = pl.DataFrame({"event_time_ns": [context["window_ns"]], "sample_key": [0],
                           "value": [float(value)], "quality": [0]}, schema=SCHEMA)
     return {"out": frame}
 

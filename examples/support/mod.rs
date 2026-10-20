@@ -167,6 +167,7 @@ pub fn plan(python: bool) -> Plan {
     let mean = |id: &str, room: &str, stream: &str| Operator {
         id: id.into(),
         version: "1".into(),
+        parameters: BTreeMap::new(),
         inputs: room_inputs(&placements, room),
         outputs: BTreeMap::from([("mean".into(), stream.into())]),
         window: Window::Fixed {
@@ -186,6 +187,7 @@ pub fn plan(python: bool) -> Plan {
     let alarm = |id: &str, input: &str, output: &str| Operator {
         id: id.into(),
         version: "1".into(),
+        parameters: BTreeMap::new(),
         inputs: vec![Input::new(input, "mean")],
         outputs: BTreeMap::from([("alarm".into(), output.into())]),
         window: Window::Pointwise,
@@ -212,6 +214,7 @@ pub fn plan(python: bool) -> Plan {
             Operator {
                 id: "building".into(),
                 version: "1".into(),
+                parameters: BTreeMap::new(),
                 inputs: vec![Input::new(R, "rooms"), Input::new(S, "rooms")],
                 outputs: BTreeMap::from([("total".into(), TOTAL.into())]),
                 window: Window::Pointwise,

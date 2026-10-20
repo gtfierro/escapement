@@ -274,7 +274,7 @@ pub enum Function {
         sha256: String,
         entrypoint: String,
         /// Call the entrypoint once per job with every affected window's rows,
-        /// tagged by a `group` column, instead of once per window. Omitted
+        /// tagged by a `window_ns` column, instead of once per window. Omitted
         /// when false, so existing declarations keep their serialized form.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         batch: bool,
@@ -292,6 +292,11 @@ pub struct Operator {
     pub outputs: BTreeMap<String, String>,
     pub window: Window,
     pub function: Function,
+    /// Values handed to the function as `context["parameters"]`. Part of the
+    /// definition: changing one rebuilds the operator's history. Omitted when
+    /// empty, so existing declarations keep their serialized form.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

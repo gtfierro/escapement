@@ -44,6 +44,7 @@ fn operator(
     Operator {
         id: id.into(),
         version: "1".into(),
+        parameters: BTreeMap::new(),
         inputs,
         outputs: BTreeMap::from([(port, output.into())]),
         window,

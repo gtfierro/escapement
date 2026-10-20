@@ -18,7 +18,7 @@ By default the worker calls the function once per affected group. A function
 declared with `PythonFunction.from_file(path, entrypoint, batch=True)` (Rust:
 `Function::Python { batch: true, .. }`) is called once per invocation instead:
 
-- `frame` holds every affected group's rows with an extra Int64 `group`
+- `frame` holds every affected group's rows with an extra Int64 `window_ns`
   column. A row read by several overlapping rolling groups appears once per
   group.
 - `context["windows"]` lists each affected group's context in order, including

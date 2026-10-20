@@ -158,7 +158,7 @@ class AcquiriumTest(unittest.TestCase):
             module = Path(directory) / "transform.py"
             good_code = '''import polars as pl
 def mean(frame, context):
-    return {"mean": pl.DataFrame({"event_time_ns": [context["group"]],
+    return {"mean": pl.DataFrame({"event_time_ns": [context["window_ns"]],
         "sample_key": [0], "value": [float(frame["value"].mean())], "quality": [0]},
         schema={"event_time_ns": pl.Int64, "sample_key": pl.Int64,
                 "value": pl.Float64, "quality": pl.UInt32})}

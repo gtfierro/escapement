@@ -39,6 +39,7 @@ pub(crate) fn same_definition(a: &Operator, b: &Operator) -> bool {
         && a.outputs == b.outputs
         && a.window == b.window
         && a.function == b.function
+        && a.parameters == b.parameters
 }
 
 pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
@@ -63,6 +64,9 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
             }
         }
         op.window.validate()?;
+        if op.parameters.keys().any(String::is_empty) {
+            return Err(invalid("parameter names must be nonempty"));
+        }
         // A stream may appear more than once in one role, for example after
         // it moves away and back, but never with two contexts at one time.
         let mut seen = BTreeMap::<_, Vec<&Input>>::new();

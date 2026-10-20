@@ -3,7 +3,7 @@
 Engine, mutations, receipts and snapshots are native PyO3 objects. The frozen
 dataclasses below only construct declarations; Rust validates and executes them.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -12,6 +12,7 @@ from ._native import (
     Mutation, PendingError, Processor, Reading, Receipt, RetryConflictError, Snapshot, Version,
     ValidationError, artifact_digest, build_info,
 )
+from .functions import SCHEMA, emit, emit_windows, empty
 
 
 @dataclass(frozen=True)
@@ -82,7 +83,7 @@ class PythonFunction:
     configured shared interpreter; this is not a hermetic bundle descriptor.
 
     With ``batch=True`` the entrypoint is called once per job with every
-    affected window's rows, tagged by a ``group`` column, and ``context``
+    affected window's rows, tagged by a ``window_ns`` column, and ``context``
     lists the windows under ``"windows"``. It returns rows for all windows;
     a window it returns nothing for is retracted.
     """
@@ -108,9 +109,10 @@ class PythonFunction:
 class Operator:
     """A deterministic function with its inputs, window and owned outputs.
 
-    ``(id, version)`` names the definition: window, function and outputs. Inputs
-    are not part of it, so a new plan may give an operator new inputs under the
-    same version; changing anything else needs a new version.
+    ``(id, version)`` names the definition: window, function, outputs and
+    parameters. Inputs are not part of it, so a new plan may give an operator
+    new inputs under the same version; changing anything else needs a new
+    version. ``parameters`` reach a Python function as ``context["parameters"]``.
     """
     id: str
     inputs: Sequence[Input]
@@ -118,13 +120,17 @@ class Operator:
     window: FixedBucket | Rolling | Pointwise
     function: PythonFunction | Mapping[str, Any]
     version: str = "1"
+    parameters: Mapping[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         function = self.function.to_dict() if isinstance(self.function, PythonFunction) else dict(self.function)
-        return {"id": self.id, "version": self.version,
-                "inputs": [item.to_dict() for item in self.inputs],
-                "outputs": dict(self.outputs), "window": self.window.to_dict(),
-                "function": function}
+        operator = {"id": self.id, "version": self.version,
+                    "inputs": [item.to_dict() for item in self.inputs],
+                    "outputs": dict(self.outputs), "window": self.window.to_dict(),
+                    "function": function}
+        if self.parameters:
+            operator["parameters"] = dict(self.parameters)
+        return operator
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,7 @@ class Plan:
 __all__ = [
     "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
     "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction",
+    "SCHEMA", "emit", "emit_windows", "empty",
     "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",
     "ExecutionError", "ClosedError",

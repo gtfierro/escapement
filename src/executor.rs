@@ -129,9 +129,9 @@ impl PythonExecutor {
     }
 }
 
-/// Input rows as Arrow. `groups`, one per row, adds the `group` column that
-/// tells a batch function which window each row belongs to.
-fn input_batch(rows: &[&InputRow], groups: Option<Vec<i64>>) -> Result<RecordBatch> {
+/// Input rows as Arrow. `windows`, one per row, adds the `window_ns` column
+/// that tells a batch function which window each row belongs to.
+fn input_batch(rows: &[&InputRow], windows: Option<Vec<i64>>) -> Result<RecordBatch> {
     let mut fields = vec![
         Field::new("role", DataType::Utf8, false),
         Field::new("stream", DataType::Utf8, false),
@@ -141,8 +141,8 @@ fn input_batch(rows: &[&InputRow], groups: Option<Vec<i64>>) -> Result<RecordBat
         Field::new("quality", DataType::UInt32, false),
         Field::new("context", DataType::Utf8, false),
     ];
-    if groups.is_some() {
-        fields.push(Field::new("group", DataType::Int64, false));
+    if windows.is_some() {
+        fields.push(Field::new("window_ns", DataType::Int64, false));
     }
     let schema = Arc::new(Schema::new(fields));
     let contexts: Vec<_> = rows
@@ -178,31 +178,35 @@ fn input_batch(rows: &[&InputRow], groups: Option<Vec<i64>>) -> Result<RecordBat
         )),
         Arc::new(StringArray::from(contexts)),
     ];
-    if let Some(groups) = groups {
-        arrays.push(Arc::new(Int64Array::from(groups)));
+    if let Some(windows) = windows {
+        arrays.push(Arc::new(Int64Array::from(windows)));
     }
     Ok(RecordBatch::try_new(schema, arrays)?)
 }
 
 /// A window's finite context: everything but its rows, which travel over Arrow,
-/// including inputs without rows.
+/// including inputs without rows. Functions see the window's timestamp as
+/// `window_ns`.
 fn window_context(input: &GroupInput) -> Result<serde_json::Value> {
     let mut context = serde_json::to_value(input)?;
-    context
-        .as_object_mut()
-        .expect("group object")
-        .remove("rows");
+    let object = context.as_object_mut().expect("group object");
+    object.remove("rows");
+    let window = object.remove("group").expect("group field");
+    object.insert("window_ns".into(), window);
     Ok(context)
 }
 
-/// One worker job per window: its rows, and its context with the operator.
+/// One worker job per window: its rows, and its context with the operator
+/// and its parameters.
 fn window_job(
     input: &GroupInput,
+    op: &Operator,
     operator: &serde_json::Value,
 ) -> Result<(RecordBatch, serde_json::Value)> {
     let rows: Vec<_> = input.rows.iter().collect();
     let mut context = window_context(input)?;
     context["operator"] = operator.clone();
+    context["parameters"] = serde_json::to_value(&op.parameters)?;
     Ok((input_batch(&rows, None)?, context))
 }
 
@@ -210,10 +214,11 @@ fn window_job(
 /// appears once per window; `windows` lists each window's context in order.
 fn batch_job(
     inputs: &[GroupInput],
+    op: &Operator,
     operator: &serde_json::Value,
 ) -> Result<(RecordBatch, serde_json::Value)> {
     let rows: Vec<_> = inputs.iter().flat_map(|input| &input.rows).collect();
-    let groups = inputs
+    let windows_ns = inputs
         .iter()
         .flat_map(|input| std::iter::repeat_n(input.group, input.rows.len()))
         .collect();
@@ -226,9 +231,10 @@ fn batch_job(
         "applied_through": inputs[0].applied_through,
         "plan_id": inputs[0].plan_id,
         "operator": operator,
+        "parameters": op.parameters,
         "windows": windows,
     });
-    Ok((input_batch(&rows, Some(groups))?, context))
+    Ok((input_batch(&rows, Some(windows_ns))?, context))
 }
 
 /// Assigns a batch job's output rows to their windows by timestamp; a window
@@ -303,11 +309,11 @@ impl Executor for PythonExecutor {
         }
         let operator = serde_json::to_value(op)?;
         let jobs = if *batch {
-            vec![batch_job(inputs, &operator)?]
+            vec![batch_job(inputs, op, &operator)?]
         } else {
             inputs
                 .iter()
-                .map(|input| window_job(input, &operator))
+                .map(|input| window_job(input, op, &operator))
                 .collect::<Result<Vec<_>>>()?
         };
         for (index, (rows, context)) in jobs.iter().enumerate() {

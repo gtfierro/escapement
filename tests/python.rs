@@ -2,6 +2,7 @@
 mod support;
 use escapement_core::*;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -113,9 +114,9 @@ const PRELUDE: &str = "import polars as pl\nSCHEMA = {'event_time_ns':pl.Int64,'
 fn malformed_python_results_never_publish_source_or_frontier() {
     let cases = [
         "def run(frame,ctx):\n    return {}\n",
-        "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['group']+1],'sample_key':[0],'value':[1.0],'quality':[0]},schema=SCHEMA)}\n",
-        "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['group']]*2,'sample_key':[0,0],'value':[1.0,2.0],'quality':[0,0]},schema=SCHEMA)}\n",
-        "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['group']],'sample_key':[0],'value':[float('nan')],'quality':[0]},schema=SCHEMA)}\n",
+        "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['window_ns']+1],'sample_key':[0],'value':[1.0],'quality':[0]},schema=SCHEMA)}\n",
+        "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['window_ns']]*2,'sample_key':[0,0],'value':[1.0,2.0],'quality':[0,0]},schema=SCHEMA)}\n",
+        "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['window_ns']],'sample_key':[0],'value':[float('nan')],'quality':[0]},schema=SCHEMA)}\n",
         "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'value':[1.0]})}\n",
     ];
     for body in cases {
@@ -177,7 +178,7 @@ fn worker_timeout_and_changed_artifact_block_epoch_without_losing_receipt() {
 fn worker_output_row_and_byte_limits_are_enforced() {
     for byte_limited in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let body = "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['group']]*3,'sample_key':[0,1,2],'value':[1.0,2.0,3.0],'quality':[0,0,0]},schema=SCHEMA)}\n";
+        let body = "def run(frame,ctx):\n    return {'mean':pl.DataFrame({'event_time_ns':[ctx['window_ns']]*3,'sample_key':[0,1,2],'value':[1.0,2.0,3.0],'quality':[0,0,0]},schema=SCHEMA)}\n";
         let p = custom_plan(&directory, &format!("{PRELUDE}{body}"));
         let mut executor = PythonExecutor::new(python());
         if byte_limited {
@@ -207,7 +208,7 @@ fn diagnostic_code(directory: &tempfile::TempDir) -> String {
     let imports = serde_json::to_string(&directory.path().join("imports.txt")).unwrap();
     let flag = serde_json::to_string(&directory.path().join("flag")).unwrap();
     format!(
-        "{PRELUDE}\nimport os,time,pathlib\nIMPORTS=pathlib.Path({imports})\nFLAG=pathlib.Path({flag})\nwith IMPORTS.open('a') as f: f.write(str(os.getpid())+'\\n')\ndef run(frame,ctx):\n    mode=FLAG.read_text() if FLAG.exists() else ''\n    if mode=='exception': raise RuntimeError('diagnostic failure')\n    if mode=='crash': os._exit(23)\n    if mode=='timeout': time.sleep(10)\n    if mode=='fork_timeout':\n        if hasattr(os,'fork'): os.fork()\n        time.sleep(10)\n    if mode=='protocol':\n        import __main__\n        __main__._protocol.write(b'bad reply\\n')\n    if mode=='log': print('x'*10000)\n    if mode=='malformed': return {{}}\n    print('job', ctx['epoch'])\n    os.write(1,b'native stdout\\n')\n    rows=[] if frame.is_empty() else [(ctx['group'],0,float('nan') if mode=='nan' else float(frame['value'].mean()),0)]\n    port=next(iter(ctx['operator']['outputs']))\n    return {{port:pl.DataFrame(rows,schema=SCHEMA,orient='row')}}\ndef other(frame,ctx):\n    return run(frame,ctx)\n"
+        "{PRELUDE}\nimport os,time,pathlib\nIMPORTS=pathlib.Path({imports})\nFLAG=pathlib.Path({flag})\nwith IMPORTS.open('a') as f: f.write(str(os.getpid())+'\\n')\ndef run(frame,ctx):\n    mode=FLAG.read_text() if FLAG.exists() else ''\n    if mode=='exception': raise RuntimeError('diagnostic failure')\n    if mode=='crash': os._exit(23)\n    if mode=='timeout': time.sleep(10)\n    if mode=='fork_timeout':\n        if hasattr(os,'fork'): os.fork()\n        time.sleep(10)\n    if mode=='protocol':\n        import __main__\n        __main__._protocol.write(b'bad reply\\n')\n    if mode=='log': print('x'*10000)\n    if mode=='malformed': return {{}}\n    print('job', ctx['epoch'])\n    os.write(1,b'native stdout\\n')\n    rows=[] if frame.is_empty() else [(ctx['window_ns'],0,float('nan') if mode=='nan' else float(frame['value'].mean()),0)]\n    port=next(iter(ctx['operator']['outputs']))\n    return {{port:pl.DataFrame(rows,schema=SCHEMA,orient='row')}}\ndef other(frame,ctx):\n    return run(frame,ctx)\n"
     )
 }
 
@@ -600,9 +601,9 @@ fn failed_model_initialization_is_counted_without_leaking_registry_or_slot() {
     assert_eq!(e.snapshot().unwrap().applied, 0);
 }
 
-const WINDOW_MEAN: &str = "def run(frame, ctx):\n    if frame.is_empty():\n        return {'mean': pl.DataFrame(schema=SCHEMA)}\n    return {'mean': pl.DataFrame({'event_time_ns': [ctx['group']], 'sample_key': [0], 'value': [frame['value'].mean()], 'quality': [0]}, schema=SCHEMA)}\n";
-// One call for every affected window; `group` says which window each row is for.
-const BATCH_MEAN: &str = "def run(frame, ctx):\n    assert frame['group'].is_in([w['group'] for w in ctx['windows']]).all()\n    out = frame.group_by('group').agg(pl.col('value').mean()).select(\n        pl.col('group').alias('event_time_ns'), pl.lit(0).alias('sample_key'), 'value', pl.lit(0).alias('quality'))\n    return {'mean': out.cast(SCHEMA)}\n";
+const WINDOW_MEAN: &str = "def run(frame, ctx):\n    if frame.is_empty():\n        return {'mean': pl.DataFrame(schema=SCHEMA)}\n    return {'mean': pl.DataFrame({'event_time_ns': [ctx['window_ns']], 'sample_key': [0], 'value': [frame['value'].mean()], 'quality': [0]}, schema=SCHEMA)}\n";
+// One call for every affected window; `window_ns` says which window each row is for.
+const BATCH_MEAN: &str = "def run(frame, ctx):\n    assert frame['window_ns'].is_in([w['window_ns'] for w in ctx['windows']]).all()\n    out = frame.group_by('window_ns').agg(pl.col('value').mean()).select(\n        pl.col('window_ns').alias('event_time_ns'), pl.lit(0).alias('sample_key'), 'value', pl.lit(0).alias('quality'))\n    return {'mean': out.cast(SCHEMA)}\n";
 
 /// The room-mean operator over overlapping two-minute windows every minute.
 fn rolling_plan(directory: &std::path::Path, code: Option<(&str, bool)>) -> Plan {
@@ -701,7 +702,7 @@ fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
 #[ignore = "requires uv sync; cargo test --test python -- --ignored"]
 fn batch_rows_outside_affected_windows_never_publish() {
     let directory = tempfile::tempdir().unwrap();
-    let off_window = "def run(frame, ctx):\n    t = max(w['group'] for w in ctx['windows']) + 1\n    return {'mean': pl.DataFrame({'event_time_ns': [t], 'sample_key': [0], 'value': [1.0], 'quality': [0]}, schema=SCHEMA)}\n";
+    let off_window = "def run(frame, ctx):\n    t = max(w['window_ns'] for w in ctx['windows']) + 1\n    return {'mean': pl.DataFrame({'event_time_ns': [t], 'sample_key': [0], 'value': [1.0], 'quality': [0]}, schema=SCHEMA)}\n";
     let e = Engine::open(
         directory.path().join("data.duckdb"),
         Limits::default(),
@@ -721,4 +722,42 @@ fn batch_rows_outside_affected_windows_never_publish() {
     assert!(error.contains("not at an affected window"), "{error}");
     assert_eq!(e.snapshot().unwrap().epoch, 0);
     assert!(e.changes(0, 0, 10).unwrap().is_empty());
+}
+
+// Scales the window mean by a typed parameter; asserts it arrives as a number.
+const SCALED_MEAN: &str = "from escapement import emit\ndef run(frame, ctx):\n    scale = ctx['parameters']['scale']\n    assert isinstance(scale, float), scale\n    return {'mean': emit(ctx, frame['value'].mean() * scale if frame.height else None)}\n";
+const SCALED_BATCH_MEAN: &str = "from escapement import emit_windows\ndef run(frame, ctx):\n    scale = ctx['parameters']['scale']\n    assert isinstance(scale, float), scale\n    means = frame.group_by('window_ns').agg((pl.col('value').mean() * scale).alias('value'))\n    return {'mean': emit_windows(means)}\n";
+
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn parameters_reach_both_modes_typed_and_a_new_value_rebuilds_history() {
+    let directory = tempfile::tempdir().unwrap();
+    for (index, (code, batch)) in [(SCALED_MEAN, false), (SCALED_BATCH_MEAN, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let e = Engine::open(
+            directory.path().join(format!("{index}.duckdb")),
+            Limits::default(),
+            Arc::new(PythonExecutor::new(python())),
+        )
+        .unwrap();
+        let mut p = rolling_plan(directory.path(), Some((code, batch)));
+        p.operators[0].parameters = BTreeMap::from([("scale".into(), serde_json::json!(2.0))]);
+        e.submit("admin", "plan", Request::Activate { plan: p.clone() })
+            .unwrap();
+        ingest(&e, "reading", vec![put(A, 0, 10.0), put(A, 1, 20.0)]);
+        e.step().unwrap();
+        // The window at minute 1 reads both readings: mean 15, scaled by 2.
+        let at = |e: &Engine| e.snapshot().unwrap().get(&Key::new(R, BASE + MINUTE)).map(|r| r.data.value);
+        assert_eq!(at(&e), Some(30.0));
+
+        // A new version with a new value rebuilds history without new data.
+        p.id = "P2".into();
+        p.operators[0].version = "2".into();
+        p.operators[0].parameters.insert("scale".into(), serde_json::json!(3.0));
+        e.submit("admin", "rescale", Request::Activate { plan: p }).unwrap();
+        e.step().unwrap();
+        assert_eq!(at(&e), Some(45.0), "batch={batch}");
+    }
 }

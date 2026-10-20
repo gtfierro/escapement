@@ -453,6 +453,7 @@ fn roles_name_input_sets_and_a_stream_may_take_two_roles() {
     let op = Operator {
         id: "roles".into(),
         version: "1".into(),
+        parameters: BTreeMap::new(),
         inputs: vec![
             // Two streams sharing a role: both arrive under "x".
             Input::new(A, "x"),
@@ -503,4 +504,39 @@ fn python_batch_flag_is_omitted_when_false_so_existing_plans_keep_their_form() {
     let batch = serde_json::to_value(function(true)).unwrap();
     assert_eq!(batch["batch"], true);
     assert_eq!(serde_json::from_value::<Function>(batch).unwrap(), function(true));
+}
+
+#[test]
+fn operator_parameters_are_part_of_its_immutable_definition() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    assert!(
+        serde_json::to_value(&plan(false).operators[0])
+            .unwrap()
+            .get("parameters")
+            .is_none()
+    );
+    let mut p = plan(false);
+    p.operators[0].parameters = BTreeMap::from([("scale".into(), serde_json::json!(2.5))]);
+    assert_eq!(serde_json::to_value(&p.operators[0]).unwrap()["parameters"]["scale"], 2.5);
+    e.submit("admin", "p1", Request::Activate { plan: p.clone() })
+        .unwrap();
+    e.step().unwrap();
+
+    // A new value under the same version is a different definition: rejected.
+    let mut changed = p.clone();
+    changed.id = "P2".into();
+    changed.operators[0]
+        .parameters
+        .insert("scale".into(), serde_json::json!(3.0));
+    let reused = e
+        .submit("admin", "p2", Request::Activate { plan: changed.clone() })
+        .and_then(|_| e.step().map(|_| ()));
+    assert!(reused.unwrap_err().to_string().contains("immutable"));
+
+    let mut empty = p.clone();
+    empty.operators[0]
+        .parameters
+        .insert(String::new(), serde_json::json!(1));
+    assert!(validate_plan(&empty).is_err());
 }

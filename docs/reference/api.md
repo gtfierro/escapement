@@ -58,12 +58,16 @@ Pointwise groups include all sample keys at a timestamp. Fixed buckets use floor
 
 Native examples implement per-sensor/equal-weight means, sums, and thresholds. `Executor` is the common pure evaluation boundary. `PythonExecutor` also dispatches native definitions; for Python it checks the module SHA256 on every invocation and exchanges Arrow IPC files with a leased subprocess. Use `artifact_digest()` when constructing a Python declaration. `Executor::evaluate_groups` receives all of an operator's affected groups for an epoch. A bounded pool reuses module imports across operators and epochs, with `timeout` per group. See [Python workers](python-workers.md) for purity, lifetime, failure, configuration, and measurement contracts.
 
-A Python function receives `(frame, context)` and returns `{port_name: pl.DataFrame}` for **every** declared port. Input columns are `role`, `stream`, `event_time_ns`, `sample_key`, `value`, `quality`, and serialized metadata `context`. The context envelope includes the group, the operator's inputs valid in that group (`context["inputs"]`, including streams with no observations), the operator declaration, and diagnostic execution identifiers. Output schema, in order:
+A Python function receives `(frame, context)` and returns `{port_name: pl.DataFrame}` for **every** declared port. Input columns are `role`, `stream`, `event_time_ns`, `sample_key`, `value`, `quality`, and serialized metadata `context`. The context envelope includes the window's timestamp (`context["window_ns"]`: the event time, bucket start, or rolling grid point in UTC nanoseconds), the operator's inputs valid in that window (`context["inputs"]`, including streams with no observations), the operator's typed `parameters` (`context["parameters"]`), the operator declaration (`context["operator"]`), and diagnostic execution identifiers. Output schema, in order:
 
 ```python
 {"event_time_ns": pl.Int64, "sample_key": pl.Int64,
  "value": pl.Float64, "quality": pl.UInt32}
 ```
+
+`escapement.SCHEMA` is that schema. `escapement.emit(context, value, quality=0)` returns one row at the window, or `escapement.empty()` (a retraction) when `value` is `None`; `escapement.emit_windows(frame)` builds a batch function's output from `window_ns`, `value` and optional `quality` columns.
+
+`Operator.parameters` maps names to JSON values (numbers, strings, booleans, lists, objects). They are part of the operator's definition, so changing one rebuilds its history, and they are omitted from the serialized declaration when empty. Input `context` stays a string map: per-stream metadata from the query that produced the input.
 
 See [the example functions](../../python/transforms.py). Functions must use only declared group inputs, input context, and immutable parameters for their semantic results. Epoch/receipt identifiers are diagnostic, and cannot be used to make an unchanged group's result vary. Hidden randomness, wall-clock reads, implicit live graph reads, network state, and global mutable state violate the contract. This is trusted code, not a security sandbox or automatic verification of Python locality. Module bytes are checked; the example runtime is pinned by `uv.lock`, while packaging a fully hermetic dependency artifact remains future work.
 

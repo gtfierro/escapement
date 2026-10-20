@@ -13,7 +13,7 @@ This page describes implemented types and bounds. The
 | `Reading` | key, data, material revision | Current source or derived row |
 | `Mutation` | `Put` or `Delete` at a key | Last accepted write wins; absent-key deletion is a no-op |
 | `Input` | stream, role, `valid_from` (default unbounded), optional `valid_to`, context | One stream an operator reads, over a half-open event-time interval; the core never sees the query that produced it. The role is the name the function sees the stream's rows under; inputs may share it |
-| `Operator` | ID/version, inputs, output-port map, window, function | One computation instance with exclusive output-stream ownership; the version names the definition (window, function, outputs), not the inputs |
+| `Operator` | ID/version, inputs, output-port map, window, function, optional parameters | One computation instance with exclusive output-stream ownership; the version names the definition (window, function, outputs, parameters), not the inputs |
 | `Plan` | ID, operators | Complete active configuration; plan IDs are immutable |
 | `EpochRecord` | epoch, applied frontier, optional `Activation` (plan and digest), `Execution`s | Durable provenance of one epoch, from `epochs` |
 | `Execution` | operator, version, groups evaluated, rows changed | One operator's work in an epoch |
