@@ -175,6 +175,7 @@ struct TaskResult {
     changed: Delta,
     execution: Execution,
     elapsed_ms: f64,
+    input_rows: usize,
 }
 
 fn evaluate_node(
@@ -316,6 +317,7 @@ fn evaluate_node(
     let changed_rows = changes(old, &staged, &changed).len();
     Ok(TaskResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        input_rows: input_count,
         streams: staged,
         changed,
         execution: Execution {
@@ -334,6 +336,7 @@ pub(crate) struct Evaluation {
     pub executions: Vec<Execution>,
     pub peak_workers: usize,
     pub operator_ms: BTreeMap<String, f64>,
+    pub operator_input_rows: BTreeMap<String, usize>,
 }
 
 /// Evaluates the active plan's operators in dependency order, in parallel.
@@ -353,6 +356,7 @@ pub(crate) fn evaluate(
             executions: Vec::new(),
             peak_workers: 0,
             operator_ms: BTreeMap::new(),
+            operator_input_rows: BTreeMap::new(),
         });
     };
     let mut pending = compiled.indegree.clone();
@@ -365,6 +369,7 @@ pub(crate) fn evaluate(
     let mut executions = Vec::new();
     let mut peak = 0;
     let mut operator_ms = BTreeMap::new();
+    let mut operator_input_rows = BTreeMap::new();
     thread::scope(|scope| -> Result<()> {
         let mut running = 0;
         let mut completed = 0;
@@ -413,6 +418,7 @@ pub(crate) fn evaluate(
             match result {
                 Ok(result) if failure.is_none() => {
                     operator_ms.insert(plan.operators[index].id.clone(), result.elapsed_ms);
+                    operator_input_rows.insert(plan.operators[index].id.clone(), result.input_rows);
                     for (stream, rows) in result.streams.streams {
                         candidate.streams.insert(stream, rows);
                     }
@@ -451,6 +457,7 @@ pub(crate) fn evaluate(
         executions,
         peak_workers: peak,
         operator_ms,
+        operator_input_rows,
     })
 }
 

@@ -2,7 +2,7 @@
 use crate::*;
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -34,6 +34,19 @@ pub struct ProcessorStats {
     pub publish_ms: f64,
     pub total_ms: f64,
     pub reports_dropped: u64,
+    /// Work per operator ID. Operators of earlier plans keep their totals.
+    pub operators: BTreeMap<String, OperatorStats>,
+}
+
+/// Volatile per-operator counters, summed over completed epochs.
+#[derive(Clone, Default, Serialize)]
+pub struct OperatorStats {
+    /// Epochs in which the operator evaluated at least one group.
+    pub epochs: u64,
+    pub groups: u64,
+    pub input_rows: u64,
+    pub changed_rows: u64,
+    pub compute_ms: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -281,6 +294,25 @@ fn drive(
                 stats.compute_ms += report.timings.compute_ms;
                 stats.publish_ms += report.timings.publish_ms;
                 stats.total_ms += report.timings.total_ms;
+                for execution in report.executions.iter().filter(|e| e.groups > 0) {
+                    let operator = stats
+                        .operators
+                        .entry(execution.operator.clone())
+                        .or_default();
+                    operator.epochs += 1;
+                    operator.groups += execution.groups as u64;
+                    operator.changed_rows += execution.changed_rows as u64;
+                    operator.input_rows += report
+                        .operator_input_rows
+                        .get(&execution.operator)
+                        .copied()
+                        .unwrap_or(0) as u64;
+                    operator.compute_ms += report
+                        .operator_ms
+                        .get(&execution.operator)
+                        .copied()
+                        .unwrap_or(0.0);
+                }
                 if report_capacity > 0 {
                     if state.reports.len() == report_capacity {
                         state.reports.pop_front();

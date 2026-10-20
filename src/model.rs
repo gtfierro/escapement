@@ -714,6 +714,8 @@ pub struct EpochReport {
     pub timings: EpochTimings,
     /// Per-operator work, including input selection/diff; excludes dependency wait.
     pub operator_ms: BTreeMap<String, f64>,
+    /// Input rows each operator handed its function, summed over its groups.
+    pub operator_input_rows: BTreeMap<String, usize>,
     /// Every operator of the active plan, including those with nothing to do.
     pub executions: Vec<Execution>,
 }

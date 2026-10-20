@@ -197,7 +197,8 @@ provenance graph, and the mirror loop, are still Acquirium integration work.
 
 `status()` reports frontiers, backlog, last epoch, running state and paused error.
 It also includes volatile `stats` counters for committed requests/mutations,
-evaluated groups, stage timings and failed attempts. Set `report_capacity=1024`
+evaluated groups, stage timings and failed attempts, and per-operator totals in
+`stats["operators"]` (groups, input rows, changed rows, compute time). Set `report_capacity=1024`
 when opening to retain a bounded diagnostic history; `take_reports()` drains it
 and `clock_ns()` shares its monotonic timing origin. Buffer overflow increments
 `stats["reports_dropped"]`. The [benchmark harness](../../benchmarks/README.md) uses

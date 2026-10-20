@@ -156,11 +156,26 @@ fn timing_reports_are_bounded_monotonic_and_independent_of_counters() {
         assert!(report.timings.publish_ms > 0.0);
         assert!(!report.operator_ms.is_empty());
         assert!(report.operator_ms.values().all(|ms| *ms >= 0.0));
+        assert_eq!(
+            report.operator_input_rows.keys().collect::<Vec<_>>(),
+            report.operator_ms.keys().collect::<Vec<_>>()
+        );
     }
     assert!(processor.take_reports().unwrap().is_empty());
     let drained = processor.status().unwrap();
     assert_eq!(drained.reports_buffered, 0);
     assert_eq!(drained.stats.completed_epochs, 3);
+    // Per-operator totals partition the engine-wide group count.
+    let operators = &drained.stats.operators;
+    assert!(!operators.is_empty());
+    assert_eq!(
+        operators.values().map(|o| o.groups).sum::<u64>(),
+        drained.stats.evaluated_groups
+    );
+    for operator in operators.values() {
+        assert!(operator.epochs >= 1 && operator.groups >= operator.epochs);
+        assert!(operator.input_rows > 0 && operator.compute_ms >= 0.0);
+    }
 }
 
 #[test]

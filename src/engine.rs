@@ -259,6 +259,7 @@ impl Engine {
             requests: request_count,
             source_mutations,
             operator_ms: evaluated.operator_ms,
+            operator_input_rows: evaluated.operator_input_rows,
             executions: evaluated.executions.clone(),
             timings: EpochTimings {
                 prepare_ms,

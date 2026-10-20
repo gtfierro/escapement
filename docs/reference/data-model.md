@@ -126,8 +126,12 @@ between polls. Group-level execution timeouts do not bound a whole epoch.
 `Processor.status()` includes engine frontiers, running/error state, the last epoch
 report, cumulative `stats`, timing-buffer capacity/occupancy, and uptime. Stats
 count committed epochs, requests, normalized source mutations, signed changes,
-evaluated groups, failed attempts, peak workers, and stage times. They reset with
-the processor lifetime and are not persisted.
+evaluated groups, failed attempts, peak workers, and stage times. `stats.operators`
+breaks the work down per operator ID: epochs in which it evaluated a group,
+groups, input rows handed to its function, changed output rows, and compute
+milliseconds. Each epoch report has the matching `operator_ms` and
+`operator_input_rows`. Stats reset with the processor lifetime and are not
+persisted.
 
 Set `report_capacity` when starting the driver to retain a bounded timing history.
 `take_reports()` drains it; `clock_ns()` has the same monotonic origin as each
