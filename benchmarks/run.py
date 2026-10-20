@@ -134,6 +134,7 @@ def run(config, output, *, keep_database=False, progress=False):
     last_status = None
     start_usage = None
     end_usage = None
+    closed_usage = None
     origin = load_end = finish = None
     correct = False
     error = None
@@ -228,6 +229,7 @@ def run(config, output, *, keep_database=False, progress=False):
                 processor.close(drain=error is None)
             except Exception as failure:
                 error = error or f"shutdown: {failure}"
+            closed_usage = usage()
             disk_bytes = sum(path.stat().st_size for path in database.parent.glob("state.duckdb*"))
         temporary.cleanup()
 
@@ -257,6 +259,11 @@ def run(config, output, *, keep_database=False, progress=False):
     elif len(completed) != len(accepted):
         error = error or "publication timing missing for accepted requests"
     resources = end_usage or usage()
+    if closed_usage:
+        # Warm workers are reaped only at close, and RUSAGE_CHILDREN counts a
+        # child only once reaped. This includes any worker CPU spent before
+        # the load started, e.g. during warmup.
+        resources["children_cpu_s"] = closed_usage["children_cpu_s"]
     if start_usage:
         for name in ("parent_cpu_s", "children_cpu_s"):
             resources[name] -= start_usage[name]
