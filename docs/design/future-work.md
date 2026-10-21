@@ -65,8 +65,8 @@ Related rules for later operators:
 
 ## Streams, units and conflicts
 
-Stream schemas and units are not registered yet; values are Float64 with UInt32
-quality, and functions interpret units. Registration should declare schema, unit
+Stream schemas and units are not registered yet; values are Float64 or text with
+UInt32 quality, and functions interpret units. Registration should declare schema, unit
 and conflict policy per stream, check units before execution under a versioned
 conversion policy, and block on unknown or incompatible units.
 

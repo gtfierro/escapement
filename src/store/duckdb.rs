@@ -1,6 +1,7 @@
 use super::*;
 use ::duckdb::{
-    Connection, OptionalExt, Row, Transaction, params, params_from_iter, types::Value as Sql,
+    Connection, OptionalExt, Row, Transaction, params, params_from_iter,
+    types::{Type, Value as Sql},
 };
 use std::fs::{File, OpenOptions};
 
@@ -16,8 +17,11 @@ fn retries(generation: u64) -> String {
     )
 }
 
-/// Decodes stream, event_time, sample, value, quality, revision from `first`.
+/// Decodes stream, event_time, sample, value, text, quality, revision from `first`.
 fn reading_at(row: &Row<'_>, first: usize) -> ::duckdb::Result<Reading> {
+    let value = scalar(row.get(first + 3)?, row.get(first + 4)?).map_err(|error| {
+        ::duckdb::Error::FromSqlConversionFailure(first + 3, Type::Double, error.into())
+    })?;
     Ok(Reading {
         key: Key {
             stream: row.get(first)?,
@@ -25,10 +29,10 @@ fn reading_at(row: &Row<'_>, first: usize) -> ::duckdb::Result<Reading> {
             sample: row.get(first + 2)?,
         },
         data: Value {
-            value: row.get(first + 3)?,
-            quality: row.get(first + 4)?,
+            value,
+            quality: row.get(first + 5)?,
         },
-        revision: row.get(first + 5)?,
+        revision: row.get(first + 6)?,
     })
 }
 
@@ -113,7 +117,7 @@ impl DuckDb {
     /// the scan returned rows out of (epoch, ordinal) order.
     fn replay_scan(&self, ordered: bool) -> Result<Option<BTreeMap<String, Partition>>> {
         use ::duckdb::arrow::{
-            array::AsArray,
+            array::{Array, AsArray},
             datatypes::{Float64Type, Int8Type, Int64Type, UInt32Type, UInt64Type},
         };
         let mut feed = Replay::default();
@@ -133,8 +137,8 @@ impl DuckDb {
             ""
         };
         let sql = format!(
-            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality, revision
-             FROM changes{order}"
+            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, text, quality,
+                revision FROM changes{order}"
         );
         // Streamed: a materialized result would hold all of history again.
         // Streaming needs the result schema up front, so take it from an empty run.
@@ -159,19 +163,29 @@ impl DuckDb {
                 column(5).as_primitive::<Int64Type>(),
             );
             let value = column(6).as_primitive::<Float64Type>();
-            let quality = column(7).as_primitive::<UInt32Type>();
-            let revision = column(8).as_primitive::<UInt64Type>();
+            let text = column(7)
+                .as_string_opt::<i32>()
+                .ok_or_else(|| invalid("unexpected text column type"))?;
+            let quality = column(8).as_primitive::<UInt32Type>();
+            let revision = column(9).as_primitive::<UInt64Type>();
             for i in 0..batch.num_rows() {
                 if !feed.advance(epoch.value(i), ordinal.value(i)) {
                     return Ok(None);
                 }
-                let row = (weight.value(i) > 0).then(|| model::Row {
-                    data: Value {
-                        value: value.value(i),
-                        quality: quality.value(i),
-                    },
-                    revision: revision.value(i),
-                });
+                let row = if weight.value(i) > 0 {
+                    Some(model::Row {
+                        data: Value {
+                            value: scalar(
+                                value.is_valid(i).then(|| value.value(i)),
+                                text.is_valid(i).then(|| text.value(i).to_owned()),
+                            )?,
+                            quality: quality.value(i),
+                        },
+                        revision: revision.value(i),
+                    })
+                } else {
+                    None
+                };
                 feed.rows(stream.value(i))?
                     .push(((time.value(i), sample.value(i)), row));
             }
@@ -207,11 +221,13 @@ impl Backend for DuckDb {
             CREATE TABLE IF NOT EXISTS changes (
                 epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, weight TINYINT NOT NULL,
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
-                value DOUBLE NOT NULL, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
+                -- A reading is a number or text: exactly one of value and text is set.
+                value DOUBLE, text VARCHAR, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
             -- Each version of a reading is current from since_epoch until until_epoch
             -- (exclusive; NULL while current): the key's next change ends it.
             CREATE OR REPLACE VIEW versions AS
-            SELECT stream, event_time, sample, value, quality, revision, since_epoch, until_epoch
+            SELECT stream, event_time, sample, value, text, quality, revision, since_epoch,
+                until_epoch
             FROM (SELECT *, epoch AS since_epoch, lead(epoch) OVER (
                     PARTITION BY stream, event_time, sample ORDER BY epoch, ordinal) AS until_epoch
                   FROM changes)
@@ -344,7 +360,8 @@ impl Backend for DuckDb {
                 row.key.stream,
                 row.key.time,
                 row.key.sample,
-                row.data.value,
+                row.data.value.number(),
+                row.data.value.text(),
                 row.data.quality,
                 row.revision
             ])?;
@@ -386,8 +403,8 @@ impl Backend for DuckDb {
     fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         // The redundant epoch>=? conjunct lets zone maps skip earlier epochs.
         let mut statement = self.db.prepare_cached(
-            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality, revision
-             FROM changes WHERE epoch>=? AND (epoch>? OR ordinal>?)
+            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, text, quality,
+                revision FROM changes WHERE epoch>=? AND (epoch>? OR ordinal>?)
              ORDER BY epoch, ordinal LIMIT ?",
         )?;
         let rows = statement.query_map(params![epoch, epoch, ordinal, limit as u64], |row| {
@@ -439,8 +456,8 @@ impl Backend for DuckDb {
 
     fn versions(&self, streams: &[&str], range: Range, at: Option<u64>) -> Result<Vec<Version>> {
         let mut sql = format!(
-            "SELECT stream, event_time, sample, value, quality, revision, since_epoch, until_epoch
-             FROM versions WHERE stream IN ({})",
+            "SELECT stream, event_time, sample, value, text, quality, revision, since_epoch,
+                until_epoch FROM versions WHERE stream IN ({})",
             vec!["?"; streams.len()].join(", ")
         );
         let mut values: Vec<Sql> = streams.iter().map(|s| Sql::Text((*s).into())).collect();
@@ -465,8 +482,8 @@ impl Backend for DuckDb {
         let rows = statement.query_map(params_from_iter(values), |row| {
             Ok(Version {
                 reading: reading_at(row, 0)?,
-                since_epoch: row.get(6)?,
-                until_epoch: row.get(7)?,
+                since_epoch: row.get(7)?,
+                until_epoch: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<::duckdb::Result<_>>()?)

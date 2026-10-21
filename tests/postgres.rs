@@ -81,6 +81,9 @@ fn workload(engine: &Engine) {
     // Identical values change nothing; the epoch still publishes.
     ingest(engine, "same", vec![put(C, 7, 40.0)]);
     engine.step().unwrap();
+    // Text readings, one replacing a number, are stored and read back as text.
+    ingest(engine, "fault", vec![put(B, 3, "Bad"), put(C, 8, "Offline")]);
+    engine.step().unwrap();
 }
 
 /// Everything a consumer can read back, at every epoch.

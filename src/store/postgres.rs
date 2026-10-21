@@ -31,7 +31,7 @@ fn limit(rows: usize) -> i64 {
     i64::try_from(rows).unwrap_or(i64::MAX)
 }
 
-/// Decodes stream, event_time, sample, value, quality, revision from `first`.
+/// Decodes stream, event_time, sample, value, text, quality, revision from `first`.
 fn reading_at(row: &Row, first: usize) -> Result<Reading> {
     Ok(Reading {
         key: Key {
@@ -40,10 +40,10 @@ fn reading_at(row: &Row, first: usize) -> Result<Reading> {
             sample: row.try_get(first + 2)?,
         },
         data: Value {
-            value: row.try_get(first + 3)?,
-            quality: uint(row.try_get(first + 4)?)?,
+            value: scalar(row.try_get(first + 3)?, row.try_get(first + 4)?)?,
+            quality: uint(row.try_get(first + 5)?)?,
         },
-        revision: uint(row.try_get(first + 5)?)?,
+        revision: uint(row.try_get(first + 6)?)?,
     })
 }
 
@@ -145,19 +145,21 @@ impl Backend for Postgres {
             CREATE TABLE IF NOT EXISTS changes (
                 epoch BIGINT NOT NULL, ordinal BIGINT NOT NULL, weight SMALLINT NOT NULL,
                 stream TEXT COLLATE "C" NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
-                value DOUBLE PRECISION NOT NULL, quality BIGINT NOT NULL, revision BIGINT NOT NULL,
+                -- A reading is a number or text: exactly one of value and text is set.
+                value DOUBLE PRECISION, text TEXT, quality BIGINT NOT NULL, revision BIGINT NOT NULL,
                 PRIMARY KEY (epoch, ordinal));
             CREATE INDEX IF NOT EXISTS changes_key ON changes (stream, event_time, sample, epoch, ordinal);
             -- Each version of a reading is current from since_epoch until until_epoch
             -- (exclusive; NULL while current): the key's next change ends it.
             CREATE OR REPLACE VIEW versions AS
-            SELECT stream, event_time, sample, value, quality, revision, since_epoch, until_epoch
+            SELECT stream, event_time, sample, value, text, quality, revision, since_epoch,
+                until_epoch
             FROM (SELECT changes.*, epoch AS since_epoch, lead(epoch) OVER (
                     PARTITION BY stream, event_time, sample ORDER BY epoch, ordinal) AS until_epoch
                   FROM changes) history
             WHERE weight = 1;
             CREATE OR REPLACE VIEW readings AS
-            SELECT stream, event_time, sample, value, quality, revision, since_epoch
+            SELECT stream, event_time, sample, value, text, quality, revision, since_epoch
             FROM versions WHERE until_epoch IS NULL;"#
         ))?;
         let row = client.query_one(
@@ -217,8 +219,8 @@ impl Backend for Postgres {
         }
         // Binary COPY streams the feed without materializing all of history.
         let reader = client.copy_out(
-            "COPY (SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality,
-                      revision FROM changes ORDER BY epoch, ordinal) TO STDOUT BINARY",
+            "COPY (SELECT epoch, ordinal, weight, stream, event_time, sample, value, text,
+                      quality, revision FROM changes ORDER BY epoch, ordinal) TO STDOUT BINARY",
         )?;
         let types = [
             Type::INT8,
@@ -228,6 +230,7 @@ impl Backend for Postgres {
             Type::INT8,
             Type::INT8,
             Type::FLOAT8,
+            Type::TEXT,
             Type::INT8,
             Type::INT8,
         ];
@@ -241,10 +244,10 @@ impl Backend for Postgres {
                 .then(|| -> Result<_> {
                     Ok(model::Row {
                         data: Value {
-                            value: row.try_get(6)?,
-                            quality: uint(row.try_get(7)?)?,
+                            value: scalar(row.try_get(6)?, row.try_get(7)?)?,
+                            quality: uint(row.try_get(8)?)?,
                         },
-                        revision: uint(row.try_get(8)?)?,
+                        revision: uint(row.try_get(9)?)?,
                     })
                 })
                 .transpose()?;
@@ -316,8 +319,8 @@ impl Backend for Postgres {
         let mut tx = self.client.get_mut().transaction()?;
         // Rows are written in bulk: a statement per row dominated epoch time.
         let writer = tx.copy_in(
-            "COPY changes (epoch, ordinal, weight, stream, event_time, sample, value, quality,
-                 revision) FROM STDIN BINARY",
+            "COPY changes (epoch, ordinal, weight, stream, event_time, sample, value, text,
+                 quality, revision) FROM STDIN BINARY",
         )?;
         let mut log = BinaryCopyInWriter::new(
             writer,
@@ -329,6 +332,7 @@ impl Backend for Postgres {
                 Type::INT8,
                 Type::INT8,
                 Type::FLOAT8,
+                Type::TEXT,
                 Type::INT8,
                 Type::INT8,
             ],
@@ -342,7 +346,8 @@ impl Backend for Postgres {
                 &row.key.stream,
                 &row.key.time,
                 &row.key.sample,
-                &row.data.value,
+                &row.data.value.number(),
+                &row.data.value.text(),
                 &i64::from(row.data.quality),
                 &int(row.revision)?,
             ])?;
@@ -380,8 +385,8 @@ impl Backend for Postgres {
 
     fn changes(&self, epoch: u64, ordinal: u64, rows: usize) -> Result<Vec<Change>> {
         let rows = self.client.borrow_mut().query(
-            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, quality, revision
-             FROM changes WHERE (epoch, ordinal) > ($1, $2)
+            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, text, quality,
+                revision FROM changes WHERE (epoch, ordinal) > ($1, $2)
              ORDER BY epoch, ordinal LIMIT $3",
             &[&int(epoch)?, &int(ordinal)?, &limit(rows)],
         )?;
@@ -442,8 +447,8 @@ impl Backend for Postgres {
         // Conditions on stream and event_time, partition columns of the
         // view's window, are pushed below it onto changes_key.
         let mut sql = String::from(
-            "SELECT stream, event_time, sample, value, quality, revision, since_epoch, until_epoch
-             FROM versions WHERE stream = ANY($1)",
+            "SELECT stream, event_time, sample, value, text, quality, revision, since_epoch,
+                until_epoch FROM versions WHERE stream = ANY($1)",
         );
         let at = at.map(int).transpose()?;
         let mut params: Params<'_> = vec![&streams];
@@ -472,8 +477,8 @@ impl Backend for Postgres {
             .map(|row| {
                 Ok(Version {
                     reading: reading_at(row, 0)?,
-                    since_epoch: uint(row.try_get(6)?)?,
-                    until_epoch: row.try_get::<_, Option<i64>>(7)?.map(uint).transpose()?,
+                    since_epoch: uint(row.try_get(7)?)?,
+                    until_epoch: row.try_get::<_, Option<i64>>(8)?.map(uint).transpose()?,
                 })
             })
             .collect()

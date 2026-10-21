@@ -38,10 +38,11 @@ def main(module=None):
         module = load_module(directory)
     function = getattr(module, sys.argv[2])
     schema = pa.schema([
-        ("port", pa.string()), ("event_time_ns", pa.int64()),
-        ("sample_key", pa.int64()), ("value", pa.float64()), ("quality", pa.uint32()),
+        ("port", pa.string()), ("event_time_ns", pa.int64()), ("sample_key", pa.int64()),
+        ("value", pa.float64()), ("text", pa.string()), ("quality", pa.uint32()),
     ])
-    expected = {"event_time_ns": pl.Int64, "sample_key": pl.Int64, "value": pl.Float64, "quality": pl.UInt32}
+    expected = {"event_time_ns": pl.Int64, "sample_key": pl.Int64, "value": pl.Float64,
+                "text": pl.String, "quality": pl.UInt32}
     ports = None
     # One process evaluates every affected group of an operator for an epoch.
     for index in range(int(sys.argv[3])):
@@ -55,10 +56,18 @@ def main(module=None):
         with ipc.new_file(directory / f"output-{index}.arrow", schema) as writer:
             for port in ports:
                 output = result[port]
-                if not isinstance(output, pl.DataFrame) or dict(output.schema) != expected:
+                # Numeric functions may leave out the text column.
+                if isinstance(output, pl.DataFrame) and "text" not in output.columns:
+                    output = output.with_columns(pl.lit(None, pl.String).alias("text"))
+                if not isinstance(output, pl.DataFrame) or dict(output.schema) != {
+                    name: expected[name] for name in output.columns if name in expected
+                } or set(output.columns) != set(expected):
                     raise ValueError(f"{port}: expected schema {expected}, received {getattr(output, 'schema', None)}")
-                if output.null_count().sum_horizontal().item() != 0:
-                    raise ValueError("output cannot contain nulls")
+                keys = output.select("event_time_ns", "sample_key", "quality")
+                if keys.null_count().sum_horizontal().item() != 0:
+                    raise ValueError("output keys and quality cannot be null")
+                if (output["value"].is_null() == output["text"].is_null()).any():
+                    raise ValueError("each output row needs exactly one of value and text")
                 table = output.with_columns(pl.lit(port).alias("port")).select(schema.names)
                 writer.write_table(table.to_arrow().cast(schema, safe=True))
     (directory / "ports.json").write_text(json.dumps(ports))

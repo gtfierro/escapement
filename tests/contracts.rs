@@ -379,7 +379,7 @@ fn one_to_many_results_replace_complete_groups_across_ports() {
                         OutputRow {
                             time: input.group,
                             sample: 1,
-                            data: Value::new(r.reading.data.value * 2.0),
+                            data: Value::new(r.reading.data.value.number().unwrap() * 2.0),
                         },
                     ]
                 })
@@ -577,6 +577,91 @@ fn native_max_min_and_count_cover_a_window_and_retract_when_it_empties() {
     for id in ["max", "min", "count"] {
         assert_eq!(value(&snapshot, &format!("urn:derived:{id}")), None);
     }
+}
+
+#[test]
+fn text_readings_are_kept_and_native_functions_read_only_numbers() {
+    let directory = tempfile::tempdir().unwrap();
+    let operator = |id: &str, function: Function| Operator {
+        id: id.into(),
+        version: "1".into(),
+        parameters: BTreeMap::new(),
+        inputs: vec![Input::new(A, "x"), Input::new(B, "x")],
+        outputs: BTreeMap::from([("out".into(), format!("urn:derived:{id}"))]),
+        window: Window::Pointwise,
+        function,
+    };
+    let p = Plan {
+        id: "numbers".into(),
+        operators: vec![
+            operator(
+                "mean",
+                Function::Mean {
+                    port: "out".into(),
+                    per_stream: false,
+                },
+            ),
+            operator("count", Function::Count { port: "out".into() }),
+            operator(
+                "alarm",
+                Function::Threshold {
+                    port: "out".into(),
+                    above: 0.0,
+                },
+            ),
+        ],
+    };
+    {
+        let e = engine(&directory, Limits::default());
+        e.submit("admin", "numbers", Request::Activate { plan: p })
+            .unwrap();
+        ingest(&e, "fault", vec![put(A, 0, 20.0), put(B, 0, "Bad")]);
+        e.step().unwrap();
+        let snapshot = e.snapshot().unwrap();
+        assert_eq!(value(&snapshot, "urn:derived:mean"), Some(20.0));
+        assert_eq!(value(&snapshot, "urn:derived:count"), Some(1.0));
+        // One number in the group: the text reading does not count against
+        // threshold's single-row rule.
+        assert_eq!(value(&snapshot, "urn:derived:alarm"), Some(20.0));
+
+        // A window holding only text has no numeric result.
+        ingest(&e, "all text", vec![put(A, 0, "Offline")]);
+        e.step().unwrap();
+        let snapshot = e.snapshot().unwrap();
+        for id in ["mean", "count", "alarm"] {
+            assert_eq!(value(&snapshot, &format!("urn:derived:{id}")), None);
+        }
+    }
+    // Text survives reopening, in the current readings and in history.
+    let e = engine(&directory, Limits::default());
+    let snapshot = e.snapshot().unwrap();
+    let text = |stream| {
+        snapshot
+            .get(&Key::new(stream, BASE))
+            .map(|r| r.data.value.clone())
+    };
+    assert_eq!(text(A), Some(Scalar::Text("Offline".into())));
+    assert_eq!(text(B), Some(Scalar::Text("Bad".into())));
+    let history: Vec<_> = e
+        .versions(A, Range::default())
+        .unwrap()
+        .into_iter()
+        .map(|v| v.reading.data.value)
+        .collect();
+    assert_eq!(
+        history,
+        [Scalar::Number(20.0), Scalar::Text("Offline".into())]
+    );
+    assert!(matches!(
+        e.submit(
+            "sensors",
+            "nan",
+            Request::Mutations {
+                mutations: vec![put(A, 1, f64::NAN)]
+            }
+        ),
+        Err(Error::Invalid(_))
+    ));
 }
 
 #[test]

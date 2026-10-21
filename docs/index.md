@@ -79,7 +79,7 @@ The core is deliberately narrow. The application keeps responsibility for:
 
 | Abstraction | What it is | Read more |
 | --- | --- | --- |
-| Reading | A numeric value at a key `(stream, event time, sample)` | [The model](concepts/model.md) |
+| Reading | A number or text at a key `(stream, event time, sample)` | [The model](concepts/model.md) |
 | Change | A complete row with weight `+1` (insert) or `−1` (retract) | [The model](concepts/model.md) |
 | Input | "Stream *s* plays role *r* for this operator over a time interval" | [Operators and plans](concepts/operators.md) |
 | Operator | A list of inputs, a window, a function, and owned output streams | [Operators and plans](concepts/operators.md) |

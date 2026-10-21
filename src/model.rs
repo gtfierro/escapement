@@ -24,16 +24,82 @@ impl Key {
     }
 }
 
+/// A reading is a finite number or text. Any stream may hold either, so a
+/// numeric sensor's fault code ("Bad") is kept rather than dropped; what a
+/// stream is declared to hold is the integrator's metadata, not the core's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Scalar {
+    Number(f64),
+    Text(String),
+}
+
+impl Scalar {
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(value) => Some(*value),
+            Self::Text(_) => None,
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Number(_) => None,
+            Self::Text(value) => Some(value),
+        }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.number().is_none_or(f64::is_finite)
+    }
+}
+
+impl PartialEq<f64> for Scalar {
+    fn eq(&self, other: &f64) -> bool {
+        self.number() == Some(*other)
+    }
+}
+
+impl std::fmt::Display for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(value) => write!(f, "{value}"),
+            Self::Text(value) => write!(f, "{value:?}"),
+        }
+    }
+}
+
+impl From<f64> for Scalar {
+    fn from(value: f64) -> Self {
+        Self::Number(value)
+    }
+}
+
+impl From<String> for Scalar {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&str> for Scalar {
+    fn from(value: &str) -> Self {
+        Self::Text(value.into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Value {
-    pub value: f64,
+    pub value: Scalar,
     #[serde(default)]
     pub quality: u32,
 }
 
 impl Value {
-    pub fn new(value: f64) -> Self {
-        Self { value, quality: 0 }
+    pub fn new(value: impl Into<Scalar>) -> Self {
+        Self {
+            value: value.into(),
+            quality: 0,
+        }
     }
 }
 

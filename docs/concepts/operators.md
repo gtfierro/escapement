@@ -123,10 +123,12 @@ that answer against the stored rows. This one rule gives three behaviors:
   stored, nothing is published, and downstream operators find no changed input.
 
 A Python function receives a Polars frame (`role`, `stream`, `event_time_ns`,
-`sample_key`, `value`, `quality`) and a `context` dictionary holding the
+`sample_key`, `value`, `text`, `quality`) and a `context` dictionary holding the
 window's timestamp (`window_ns`), the inputs valid in the window, the
-operator's `parameters`, and the operator declaration. It returns a frame per
-port:
+operator's `parameters`, and the operator declaration. Each row sets exactly
+one of `value` (a number) and `text`, so a text reading has a null `value`,
+which Polars aggregations such as `mean` skip. It returns a frame per port, in
+the same form; a numeric function may leave out the `text` column:
 
 ```python
 import polars as pl
@@ -147,7 +149,7 @@ Functions must be **deterministic** and read **only** their declared group
 input. Wall-clock time, randomness, network reads, and state kept between
 calls all break the guarantees: replaying after a crash, recomputing after a
 correction, and running operators in parallel. The engine checks what it can,
-including ports, schema, finite values, and that each row is at the group
+including ports, schema, finite numbers, and that each row is at the group
 timestamp with a unique sample key. It cannot check purity.
 
 ## Which groups an epoch evaluates

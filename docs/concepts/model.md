@@ -17,14 +17,14 @@ chapter.
 
 ## Everything is a relation of readings
 
-The engine stores one kind of row. A **reading** is a numeric value at a key:
+The engine stores one kind of row. A **reading** is a value at a key:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `stream` | string | Which series, for example `urn:sensor:b` |
 | `time` | `i64` | Event time in UTC nanoseconds: when it was measured |
 | `sample` | `i64` | Distinguishes several values at one timestamp (default `0`) |
-| `value` | `f64` | A finite number |
+| `value` | `f64` or string | A finite number, or text such as a fault code |
 | `quality` | `u32` | An application-defined quality code (default `0`) |
 
 `(stream, time, sample)` is the **key**. A stream holds at most one current
@@ -32,6 +32,12 @@ row per key, so writing a key again replaces its value rather than appending a
 second observation. Source streams, written by your gateway, and derived
 streams, written by operators, have exactly the same shape. That is why a
 derived stream can feed another operator.
+
+Any stream may hold numbers and text side by side. A flow meter that reports
+`"Bad"` during a fault keeps that row instead of losing it. Which kind a stream
+is meant to hold is the integrator's metadata; the engine does not record it.
+Native functions read only the numbers in their input, and Python functions
+see both.
 
 We write a reading compactly as `stream@time = value`. For example, `B@2s = 30`.
 

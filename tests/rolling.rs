@@ -158,7 +158,7 @@ fn outputs(engine: &Engine) -> BTreeMap<Key, f64> {
         .unwrap()
         .all_readings()
         .filter(|r| [TRAIL, CENTER, SMOOTH].contains(&r.key.stream.as_str()))
-        .map(|r| (r.key.clone(), r.data.value))
+        .map(|r| (r.key.clone(), r.data.value.number().unwrap()))
         .collect()
 }
 

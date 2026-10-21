@@ -39,68 +39,50 @@ pub struct NativeExecutor;
 
 impl Executor for NativeExecutor {
     fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+        // Native functions read numbers; text readings do not take part.
+        let numbers = || {
+            input
+                .rows
+                .iter()
+                .filter_map(|r| r.reading.data.value.number())
+        };
         let (port, value) = match &op.function {
             Function::Mean { port, per_stream } => {
                 let values: Vec<_> = if *per_stream {
                     let mut streams = BTreeMap::<&str, Vec<f64>>::new();
                     for row in &input.rows {
-                        streams
-                            .entry(&row.reading.key.stream)
-                            .or_default()
-                            .push(row.reading.data.value);
+                        if let Some(value) = row.reading.data.value.number() {
+                            streams
+                                .entry(&row.reading.key.stream)
+                                .or_default()
+                                .push(value);
+                        }
                     }
                     streams
                         .values()
                         .map(|rows| rows.iter().sum::<f64>() / rows.len() as f64)
                         .collect()
                 } else {
-                    input
-                        .rows
-                        .iter()
-                        .map(|row| row.reading.data.value)
-                        .collect()
+                    numbers().collect()
                 };
                 let mean =
                     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64);
                 (port, mean)
             }
-            Function::Sum { port } => (
-                port,
-                (!input.rows.is_empty())
-                    .then(|| input.rows.iter().map(|r| r.reading.data.value).sum()),
-            ),
-            Function::Max { port } => (
-                port,
-                input
-                    .rows
-                    .iter()
-                    .map(|r| r.reading.data.value)
-                    .reduce(f64::max),
-            ),
-            Function::Min { port } => (
-                port,
-                input
-                    .rows
-                    .iter()
-                    .map(|r| r.reading.data.value)
-                    .reduce(f64::min),
-            ),
-            Function::Count { port } => (
-                port,
-                (!input.rows.is_empty()).then_some(input.rows.len() as f64),
-            ),
+            Function::Sum { port } => (port, numbers().reduce(|sum, value| sum + value)),
+            Function::Max { port } => (port, numbers().reduce(f64::max)),
+            Function::Min { port } => (port, numbers().reduce(f64::min)),
+            Function::Count { port } => {
+                let count = numbers().count();
+                (port, (count > 0).then_some(count as f64))
+            }
             Function::Threshold { port, above } => {
-                if input.rows.len() > 1 {
-                    return Err(invalid("threshold expects at most one row per group"));
+                let mut values = numbers();
+                let value = values.next();
+                if values.next().is_some() {
+                    return Err(invalid("threshold expects at most one number per group"));
                 }
-                (
-                    port,
-                    input
-                        .rows
-                        .first()
-                        .map(|r| r.reading.data.value)
-                        .filter(|v| v > above),
-                )
+                (port, value.filter(|v| v > above))
             }
             Function::Python { .. } => {
                 return Err(Error::Execution("Python executor not configured".into()));
@@ -157,7 +139,9 @@ fn input_batch(rows: &[&InputRow], windows: Option<Vec<i64>>) -> Result<RecordBa
         Field::new("stream", DataType::Utf8, false),
         Field::new("event_time_ns", DataType::Int64, false),
         Field::new("sample_key", DataType::Int64, false),
-        Field::new("value", DataType::Float64, false),
+        // Exactly one of value and text is set on each row.
+        Field::new("value", DataType::Float64, true),
+        Field::new("text", DataType::Utf8, true),
         Field::new("quality", DataType::UInt32, false),
         Field::new("context", DataType::Utf8, false),
     ];
@@ -188,7 +172,12 @@ fn input_batch(rows: &[&InputRow], windows: Option<Vec<i64>>) -> Result<RecordBa
         )),
         Arc::new(Float64Array::from(
             rows.iter()
-                .map(|r| r.reading.data.value)
+                .map(|r| r.reading.data.value.number())
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            rows.iter()
+                .map(|r| r.reading.data.value.text())
                 .collect::<Vec<_>>(),
         )),
         Arc::new(UInt32Array::from(
@@ -473,6 +462,7 @@ fn read_output(reader: FileReader<File>, ports: &[String]) -> Result<Output> {
         ("event_time_ns", DataType::Int64),
         ("sample_key", DataType::Int64),
         ("value", DataType::Float64),
+        ("text", DataType::Utf8),
         ("quality", DataType::UInt32),
     ];
     if reader.schema().fields().len() != expected.len()
@@ -491,16 +481,29 @@ fn read_output(reader: FileReader<File>, ports: &[String]) -> Result<Output> {
         .collect();
     for batch in reader {
         let batch = batch?;
-        if batch.columns().iter().any(|array| array.null_count() != 0) {
-            return Err(invalid("null worker output"));
-        }
         // Types were checked against the schema above.
         let ports = batch.column(0).as_string::<i32>();
         let times = batch.column(1).as_primitive::<Int64Type>();
         let samples = batch.column(2).as_primitive::<Int64Type>();
         let values = batch.column(3).as_primitive::<Float64Type>();
-        let qualities = batch.column(4).as_primitive::<UInt32Type>();
+        let texts = batch.column(4).as_string::<i32>();
+        let qualities = batch.column(5).as_primitive::<UInt32Type>();
+        if [0, 1, 2, 5]
+            .iter()
+            .any(|&column| batch.column(column).null_count() != 0)
+        {
+            return Err(invalid("null worker output"));
+        }
         for index in 0..batch.num_rows() {
+            let value = match (values.is_valid(index), texts.is_valid(index)) {
+                (true, false) => Scalar::Number(values.value(index)),
+                (false, true) => Scalar::Text(texts.value(index).into()),
+                _ => {
+                    return Err(invalid(
+                        "worker output rows need exactly one of value and text",
+                    ));
+                }
+            };
             output
                 .get_mut(ports.value(index))
                 .ok_or_else(|| invalid("unknown output port"))?
@@ -508,7 +511,7 @@ fn read_output(reader: FileReader<File>, ports: &[String]) -> Result<Output> {
                     time: times.value(index),
                     sample: samples.value(index),
                     data: Value {
-                        value: values.value(index),
+                        value,
                         quality: qualities.value(index),
                     },
                 });

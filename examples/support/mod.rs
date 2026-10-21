@@ -229,7 +229,7 @@ pub fn plan(python: bool) -> Plan {
     }
 }
 
-pub fn put(stream: &str, minute: i64, value: f64) -> Mutation {
+pub fn put(stream: &str, minute: i64, value: impl Into<Scalar>) -> Mutation {
     // `minute` is relative to BASE; sample key defaults to zero. Using the same
     // stream/time/sample key again changes the existing logical observation.
     Mutation::Put {
@@ -249,7 +249,7 @@ pub fn ingest(engine: &Engine, id: &str, mutations: Vec<Mutation>) -> Receipt {
 }
 pub fn value(snapshot: &Snapshot, stream: &str) -> Option<f64> {
     // Every derived result in this fixture is anchored at bucket start, sample 0.
-    snapshot.get(&Key::new(stream, BASE)).map(|r| r.data.value)
+    snapshot.get(&Key::new(stream, BASE)).and_then(|r| r.data.value.number())
 }
 
 pub fn graph_without_b(mut plan: Plan) -> Plan {

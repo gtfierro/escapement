@@ -186,7 +186,7 @@ fn assert_outputs(engine: &Engine, expected: &BTreeMap<Key, f64>) {
     let actual: BTreeMap<_, _> = snapshot
         .all_readings()
         .filter(|r| [R, S, RA, SA, TOTAL].contains(&r.key.stream.as_str()))
-        .map(|r| (r.key.clone(), r.data.value))
+        .map(|r| (r.key.clone(), r.data.value.number().unwrap()))
         .collect();
     assert_eq!(
         actual.keys().collect::<Vec<_>>(),
@@ -741,7 +741,7 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
         let versions = engine.versions(stream, range).unwrap();
         versions
             .into_iter()
-            .map(|v| (v.reading.data.value, v.since_epoch, v.until_epoch))
+            .map(|v| (v.reading.data.value.number().unwrap(), v.since_epoch, v.until_epoch))
             .collect()
     };
     assert_eq!(history(B, 3), [(30.0, 1, Some(2)), (20.0, 2, None)]);

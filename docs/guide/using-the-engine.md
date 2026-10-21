@@ -96,7 +96,7 @@ assert engine.ingest("gateway", "batch-1", batch) == receipt
 
 `Mutation.put` inserts or corrects a key. `Mutation.delete` removes one.
 Both take an optional `sample_key`, and `put` takes an optional `quality`. A
-request may not repeat a key, and values must be finite.
+request may not repeat a key. A value is a finite number or a string.
 
 ## 5. Drive epochs
 

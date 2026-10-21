@@ -21,7 +21,19 @@ mod postgres;
 // the older one. The SQL lives in a backend: DuckDB, or PostgreSQL with the
 // `postgres` feature. Both hold the same tables and views.
 // 7: plans carry per-operator inputs instead of shared bindings.
-const SCHEMA_VERSION: u32 = 7;
+// 8: readings are numbers or text, in the value and text columns.
+const SCHEMA_VERSION: u32 = 8;
+
+/// A stored reading from its value and text columns, exactly one of them set.
+fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
+    match (value, text) {
+        (Some(value), None) => Ok(Scalar::Number(value)),
+        (None, Some(text)) => Ok(Scalar::Text(text)),
+        _ => Err(invalid(
+            "a stored reading needs exactly one of value and text",
+        )),
+    }
+}
 
 /// 128 bits of SHA-256: ample to tell a genuine retry from a reused ID.
 pub(crate) fn request_digest(payload: &[u8]) -> [u8; 16] {

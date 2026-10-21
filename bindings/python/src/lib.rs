@@ -100,6 +100,40 @@ fn timeout(seconds: f64) -> PyResult<Duration> {
         .map_err(|_| PyValueError::new_err("timeout must be finite, nonnegative and representable"))
 }
 
+/// A reading's value: a float, or a str for text.
+#[derive(Clone, FromPyObject, IntoPyObject, IntoPyObjectRef)]
+enum Scalar {
+    Text(String),
+    Number(f64),
+}
+
+impl From<core::Scalar> for Scalar {
+    fn from(value: core::Scalar) -> Self {
+        match value {
+            core::Scalar::Number(value) => Self::Number(value),
+            core::Scalar::Text(value) => Self::Text(value),
+        }
+    }
+}
+
+impl From<Scalar> for core::Scalar {
+    fn from(value: Scalar) -> Self {
+        match value {
+            Scalar::Number(value) => Self::Number(value),
+            Scalar::Text(value) => Self::Text(value),
+        }
+    }
+}
+
+impl std::fmt::Display for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(value) => write!(f, "{value}"),
+            Self::Text(value) => write!(f, "{value:?}"),
+        }
+    }
+}
+
 /// A source upsert or deletion, identified by stream, time and sample key.
 #[pyclass(name = "Mutation", module = "escapement._native", frozen)]
 struct Mutation {
@@ -110,11 +144,20 @@ struct Mutation {
 impl Mutation {
     #[staticmethod]
     #[pyo3(signature = (stream, event_time_ns, value, *, sample_key=0, quality=0))]
-    fn put(stream: String, event_time_ns: i64, value: f64, sample_key: i64, quality: u32) -> Self {
+    fn put(
+        stream: String,
+        event_time_ns: i64,
+        value: Scalar,
+        sample_key: i64,
+        quality: u32,
+    ) -> Self {
         Self {
             inner: core::Mutation::Put {
                 key: key(stream, event_time_ns, sample_key),
-                data: core::Value { value, quality },
+                data: core::Value {
+                    value: value.into(),
+                    quality,
+                },
             },
         }
     }
@@ -138,7 +181,7 @@ struct Reading {
     stream: String,
     event_time_ns: i64,
     sample_key: i64,
-    value: f64,
+    value: Scalar,
     quality: u32,
     revision: u64,
 }
@@ -149,7 +192,7 @@ impl From<core::Reading> for Reading {
             stream: row.key.stream,
             event_time_ns: row.key.time,
             sample_key: row.key.sample,
-            value: row.data.value,
+            value: row.data.value.into(),
             quality: row.data.quality,
             revision: row.revision,
         }
@@ -173,7 +216,7 @@ struct Version {
     stream: String,
     event_time_ns: i64,
     sample_key: i64,
-    value: f64,
+    value: Scalar,
     quality: u32,
     revision: u64,
     since_epoch: u64,
@@ -187,7 +230,7 @@ impl From<core::Version> for Version {
             stream: row.key.stream,
             event_time_ns: row.key.time,
             sample_key: row.key.sample,
-            value: row.data.value,
+            value: row.data.value.into(),
             quality: row.data.quality,
             revision: row.revision,
             since_epoch: version.since_epoch,
@@ -236,10 +279,10 @@ impl Snapshot {
         to_python(py, &self.inner.plan)
     }
     #[pyo3(signature = (stream, event_time_ns, *, sample_key=0))]
-    fn value(&self, stream: String, event_time_ns: i64, sample_key: i64) -> Option<f64> {
+    fn value(&self, stream: String, event_time_ns: i64, sample_key: i64) -> Option<Scalar> {
         self.inner
             .get(&key(stream, event_time_ns, sample_key))
-            .map(|r| r.data.value)
+            .map(|r| r.data.value.clone().into())
     }
     #[pyo3(signature = (stream=None))]
     fn readings(&self, py: Python<'_>, stream: Option<String>) -> Vec<Reading> {

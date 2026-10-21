@@ -165,6 +165,30 @@ class BindingsTest(unittest.TestCase):
             self.assertEqual(snapshot.value("urn:count", 12), 1)
             self.assertIsNone(snapshot.value("urn:count", 13))
 
+    def test_text_readings_round_trip_and_natives_skip_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sensors.duckdb"
+            p = Plan("count", [Operator(
+                id="count", inputs=[Input("urn:example:A", "x")], outputs={"out": "urn:count"},
+                function=Native.count("out"), window=FixedBucket(10),
+            )])
+            with Engine(path) as engine:
+                engine.activate("deploy", p)
+                engine.ingest("source", "mixed", [
+                    Mutation.put("urn:example:A", 1, 20.5), Mutation.put("urn:example:A", 2, "Bad"),
+                ])
+                engine.step()
+                snapshot = engine.snapshot()
+                self.assertEqual(snapshot.value("urn:example:A", 2), "Bad")
+                self.assertEqual(snapshot.value("urn:count", 0), 1)
+                self.assertEqual([row.value for row in engine.query("urn:example:A")], [20.5, "Bad"])
+                change = next(c for c in engine.changes() if c["row"]["key"]["time"] == 2)
+                self.assertEqual(change["row"]["data"]["value"], "Bad")
+            with Engine(path) as reopened:
+                self.assertEqual(reopened.snapshot().value("urn:example:A", 2), "Bad")
+                version, = reopened.versions("urn:example:A", start=2)
+                self.assertEqual(version.value, "Bad")
+
     def test_preview_reports_a_rebuild_without_accepting_it(self):
         with Engine(":memory:") as engine:
             engine.activate("deploy", plan())

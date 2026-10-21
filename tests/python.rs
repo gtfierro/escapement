@@ -107,6 +107,48 @@ fn custom_plan(directory: &tempfile::TempDir, code: &str) -> Plan {
     p
 }
 
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn python_functions_read_and_write_text_readings() {
+    let directory = tempfile::tempdir().unwrap();
+    // A text reading arrives with a null value; the function reports it as
+    // text, and the mean of the numbers otherwise.
+    let code = r#"import polars as pl
+from escapement import emit
+
+def run(frame, context):
+    texts = frame.filter(pl.col("text").is_not_null())
+    if texts.height:
+        return {"mean": emit(context, "fault: " + ",".join(sorted(texts["text"])))}
+    return {"mean": emit(context, frame["value"].mean())}
+"#;
+    let e = Engine::open(
+        directory.path().join("python.duckdb"),
+        Limits::default(),
+        Arc::new(PythonExecutor::new(python())),
+    )
+    .unwrap();
+    e.submit(
+        "admin",
+        "plan",
+        Request::Activate {
+            plan: custom_plan(&directory, code),
+        },
+    )
+    .unwrap();
+    ingest(&e, "numbers", vec![put(A, 1, 20.0), put(B, 3, 30.0)]);
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(25.0));
+
+    ingest(&e, "fault", vec![put(B, 3, "Bad")]);
+    e.step().unwrap();
+    let snapshot = e.snapshot().unwrap();
+    assert_eq!(
+        snapshot.get(&Key::new(R, BASE)).unwrap().data.value,
+        Scalar::Text("fault: Bad".into())
+    );
+}
+
 const PRELUDE: &str = "import polars as pl\nSCHEMA = {'event_time_ns':pl.Int64,'sample_key':pl.Int64,'value':pl.Float64,'quality':pl.UInt32}\n";
 
 #[test]
@@ -749,7 +791,7 @@ fn parameters_reach_both_modes_typed_and_a_new_value_rebuilds_history() {
         ingest(&e, "reading", vec![put(A, 0, 10.0), put(A, 1, 20.0)]);
         e.step().unwrap();
         // The window at minute 1 reads both readings: mean 15, scaled by 2.
-        let at = |e: &Engine| e.snapshot().unwrap().get(&Key::new(R, BASE + MINUTE)).map(|r| r.data.value);
+        let at = |e: &Engine| e.snapshot().unwrap().get(&Key::new(R, BASE + MINUTE)).and_then(|r| r.data.value.number());
         assert_eq!(at(&e), Some(30.0));
 
         // A new version with a new value rebuilds history without new data.

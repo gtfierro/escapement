@@ -57,6 +57,10 @@ either empty or greater than E. No separate history is written, and there is no
 "current table" that could drift out of sync with the log. A correction ends one
 version and starts the next in the same epoch. A deletion only ends one.
 
+A reading's value is in one of two columns: `value` for a number, `text` for
+text. Exactly one is set on each row, so a stream that switches between the two
+keeps one history.
+
 The other tables are small bookkeeping:
 
 | Table | Holds |
