@@ -186,9 +186,9 @@ received at epoch E. Call it on those inputs to walk upstream.
 
 | Exception | Raised when |
 | --- | --- |
-| `ValidationError` (`ValueError`) | a request, plan, or function output breaks a contract |
+| `ValidationError` (`ValueError`) | a request, plan, or function output breaks a contract, including a request over `max_mutations` or `max_request_bytes` |
 | `RetryConflictError` (`ValueError`) | a retry identity is reused with different content |
-| `CapacityError` | an admission limit is hit: pending requests, request bytes, rows, or groups |
+| `CapacityError` | the inbox is full (`max_pending_requests`; retry later), or an epoch exceeds its input-row, group or output-row limit (raise the limit) |
 | `PendingError` (`TimeoutError`) | `read_after` timed out before the receipt was applied |
 | `ExecutionError` | a function failed; the epoch published nothing |
 | `BusyError` | another epoch is already running |

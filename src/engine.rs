@@ -89,7 +89,8 @@ impl Engine {
         match &mut request {
             Request::Mutations { mutations } => {
                 if mutations.len() > self.limits.max_mutations {
-                    return Err(Error::Capacity("mutations per request".into()));
+                    // Too large to ever be accepted, so not a capacity error to retry.
+                    return Err(invalid("request has more mutations than max_mutations"));
                 }
                 let mut keys = BTreeSet::new();
                 for mutation in mutations {

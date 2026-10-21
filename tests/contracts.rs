@@ -187,7 +187,8 @@ fn request_and_computation_limits_fail_without_partial_publication() {
                     mutations: vec![put(A, 1, 1.0), put(A, 6, 2.0)]
                 }
             ),
-            Err(Error::Capacity(_))
+            // Retrying cannot help an oversized request.
+            Err(Error::Invalid(_))
         ));
         assert!(e.step().unwrap().is_none());
     }

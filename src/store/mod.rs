@@ -318,7 +318,7 @@ impl Store {
             };
         }
         if payload.len() > limits.max_request_bytes {
-            return Err(Error::Capacity("request bytes".into()));
+            return Err(invalid("request is larger than max_request_bytes"));
         }
         let sequence = self.next_seq;
         if sequence - self.snapshot.applied > limits.max_pending_requests as u64 {
