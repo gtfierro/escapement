@@ -28,7 +28,8 @@ engine = Engine(database, workers=4)
 One `Engine` owns one database file. A second owner, in this process or
 another, is refused. Share the one engine across threads instead: its calls
 release the GIL, so ingestion and queries can run while another thread
-computes. `":memory:"` opens a throwaway database. Close the engine with
+computes. `":memory:"` opens a throwaway database, and a `postgres://` URL
+keeps the database in PostgreSQL ([storage](../concepts/storage.md#postgresql)). Close the engine with
 `engine.close()`, or use it as a context manager.
 
 ## 2. Declare a plan

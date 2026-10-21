@@ -20,6 +20,11 @@ sha2 = "0.10"
 thiserror = "2"
 tempfile = "3"
 imbl = "6"
+postgres = { version = "0.19", optional = true }
+
+[features]
+# A PostgreSQL store, opened with a postgres:// URL in place of a database path.
+postgres = ["dep:postgres"]
 
 [dev-dependencies]
 # Examples and tests resolve their RDF fixture into operator inputs; the core does not.

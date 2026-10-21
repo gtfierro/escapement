@@ -2,11 +2,11 @@
 
 This page states the exact contracts of the implemented API. For a guided tour, see [Using the engine](../guide/using-the-engine.md). For the ideas behind it, see the [concepts chapters](../concepts/model.md).
 
-The engine implements the atomic-epoch contract in [CORE.md](../../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one DuckDB transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations (each key's current version) by replaying `changes`, and replays accepted, unapplied requests.
+The engine implements the atomic-epoch contract in [CORE.md](../../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one database transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations (each key's current version) by replaying `changes`, and replays accepted, unapplied requests.
 
 ## Interfaces
 
-`Engine::open(path, limits, executor)` opens one database owner. Share that `Engine` across threads with `Arc`; a second owner is rejected by a file lock, including within the same process. In-memory databases use `:memory:`. Dropping an engine releases ownership. Current schemas are versioned but migrations are not implemented.
+`Engine::open(path, limits, executor)` opens one database owner. Share that `Engine` across threads with `Arc`; a second owner is rejected by a file lock, including within the same process. In-memory databases use `:memory:`. With the `postgres` cargo feature (on in the Python wheel), a `postgres://` or `postgresql://` URL opens a PostgreSQL store instead, owned through a session advisory lock; see [storage](../concepts/storage.md#postgresql). Dropping an engine releases ownership. Current schemas are versioned but migrations are not implemented.
 
 | Method | Contract |
 | --- | --- |

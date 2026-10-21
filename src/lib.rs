@@ -40,6 +40,9 @@ pub enum Error {
     Poisoned,
     #[error(transparent)]
     Database(#[from] duckdb::Error),
+    #[cfg(feature = "postgres")]
+    #[error(transparent)]
+    Postgres(#[from] postgres::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]

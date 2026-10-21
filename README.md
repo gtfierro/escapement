@@ -6,7 +6,7 @@ metadata edits that move sensors between rooms. You declare each computation,
 its inputs, and the streams it owns. The engine stores readings, recomputes only
 the groups a change affects, and publishes inputs and outputs together in one
 atomic **epoch**. It is a Rust library with Python bindings. State is held in
-memory and persisted in DuckDB.
+memory and persisted in DuckDB or, optionally, PostgreSQL.
 
 The name comes from the clock mechanism that holds a gear train back and
 releases it one tick at a time. The engine does the same with accepted work:
@@ -62,7 +62,10 @@ DAG, Python/Polars functions, and a consumer. Use `--ticks 12 --interval 0.25`
 for a finite run.
 
 `cargo test` alone runs the Rust-only suite. The Python-dependent tests are
-ignored unless requested and need `uv sync`. Dependencies are pinned in
+ignored unless requested and need `uv sync`. The PostgreSQL store is checked
+against DuckDB by `ESCAPEMENT_TEST_POSTGRES=postgres://... cargo test --locked
+--features postgres --test postgres -- --ignored`, each test in a new schema of
+that database. Dependencies are pinned in
 `Cargo.lock` and `uv.lock`. This slice was tested with Rust 1.99 and Python 3.13
 on macOS.
 

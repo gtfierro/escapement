@@ -74,6 +74,37 @@ last change, which gives what `readings` would without its window's sort over
 all of history. Requests still in `pending` are simply the next epoch's input.
 Recovery needs no separate replay log and no checkpoint.
 
+### PostgreSQL
+
+The same tables and views can live in PostgreSQL. Open the engine with a URL
+in place of a path:
+
+```python
+Engine("postgres://user@host/plant?options=-csearch_path%3Descapement")
+```
+
+The tables go in the connection's current schema, which must exist; choose it
+with `search_path` as above to keep several stores in one database. Everything
+above holds unchanged: one epoch is one transaction, opening replays `changes`
+(streamed with binary `COPY`), and the history API reads the `versions` view.
+The differences are in the schema, not the logical relation:
+
+- **Ownership.** The engine holds a session advisory lock on its database and
+  schema. A second engine, in this process or another, is refused. The lock is
+  released when the connection closes, including when the owner exits.
+- **Indexes.** `changes` has a primary key on `(epoch, ordinal)` for the
+  feed cursor and an index on `(stream, event_time, sample, epoch, ordinal)`
+  that history reads use below the view's window. Maintaining them makes
+  publishing slower than in DuckDB.
+- **Types.** PostgreSQL has no unsigned integers, so epochs, sequences,
+  revisions and qualities are `BIGINT`. Sorted text collates as `"C"`, so
+  results come back in the same byte order as from DuckDB.
+
+The PostgreSQL client is built with the `postgres` cargo feature, which the
+Python wheel enables. Connections are unencrypted (no TLS), and a lost
+connection fails the engine's next call rather than reconnecting: reopen the
+engine to recover.
+
 ## Reading history
 
 Three calls cover the history API. All of them take a half-open event-time

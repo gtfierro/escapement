@@ -18,7 +18,9 @@ through an `Executor` and stages their writes into a candidate `Snapshot`.
 | --- | --- |
 | `src/model.rs` | Keys, readings, inputs, plans, snapshots, changes and reports |
 | `src/engine.rs` | Admission validation, bounded epoch orchestration, reads and feeds |
-| `src/store.rs` | DuckDB schema, retry identities, recovery, atomic publication and owner lock |
+| `src/store/mod.rs` | Retry identities, stream ownership, recovery and atomic publication over a backend |
+| `src/store/duckdb.rs` | DuckDB schema, bulk appends, feed replay and the owner file lock |
+| `src/store/postgres.rs` | PostgreSQL schema, binary COPY, feed replay and the owner advisory lock (`postgres` feature) |
 | `src/plan.rs` | Plan validation, stream ownership and dependency compilation |
 | `src/scheduler.rs` | Affected groups, ready tasks, staged relations, recompute and diff |
 | `src/executor.rs` | Native functions and bounded subprocess/Arrow execution |
