@@ -54,8 +54,7 @@ plan = Plan(id="plan-1", operators=[room_mean])
 In practice, input lists come from a metadata query, such as "which sensors
 are in room R". The examples include
 [`resolve_turtle`](../../examples/rdf_selection.py), which runs SPARQL over a
-Turtle file with rdflib and returns each room's list. The Acquirium bridge
-provides `inputs_from_frame` for query results already in a Polars frame.
+Turtle file with rdflib and returns each room's list.
 Validity bounds are event times: `valid_from=0, valid_to=None` means "from
 1970 onward". Omitting `valid_from` means "always".
 

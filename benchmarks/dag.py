@@ -42,9 +42,9 @@ def build(config):
     return Plan("benchmark", operators), terminals
 
 
-def verify(processor, config, expected, terminals):
+def verify(engine, config, expected, terminals):
     """Compare every source and terminal row against a simple independent oracle."""
-    snapshot = processor.snapshot()
+    snapshot = engine.snapshot()
     for index in range(config.streams):
         stream = source_stream(index)
         wanted = {time: value for (name, time), value in expected.items() if name == stream}

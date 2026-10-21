@@ -53,8 +53,8 @@ dependents, are recomputed.
 
 The example deliberately makes every input valid from event time zero. This
 exercise therefore reinterprets retained history. A prospective move needs old
-and new effective-time intervals; see the
-[bridge contract](../reference/acquirium.md#metadata-and-deployment).
+and new effective-time intervals; see
+[point-in-time graph snapshots](../design/intended-use.md#point-in-time-graph-snapshots).
 
 ## Keep the database
 

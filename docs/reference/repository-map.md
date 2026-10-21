@@ -28,7 +28,6 @@ through an `Executor` and stages their writes into a candidate `Snapshot`.
 | `src/bin/escapement.rs` | Synchronous local JSON command driver |
 | `bindings/python/src/lib.rs` | PyO3 objects and GIL-releasing Rust calls |
 | `python/escapement/__init__.py` | Typed data-only declarations and native API exports |
-| `python/escapement/acquirium.py` | Numeric batch normalization, background ownership and Arrow reads |
 | `python/worker.py` | Load pinned function bytes and translate Arrow group input/output |
 | `python/client.py` | Client for the local command driver |
 | `examples/first_soft_sensor.py` | First book lesson: native graph-selected mean, correction and reopen |
@@ -50,7 +49,6 @@ through an `Executor` and stages their writes into a candidate `Snapshot`.
 | Process exits around commit and durable recovery | `tests/recovery.rs` |
 | Background lifecycle, retry and bounded timing reports | `tests/processor.rs` |
 | Binding and command-client behavior | `python/test_bindings.py`, `python/test_client.py` |
-| Bridge normalization, persistence and metadata repair | `python/test_acquirium.py` |
 | Live DAG correctness | `python/test_live_example.py` |
 | Load deadlines, measurement boundaries, rejection and independent result checks | `python/test_benchmarks.py` |
 

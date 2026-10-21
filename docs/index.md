@@ -112,8 +112,8 @@ Implemented today: a single-node Rust library with PyO3 bindings, pointwise and
 fixed-bucket operators, native and Python/Polars functions, per-operator inputs
 with effective-time validity, corrections and deletions, parallel
 operator execution, atomic publication in DuckDB, history queries, provenance
-feeds, a background processor, and a numeric
-[Acquirium bridge](reference/acquirium.md).
+feeds, and a background processor.
+[Design and intended use](design/intended-use.md) explains how to build on it.
 
 Not yet implemented: SQL operators, pooled Python workers,
 tiered or archived history, a network service, and independently committing

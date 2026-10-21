@@ -136,6 +136,3 @@ bundles.
   to add incremental sums, counts and means under the same change equation.
 - **Independent component commits**, so a slow repair does not delay unrelated live
   outputs; see the [semantic core](../../CORE.md).
-- **Acquirium integration:** a durable ingestion relay, a deployment controller,
-  derived-query routing, and a provenance graph that mirrors `epochs` outside the
-  source graphs selections are resolved from.

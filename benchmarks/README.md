@@ -1,7 +1,6 @@
 # Local load experiments
 
-These are small, repeatable experiments for the embedded engine and Acquirium
-wrapper. The [Acquirium paper, §6.5](https://gtf.fyi/papers/acquirium2026saka.pdf)
+These are small, repeatable experiments for the embedded engine. The [Acquirium paper, §6.5](https://gtf.fyi/papers/acquirium2026saka.pdf)
 motivates two axes: concurrent lightweight apps and composed chain depth. Here,
 fanout uses independent thresholds; chains use a sum followed by identity sums,
 rather than the paper's increments. Each operator lists its inputs, as an
@@ -200,13 +199,15 @@ load experiments can be added as separate workloads once these baselines are use
 ## Runtime stats without this harness
 
 ```python
-from escapement.acquirium import AcquiriumProcessor
+from escapement import Engine
 
-with AcquiriumProcessor("sensors.duckdb", report_capacity=1024) as processor:
+with Engine("sensors.duckdb") as engine:
+    processor = engine.start(report_capacity=1024)
     status = processor.status()
     print(status["engine"]["pending_requests"], status["stats"])
     reports = processor.take_reports()  # Drain diagnostic history; counters stay.
     timestamp_ns = processor.clock_ns()  # Same origin as completed_ns in reports.
+    processor.stop()  # The processor holds the engine until it stops.
 ```
 
 The native Python API also accepts `Engine.start(report_capacity=...)`; Rust uses

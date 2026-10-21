@@ -51,7 +51,6 @@ cargo run --locked --example demo            # eight-step correctness scenario i
 uv run --locked python examples/demo.py      # the same scenario from Python
 uv run --locked python -m examples.live      # live RDF-selected DAG; Ctrl-C to stop
 uv run --locked python -m unittest discover -s python -p test_bindings.py
-uv run --locked python -m unittest discover -s python -p test_acquirium.py
 ```
 
 The [demos](examples/demo.rs) select temperature sensors from a Brick RDF
@@ -82,7 +81,7 @@ uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.to
 | --- | --- |
 | [Semantic core](CORE.md) | The selected baseline: change algebra, epoch commit, provenance, and the conditions for parallel execution |
 | [API contracts](docs/reference/api.md) | Exact interfaces, validation, bounds, and limitations |
-| [Acquirium bridge](docs/reference/acquirium.md) | Numeric bridge, background processing, server hooks, and migration boundaries |
+| [Design and intended use](docs/design/intended-use.md) | Why the engine is shaped this way, and how to build processing semantics on it |
 | [Decisions and future work](docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows (now implemented), tiered history, completeness, and upgrades |
 
 ## Scope

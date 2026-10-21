@@ -25,7 +25,6 @@ project:
         - file: docs/tutorials/live-dataflow.md
     - title: How-to guides
       children:
-        - file: docs/how-to/acquirium-integration.md
         - file: benchmarks/README.md
           title: Run load experiments
         - file: docs/how-to/build-the-book.md
@@ -34,8 +33,6 @@ project:
         - file: docs/reference/api.md
           title: API contracts
         - file: docs/reference/data-model.md
-        - file: docs/reference/acquirium.md
-          title: Acquirium bridge contracts
         - file: docs/reference/repository-map.md
     - title: Design
       children:

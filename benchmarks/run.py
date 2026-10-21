@@ -13,14 +13,18 @@ import sys
 import tempfile
 import time
 
-from escapement import CapacityError, build_info
-from escapement.acquirium import AcquiriumProcessor
+from escapement import CapacityError, Engine, build_info
 
 from .config import load
 from .dag import build, verify
 from .load import Generator
 from .metrics import correlate, distribution, write_csv, write_json
 from .progress import Progress
+
+
+def submit(engine, request_id, mutations):
+    """One ingest request. A seam for tests: native methods cannot be patched."""
+    return engine.ingest("benchmark", request_id, mutations)
 
 
 class Collector:
@@ -127,7 +131,7 @@ def run(config, output, *, keep_database=False, progress=False):
     })
     temporary = tempfile.TemporaryDirectory(prefix="escapement-benchmark-")
     database = (output if keep_database else Path(temporary.name)) / "state.duckdb"
-    processor = None
+    engine = processor = None
     collector = None
     requests = []
     baseline = None
@@ -145,23 +149,23 @@ def run(config, output, *, keep_database=False, progress=False):
         plan, terminals = build(config)
         setup["plan_ms"] = (time.perf_counter() - started) * 1000
         write_json(output / "plan.json", plan.to_dict())
-        processor = AcquiriumProcessor(
+        engine = Engine(
             database, workers=config.workers, epoch_requests=config.epoch_requests,
-            max_pending_requests=config.max_pending_requests, interval=config.interval,
-            report_capacity=config.report_capacity,
+            max_pending_requests=config.max_pending_requests,
         )
+        processor = engine.start(interval=config.interval, report_capacity=config.report_capacity)
         collector = Collector(processor, config.sample_interval)
         started = time.perf_counter()
-        deployment = processor.activate("deploy", plan)
-        processor.wait(deployment, timeout=config.drain_timeout)
+        deployment = engine.activate("deploy", plan)
+        processor.read_after(deployment, timeout=config.drain_timeout)
         collector.drain(config.drain_timeout)
         setup["activation_ms"] = (time.perf_counter() - started) * 1000
         generator = Generator(config)
         for index in range(config.warmup_batches):
-            table, rows = generator.batch(index)
-            receipt = processor.ingest_arrow("benchmark", f"warmup-{index}", table)
+            mutations, rows = generator.batch(index)
+            receipt = submit(engine, f"warmup-{index}", mutations)
             generator.accept(rows)
-            processor.wait(receipt, timeout=config.drain_timeout)
+            processor.read_after(receipt, timeout=config.drain_timeout)
             collector.drain(config.drain_timeout)
 
         baseline = processor.status()["stats"]
@@ -182,14 +186,14 @@ def run(config, output, *, keep_database=False, progress=False):
             else:
                 collector.poll()
             # Generate after the schedule deadline: scheduling latency therefore
-            # includes generation; admission latency starts at the wrapper call.
-            table, rows = generator.batch(config.warmup_batches + index)
+            # includes generation; admission latency starts at the ingest call.
+            mutations, rows = generator.batch(config.warmup_batches + index)
             record = {"batch": index, "rows": len(rows), "scheduled_ns": scheduled,
                       "started_ns": processor.clock_ns(), "returned_ns": None,
                       "sequence": None, "rejected": False}
             requests.append(record)
             try:
-                receipt = processor.ingest_arrow("benchmark", f"load-{index}", table)
+                receipt = submit(engine, f"load-{index}", mutations)
                 record["sequence"] = receipt.sequence
                 generator.accept(rows)
             except CapacityError:
@@ -211,7 +215,7 @@ def run(config, output, *, keep_database=False, progress=False):
         if collector.progress is not None:
             collector.progress.phase = "drained"
             collector.progress(last_status, finish, collector.reports, force=True)
-        verify(processor, config, generator.expected, terminals)
+        verify(engine, config, generator.expected, terminals)
         correct = True
     except (Exception, KeyboardInterrupt) as failure:
         error = f"{type(failure).__name__}: {failure}"
@@ -226,7 +230,13 @@ def run(config, output, *, keep_database=False, progress=False):
             try:
                 # Work already executing must finish; there is no hard native
                 # cancellation deadline. A failed run does not drain its queue.
-                processor.close(drain=error is None)
+                processor.stop(drain=error is None)
+                engine.close()
+                # A stopped processor still holds the engine and its Python
+                # workers; release it so the workers exit and are counted.
+                processor = None
+                if collector is not None:
+                    collector.processor = None
             except Exception as failure:
                 error = error or f"shutdown: {failure}"
             closed_usage = usage()

@@ -1,7 +1,7 @@
 """Poll committed snapshots and display the latest derived history."""
 from datetime import datetime, timezone
 
-from escapement.acquirium import AcquiriumProcessor
+from escapement import Engine, Processor
 
 from .dag import HIGH_TEMPERATURE_ALARM, HOTTEST_ROOM, ROOM_R_MEAN, ROOM_S_MEAN
 
@@ -12,13 +12,13 @@ def temperature(value):
     return f"{value:.2f}"
 
 
-def display(processor: AcquiriumProcessor, previous_epoch: int) -> int:
+def display(engine: Engine, processor: Processor, previous_epoch: int) -> int:
     status = processor.status()
     if status["error"] is not None:
         raise RuntimeError(f"Processing paused: {status['error']}")
 
     # All values in this display come from one pinned, committed epoch.
-    snapshot = processor.snapshot()
+    snapshot = engine.snapshot()
     if snapshot.epoch == previous_epoch:
         return previous_epoch
     recent = snapshot.query(HOTTEST_ROOM, limit=3, descending=True)

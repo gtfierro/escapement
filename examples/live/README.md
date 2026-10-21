@@ -32,9 +32,9 @@ Read these files in order:
 
 The producer runs on a Python thread, the engine has its own Rust background
 driver, and the consumer reads on the main thread. They share one database owner.
-This uses the Acquirium batch adapter locally; no Acquirium server, Ray cluster,
-broker, or network transport is required. Stream IDs are readable demo URIs;
-Acquirium supplies its canonical registered references in a real integration.
+It uses the engine directly; no server, broker, or network transport is
+required. Stream IDs are readable demo URIs; an integrator such as Acquirium
+supplies its own stream references in a real integration.
 The Turtle/SPARQL query runs in rdflib, outside the engine, which only receives
 the resulting input lists.
 
@@ -60,7 +60,7 @@ and print an error; another edit retries deployment.
 
 This deliberately applies each resolution from event time zero, repairing all
 retained history. Prospective changes require effective-time intervals; see
-[the integration guide](../../docs/reference/acquirium.md). Function code is pinned by digest;
+[point-in-time graph snapshots](../../docs/design/intended-use.md#point-in-time-graph-snapshots). Function code is pinned by digest;
 live reload here applies to RDF, not Python modules.
 
 ## Persistence and finite runs

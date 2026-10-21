@@ -108,11 +108,10 @@ dependency environment.
 | Affected groups | 100,000 | One operator evaluation |
 | Python timeout | 30 seconds | One subprocess/group invocation |
 | Python output/log file bound | 16 MiB | Each checked worker file; polled and checked after exit |
-| Background idle poll | 50 ms | Default Python `Engine.start` and Acquirium wrapper |
+| Background idle poll | 50 ms | Default Python `Engine.start` |
 | Timing history capacity | 0 | Disabled by default; opt-in count of epoch reports |
 
-The Acquirium wrapper separately caps input batches at 10,000 rows before
-last-row-wins normalization. Benchmarks intentionally override several defaults;
+Benchmarks intentionally override several defaults;
 their `config.json` records the effective settings. Rust exposes the full `Limits`
 structure; the current Python constructor exposes workers, epoch requests, and
 pending-request capacity.

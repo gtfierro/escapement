@@ -1,7 +1,7 @@
 """Seeded source observations, late history, and explicit value corrections."""
 import random
 
-import pyarrow as pa
+from escapement import Mutation
 
 from .dag import source_stream
 
@@ -35,17 +35,14 @@ class Generator:
                 self.ordinal += 1
             # Integer-valued floats keep the independent oracle exact.
             rows.append((stream, timestamp, float(self.random.randrange(10, 41))))
-        table = pa.table({
-            "ref_uri": [row[0] for row in rows],
-            "ts": pa.array([row[1] for row in rows], type=pa.timestamp("ns", tz="UTC")),
-            "value": [row[2] for row in rows],
-            "value_kind": ["numeric"] * len(rows),
-        })
-        return table, rows
+        # A request may not repeat a key, so the last row for a key wins.
+        latest = {(stream, timestamp): value for stream, timestamp, value in rows}
+        mutations = [Mutation.put(*key, value) for key, value in sorted(latest.items())]
+        return mutations, rows
 
     def accept(self, rows):
         # Rejected requests never update the correctness oracle. Last row wins,
-        # matching the Acquirium wrapper's duplicate normalization contract.
+        # as in batch().
         self.previous = rows
         for stream, timestamp, value in rows:
             self.expected[(stream, timestamp)] = value

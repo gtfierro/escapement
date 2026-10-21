@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from escapement import CapacityError, Engine
-from escapement.acquirium import AcquiriumProcessor
 
 from benchmarks.config import Config, load
 from benchmarks.metrics import correlate
@@ -118,16 +117,16 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertGreaterEqual(int(row["started_ns"]), int(row["scheduled_ns"]))
 
     def test_rejections_are_counted_and_excluded_from_expected_values(self):
-        original = AcquiriumProcessor.ingest_arrow
+        from benchmarks.run import submit
 
-        def reject_one(processor, source_id, request_id, table):
+        def reject_one(engine, request_id, mutations):
             if request_id == "load-1":
                 raise CapacityError("controlled overload")
-            return original(processor, source_id, request_id, table)
+            return submit(engine, request_id, mutations)
 
         with tempfile.TemporaryDirectory() as directory:
             config = Config(batches=3, warmup_batches=0, batch_size=1, streams=1, width=1, rate_hz=0)
-            with patch.object(AcquiriumProcessor, "ingest_arrow", reject_one):
+            with patch("benchmarks.run.submit", reject_one):
                 result = run(config, Path(directory) / "overload")
             self.assertEqual(result["status"], "ok", result["error"])
             self.assertEqual(result["accepted_batches"], 2)
@@ -187,12 +186,13 @@ class BenchmarkTest(unittest.TestCase):
 
     def test_wrapper_reports_use_shared_monotonic_clock(self):
         with tempfile.TemporaryDirectory() as directory:
-            with AcquiriumProcessor(Path(directory) / "state.duckdb", report_capacity=2) as processor:
+            with Engine(Path(directory) / "state.duckdb") as engine:
+                processor = engine.start(report_capacity=2)
                 from benchmarks.load import Generator
-                table, _ = Generator(Config(batch_size=1)).batch(0)
+                mutations, _ = Generator(Config(batch_size=1)).batch(0)
                 before = processor.clock_ns()
-                receipt = processor.ingest_arrow("test", "one", table)
-                processor.wait(receipt)
+                receipt = engine.ingest("test", "one", mutations)
+                processor.read_after(receipt)
                 # Wait for report accounting as well as snapshot publication.
                 collector = Collector(processor, .001)
                 collector.drain(5)
@@ -204,6 +204,7 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertEqual(reports[0]["report"]["source_mutations"], 1)
                 self.assertEqual(processor.status()["stats"]["requests"], 1)
                 self.assertEqual(processor.take_reports(), [])
+                processor.stop()
 
 
 if __name__ == "__main__":
