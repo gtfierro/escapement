@@ -1,0 +1,66 @@
+// Measurement time (columns) says which windows a change touches; epochs
+// (rows) say when the engine learned it. Every epoch repairs only its windows.
+canvas page 1000 420
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param mark: Color = #fff4d6
+style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:15 line-height:21
+style_set head use:cell fill:wash font-weight:bold
+style_set hit use:cell fill:mark
+
+table clocks {
+  columns 1.6 1 1 1
+  row h_k h_0 h_1 h_2
+  row e1_k e1_0 e1_1 e1_2
+  row e2_k e2_0 e2_1 e2_2
+  row e3_k e3_0 e3_1 e3_2
+  row e4_k e4_0 e4_1 e4_2
+}
+label h_k epoch ↓   measurement time →
+label h_0 window 10:00
+label h_1 window 10:05
+label h_2 window 10:10
+label e1_k 1  ingest A@10:01, A@10:07
+label e1_0 computed
+label e1_1 computed
+label e1_2 ·
+label e2_k 2  ingest A@10:12
+label e2_0 ·
+label e2_1 ·
+label e2_2 computed
+label e3_k 3  late A@10:03 arrives
+label e3_0 recomputed
+label e3_1 ·
+label e3_2 ·
+label e4_k 4  plan: A's span ends 10:08
+label e4_0 ·
+label e4_1 recomputed
+label e4_2 recomputed
+style h_k use:head
+style h_0 use:head
+style h_1 use:head
+style h_2 use:head
+style e1_k use:head
+style e2_k use:head
+style e3_k use:head
+style e4_k use:head
+style e1_0 use:hit
+style e1_1 use:hit
+style e2_2 use:hit
+style e3_0 use:hit
+style e4_1 use:hit
+style e4_2 use:hit
+style e1_2 use:cell
+style e2_0 use:cell
+style e2_1 use:cell
+style e3_1 use:cell
+style e3_2 use:cell
+style e4_0 use:cell
+
+constraint place {
+  clocks.width == 920
+  clocks.height == 340
+  center(clocks, page)
+}

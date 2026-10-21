@@ -1,0 +1,47 @@
+// The same late reading, handled by the two kinds of stateful processing.
+canvas page 1000 360
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param mark: Color = #fff4d6
+style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:15 line-height:21
+style_set head use:cell fill:wash font-weight:bold
+style_set hit use:cell fill:mark
+
+table late {
+  columns 1.5 1 1 1.2
+  row h_k h_1 h_2 h_3
+  row p_k p_1 p_2 p_3
+  row c_k c_1 c_2 c_3
+}
+label h_k arrives in epoch →
+label h_1 1: DO@10:00
+label h_2 2: DO@10:05
+label h_3 3: DO@09:58 (late)
+label p_k pure operator\nrefit over a rolling window
+label p_1 fit 10:00
+label p_2 fit 10:05
+label p_3 refit every window\nthat reads 09:58
+label c_k feed consumer\nonline model
+label c_1 update, predict
+label c_2 update, predict
+label c_3 dropped:\n09:58 ≤ high-water mark
+style h_k use:head
+style h_1 use:head
+style h_2 use:head
+style h_3 use:head
+style p_k use:head
+style c_k use:head
+style p_1 use:cell
+style p_2 use:cell
+style p_3 use:hit
+style c_1 use:cell
+style c_2 use:cell
+style c_3 use:hit
+
+constraint place {
+  late.width == 920
+  late.height == 260
+  center(late, page)
+}

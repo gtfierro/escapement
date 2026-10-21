@@ -41,6 +41,7 @@ project:
       children:
         - file: CORE.md
           title: The semantic core
+        - file: docs/design/intended-use.md
         - file: docs/design/future-work.md
   exclude:
     - .agents/**

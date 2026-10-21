@@ -1,0 +1,57 @@
+// Graph snapshots, each true from its timestamp until the next, become input
+// spans: the same rule query, evaluated once per snapshot.
+canvas page 1000 380
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param mark: Color = #fff4d6
+style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:15 line-height:21
+style_set head use:cell fill:wash font-weight:bold
+style_set hit use:cell fill:mark
+
+table spans {
+  columns 1.5 1 1 1
+  row h_k h_0 h_1 h_2
+  row g_k g_0 g_1 g_2
+  row a_k a_0 a_1 a_2
+  row x_k x_0 x_1 x_2
+}
+label h_k measurement time →
+label h_0 −∞ … 14:32
+label h_1 14:32 … 18:00
+label h_2 18:00 … ∞
+label g_k graph snapshot
+label g_0 v1: tank 3 aerobic
+label g_1 v2: tank 3 anoxic
+label g_2 v3: tank 3 aerobic
+label a_k aerobic rule's inputs
+label a_0 tank 3 DO\nvalid_to 14:32
+label a_1 ·
+label a_2 tank 3 DO\nvalid_from 18:00
+label x_k anoxic rule's inputs
+label x_0 ·
+label x_1 tank 3 DO\n14:32 … 18:00
+label x_2 ·
+style h_k use:head
+style h_0 use:head
+style h_1 use:head
+style h_2 use:head
+style g_k use:head
+style a_k use:head
+style x_k use:head
+style g_0 use:cell
+style g_1 use:cell
+style g_2 use:cell
+style a_0 use:hit
+style a_1 use:cell
+style a_2 use:hit
+style x_0 use:cell
+style x_1 use:hit
+style x_2 use:cell
+
+constraint place {
+  spans.width == 920
+  spans.height == 300
+  center(spans, page)
+}
