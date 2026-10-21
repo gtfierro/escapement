@@ -17,6 +17,11 @@ fn retries(generation: u64) -> String {
     )
 }
 
+/// A row limit as a BIGINT; larger limits read everything anyway.
+fn limit(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
+}
+
 /// Decodes stream, event_time, sample, value, text, quality, revision from `first`.
 fn reading_at(row: &Row<'_>, first: usize) -> ::duckdb::Result<Reading> {
     let value = scalar(row.get(first + 3)?, row.get(first + 4)?).map_err(|error| {
@@ -334,12 +339,12 @@ impl Backend for DuckDb {
         Ok(())
     }
 
-    fn pending(&self, after: u64, limit: usize) -> Result<Vec<(u64, String)>> {
+    fn pending(&self, after: u64, rows: usize) -> Result<Vec<(u64, String)>> {
         let mut statement = self
             .db
             .prepare_cached("SELECT seq, payload FROM pending WHERE seq>? ORDER BY seq LIMIT ?")?;
         let rows =
-            statement.query_map(params![after, limit as u64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            statement.query_map(params![after, limit(rows)], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
@@ -400,14 +405,14 @@ impl Backend for DuckDb {
         Ok(())
     }
 
-    fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
+    fn changes(&self, epoch: u64, ordinal: u64, rows: usize) -> Result<Vec<Change>> {
         // The redundant epoch>=? conjunct lets zone maps skip earlier epochs.
         let mut statement = self.db.prepare_cached(
             "SELECT epoch, ordinal, weight, stream, event_time, sample, value, text, quality,
                 revision FROM changes WHERE epoch>=? AND (epoch>? OR ordinal>?)
              ORDER BY epoch, ordinal LIMIT ?",
         )?;
-        let rows = statement.query_map(params![epoch, epoch, ordinal, limit as u64], |row| {
+        let rows = statement.query_map(params![epoch, epoch, ordinal, limit(rows)], |row| {
             Ok(Change {
                 epoch: row.get(0)?,
                 ordinal: row.get(1)?,
@@ -418,12 +423,12 @@ impl Backend for DuckDb {
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
-    fn epochs(&self, after: u64, limit: usize) -> Result<Vec<(u64, u64)>> {
+    fn epochs(&self, after: u64, rows: usize) -> Result<Vec<(u64, u64)>> {
         let mut statement = self
             .db
             .prepare("SELECT epoch, applied FROM epochs WHERE epoch>? ORDER BY epoch LIMIT ?")?;
         let rows =
-            statement.query_map(params![after, limit as u64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            statement.query_map(params![after, limit(rows)], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
@@ -476,7 +481,7 @@ impl Backend for DuckDb {
         let order = if range.descending { "DESC" } else { "ASC" };
         sql += &format!(" ORDER BY stream, event_time {order}, sample {order}, since_epoch");
         if range.limit < usize::MAX {
-            sql += &format!(" LIMIT {}", range.limit);
+            sql += &format!(" LIMIT {}", limit(range.limit));
         }
         let mut statement = self.db.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(values), |row| {

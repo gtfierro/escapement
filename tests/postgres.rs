@@ -100,8 +100,8 @@ fn history(engine: &Engine) -> serde_json::Value {
     }
     let snapshot = engine.snapshot().unwrap();
     serde_json::json!({
-        "changes": json(engine.changes(0, 0, 100_000).unwrap()),
-        "epochs": json(engine.epochs(0, 100_000).unwrap()),
+        "changes": json(engine.changes(0, 0, usize::MAX).unwrap()),
+        "epochs": json(engine.epochs(0, usize::MAX).unwrap()),
         "versions": STREAMS.iter().map(|s| json(engine.versions(s, Range::default()).unwrap())).collect::<Vec<_>>(),
         "latest": STREAMS.iter().map(|s| json(snapshot.readings(s))).collect::<Vec<_>>(),
         "pages": json(engine.changes(2, 1, 3).unwrap()),

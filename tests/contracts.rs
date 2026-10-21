@@ -581,6 +581,21 @@ fn native_max_min_and_count_cover_a_window_and_retract_when_it_empties() {
 }
 
 #[test]
+fn feed_reads_accept_any_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    ingest(&e, "one", vec![put(A, 0, 1.0)]);
+    e.step().unwrap();
+    assert_eq!(e.changes(0, 0, usize::MAX).unwrap().len(), 1);
+    assert_eq!(e.epochs(0, usize::MAX).unwrap().len(), 1);
+    let range = Range {
+        limit: usize::MAX - 1,
+        ..Range::default()
+    };
+    assert_eq!(e.versions(A, range).unwrap().len(), 1);
+}
+
+#[test]
 fn text_readings_are_kept_and_native_functions_read_only_numbers() {
     let directory = tempfile::tempdir().unwrap();
     let operator = |id: &str, function: Function| Operator {
