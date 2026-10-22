@@ -182,6 +182,9 @@ class BindingsTest(unittest.TestCase):
                 self.assertEqual(snapshot.value("urn:example:A", 2), "Bad")
                 self.assertEqual(snapshot.value("urn:count", 0), 1)
                 self.assertEqual([row.value for row in engine.query("urn:example:A")], [20.5, "Bad"])
+                self.assertEqual(snapshot.stats("urn:example:A"),
+                                 {"count": 2, "first_ns": 1, "last_ns": 2})
+                self.assertIsNone(snapshot.stats("urn:missing"))
                 change = next(c for c in engine.changes() if c["row"]["key"]["time"] == 2)
                 self.assertEqual(change["row"]["data"]["value"], "Bad")
             with Engine(path) as reopened:

@@ -426,6 +426,8 @@ type Slot = (i64, i64);
 pub(crate) struct Partition {
     base: Arc<Vec<(Slot, Row)>>,
     overlay: imbl::OrdMap<Slot, Option<Row>>,
+    /// Current rows, kept on every write so counting never scans.
+    len: usize,
 }
 
 impl Partition {
@@ -433,6 +435,7 @@ impl Partition {
     pub(crate) fn from_sorted(base: Vec<(Slot, Row)>) -> Self {
         debug_assert!(base.windows(2).all(|w| w[0].0 < w[1].0));
         Self {
+            len: base.len(),
             base: Arc::new(base),
             overlay: imbl::OrdMap::new(),
         }
@@ -448,12 +451,16 @@ impl Partition {
         }
     }
     pub(crate) fn insert(&mut self, slot: Slot, row: Row) {
+        if self.get(&slot).is_none() {
+            self.len += 1;
+        }
         self.overlay.insert(slot, Some(row));
     }
     pub(crate) fn remove(&mut self, slot: &Slot) -> bool {
         if self.get(slot).is_none() {
             return false;
         }
+        self.len -= 1;
         if self.base_get(slot).is_some() {
             self.overlay.insert(*slot, None);
         } else {
@@ -487,6 +494,9 @@ impl Partition {
     }
     pub(crate) fn keys(&self) -> impl Iterator<Item = &Slot> {
         self.iter().map(|(slot, _)| slot)
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 }
 
@@ -566,6 +576,16 @@ where
     }
 }
 
+/// A stream's size and extent in one snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStats {
+    pub count: usize,
+    /// Earliest event time, UTC nanoseconds.
+    pub first: i64,
+    /// Latest event time, UTC nanoseconds.
+    pub last: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub epoch: u64,
@@ -622,6 +642,19 @@ impl Snapshot {
             .get(stream)
             .into_iter()
             .flat_map(move |rows| rows.range((lower, upper)))
+    }
+    /// A stream's reading count and earliest and latest event times, without
+    /// reading its rows. None for a stream with no readings.
+    pub fn stats(&self, stream: &str) -> Option<StreamStats> {
+        let rows = self.streams.get(stream).filter(|rows| rows.len() != 0)?;
+        let mut iter = rows.iter();
+        let first = iter.next()?.0.0;
+        let last = iter.next_back().map_or(first, |(slot, _)| slot.0);
+        Some(StreamStats {
+            count: rows.len(),
+            first,
+            last,
+        })
     }
     pub fn readings(&self, stream: &str) -> Vec<Reading> {
         self.range(stream, None, None).collect()
@@ -910,6 +943,7 @@ mod tests {
                 partition.insert(slot, row(100 + step));
                 expected.insert(slot, row(100 + step));
             }
+            assert_eq!(partition.len(), expected.len());
         }
         let bounds = |t: i64| {
             [

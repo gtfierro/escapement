@@ -284,6 +284,18 @@ impl Snapshot {
             .get(&key(stream, event_time_ns, sample_key))
             .map(|r| r.data.value.clone().into())
     }
+    /// `{"count", "first_ns", "last_ns"}` for one stream without reading its
+    /// rows, or None when it has no readings.
+    fn stats<'py>(&self, py: Python<'py>, stream: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(stats) = self.inner.stats(stream) else {
+            return Ok(None);
+        };
+        let result = PyDict::new(py);
+        result.set_item("count", stats.count)?;
+        result.set_item("first_ns", stats.first)?;
+        result.set_item("last_ns", stats.last)?;
+        Ok(Some(result))
+    }
     #[pyo3(signature = (stream=None))]
     fn readings(&self, py: Python<'_>, stream: Option<String>) -> Vec<Reading> {
         py.detach(|| match stream {

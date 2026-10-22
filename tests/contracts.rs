@@ -581,6 +581,38 @@ fn native_max_min_and_count_cover_a_window_and_retract_when_it_empties() {
 }
 
 #[test]
+fn stream_stats_follow_writes_deletes_and_reopening() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let e = engine(&directory, Limits::default());
+        assert_eq!(e.snapshot().unwrap().stats(A), None);
+        ingest(&e, "a", vec![put(A, 3, 1.0), put(A, 1, 2.0), put(A, 7, "Bad")]);
+        e.step().unwrap();
+        let expected = StreamStats {
+            count: 3,
+            first: BASE + MINUTE,
+            last: BASE + 7 * MINUTE,
+        };
+        assert_eq!(e.snapshot().unwrap().stats(A), Some(expected));
+        // A correction changes no count; a delete at the edge moves it.
+        ingest(&e, "b", vec![put(A, 3, 5.0), delete(A, 7)]);
+        e.step().unwrap();
+        let expected = StreamStats {
+            count: 2,
+            first: BASE + MINUTE,
+            last: BASE + 3 * MINUTE,
+        };
+        assert_eq!(e.snapshot().unwrap().stats(A), Some(expected));
+    }
+    // Reopened, the rows are a loaded base; writes go over it.
+    let e = engine(&directory, Limits::default());
+    assert_eq!(e.snapshot().unwrap().stats(A).unwrap().count, 2);
+    ingest(&e, "c", vec![delete(A, 1), delete(A, 3)]);
+    e.step().unwrap();
+    assert_eq!(e.snapshot().unwrap().stats(A), None);
+}
+
+#[test]
 fn feed_reads_accept_any_limit() {
     let directory = tempfile::tempdir().unwrap();
     let e = engine(&directory, Limits::default());
