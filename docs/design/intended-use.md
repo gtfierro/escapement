@@ -136,6 +136,29 @@ Changing a version's timestamp changes the spans. Deleting a version changes
 the spans. The next activation recomputes only the windows whose inputs
 changed. A static graph is the case with one version.
 
+A span cuts a window. With a switch at 14:32, the 14:30–14:35 bucket is split:
+
+- The aerobic rule's bucket reads tank 3's readings from 14:30 to 14:32.
+- The anoxic rule's bucket reads them from 14:32 to 14:35.
+
+A rule never reads data from the other side of a version boundary. Its window
+can therefore cover less than its declared size. A Python function sees how
+much it got:
+
+- `window_start_ns`, `window_end_ns`: the window's full extent.
+- On each input, `span_start_ns`, `span_end_ns`: the part of the window inside
+  that input's span.
+
+```python
+do = [i for i in context["inputs"] if i["role"] == "do"]
+covered = sum(i["span_end_ns"] - i["span_start_ns"] for i in do)
+if covered < 0.8 * (context["window_end_ns"] - context["window_start_ns"]):
+    return {"mean": empty()}  # too little of the window to trust
+```
+
+Native functions do not check coverage. A native mean over a partial bucket is
+the mean of the readings in it.
+
 ### Feedback through the integrator
 
 A derived result can change the graph. The changed graph changes the plan.
@@ -240,10 +263,9 @@ read them.
 
 ## Open questions
 
-- **Windows that cross a span boundary.** A window reads only readings inside
-  each input's span. A bucket from 14:30 to 14:35 with a switch at 14:32 is
-  split between the aerobic and anoxic rules. To give the whole window to one
-  rule, the integrator must align spans to window edges.
+- **Minimum coverage for native functions.** A native function computes over a
+  partial window without checking how much of it is covered. An option to
+  return nothing below a coverage threshold may be needed.
 - **Plan size.** Each span is one input entry. Large plans have not been
   measured.
 - **When to re-plan.** On each state change, or in batches. The engine

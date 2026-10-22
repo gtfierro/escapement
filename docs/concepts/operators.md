@@ -124,8 +124,11 @@ that answer against the stored rows. This one rule gives three behaviors:
 
 A Python function receives a Polars frame (`role`, `stream`, `event_time_ns`,
 `sample_key`, `value`, `text`, `quality`) and a `context` dictionary holding the
-window's timestamp (`window_ns`), the inputs valid in the window, the
-operator's `parameters`, and the operator declaration. Each row sets exactly
+window's timestamp (`window_ns`), its extent (`window_start_ns`,
+`window_end_ns`), the inputs valid in the window, the operator's `parameters`,
+and the operator declaration. Each input carries its span within the window
+(`span_start_ns`, `span_end_ns`). A span that starts or ends inside the window
+gives a partial window. Each row sets exactly
 one of `value` (a number) and `text`, so a text reading has a null `value`,
 which Polars aggregations such as `mean` skip. It returns a frame per port, in
 the same form; a numeric function may leave out the `text` column:

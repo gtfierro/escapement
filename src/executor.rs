@@ -195,13 +195,29 @@ fn input_batch(rows: &[&InputRow], windows: Option<Vec<i64>>) -> Result<RecordBa
 
 /// A window's finite context: everything but its rows, which travel over Arrow,
 /// including inputs without rows. Functions see the window's timestamp as
-/// `window_ns`.
-fn window_context(input: &GroupInput) -> Result<serde_json::Value> {
+/// `window_ns`, its extent as `window_start_ns`/`window_end_ns`, and each
+/// input's span within it as `span_start_ns`/`span_end_ns`, all half-open. A
+/// span that ends inside the window gives a partial window.
+fn window_context(input: &GroupInput, window: &Window) -> Result<serde_json::Value> {
+    let (first, last) = window.span(input.group);
+    let end = last.saturating_add(1);
     let mut context = serde_json::to_value(input)?;
     let object = context.as_object_mut().expect("group object");
     object.remove("rows");
-    let window = object.remove("group").expect("group field");
-    object.insert("window_ns".into(), window);
+    let group = object.remove("group").expect("group field");
+    object.insert("window_ns".into(), group);
+    object.insert("window_start_ns".into(), first.into());
+    object.insert("window_end_ns".into(), end.into());
+    let inputs = object["inputs"].as_array_mut().expect("inputs array");
+    for (json, declared) in inputs.iter_mut().zip(&input.inputs) {
+        let json = json.as_object_mut().expect("input object");
+        json.insert(
+            "span_start_ns".into(),
+            first.max(declared.valid_from).into(),
+        );
+        let span_end = declared.valid_to.map_or(end, |to| end.min(to));
+        json.insert("span_end_ns".into(), span_end.into());
+    }
     Ok(context)
 }
 
@@ -213,7 +229,7 @@ fn window_job(
     operator: &serde_json::Value,
 ) -> Result<(RecordBatch, serde_json::Value)> {
     let rows: Vec<_> = input.rows.iter().collect();
-    let mut context = window_context(input)?;
+    let mut context = window_context(input, &op.window)?;
     context["operator"] = operator.clone();
     context["parameters"] = serde_json::to_value(&op.parameters)?;
     Ok((input_batch(&rows, None)?, context))
@@ -233,7 +249,7 @@ fn batch_job(
         .collect();
     let windows = inputs
         .iter()
-        .map(window_context)
+        .map(|input| window_context(input, &op.window))
         .collect::<Result<Vec<_>>>()?;
     let context = serde_json::json!({
         "epoch": inputs[0].epoch,

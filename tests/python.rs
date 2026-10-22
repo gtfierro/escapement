@@ -149,6 +149,38 @@ def run(frame, context):
     );
 }
 
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn functions_see_how_much_of_a_window_each_span_covers() {
+    let directory = tempfile::tempdir().unwrap();
+    // The fraction of the window that input A's span covers.
+    let code = r#"from escapement import emit
+
+def run(frame, context):
+    a = next(i for i in context["inputs"] if i["stream"] == "urn:example:A")
+    width = context["window_end_ns"] - context["window_start_ns"]
+    return {"mean": emit(context, (a["span_end_ns"] - a["span_start_ns"]) / width)}
+"#;
+    let mut p = custom_plan(&directory, code);
+    // The five-minute bucket at BASE; A stops being an input two minutes in.
+    for input in &mut p.operators[0].inputs {
+        if input.stream == A {
+            input.valid_to = Some(BASE + 2 * MINUTE);
+        }
+    }
+    let e = Engine::open(
+        directory.path().join("python.duckdb"),
+        Limits::default(),
+        Arc::new(PythonExecutor::new(python())),
+    )
+    .unwrap();
+    e.submit("admin", "plan", Request::Activate { plan: p })
+        .unwrap();
+    ingest(&e, "readings", vec![put(A, 1, 20.0), put(B, 3, 30.0)]);
+    e.step().unwrap();
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(0.4));
+}
+
 const PRELUDE: &str = "import polars as pl\nSCHEMA = {'event_time_ns':pl.Int64,'sample_key':pl.Int64,'value':pl.Float64,'quality':pl.UInt32}\n";
 
 #[test]
