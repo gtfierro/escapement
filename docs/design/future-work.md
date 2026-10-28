@@ -3,7 +3,7 @@
 This page records why the engine is built the way it is, and the contracts that
 planned extensions must keep. The [semantic core](../../CORE.md) defines the
 current model; the [concepts chapters](../concepts/model.md) and the
-[API contracts](../reference/api.md) describe what exists today.
+[Python API](../reference/api.md) describe what exists today.
 
 ## Why an in-house engine
 
@@ -33,7 +33,7 @@ counts, rates and history size were unknown, so no throughput target is claimed.
 
 ## Rolling windows
 
-Implemented as `Window::Rolling`; see the [operators chapter](../concepts/operators.md).
+Implemented as `Window::Rolling`; see [windows and groups](../concepts/windows.md#rolling-windows).
 A rolling operator emits on a grid `t = origin + k·step` with inclusive input
 support `[t−L, t+A]` (lookback `L`, lookahead `A`). Its affected-group method
 follows from that geometry:

@@ -23,8 +23,7 @@ build different processing semantics on it.
   computes one result per group.
 - **Epoch:** one batch of requests applied and published together.
 
-See [the model](../concepts/model.md) and
-[operators](../concepts/operators.md) for details.
+The [concepts chapters](../concepts/model.md) explain each term.
 
 ## The rule
 
@@ -63,15 +62,8 @@ Use measurement time to choose data. For example, "tank 3 is anoxic from
 
 Use epochs to audit. Each epoch records which requests it applied and which
 plan was active. Every read can be pinned to an epoch with
-`query(..., epoch=)`, `versions` or `epochs`.
-
-```{figure} ../_generated/diagrams/two-clocks.svg
-:label: fig-two-clocks
-:alt: A table with epochs 1 to 4 as rows and five-minute windows 10:00, 10:05 and 10:10 as columns. Epoch 1 ingests A at 10:01 and 10:07 and computes windows 10:00 and 10:05. Epoch 2 ingests A at 10:12 and computes window 10:10. Epoch 3 receives a late reading A at 10:03 and recomputes window 10:00. Epoch 4 activates a plan whose span for A ends at 10:08 and recomputes windows 10:05 and 10:10.
-
-Each epoch recomputes only the windows its changes affect. New data, late data
-and a new plan are handled the same way.
-```
+`query(..., epoch=)`, `versions` or `epochs`. [](#fig-two-clocks) shows both
+clocks together.
 
 ## How an epoch works
 

@@ -1,140 +1,114 @@
 # Data model and limits
 
-This page describes implemented types and bounds. The
-[concepts chapters](../concepts/model.md) explain their purpose;
-[API contracts](api.md) give the operational details.
+Stored types, database tables, storage backends, default limits, and runtime
+diagnostics. [Storage and history](../concepts/storage.md) explains how they
+fit together.
 
-## Stored identities and declarations
+## Core types
 
-| Type | Fields or structure | Meaning |
+The Rust names; Python exposes the same shapes ([Python API](api.md)).
+
+| Type | Fields | Meaning |
 | --- | --- | --- |
-| `Key` | `stream: String`, `time: i64`, `sample: i64` | Logical observation identity; time is UTC nanoseconds |
-| `Value` | `value: f64`, `quality: u32` | Finite numeric data and application-defined quality |
-| `Reading` | key, data, material revision | Current source or derived row |
-| `Mutation` | `Put` or `Delete` at a key | Last accepted write wins; absent-key deletion is a no-op |
-| `Input` | stream, role, `valid_from` (default unbounded), optional `valid_to`, context | One stream an operator reads, over a half-open event-time interval; the core never sees the query that produced it. The role is the name the function sees the stream's rows under; inputs may share it |
-| `Operator` | ID/version, inputs, output-port map, window, function, optional parameters | One computation instance with exclusive output-stream ownership; the version names the definition (window, function, outputs, parameters), not the inputs |
-| `Plan` | ID, operators | Complete active configuration; plan IDs are immutable |
-| `EpochRecord` | epoch, applied frontier, optional `Activation` (plan and digest), `Execution`s | Durable provenance of one epoch, from `epochs` |
-| `Execution` | operator, version, groups evaluated, rows changed | One operator's work in an epoch |
-| `Receipt` | `sequence: u64` | Durable request acceptance position, scoped to one database |
-| `Snapshot` | epoch, applied frontier, plan, stream partitions | Immutable committed relations |
-| `Range` | optional start and end (half-open event time), limit, descending | Bounds for `query` and `versions` |
-| `Version` | reading, `since_epoch`, optional `until_epoch` | One value of a key and the epochs it was current for |
+| `Key` | `stream`, `time: i64`, `sample: i64` | one observation's identity |
+| `Value` | a finite `f64` or text, `quality: u32` | what a key holds |
+| `Reading` | key, value, `revision` | a current row |
+| `Mutation` | `Put` or `Delete` at a key | a source write |
+| `Input` | stream, role, `valid_from`, `valid_to`, context | one stream an operator reads |
+| `Operator` | ID, version, inputs, outputs, window, function, parameters | one computation |
+| `Plan` | ID, operators | the complete active configuration |
+| `Receipt` | `sequence: u64` | a request's inbox position |
+| `Snapshot` | epoch, applied frontier, plan, streams | one published epoch |
+| `Version` | reading, `since_epoch`, `until_epoch` | one value of a key over epochs |
+| `EpochRecord` | epoch, applied frontier, activation, executions | one epoch's provenance |
+| `Execution` | operator, version, groups, changed rows | one operator's work in an epoch |
 
-Source material revisions identify the inbox sequence that last changed the row.
-Derived material revisions identify the publication epoch that last changed it.
-Semantic no-ops keep their previous revision. These are not one interchangeable
-clock or unlimited historical row versions.
+The authoritative definitions are in `src/model.rs`.
 
-## In-memory structures
+## Tables
 
-The snapshot maps stream IDs to ordered stream partitions. Each partition is a
-persistent `imbl::OrdMap<(time, sample), Reading>`: cloning is constant time and a
-write copies only the path to its key, so candidates and old snapshots share
-history. Range reads use the selected stream's ordered keys. An epoch's `Delta`
-records the keys it changed, by stream; it drives affected groups and the signed
-change list.
-
-The compiled plan is built once per activation. It has an output-stream-to-owner
-map, an operator index, each operator's sorted inputs, predecessor counts,
-and child lists. The scheduler uses a ready queue, remaining-predecessor counts, and bounded
-worker slots. It merges staged predecessor results before scheduling a consumer.
-Groups within one operator are evaluated sequentially.
-
-## DuckDB tables
-
-| Table | Role |
+| Table | Holds |
 | --- | --- |
-| `state` | Schema version, committed epoch, applied frontier, next sequence, retry generation |
-| `retries_0`, `retries_1` | `(source, request_id)` retry identities with 128-bit payload digests, in two generations |
-| `pending` | Payloads of accepted, not yet applied requests; deleted once applied |
-| `stream_kinds` | Reserved source/derived identities |
-| `plans`, `definitions` | Immutable declaration digests |
-| `epochs` | Applied frontier per published epoch |
-| `activations` | Every activated plan declaration, by publishing epoch; `epochs` derives its digest |
-| `executions` | Operators that invoked their function per epoch, with group and changed-row counts |
-| `changes` | Ordered signed full-row changes as typed columns, appended by epoch and ordinal: the complete history of every source and derived stream |
-| `versions` (view) | Every version of every reading from `changes`: its row plus `since_epoch` and `until_epoch` (the epoch of the key's next change; NULL while current) |
-| `readings` (view) | The current version of every reading: `versions` where `until_epoch` is NULL. Open builds the same rows in memory by replaying `changes` |
+| `changes` | every signed row ever published, by `(epoch, ordinal)`: the only table of readings |
+| `versions` (view) | each value of each key with `since_epoch` and `until_epoch` (`NULL` while current) |
+| `readings` (view) | `versions` where `until_epoch IS NULL` |
+| `pending` | accepted, unapplied request payloads; deleted when applied |
+| `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
+| `state` | schema version, epoch, applied frontier, next sequence |
+| `stream_kinds` | which streams are sources and which derived; reserved forever |
+| `plans`, `definitions` | digests that keep plan IDs and operator versions immutable |
+| `epochs`, `activations`, `executions` | provenance; back the `epochs` feed |
 
-Publication only appends, except for deleting applied `pending` payloads.
-DuckDB reclaims deleted rows at checkpoint only in tables without an index, so
-`pending` has none. Retry identities rotate: once the current generation holds
-`retry_window` identities (100,000 by default), the other table is dropped and
-becomes current. At least that many recent identities stay deduplicated; an
-older request ID is accepted again as a new request. The window must cover
-`max_pending_requests`.
+A reading as of epoch E: `since_epoch <= E AND (until_epoch IS NULL OR until_epoch > E)`.
 
-The `epochs`, `activations` and `executions` tables back the `epochs` feed.
-Row-level lineage is not stored: `explain` recomputes it from `activations` and
-`versions`. A reading as of epoch E is the version with `since_epoch <= E` and
-`until_epoch` NULL or greater than E; `query` and `explain` use that predicate.
-The views can also be queried directly with DuckDB on a copy of the file, or
-while no engine owns it.
+Publishing only appends, except for deleting applied `pending` rows. Retry
+identities rotate: when the current generation reaches `retry_window`, the other
+is dropped and becomes current. An identity older than that is accepted again
+as a new request, so `retry_window` must cover `max_pending_requests`.
 
-The authoritative implementation is `src/store.rs`. Schema migrations, feed
-retention and archived segments are absent. Without feed retention, `explain`
-reaches back to the first epoch.
+The views can be queried directly with DuckDB on a copy of the file, or while no
+engine owns it. There are no schema migrations yet.
 
-## Function boundary
+## Storage backends
 
-Python input columns are `role`, `stream`, `event_time_ns`, `sample_key`, `value`,
-`quality`, and serialized metadata `context`. The function receives a frame and
-context envelope, and returns a dictionary containing every declared port. Each
-port is a complete result frame with this ordered schema:
+| | DuckDB | PostgreSQL |
+| --- | --- | --- |
+| Open with | a file path, or `":memory:"` | a `postgres://` or `postgresql://` URL |
+| Ownership | a file lock | a session advisory lock on database and schema |
+| Schema | the file | the connection's current schema, which must exist |
+| Indexes | none | `changes(epoch, ordinal)`; `changes(stream, event_time, sample, epoch, ordinal)` |
+| Unsigned integers | native | `BIGINT` |
+
+Choose a PostgreSQL schema with `search_path`, which keeps several stores in
+one database:
 
 ```python
-{"event_time_ns": pl.Int64, "sample_key": pl.Int64,
- "value": pl.Float64, "quality": pl.UInt32}
+Engine("postgres://user@host/plant?options=-csearch_path%3Descapement")
 ```
 
-Rows must use the group timestamp and unique sample keys. Empty ports are valid
-and retract old output. Missing/extra ports, nulls, nonfinite values, or invalid
-keys fail the epoch. The module digest pins bytes, not a fully hermetic Python
-dependency environment.
+PostgreSQL notes:
 
-## Default bounds
+- The client is built with the `postgres` cargo feature, which the Python wheel
+  enables.
+- Text sorts with collation `"C"`, so results match DuckDB's byte order.
+- Maintaining indexes makes publishing slower than in DuckDB.
+- Connections are unencrypted. A lost connection fails the next call; reopen the
+  engine to recover.
 
-| Bound | Default | Scope |
-| --- | --- | --- |
-| Worker slots | 4 | Parallel operator tasks |
-| Requests per epoch | 128 | Contiguous accepted prefix |
-| Pending requests | 10,000 | Durable accepted-minus-applied backlog |
-| Normalized request bytes | 4 MiB | One accepted request |
-| Mutations per request | 10,000 | Native mutation request |
-| Selected input rows | 1,000,000 | One operator evaluation |
-| Output rows | 1,000,000 | One operator evaluation |
-| Affected groups | 100,000 | One operator evaluation |
-| Python timeout | 30 seconds | One subprocess/group invocation |
-| Python output/log file bound | 16 MiB | Each checked worker file; polled and checked after exit |
-| Background idle poll | 50 ms | Default Python `Engine.start` |
-| Timing history capacity | 0 | Disabled by default; opt-in count of epoch reports |
+## Limits
 
-Benchmarks intentionally override several defaults;
-their `config.json` records the effective settings. Rust exposes the full `Limits`
-structure; the current Python constructor exposes workers, epoch requests, and
-pending-request capacity.
+| Limit | Default | Bounds | Python argument |
+| --- | --- | --- | --- |
+| `workers` | 4 | operators running at once | yes |
+| `epoch_requests` | 128 | requests per epoch | yes |
+| `max_pending_requests` | 10,000 | accepted, unapplied requests | yes |
+| `retry_window` | 100,000 | retry identities remembered | yes |
+| `max_request_bytes` | 4 MiB | one normalized request | Rust only |
+| `max_mutations` | 10,000 | mutations per request | Rust only |
+| `max_input_rows` | 1,000,000 | input rows per operator per epoch | Rust only |
+| `max_output_rows` | 1,000,000 | output rows per operator per epoch | Rust only |
+| `max_groups_per_operator` | 100,000 | affected groups per operator per epoch | Rust only |
 
-There is no hard OS memory limit, native computation timeout, completion-latency
-guarantee, or automatic disk retention. Python file bounds may overshoot briefly
-between polls. Group-level execution timeouts do not bound a whole epoch.
+Python worker limits (timeout, output size, pool) are in
+[Python workers](python-workers.md#configuration).
 
-## Runtime diagnostics
+Not limited: process memory, CPU, native function time, total epoch time, and
+disk use. History is never pruned.
 
-`Processor.status()` includes engine frontiers, running/error state, the last epoch
-report, cumulative `stats`, timing-buffer capacity/occupancy, and uptime. Stats
-count committed epochs, requests, normalized source mutations, signed changes,
-evaluated groups, failed attempts, peak workers, and stage times. `stats.operators`
-breaks the work down per operator ID: epochs in which it evaluated a group,
-groups, input rows handed to its function, changed output rows, and compute
-milliseconds. Each epoch report has the matching `operator_ms` and
-`operator_input_rows`. Stats reset with the processor lifetime and are not
-persisted.
+## Diagnostics
 
-Set `report_capacity` when starting the driver to retain a bounded timing history.
-`take_reports()` drains it; `clock_ns()` has the same monotonic origin as each
-report's `completed_ns`. A full buffer evicts its oldest report and increments
-`reports_dropped` without blocking computation. The
-[benchmark guide](../../benchmarks/README.md#measurements-and-files) defines every
-reported timing boundary.
+`Processor.status()` returns:
+
+| Key | Holds |
+| --- | --- |
+| `engine` | frontiers, as `Engine.status()` |
+| `running`, `error` | whether it is stepping; the error that paused it |
+| `last_report` | the last epoch report ([step](api.md#drive)) |
+| `stats` | cumulative counts since start: epochs, requests, mutations, changes, groups, failures, peak workers, stage times, and `operators` per operator ID |
+| `report_capacity`, `reports_buffered`, `uptime_ns` | the report buffer and lifetime |
+
+Stats reset when the processor stops and are not persisted. Pass
+`report_capacity` to `start()` to keep recent reports; `take_reports()` drains
+them, and a full buffer drops its oldest. The
+[benchmark guide](../../benchmarks/README.md#measurements-and-files) defines
+each timing.

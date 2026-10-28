@@ -1,96 +1,87 @@
-# Persistent Python workers
+# Python workers
 
-Python operators are pure `(frame, context) -> {port: frame}` calculations.
-Immutable models and transparent caches may remain loaded; results must not
-depend on earlier invocations or replica selection. Mutable application state,
-external side effects, and unversioned external dependencies are outside this
-contract. Stateful operators with checkpoint/replay semantics are not supported.
+How the engine runs Python functions. The function interface itself is in the
+[function contract](functions.md).
 
-The native executor leases one process per affected operator invocation, with
-all of that operator's affected groups evaluated serially. Processes load one
-SHA-256-identified module once and serve subsequent jobs, including different
-entrypoints in that module. Multiple replicas serve independent ready operators.
-There is no group chunking, adaptive scaling, or overlapping epoch publication.
+## Process model
 
-## Batch functions
+- Python functions run in **worker processes**, not in the engine's
+  interpreter.
+- In each epoch, an operator with affected groups leases one worker and
+  evaluates all its groups there, one after another.
+- Workers stay warm. A worker loads one module (identified by SHA-256) once
+  and serves later jobs for any entry point in it.
+- Independent operators lease separate workers, so they run in parallel.
+- Each worker runs one job at a time. Rows travel as Arrow files; control
+  messages as JSON lines.
 
-By default the worker calls the function once per affected group. A function
-declared with `PythonFunction.from_file(path, entrypoint, batch=True)` (Rust:
-`Function::Python { batch: true, .. }`) is called once per invocation instead:
-
-- `frame` holds every affected group's rows with an extra Int64 `window_ns`
-  column. A row read by several overlapping rolling groups appears once per
-  group.
-- `context["windows"]` lists each affected group's context in order, including
-  groups with no rows, alongside `context["operator"]`, `epoch`,
-  `applied_through`, and `plan_id`.
-- The function returns one frame per port covering all groups. Each row must
-  sit at an affected group's timestamp; any other row fails the epoch. A group
-  with no returned rows is retracted, as an empty per-group result is.
-
-Batching removes per-group Arrow files, context copies and calls, so pointwise
-and rolling operators with many affected groups can compute in one vectorized
-pass. `batch` is part of the function, so switching modes is a new definition
-and rebuilds the operator's history. The flag is omitted from serialized
-declarations when false.
+Workers are trusted code, not a sandbox.
 
 ## Configuration
 
-`Engine(path, workers=4, python_pool_size=None,
-python_max_worker_jobs=10_000, python_max_worker_age=1800.0)`:
+| `Engine(...)` argument | Default | Meaning |
+| --- | --- | --- |
+| `python_pool_size` | `workers` | resident processes across all modules; `0` starts a fresh process per job |
+| `python_max_worker_jobs` | 10,000 | jobs before a worker is replaced |
+| `python_max_worker_age` | 1800 s | age before an idle worker is replaced |
+| `python` | current interpreter | interpreter workers run |
 
-- `workers` bounds concurrent native operator jobs.
-- `python_pool_size` bounds resident Python processes across all artifacts;
-  omitted means `workers`. Zero selects fresh processes for profiling/control.
-- `python_max_worker_jobs` and `python_max_worker_age` bound reuse by completed
-  jobs and seconds since launch. Both must be positive. Expired idle processes
-  are replaced on the next lease; busy jobs are not interrupted by age limits.
+Fixed in Python, configurable in Rust's `PythonExecutor`:
 
-Rust `PythonExecutor` exposes `pool_size` (default four), `max_worker_jobs`,
-`max_worker_age`, `timeout` (30 seconds/group), and `max_output_bytes`
-(16 MiB/file). The pool grows on demand up to its fixed bound. It does not
-prelaunch unused processes or automatically measure worker RSS. Recycling by
-job count and age bounds lifetime, not peak memory. Native operator limits and
-resident capacity can be configured separately.
+| Setting | Default |
+| --- | --- |
+| `timeout` | 30 s per group, including waiting for a slot and starting a worker; a batch call gets 30 s × its groups |
+| `max_output_bytes` | 16 MiB per output or log file |
 
-## Identity and protocol
+The pool grows on demand to its bound and does not prelaunch. When it is full
+and a different module needs a slot, an idle worker is evicted. A busy worker is
+never interrupted for age.
 
-Every invocation rereads and validates the declared module digest, even on
-warm reuse. Pool identity includes interpreter path and module digest; the
-protocol version is fixed by the engine build and handshaken before first use.
-The engine copies validated module bytes into a private worker directory.
-Different module versions never share a process. Resident capacity is global,
-so an idle incompatible module is evicted when a new artifact needs a slot.
+## Identity
 
-This release still uses a single-file artifact and shared interpreter environment.
-Helper modules, dependency environments, and model assets are not independently
-hashed or bundled. Treat that environment as immutable while running, and restart
-the owner after changing dependencies. A future bundle/environment descriptor
-can strengthen deployment identity without changing the pure function signature.
+- Every job re-reads the module and checks its digest, even on a warm worker.
+- A worker serves one module digest and one interpreter. Versions never share a
+  process.
+- Only the module file is pinned. Helper modules, installed packages, and model
+  files come from the shared environment. Treat it as immutable while running,
+  and restart the engine after changing it.
 
-Each process handles one synchronous job at a time. Arrow input/output and
-JSON contexts remain private to an invocation. Bounded newline-delimited JSON
-control frames carry the protocol version and a process-local invocation ID;
-they are not a durable work ledger. Python/native stdout and stderr go to bounded
-logs rather than the reply pipe. These are trusted processes, not security sandboxes.
+## Failure
 
-Timeouts include waiting for a pool slot and cold initialization. Timeout,
-crash, malformed control/output, or output/log overflow kills and reaps the
-leased process. On Unix the worker owns a process group, which is killed before
-reaping so forked children cannot hold the protocol pipe open during cleanup.
-Functions remain trusted; this is not a sandbox for detached descendants.
-Any failed computation or publication also resets idle workers;
-in-flight old-generation leases cannot reenter the pool. Native source/derived
-publication stays atomic, and retry starts the unpublished prefix with fresh
-processes. The scheduler finishes outstanding jobs before resetting a failed
-epoch. Engine destruction kills and reaps idle processes; a live Processor still
-holds engine ownership until stopped/released.
+A timeout, crash, malformed reply, or oversized output kills the worker (and,
+on Unix, its process group) and fails the epoch. Any failed epoch also resets
+the idle pool, so a retry starts on fresh processes. The scheduler lets
+outstanding jobs finish before resetting.
+
+Closing the engine kills idle workers. A running `Processor` keeps the engine
+alive until it is stopped.
 
 ## Diagnostics
 
-`engine.python_worker_stats()` returns process-local `spawned` (successful
-handshakes), `reused` (warm leases), `discarded`, `failures`, `resets`, `resident`,
-`idle`, `active`, and `peak_active`. Resident includes starting/leased/retiring processes;
-these counters do not replace durable engine progress. `active` describes leases,
-not CPU utilization. Rust exposes the same optional statistics through Engine
-and Executor. No pool state survives owner restart.
+`engine.python_worker_stats()` returns process-local counters. They are not a
+work ledger and reset when the engine reopens.
+
+| Key | Meaning |
+| --- | --- |
+| `spawned`, `reused`, `discarded` | workers started, warm leases, workers retired |
+| `failures`, `resets` | failed jobs, pool resets |
+| `resident`, `idle`, `active`, `peak_active` | slots in use; `active = resident − idle` is occupancy, not CPU |
+| `queued`, `peak_queued`, `oldest_queue_age_ms`, `queue_timeouts` | jobs waiting for a slot |
+| `telemetry` | histograms of the job phases below |
+| `workers` | each live worker: PID, module, state, age, jobs, last job |
+| `rss_bytes`, `rss_sampled_bytes`, `rss_complete`, `rss_peak_observed_bytes` | sampled resident memory |
+
+Job phases in `telemetry`:
+
+| Phase | Covers |
+| --- | --- |
+| `prepare` | reading and hashing the module, building the Arrow input |
+| `queue_wait` | waiting for a lease |
+| `cold_start` | starting a process, imports, and the handshake |
+| `execution` | from lease to validated result |
+| `cold_service`, `warm_service` | prepare + execution, split by whether the job started a worker |
+| `total` | service + queue wait + cold start |
+
+`p50_upper_ms` and `p95_upper_ms` are histogram bucket bounds, not exact
+percentiles. Memory is sampled when stats are requested, counts shared pages in
+every process, and excludes a worker's children; treat it as an estimate.

@@ -1,81 +1,55 @@
 # Using the engine
 
-This chapter walks through the whole API once, in the order an application
-uses it: open, declare, activate, ingest, drive, read, follow, and explain. It
-uses the Python bindings. The Rust API has the same shape, and the
-[table at the end](#api-at-a-glance) maps every call. The code blocks run in
-order as one program, using the running example from the
-[concepts chapters](../concepts/model.md).
+One pass through the API, in the order an application uses it. The blocks run
+in order as one program, built on the [running example](../concepts/model.md#the-running-example).
+Each step links to the chapter that explains it; the [Python API](../reference/api.md)
+lists every call.
 
-Install the bindings from the repository root with `uv sync --locked`. The
-first build compiles DuckDB.
+Install the bindings from the repository root with `uv sync --locked`.
 
 ## 1. Open an engine
 
 ```python
 import tempfile
 from pathlib import Path
-from escapement import Engine, FixedBucket, Input, Mutation, Operator, Plan
+from escapement import Engine, FixedBucket, Input, Mutation, Native, Operator, Plan
 
 SECOND = 1_000_000_000          # event times are integer UTC nanoseconds
 A, B = "urn:sensor:a", "urn:sensor:b"
-ROOM, ROOM_MEAN = "urn:room:r", "urn:room:r:mean"
+ROOM_MEAN = "urn:room:r:mean"
 
-database = Path(tempfile.mkdtemp()) / "sensors.duckdb"
-engine = Engine(database, workers=4)
+engine = Engine(Path(tempfile.mkdtemp()) / "sensors.duckdb", workers=4)
 ```
 
-One `Engine` owns one database file. A second owner, in this process or
-another, is refused. Share the one engine across threads instead: its calls
-release the GIL, so ingestion and queries can run while another thread
-computes. `":memory:"` opens a throwaway database, and a `postgres://` URL
-keeps the database in PostgreSQL ([storage](../concepts/storage.md#postgresql)). Close the engine with
-`engine.close()`, or use it as a context manager.
+One engine owns one database. Share it across threads instead of opening a
+second.
 
 ## 2. Declare a plan
-
-A plan is a list of operators. Each operator lists its own inputs: the
-streams it reads, the role each plays, and when each is valid.
 
 ```python
 room_mean = Operator(
     id="room-mean",
-    inputs=[
-        Input(A, "temperature", valid_from=0),   # valid_to=None: still valid
-        Input(B, "temperature", valid_from=0),
-    ],
+    inputs=[Input(A, "temperature"), Input(B, "temperature")],
     outputs={"mean": ROOM_MEAN},
     window=FixedBucket(width_ns=10 * SECOND),
-    function={"kind": "mean", "port": "mean", "per_stream": False},
+    function=Native.mean("mean"),
 )
 plan = Plan(id="plan-1", operators=[room_mean])
 ```
 
-In practice, input lists come from a metadata query, such as "which sensors
-are in room R". The examples include
-[`resolve_turtle`](../../examples/rdf_selection.py), which runs SPARQL over a
-Turtle file with rdflib and returns each room's list.
-Validity bounds are event times: `valid_from=0, valid_to=None` means "from
-1970 onward". Omitting `valid_from` means "always".
-
-For a Python function, use `PythonFunction.from_file(path, "entrypoint")`. It
-pins the module's SHA-256, so editing the file later requires a new operator
-version. See [the function contract](../concepts/operators.md#the-function-contract).
+In a real application the input lists come from a metadata query.
+[`examples/rdf_selection.py`](../../examples/rdf_selection.py) builds them with
+SPARQL over Turtle. See [operators](../concepts/operators.md).
 
 ## 3. Activate it
 
 ```python
-deploy = engine.activate("deploy-1", plan)
+engine.activate("deploy-1", plan)
 ```
 
-Activation is an ordinary request. It is validated now (acyclic DAG, unique
-output owners, well-formed inputs) and takes effect in the next epoch,
-atomically with any data in that epoch. Plan IDs are immutable. To change
-anything, including inputs after a metadata edit, activate a plan with a new
-ID. An operator's version names its definition (window, function, outputs),
-not its inputs. An operator with new inputs under the same version
-re-evaluates only the groups whose inputs moved. A changed definition needs a
-new version, and that operator is rebuilt.
+Activation is a request like any other. It is validated now and takes effect in
+the next epoch. To change anything later, activate a plan with a new ID
+([definition changes](../concepts/incremental.md#definition-changes)).
 
 ## 4. Ingest readings
 
@@ -85,52 +59,41 @@ receipt = engine.ingest("gateway", "batch-1", batch)
 print(engine.status())   # {'epoch': 0, 'accepted': 2, 'applied': 0, 'pending_requests': 2}
 ```
 
-`ingest(source, request_id, mutations)` returns a `Receipt` once the batch is
-durable. `(source, request_id)` is the retry identity. Resending the same batch
-under it returns the same receipt and applies nothing twice:
+The receipt means the batch is stored, not that it is visible. Resending under
+the same `(source, request_id)` is safe:
 
 ```python
 assert engine.ingest("gateway", "batch-1", batch) == receipt
 ```
 
-`Mutation.put` inserts or corrects a key. `Mutation.delete` removes one.
-Both take an optional `sample_key`, and `put` takes an optional `quality`. A
-request may not repeat a key. A value is a finite number or a string.
+See [requests and receipts](../concepts/epochs.md#requests-and-receipts).
 
-## 5. Drive epochs
-
-Either step explicitly:
+## 5. Run an epoch
 
 ```python
-report = engine.step()          # None when there is nothing pending
+report = engine.step()
 print(report["epoch"], report["executions"])
 # 1 [{'operator': 'room-mean', 'version': '1', 'groups': 1, 'changed_rows': 1}]
 ```
 
-or let a background processor do it:
+In a service, let a background processor step instead:
 
 ```python
-# processor = engine.start(interval=0.05)   # steps whenever work is pending
+# processor = engine.start()
 # ...
-# processor.stop(drain=True)                # finish accepted work, then stop
+# processor.stop(drain=True)
 ```
 
-Use one or the other, not both. The processor pauses on a failed epoch. Its
-`status()` reports the error, and `retry()` resumes after you fix the cause.
-`processor.read_after(receipt, timeout=30)` waits for publication.
+Use one or the other. See [who drives epochs](../concepts/epochs.md#who-drives-epochs).
 
-## 6. Read a consistent snapshot
+## 6. Read a snapshot
 
 ```python
-snap = engine.read_after(receipt)                   # an epoch that includes the receipt
+snap = engine.read_after(receipt)
 print(snap.epoch, snap.value(ROOM_MEAN, 0))         # 1 25.0
-rows = snap.query(ROOM_MEAN, start=0, end=60 * SECOND)
 ```
 
-A `Snapshot` is immutable. Every read through it, for any stream, comes from
-the same epoch. Hold onto it, and it stays valid while later epochs publish.
-
-Now correct B and observe both epochs:
+Now correct B. The old snapshot keeps its values:
 
 ```python
 fix = engine.ingest("gateway", "fix-1", [Mutation.put(B, 2 * SECOND, 10.0)])
@@ -139,20 +102,19 @@ latest = engine.read_after(fix)
 print(latest.value(ROOM_MEAN, 0), snap.value(ROOM_MEAN, 0))   # 15.0 25.0
 ```
 
+See [what readers see](../concepts/epochs.md#what-readers-see).
+
 ## 7. Read history
 
 ```python
-print([r.value for r in engine.query(ROOM_MEAN, epoch=1)])                      # [25.0]
+print([r.value for r in engine.query(ROOM_MEAN, epoch=1)])    # [25.0]
 print([(v.value, v.since_epoch, v.until_epoch) for v in engine.versions(ROOM_MEAN)])
 # [(25.0, 1, 2), (15.0, 2, None)]
 ```
 
-`query(..., epoch=E)` returns a stream as published by epoch E. Without `epoch`,
-it reads the latest epoch from memory. `versions` returns every value a key has
-had and the epochs during which each was current. See
-[Storage and history](../concepts/storage.md#reading-history).
+See [reading history](../concepts/storage.md#reading-history).
 
-## 8. Follow the feeds
+## 8. Follow the change feed
 
 ```python
 cursor = (0, 0)
@@ -161,13 +123,10 @@ for change in changes:
     row = change["row"]
     print(change["epoch"], change["weight"], row["key"]["stream"], row["data"]["value"])
 if changes:
-    cursor = (changes[-1]["epoch"], changes[-1]["ordinal"])   # persist with your writes
+    cursor = (changes[-1]["epoch"], changes[-1]["ordinal"])   # save with what you wrote
 ```
 
-`changes` returns signed rows after an exclusive cursor. `epochs` returns one
-provenance record per epoch. A consumer applies the weights (`−1` retracts,
-`+1` inserts) and stores its cursor atomically with what it wrote, so a replay
-after a crash is harmless.
+See [following the engine](../concepts/storage.md#following-the-engine).
 
 ## 9. Explain a value
 
@@ -178,40 +137,10 @@ print(why["derivation"]["operator"], [r["reading"]["data"]["value"] for r in why
 engine.close()
 ```
 
-`explain(stream, time, epoch=E)` returns the reading and, for a derived row,
-the plan, operator, group, and exact input rows and inputs its function
-received at epoch E. Call it on those inputs to walk upstream.
+See [provenance](../concepts/storage.md#provenance).
 
-## Errors
+## Next
 
-| Exception | Raised when |
-| --- | --- |
-| `ValidationError` (`ValueError`) | a request, plan, or function output breaks a contract, including a request over `max_mutations` or `max_request_bytes` |
-| `RetryConflictError` (`ValueError`) | a retry identity is reused with different content |
-| `CapacityError` | the inbox is full (`max_pending_requests`; retry later), or an epoch exceeds its input-row, group or output-row limit (raise the limit) |
-| `PendingError` (`TimeoutError`) | `read_after` timed out before the receipt was applied |
-| `ExecutionError` | a function failed; the epoch published nothing |
-| `BusyError` | another epoch is already running |
-| `ClosedError` | the engine was closed |
-
-`CapacityError`, `ExecutionError`, `BusyError`, and `ClosedError` derive from
-`EngineError`, which derives from `RuntimeError`.
-
-(api-at-a-glance)=
-## API at a glance
-
-| Purpose | Python | Rust | JSON command driver |
-| --- | --- | --- | --- |
-| Open | `Engine(path, workers=…)` | `Engine::open(path, Limits, executor)` | `escapement DB [PYTHON]` |
-| Deploy | `activate(id, plan)` | `submit(src, id, Request::Activate{plan})` | `submit` |
-| Ingest | `ingest(src, id, mutations)` | `submit(src, id, Request::Mutations{…})` | `submit` |
-| Drive | `step()`, `start()` → `Processor` | `step()`, `Processor::start(engine, interval)` | `step` |
-| Wait | `read_after(receipt, timeout=)` | `read_after(receipt, timeout)` | `read_after` |
-| Read now | `snapshot()`, `status()` | `snapshot()`, `status()` | `snapshot` |
-| Read history | `query(stream, epoch=)`, `versions(stream)` | `query(stream, Range, epoch)`, `versions(stream, Range)` | `query`, `versions` |
-| Follow | `changes(epoch=, ordinal=)`, `epochs(epoch=)` | `changes(e, o, limit)`, `epochs(e, limit)` | `changes`, `epochs` |
-| Explain | `explain(stream, time, epoch=)` | `explain(&key, epoch)` | `explain` |
-
-The [API contracts](../reference/api.md) give exact semantics and bounds. The
-[data model reference](../reference/data-model.md) lists every type and default
-limit.
+- Write a Python function: the [function contract](../reference/functions.md).
+- Handle errors: [exceptions](../reference/api.md#errors).
+- Run continuously: the [live dataflow tutorial](../tutorials/live-dataflow.md).

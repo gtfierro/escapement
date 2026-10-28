@@ -1,148 +1,162 @@
-# API contracts
+# Python API
 
-This page states the exact contracts of the implemented API. For a guided tour, see [Using the engine](../guide/using-the-engine.md). For the ideas behind it, see the [concepts chapters](../concepts/model.md).
+Every public name in `escapement`. Times are integer UTC nanoseconds. Event-time
+ranges are half-open, `start ≤ time < end`. For a guided tour, see
+[using the engine](../guide/using-the-engine.md); for Rust and the command-line
+driver, see [Rust and CLI](rust-and-cli.md).
 
-The engine implements the atomic-epoch contract in [CORE.md](../../CORE.md). Every publication appends the epoch's signed source and derived changes, any activated plan, its provenance record, and the applied inbox frontier in one database transaction. Readers retain the previous complete snapshot while functions execute. Restart loads current relations (each key's current version) by replaying `changes`, and replays accepted, unapplied requests.
+## Engine
 
-## Interfaces
+```python
+Engine(path, *, python=None, workers=4, python_pool_size=None,
+       python_max_worker_jobs=10_000, python_max_worker_age=1800.0,
+       epoch_requests=128, max_pending_requests=10_000, retry_window=100_000)
+```
 
-`Engine::open(path, limits, executor)` opens one database owner. Share that `Engine` across threads with `Arc`; a second owner is rejected by a file lock, including within the same process. In-memory databases use `:memory:`. With the `postgres` cargo feature (on in the Python wheel), a `postgres://` or `postgresql://` URL opens a PostgreSQL store instead, owned through a session advisory lock; see [storage](../concepts/storage.md#postgresql). Dropping an engine releases ownership. Current schemas are versioned but migrations are not implemented.
-
-| Method | Contract |
+| Argument | Meaning |
 | --- | --- |
-| `submit(source, request_id, Request)` | Durable accepted receipt, independent of application. Identical normalized payload returns its original receipt; different payload at that identity fails. |
-| `preview(plan)` | What activating `plan` would do, without accepting it or running a function. Fails as `submit` would. Against the published snapshot (pending requests are not included), each operator of the plan, in dependency order, is `new`, `redefined` (history rebuilt), `rebound` (same definition, new inputs) or `unchanged`, with the groups the activation re-evaluates (including groups that read rows a redefined upstream operator clears), the input rows they read in the published snapshot, and the output rows it clears and recomputes. `downstream` marks operators reading a changed result: any further group whose inputs that recomputation changes is known only once it runs. `removed` lists dropped operators and the rows they retract; `within_limits` checks the counted work against `max_groups_per_operator` and `max_input_rows`. |
-| `step()` | Processes at most `epoch_requests` accepted requests as a contiguous prefix. Returns an epoch report with per-operator executions and timings, `None` when idle, or an error with no publication. One epoch can run at a time. |
-| `snapshot()` | An immutable, coherent committed epoch, including active plan and applied frontier. Owned snapshots survive subsequent commits. |
-| `status()` | Durable accepted/applied frontiers, epoch and pending-request count. |
-| `read_after(receipt, timeout)` | Waits for a driver to apply that receipt, then returns a committed snapshot. Does not run computation. Receipts are scoped to their database. |
-| `changes(epoch, ordinal, limit)` | Exclusive ordered cursor over complete signed rows. Start with `(0,0)`. Includes source and derived changes. |
-| `epochs(epoch, limit)` | Provenance of epochs after `epoch`, oldest first: applied frontier, any activated plan with its digest, and the operators that ran. Records are immutable; a consumer mirroring them stores its last epoch alongside what it wrote. |
-| `query(stream, range, epoch)` | A stream's readings in a half-open event-time `Range` (with limit and order) as published by `epoch`: the latest from memory by default, any earlier epoch from history. |
-| `versions(stream, range)` | Every version of the readings in a range, oldest first per key, each with `since_epoch` and `until_epoch` (exclusive; `None` while current). Corrections close one version and open the next in the same epoch; deletions only close one. |
-| `explain(key, epoch)` | Why a reading held its value after an epoch (default: latest): for a derived reading, its plan, operator, group, and the exact input rows and inputs its function received. Inputs are explained the same way, at the same epoch, to walk upstream. `None` if the key had no reading. |
+| `path` | a DuckDB file, `":memory:"`, or a `postgres://` URL ([backends](data-model.md#storage-backends)) |
+| `python` | interpreter for Python workers; default: the current one |
+| `workers` | operators that may run at once |
+| `python_pool_size`, `python_max_worker_*` | the worker pool ([Python workers](python-workers.md)) |
+| `epoch_requests` | most requests one epoch applies |
+| `max_pending_requests` | most accepted-but-unapplied requests |
+| `retry_window` | retry identities remembered, at least |
 
-A caller can drive `step()` at its desired cadence or start an optional `Processor` with a shared `Arc<Engine>`. The Rust background driver processes pending work immediately at startup, polls when idle, and can be woken after submission. It pauses on failure until explicit retry, surfaces failures through its receipt wait/status APIs, and joins on shutdown with an optional drain to the accepted frontier. Only one Processor can own an engine at once; do not also call `step()` manually. Ingestion and querying can continue on other threads while it computes; both wait briefly for local transactions. `max_pending_requests` provides backpressure. The command driver remains synchronous.
+One engine owns one database; a second owner is refused. Share one engine
+across threads: its calls release the GIL. Use it as a context manager, or call
+`close()`. Snapshots stay readable after close.
 
-```rust,no_run
-use escapement_core::*;
-use std::sync::Arc;
+### Submit
 
-fn main() -> Result<()> {
-let engine = Engine::open("sensors.duckdb", Limits::default(), Arc::new(NativeExecutor))?;
-let receipt = engine.submit("gateway", "batch-1", Request::Mutations {
-    mutations: vec![Mutation::Put {
-        key: Key::new("urn:sensor:temperature", 1_000_000_000),
-        data: Value::new(21.5),
-    }],
-})?;
-engine.step()?;
-let committed = engine.read_after(receipt, std::time::Duration::ZERO)?;
-assert_eq!(committed.readings("urn:sensor:temperature").len(), 1);
-Ok(())
-}
-```
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `ingest(source, request_id, mutations)` | `Receipt` | durable on return; not yet visible |
+| `activate(request_id, plan, *, source="admin")` | `Receipt` | `plan` is a `Plan` or its dict form |
+| `preview(plan)` | dict | what activating would do; runs nothing ([previewing](../concepts/incremental.md#previewing-an-activation)) |
 
-Deploy a `Request::Activate { plan }` to materialize views. `Plan` declares operators with immutable IDs/versions, unique output-port ownership, pointwise, fixed or rolling windows, and each operator's own input list. Each `Input` names a stream, the role its rows take in the function (a label only the function reads; several inputs may share one, and a stream listed under two roles is delivered once per role), a half-open event-time validity (`valid_from` defaults to unbounded, `valid_to` to open-ended), and optional context. Cycles, conflicting ownership, overlapping inputs of one stream and role with different context, and definition-version reuse with a different window, function or outputs are rejected. Plan IDs identify immutable complete declarations. An operator's version names its definition, not its inputs: use a new plan ID for new input lists, and keep the operator versions.
+`(source, request_id)` is the retry identity. The same payload returns the
+original receipt; a different one raises `RetryConflictError`.
 
-Output streams are explicitly supplied stable IDs. Room-specific operator instances demonstrate derived names; automatic naming is not an API yet. Source/derived names are permanently reserved when requests are accepted, including pending activations and removed operators. This prevents direct source writes from racing an output deployment. Raw stream schemas/units are not registered yet. A value is a finite Float64 or text (`Mutation.put` takes a float or a str), with UInt32 quality; any stream may hold both, and transformation authors interpret quality and compatible units.
+### Drive
 
-Source conflicts use **last accepted write**, applied in inbox order. Producer-revision arbitration is deferred. Requests reject repeated observation keys. A logical observation key is `(stream, signed UTC nanoseconds, sample_key)`; corrections retract the old complete row and insert the new one. Deleting an absent row is a no-op. Deleting the last input still evaluates and clears its previous output group. No-op writes, including writes that cancel within one epoch, retain their last material revision.
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `step()` | report dict, or `None` if idle | runs one epoch |
+| `start(*, interval=0.05, report_capacity=0)` | `Processor` | background driver; don't also call `step()` |
 
-## Inputs and function contract
+A report holds `epoch`, `applied`, `requests`, `source_mutations`, `changes`,
+`peak_workers`, `timings` (`prepare_ms`, `compute_ms`, `publish_ms`,
+`total_ms`), `operator_ms`, `operator_input_rows`, and `executions`: one
+`{operator, version, groups, changed_rows}` per operator.
 
-The core never evaluates a query. The integrator turns metadata (SPARQL, Acquirium's query DSL, anything) into each operator's input list and activates a plan carrying the lists. When metadata changes, it builds the lists again and activates a new plan. The examples resolve Turtle with rdflib ([rdf_selection.py](../../examples/rdf_selection.py)), and the Rust tests with Oxigraph; neither is a library dependency. [The fixture](../../fixtures/building.ttl) uses Brick; the kernel has no Brick-specific vocabulary.
+### Read
 
-Input validity is half-open in event time. An activation diffs the new plan against the previous one. New or redefined operators are rebuilt over observed input groups plus old output groups; removed and redefined operators' outputs are cleared. Operators with an unchanged definition evaluate incrementally: an input change re-evaluates exactly the groups whose input rows, context, or inputs changed, including history, since validity is effective time. Activation is atomic and can alter the dependency DAG. Multiple input requests or activations in one epoch resolve to its final plan; intermediate plans are not externally visible. Definitions and inputs are frozen during each computation.
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `snapshot()` | `Snapshot` | the latest published epoch |
+| `read_after(receipt, *, timeout=0.0)` | `Snapshot` | waits until `receipt` is applied; never runs an epoch |
+| `status()` | dict | `epoch`, `accepted`, `applied`, `pending_requests` |
+| `query(stream, *, start, end, epoch=None, limit=10_000, descending=False)` | `list[Reading]` | as published by `epoch`; latest by default |
+| `versions(stream, *, start, end, limit=10_000)` | `list[Version]` | every value of each key, oldest first |
+| `explain(stream, event_time_ns, *, sample_key=0, epoch=None)` | dict or `None` | the reading and, if derived, its plan, operator, group, and exact input rows |
 
-Pointwise groups include all sample keys at a timestamp. Fixed buckets use floor relative to their UTC origin, including negative timestamps, with checked start/end arithmetic. Rolling windows emit on the grid `origin + k·step`; the group at `t` reads the inclusive span `[t − lookback, t + lookahead]`, saturated at the ends of time, and a reading at `x` belongs to every grid group in `[x − lookahead, x + lookback]` (possibly none, when the step exceeds the span). Steps must be positive and lookback/lookahead nonnegative. All three contracts emit rows anchored at the group timestamp. Deterministic sample keys allow one-to-many results at that timestamp. Empty declared ports retract previous output. Missing/extra ports, duplicate keys, nonfinite numbers, rows with both or neither of `value` and `text`, other nulls, and timestamps outside the group fail the epoch. There are no timer-created empty groups yet.
+### Follow
 
-Native functions implement per-sensor/equal-weight means, sums, maxima, minima, counts, and thresholds over the numbers in their input, ignoring text readings; Python declares them with `Native.mean/sum/max/min/count/threshold`. `Executor` is the common pure evaluation boundary. `PythonExecutor` also dispatches native definitions; for Python it checks the module SHA256 on every invocation and exchanges Arrow IPC files with a leased subprocess. Use `artifact_digest()` when constructing a Python declaration. `Executor::evaluate_groups` receives all of an operator's affected groups for an epoch. A bounded pool reuses module imports across operators and epochs, with `timeout` per group. See [Python workers](python-workers.md) for purity, lifetime, failure, configuration, and measurement contracts.
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `changes(*, epoch=0, ordinal=0, limit=1000)` | list of dicts | signed rows after the exclusive cursor `(epoch, ordinal)` |
+| `epochs(*, epoch=0, limit=1000)` | list of dicts | provenance records after `epoch` |
+| `python_worker_stats()` | dict | process-local pool counters ([diagnostics](python-workers.md#diagnostics)) |
 
-A Python function receives `(frame, context)` and returns `{port_name: pl.DataFrame}` for **every** declared port. Input columns are `role`, `stream`, `event_time_ns`, `sample_key`, `value`, `text`, `quality`, and serialized metadata `context`; each row sets exactly one of `value` and `text`. The context envelope includes the window's timestamp (`context["window_ns"]`: the event time, bucket start, or rolling grid point in UTC nanoseconds; all extents are half-open), the window's extent (`context["window_start_ns"]`, `context["window_end_ns"]`), the operator's inputs valid in that window (`context["inputs"]`, including streams with no observations, each with `span_start_ns` and `span_end_ns`: its span within the window), the operator's typed `parameters` (`context["parameters"]`), the operator declaration (`context["operator"]`), and diagnostic execution identifiers. Output schema, where each row sets exactly one of `value` and `text`, and a numeric function may leave out `text`:
+Each change is `{epoch, ordinal, weight, row}`, where `weight` is `+1` or `−1`
+and `row` is a complete reading. Each epoch record is
+`{epoch, applied_through, activated, executions}`.
 
-```python
-{"event_time_ns": pl.Int64, "sample_key": pl.Int64,
- "value": pl.Float64, "text": pl.String, "quality": pl.UInt32}
-```
+## Processor
 
-`escapement.SCHEMA` is that schema. `escapement.emit(context, value, quality=0)` returns one row at the window, a number or text, or `escapement.empty()` (a retraction) when `value` is `None`; `escapement.emit_windows(frame)` builds a batch function's output from `window_ns`, `value` and optional `text` and `quality` columns.
+Returned by `Engine.start()`. A background thread that steps whenever work is
+pending.
 
-`Operator.parameters` maps names to JSON values (numbers, strings, booleans, lists, objects). They are part of the operator's definition, so changing one rebuilds its history, and they are omitted from the serialized declaration when empty. Input `context` stays a string map: per-stream metadata from the query that produced the input.
+| Method | Notes |
+| --- | --- |
+| `read_after(receipt, *, timeout=30.0)` | waits for publication; raises the processor's error if it paused |
+| `wake()` | skip the idle poll after a submit |
+| `status()` | frontiers, `running`, `error`, `last_report`, cumulative `stats` ([diagnostics](data-model.md#diagnostics)) |
+| `retry()` | resume after a failed epoch |
+| `stop(*, drain=True)` | stop; with `drain`, first apply everything accepted |
+| `take_reports()`, `clock_ns()` | drain buffered reports (needs `report_capacity`) |
 
-See [the example functions](../../python/transforms.py). Functions must use only declared group inputs, input context, and immutable parameters for their semantic results. Epoch/receipt identifiers are diagnostic, and cannot be used to make an unchanged group's result vary. Hidden randomness, wall-clock reads, implicit live graph reads, network state, and global mutable state violate the contract. This is trusted code, not a security sandbox or automatic verification of Python locality. Module bytes are checked; the example runtime is pinned by `uv.lock`, while packaging a fully hermetic dependency artifact remains future work.
+A failed epoch pauses the processor until `retry()`. Stop and release it before
+reopening the database.
 
-## Parallelism and provenance
+## Snapshot
 
-The validated plan determines stream owners and predecessor edges, including derived streams selected through metadata. A bounded dependency-ready queue dispatches operator instances. Shared immutable sources are safe; ready tasks own disjoint output streams. Completion releases dependents even when an operator emitted no changes. No global level barrier is used. Groups within a single operator execute sequentially in this slice.
+One published epoch, immutable.
 
-Stream partitions are persistent ordered maps, so snapshots share history and a write copies only the path to its key. Each epoch tracks the keys it changes: source mutations, outputs an activation cleared, and every operator's output writes. An operator maps the changed keys of its input streams to groups, reads only those groups' time spans, and invokes its function for them; same-epoch upstream changes reach it before it runs. The epoch's signed changes compare old and new rows at the tracked keys. Work per epoch is therefore proportional to what changed, not to history. Changed inputs are the exception: an activation that moves them scans the operator's input history once to find affected groups. Native maintained aggregates and pooled Python workers are future optimizations behind the same contract.
+| Member | Returns |
+| --- | --- |
+| `epoch`, `applied` | the epoch and its applied frontier |
+| `plan` | the active plan as a dict, or `None` |
+| `value(stream, event_time_ns, *, sample_key=0)` | a number, text, or `None` |
+| `query(stream, *, start, end, limit=10_000, descending=False)` | `list[Reading]` |
+| `readings(stream=None)` | all readings, of one stream or every stream |
+| `stats(stream)` | `{count, first_ns, last_ns}` without reading rows, or `None` |
 
-Provenance is recorded in the core's own terms and published through `epochs`: the plan is the structural provenance (operators, versions, each operator's inputs and outputs), and each epoch adds the operators that invoked their function with group and changed-row counts. Representing it in a graph is the integrator's choice. [provenance_graph.py](../../examples/provenance_graph.py) is a reference rdflib adapter that mirrors the feed with content-derived IRIs and keeps its cursor in the graph, so replaying after a crash rewrites identical triples. A lagging mirror never affects the running plan.
+## Values
 
-Row-level lineage is not stored. `explain` recomputes row-level inputs from the plan active at an epoch and the change feed; for the latest epoch it reads the in-memory snapshot, and for older ones it reads the `versions` view for the group's input streams and time span as of that epoch. Python artifacts are identified by digest, not stored, so reproducing an old output also needs that module. Old/new source and derived rows remain in the durable feed. Applied request payloads are deleted, retry identities rotate within `retry_window`, and the feed and history are not pruned.
+| Type | Members |
+| --- | --- |
+| `Mutation.put(stream, event_time_ns, value, *, sample_key=0, quality=0)` | insert or replace; `value` is a finite float or a str |
+| `Mutation.delete(stream, event_time_ns, *, sample_key=0)` | remove; deleting an absent key is a no-op |
+| `Receipt` | `sequence`: position in the inbox, valid only for this database |
+| `Reading` | `stream`, `event_time_ns`, `sample_key`, `value`, `quality`, `revision` |
+| `Version` | the `Reading` fields plus `since_epoch` and `until_epoch` (`None` while current) |
 
-## Local driver and Python client
+A request may not repeat a key. `revision` is the inbox sequence that last
+changed a source row, or the epoch that last changed a derived row; an
+identical write keeps it.
 
-```sh
-cargo build --locked
-target/debug/escapement /tmp/sensors.duckdb .venv/bin/python
-```
+## Declarations
 
-Send one JSON command per line; responses are `{"ok":true,"result":...}` or `{"ok":false,"error":...}`. The driver supports `submit`, `step`, `snapshot`, `read_after`, `changes`, `epochs`, `query`, `versions`, and `explain`. For example:
+Frozen dataclasses. They only describe; the engine validates on submit.
 
-```json
-{"command":"submit","source":"gateway","request_id":"1","request":{"kind":"mutations","mutations":[{"op":"put","key":{"stream":"urn:sensor:x","time":10},"data":{"value":21.5}}]}}
-{"command":"step"}
-{"command":"snapshot"}
-```
+| Class | Fields |
+| --- | --- |
+| `Input(stream, role, valid_from=None, valid_to=None, context=None)` | validity `[valid_from, valid_to)`; `None` is unbounded; `context` is a `str → str` map passed to the function |
+| `Pointwise()` | one group per timestamp |
+| `FixedBucket(width_ns, origin_ns=0)` | `[start, start + width)`, output at start |
+| `Rolling(lookback_ns, step_ns, lookahead_ns=0, origin_ns=0)` | `[t − lookback, t + lookahead]`, output at `t` |
+| `Native.mean/sum/max/min/count(port)`, `Native.threshold(port, above)` | [native functions](functions.md#native-functions) |
+| `PythonFunction.from_file(path, entrypoint, *, batch=False)` | pins the file's SHA-256 ([Python functions](functions.md#python-functions)) |
+| `Operator(id, inputs, outputs, window, function, version="1", parameters={})` | `outputs` maps port → stream; `parameters` are JSON values |
+| `Plan(id, operators)` | a complete set of operators under an immutable ID |
 
-The [Python client](../../python/client.py) wraps this driver using the standard library. It is a synchronous local command client. Call `step()` before `read_after` in this single-command driver; it cannot publish another command while waiting for a receipt. A background network service remains deferred.
+`(id, version)` names an operator's definition: window, function, outputs, and
+parameters. Change any of them under a new version. Inputs may change under the
+same version ([definition changes](../concepts/incremental.md#definition-changes)).
 
-```sh
-uv run python -m unittest discover -s python -p test_client.py
-```
+A plan is rejected if it has a cycle, two owners for a stream, an output that is
+already a source stream, or a reused version with a different definition.
 
-## Embedded Python with PyO3
+## Errors
 
-The separate `bindings/python` Cargo workspace member depends on the Rust core. `python/escapement` supplies typed declaration helpers and type stubs; engine ownership, mutations, receipts, snapshots and readings are native PyO3 objects. The core crate itself has no Python dependency. [Maturin's mixed project configuration](https://www.maturin.rs/config.html) builds the extension as `escapement._native` during `uv sync`.
+| Exception | Base | Raised when |
+| --- | --- | --- |
+| `ValidationError` | `ValueError` | a request, plan, or function output breaks a contract |
+| `RetryConflictError` | `ValueError` | a retry identity is reused with a different payload |
+| `PendingError` | `TimeoutError` | `read_after` timed out |
+| `CapacityError` | `EngineError` | the inbox is full (retry later), or an epoch exceeds a row or group limit |
+| `ExecutionError` | `EngineError` | a function failed; the epoch published nothing |
+| `BusyError` | `EngineError` | another epoch is running |
+| `ClosedError` | `EngineError` | the engine is closed |
 
-`Engine.start(interval=0.05)` returns a native background `Processor` with `status`, `wake`, `read_after`, `retry`, and `stop(drain=True)`. Its polling interval controls idle wakeups, not a hard latency bound or an event-time watermark. Keep the handle alive, then stop and release it before reopening the database. `Snapshot.query(stream, start=None, end=None, limit=10_000, descending=False)` uses ordered per-stream partitions for bounded half-open event-time reads. `Snapshot.stats(stream)` returns `{"count", "first_ns", "last_ns"}` for a stream without reading its rows, or `None` when it has no readings. The [Acquirium bridge](acquirium.md) combines these APIs with numeric Arrow/Polars batch normalization and range export.
+`EngineError` derives from `RuntimeError`.
 
-```sh
-uv sync --locked
-uv run --locked python examples/demo.py
-uv run --locked python -m unittest discover -s python -p test_bindings.py
-```
+## Helpers
 
-The [commented Python demo](../../examples/demo.py) declares the same five operators and runs the same eight acceptance steps as the [commented Rust demo](../../examples/demo.rs). The sum of room temperatures is an illustrative join rather than a physical building-temperature aggregate. A minimal direct embedding needs no command-driver process:
-
-```python
-from escapement import Engine, Mutation
-
-with Engine("sensors.duckdb") as engine:
-    receipt = engine.ingest("gateway", "batch-1", [
-        Mutation.put("urn:sensor:temperature", 1_000_000_000, 21.5),
-    ])
-    engine.step()
-    snapshot = engine.read_after(receipt)
-    print(snapshot.value("urn:sensor:temperature", 1_000_000_000))
-```
-
-`Engine.activate(request_id, plan)` accepts either a typed `Plan` or the Rust declaration schema as a dictionary. `Operator`, `Input`, `FixedBucket`, `Rolling`, `Pointwise`, and `PythonFunction.from_file` are data-only builders; Rust supplies the same validation and scheduling used by the standalone engine. A native function can be declared with its existing `{"kind": ...}` function dictionary.
-
-`Engine` uses the current Python executable for workers unless overridden. Long-running core calls, open/close and snapshot acquisition use PyO3 detachment so other Python threads can ingest/query or drive a waiting reader. Methods use shared Rust ownership rather than a Python mutable borrow across computation. `close()` is idempotent and prevents new calls; any already running calls retain ownership until they finish. Join those calls before reopening the same database. Context-manager exit closes the engine without suppressing exceptions. Snapshots remain readable after close and return copies of plan dictionaries.
-
-`PendingError` inherits `TimeoutError`; `ValidationError` and `RetryConflictError` inherit `ValueError`. Capacity, busy, execution and closed errors inherit `EngineError`/`RuntimeError`. Timeouts are nonnegative finite seconds, while event timestamps remain integer nanoseconds. Retry receipts and feed cursors remain scoped to their database.
-
-Reading/mutation batches use native typed objects. Declaration/inspection dictionaries use JSON conversion internally; bulk zero-copy Python ingestion and Arrow query exports remain future work. The binding does not execute arbitrary callbacks under the calling interpreter: versioned Python transforms continue using the existing subprocess/Arrow execution boundary. Local editable installs and wheels both use the release Cargo profile; `uv run` rebuilds the extension when Rust sources change. To check bindings alongside core Rust code, run `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test` continues to default to the Rust core.
-
-## Bounds and remaining work
-
-`Limits` enforces positive worker/epoch/backlog capacities, pending-request count, normalized request bytes, mutations per request, selected input rows per operator, affected groups per operator, and output rows per operator. The driver caps each command at 5 MiB. Python limits enforce elapsed timeout (kill and reap), per-file output/log byte bounds, result schema/keys, and single-thread Polars/BLAS defaults. File sizes are polled every 5 ms and checked after exit; transient disk overshoot is possible. Input Arrow is bounded by admitted request sizes and selected-row limits, not a separate input-byte limit.
-
-There is no hard OS memory limit, CPU quota, or native-function timeout. All current relations fit in RAM, snapshots share structure with their predecessors, and an activation that rebuilds operators or moves their inputs scans their history. The change feed grows without retention. These are explicit prototype limits; tiered history, spilling, retention, and bounded historical repair are subsequent work. The [local benchmark harness](../../benchmarks/README.md) measures the current implementation with seeded load, latency/frontier correlation, stage timings and correctness checks; no throughput target is claimed.
-
-A failed function blocks the prefix with no partial publication or silent skip. Durable accepted requests survive restart. Restore a missing artifact/environment or repair configuration before retry; a full administrative poison-request/repair workflow is not implemented. Recovery restarts unfinished computation rather than resuming staging. Local durability does not provide high availability or host-loss recovery.
-
-Validation includes the eight-step RDF-resolved Python demo; independent full recomputation against 120 randomized update/metadata epochs in serial and parallel engines; shuffled arrivals with different epoch sizes; last-member deletion; a diamond with an unchanged predecessor; shared-source concurrency; inputs accepted during computation; stable pinned snapshots and no-op revisions; changed plans/windows; malformed Python outputs, digest mismatch, timeout and output bounds; transaction rollback and abrupt process exits before/after COMMIT; and Python client retry/reopen behavior.
+| Name | Returns |
+| --- | --- |
+| `SCHEMA`, `emit`, `empty`, `emit_windows` | output helpers for Python functions ([helpers](functions.md#helpers)) |
+| `artifact_digest(code)` | the SHA-256 a `PythonFunction` pins |
+| `build_info()` | `{version, debug_assertions, arch, os}` of the native build |

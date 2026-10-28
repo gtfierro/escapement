@@ -14,6 +14,9 @@ project:
       children:
         - file: docs/concepts/model.md
         - file: docs/concepts/operators.md
+        - file: docs/concepts/windows.md
+        - file: docs/concepts/incremental.md
+        - file: docs/concepts/plans.md
         - file: docs/concepts/epochs.md
         - file: docs/concepts/storage.md
     - title: Guide
@@ -31,8 +34,10 @@ project:
     - title: Reference
       children:
         - file: docs/reference/api.md
-          title: API contracts
+        - file: docs/reference/functions.md
+        - file: docs/reference/python-workers.md
         - file: docs/reference/data-model.md
+        - file: docs/reference/rust-and-cli.md
         - file: docs/reference/repository-map.md
     - title: Design
       children:

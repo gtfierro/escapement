@@ -1,0 +1,102 @@
+// A metadata move: sensor B leaves Room R for Room S at event time 20 s.
+// The top table is the two plans' inputs; the bottom one is what activating
+// plan 2 re-evaluates, bucket by bucket.
+canvas page 1000 520
+param ink: Color = #253346
+param paper: Color = #ffffff
+param wash: Color = #f1f3f5
+param border: Color = #8d99a6
+param faint: Color = #a3adb8
+param mark: Color = #fff4d6
+style_set cell fill:paper stroke:border stroke-width:1 color:ink font-size:15 line-height:21 font-family:monospace
+style_set head use:cell fill:wash font-weight:bold font-family:sans-serif
+style_set key use:cell fill:wash font-family:sans-serif font-weight:bold align:left padding:12
+style_set same use:cell color:faint
+style_set ran use:cell fill:mark
+style_set hit use:ran font-weight:bold
+
+table plans {
+  columns 1 2 2
+  row p_h p_h1 p_h2
+  row p_r p_r1 p_r2
+  row p_s p_s1 p_s2
+}
+label p_h operator
+label p_h1 plan-1 inputs
+label p_h2 plan-2 inputs
+label p_r room-r-mean
+label p_r1 A\nB
+label p_r2 A\nB  valid_to = 20 s
+label p_s room-s-mean
+label p_s1 C
+label p_s2 C\nB  valid_from = 20 s
+style p_h use:head
+style p_h1 use:head
+style p_h2 use:head
+style p_r use:key
+style p_s use:key
+style p_r1 use:cell
+style p_s1 use:cell
+style p_r2 use:cell
+style p_s2 use:cell
+
+table effect {
+  columns 1.6 1 1 1 1
+  row e_h e_b0 e_b1 e_b2 e_b3
+  row e_b_k e_b_0 e_b_1 e_b_2 e_b_3
+  row e_r_k e_r_0 e_r_1 e_r_2 e_r_3
+  row e_s_k e_s_0 e_s_1 e_s_2 e_s_3
+}
+label e_h activating plan 2
+label e_b0 [0s, 10s)
+label e_b1 [10s, 20s)
+label e_b2 [20s, 30s)
+label e_b3 [30s, 40s)
+label e_b_k B's readings
+label e_b_0 B@2s
+label e_b_1 B@14s
+label e_b_2 B@23s
+label e_b_3 B@35s
+label e_r_k Room R mean
+label e_r_0 re-run\nsame result
+label e_r_1 re-run\nsame result
+label e_r_2 loses B\nnew result
+label e_r_3 loses B\nnew result
+label e_s_k Room S mean
+label e_s_0 not run
+label e_s_1 not run
+label e_s_2 gains B\nnew result
+label e_s_3 gains B\nnew result
+style e_h use:key
+style e_b0 use:head
+style e_b1 use:head
+style e_b2 use:head
+style e_b3 use:head
+style e_b_k use:key
+style e_r_k use:key
+style e_s_k use:key
+style e_b_0 use:cell
+style e_b_1 use:cell
+style e_b_2 use:cell
+style e_b_3 use:cell
+style e_r_0 use:ran
+style e_r_1 use:ran
+style e_s_0 use:same
+style e_s_1 use:same
+style e_r_2 use:hit
+style e_r_3 use:hit
+style e_s_2 use:hit
+style e_s_3 use:hit
+
+column stack {
+  items plans effect
+  gap 36
+}
+
+constraint place {
+  plans.width == 760
+  plans.height == 160
+  effect.width == 940
+  effect.height == 250
+  center(stack, page)
+}

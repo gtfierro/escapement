@@ -82,16 +82,23 @@ The existing illustrations have editable sources:
 | --- | --- | --- |
 | The system at a glance | [overview.bon](../diagrams/overview.bon) | Overview |
 | Before and after snapshots, evaluation, and signed differences | [materialized-function.bon](../diagrams/materialized-function.bon) | The model |
-| Selecting an operator's inputs, grouping, and one function call per group | [operator-evaluation.bon](../diagrams/operator-evaluation.bon) | Operators and plans |
-| Which groups one epoch re-evaluates | [affected-groups.bon](../diagrams/affected-groups.bon) | Operators and plans |
-| Room means, alarms, and a sum with parallel dependencies | [parallel-dag.bon](../diagrams/parallel-dag.bon) | Operators and plans |
+| Event time and epochs as two axes | [two-clocks.bon](../diagrams/two-clocks.bon) | The model |
+| Selecting an operator's inputs, grouping, and one function call per group | [operator-evaluation.bon](../diagrams/operator-evaluation.bon) | Operators |
+| One set of readings grouped by each window kind | [windows.bon](../diagrams/windows.bon) | Windows and groups |
+| Which groups one epoch re-evaluates | [affected-groups.bon](../diagrams/affected-groups.bon) | Incremental evaluation |
+| What moving a sensor between rooms re-evaluates | [rebind.bon](../diagrams/rebind.bon) | Incremental evaluation |
+| Room means, alarms, and a sum with parallel dependencies | [parallel-dag.bon](../diagrams/parallel-dag.bon) | Plans and scheduling |
 | The five stages of one epoch | [epoch-pipeline.bon](../diagrams/epoch-pipeline.bon) | Epochs |
 | Requests, private work, and reader snapshots across a commit | [epoch.bon](../diagrams/epoch.bon) | Epochs |
 | Structural sharing between snapshots | [snapshots.bon](../diagrams/snapshots.bon) | Storage and history |
 | The change log and the views derived from it | [storage.bon](../diagrams/storage.bon) | Storage and history |
 | First-sensor update and correction sequence | [correction-sequence.bon](../diagrams/correction-sequence.bon) | First soft sensor |
+| Graph versions turned into input spans | [snapshots-to-spans.bon](../diagrams/snapshots-to-spans.bon) | Design and intended use |
+| A derived result feeding back through the integrator | [integrator-loop.bon](../diagrams/integrator-loop.bon) | Design and intended use |
+| An order-dependent model as a change-feed consumer | [stateful-consumer.bon](../diagrams/stateful-consumer.bon) | Design and intended use |
+| One late reading, handled by an operator and by a consumer | [late-reading.bon](../diagrams/late-reading.bon) | Design and intended use |
 | Rust modules and the types that cross between them | [modules.bon](../diagrams/modules.bon) | Repository map, walkthrough slides |
-| A plan as nested data: operators, their inputs, and the references between them | [plan.bon](../diagrams/plan.bon) | Walkthrough slides |
+| A plan as nested data | [plan.bon](../diagrams/plan.bon) | Walkthrough slides |
 
 Create a descriptive source file under `docs/diagrams/`. Express positions with
 relationships, reusable definitions, and one anchor to the canvas. Check and
