@@ -142,6 +142,8 @@ trait Backend: Send {
     fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>>;
     /// `epochs` rows after `after`: epoch and applied frontier.
     fn epochs(&self, after: u64, limit: usize) -> Result<Vec<(u64, u64)>>;
+    /// The first published epoch whose applied frontier reaches `sequence`.
+    fn epoch_of(&self, sequence: u64) -> Result<Option<u64>>;
     fn activations(&self, first: u64, last: u64) -> Result<Vec<(u64, String)>>;
     /// By epoch, then operator.
     fn executions(&self, first: u64, last: u64) -> Result<Vec<(u64, Execution)>>;
@@ -411,6 +413,18 @@ impl Store {
 
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         self.backend.changes(epoch, ordinal, limit)
+    }
+
+    /// The epoch that published each request sequence; None until one has.
+    pub fn epochs_of(&self, sequences: &[u64]) -> Result<Vec<Option<u64>>> {
+        sequences
+            .iter()
+            .map(|&sequence| match sequence {
+                0 => Ok(Some(0)),
+                _ if sequence > self.snapshot.applied => Ok(None),
+                _ => self.backend.epoch_of(sequence),
+            })
+            .collect()
     }
 
     pub fn epochs(&self, after: u64, limit: usize) -> Result<Vec<EpochRecord>> {

@@ -352,6 +352,12 @@ impl Engine {
         self.store()?.epochs(epoch, limit)
     }
 
+    /// The epoch that published each request sequence, such as a receipt's;
+    /// None for one not yet published. Sequence 0 is the empty epoch 0.
+    pub fn epochs_of(&self, sequences: &[u64]) -> Result<Vec<Option<u64>>> {
+        self.store()?.epochs_of(sequences)
+    }
+
     /// A stream's readings in `range` as published by `epoch` (default: the
     /// latest, served from memory; earlier epochs are read from history).
     pub fn query(&self, stream: &str, range: Range, epoch: Option<u64>) -> Result<Vec<Reading>> {

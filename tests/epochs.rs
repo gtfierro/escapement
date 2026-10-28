@@ -758,3 +758,22 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
         ]
     );
 }
+
+#[test]
+fn a_request_sequence_maps_to_the_epoch_that_published_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.duckdb");
+    let engine = open(&path, 1);
+    let first = ingest(&engine, "r1", vec![put(A, 1, 1.0)]);
+    engine.step().unwrap();
+    ingest(&engine, "r2", vec![put(A, 2, 2.0)]);
+    let third = ingest(&engine, "r3", vec![put(A, 3, 3.0)]);
+    engine.step().unwrap();
+    // Accepted but not yet published.
+    let pending = ingest(&engine, "r4", vec![put(A, 4, 4.0)]);
+    let sequences = [0, first.sequence, 2, third.sequence, pending.sequence];
+    let expected = vec![Some(0), Some(1), Some(2), Some(2), None];
+    assert_eq!(engine.epochs_of(&sequences).unwrap(), expected);
+    drop(engine);
+    assert_eq!(open(&path, 1).epochs_of(&sequences).unwrap(), expected);
+}

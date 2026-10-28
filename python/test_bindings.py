@@ -9,7 +9,7 @@ import unittest
 
 from escapement import (
     CapacityError, ClosedError, Engine, FixedBucket, Mutation, Native, Operator, PendingError,
-    Input, Plan, PythonFunction, RetryConflictError, Rolling, ValidationError,
+    Input, Plan, PythonFunction, Receipt, RetryConflictError, Rolling, ValidationError,
     artifact_digest,
 )
 
@@ -95,6 +95,9 @@ class BindingsTest(unittest.TestCase):
                 self.assertEqual(record["activated"]["plan"]["id"], "P1")
                 self.assertEqual(record["executions"], [execution])
                 self.assertEqual(engine.epochs(epoch=record["epoch"]), [])
+                # A stored sequence finds its epoch, and can be waited on again.
+                self.assertEqual(engine.epochs_of([receipt.sequence, receipt.sequence + 1]), [record["epoch"], None])
+                self.assertEqual(engine.read_after(Receipt(receipt.sequence)).epoch, record["epoch"])
                 corrected = engine.ingest("source", "correct", [Mutation.put("urn:example:B", 63, 20)])
                 engine.step()
                 self.assertEqual(engine.read_after(corrected).value("urn:mean", 0), 21)

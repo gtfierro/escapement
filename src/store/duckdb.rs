@@ -432,6 +432,16 @@ impl Backend for DuckDb {
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
+    fn epoch_of(&self, sequence: u64) -> Result<Option<u64>> {
+        // Both columns only grow, so the least applied frontier past
+        // `sequence` belongs to the earliest such epoch.
+        let mut statement = self
+            .db
+            .prepare("SELECT epoch FROM epochs WHERE applied>=? ORDER BY applied LIMIT 1")?;
+        let mut rows = statement.query_map(params![sequence], |r| r.get(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     fn activations(&self, first: u64, last: u64) -> Result<Vec<(u64, String)>> {
         let mut statement = self
             .db

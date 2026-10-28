@@ -66,6 +66,12 @@ struct Receipt {
 
 #[pymethods]
 impl Receipt {
+    /// A receipt for a sequence stored earlier, to wait on with `read_after`.
+    #[new]
+    fn new(sequence: u64) -> Self {
+        Self { sequence }
+    }
+
     fn __repr__(&self) -> String {
         format!("Receipt(sequence={})", self.sequence)
     }
@@ -546,6 +552,13 @@ impl Engine {
             py,
             py.detach(|| engine.epochs(epoch, limit)).map_err(error)?,
         )
+    }
+
+    /// The epoch that published each request sequence; None for one not
+    /// yet published.
+    fn epochs_of(&self, py: Python<'_>, sequences: Vec<u64>) -> PyResult<Vec<Option<u64>>> {
+        let engine = self.engine()?;
+        py.detach(|| engine.epochs_of(&sequences)).map_err(error)
     }
 
     /// Readings as published by `epoch` (default: the latest).

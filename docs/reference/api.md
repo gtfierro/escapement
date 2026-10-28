@@ -67,6 +67,7 @@ A report holds `epoch`, `applied`, `requests`, `source_mutations`, `changes`,
 | --- | --- | --- |
 | `changes(*, epoch=0, ordinal=0, limit=1000)` | list of dicts | signed rows after the exclusive cursor `(epoch, ordinal)` |
 | `epochs(*, epoch=0, limit=1000)` | list of dicts | provenance records after `epoch` |
+| `epochs_of(sequences)` | `list[int \| None]` | the epoch that published each request sequence; `None` until one has |
 | `python_worker_stats()` | dict | process-local pool counters ([diagnostics](python-workers.md#diagnostics)) |
 
 Each change is `{epoch, ordinal, weight, row}`, where `weight` is `+1` or `−1`
@@ -109,7 +110,7 @@ One published epoch, immutable.
 | --- | --- |
 | `Mutation.put(stream, event_time_ns, value, *, sample_key=0, quality=0)` | insert or replace; `value` is a finite float or a str |
 | `Mutation.delete(stream, event_time_ns, *, sample_key=0)` | remove; deleting an absent key is a no-op |
-| `Receipt` | `sequence`: position in the inbox, valid only for this database |
+| `Receipt(sequence)` | `sequence`: position in the inbox, valid only for this database; build one from a stored sequence to `read_after` it |
 | `Reading` | `stream`, `event_time_ns`, `sample_key`, `value`, `quality`, `revision` |
 | `Version` | the `Reading` fields plus `since_epoch` and `until_epoch` (`None` while current) |
 

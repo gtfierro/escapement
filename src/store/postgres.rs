@@ -134,6 +134,7 @@ impl Backend for Postgres {
             -- Provenance, by epoch: the applied frontier, every activated plan,
             -- and each operator that invoked its function. Append-only.
             CREATE TABLE IF NOT EXISTS epochs (epoch BIGINT PRIMARY KEY, applied BIGINT NOT NULL);
+            CREATE INDEX IF NOT EXISTS epochs_applied ON epochs (applied);
             CREATE TABLE IF NOT EXISTS activations (epoch BIGINT PRIMARY KEY, plan TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS executions (
                 epoch BIGINT NOT NULL, operator TEXT COLLATE "C" NOT NULL, version TEXT NOT NULL,
@@ -410,6 +411,16 @@ impl Backend for Postgres {
         rows.iter()
             .map(|r| Ok((uint(r.try_get(0)?)?, uint(r.try_get(1)?)?)))
             .collect()
+    }
+
+    fn epoch_of(&self, sequence: u64) -> Result<Option<u64>> {
+        // Both columns only grow, so the least applied frontier past
+        // `sequence` belongs to the earliest such epoch.
+        let row = self.client.borrow_mut().query_opt(
+            "SELECT epoch FROM epochs WHERE applied>=$1 ORDER BY applied LIMIT 1",
+            &[&int(sequence)?],
+        )?;
+        row.map(|r| uint(r.try_get(0)?)).transpose()
     }
 
     fn activations(&self, first: u64, last: u64) -> Result<Vec<(u64, String)>> {
