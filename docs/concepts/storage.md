@@ -61,7 +61,7 @@ rebuilds the snapshot. Requests still in the inbox are simply the next epoch's
 input. Recovery needs no checkpoint or replay log.
 
 The same tables work in DuckDB (a file path) or PostgreSQL (a `postgres://`
-URL). See [storage backends](../reference/data-model.md#storage-backends).
+URL). See [storage backends](../reference/operations.md#storage-backends).
 
 ## Reading history
 

@@ -75,9 +75,9 @@ Then:
 
 - **To use the engine,** run [your first soft sensor](tutorials/first-soft-sensor.md)
   and read [using the engine](guide/using-the-engine.md).
-- **To look something up,** see the [Python API](reference/api.md), the
-  [function contract](reference/functions.md), and
-  [data model and limits](reference/data-model.md).
+- **To look something up,** see the [Python API](reference/api.md) for the
+  basic loop, [operations](reference/operations.md) for history, status,
+  limits, and storage, and the [function contract](reference/functions.md).
 - **For design rationale,** see [the semantic core](../CORE.md) and
   [design and intended use](design/intended-use.md).
 

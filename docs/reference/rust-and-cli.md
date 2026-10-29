@@ -24,26 +24,15 @@ fn main() -> Result<()> {
 }
 ```
 
-| Python | Rust |
-| --- | --- |
-| `Engine(path, workers=…)` | `Engine::open(path, Limits, executor)` |
-| `ingest(source, id, mutations)` | `submit(source, id, Request::Mutations { mutations })` |
-| `activate(id, plan)` | `submit(source, id, Request::Activate { plan })` |
-| `preview(plan)` | `preview(plan)` |
-| `step()` | `step()` |
-| `start()` | `Processor::start(engine, interval)` |
-| `read_after(receipt, timeout=)` | `read_after(receipt, timeout)` |
-| `snapshot()`, `status()` | `snapshot()`, `status()` |
-| `query(stream, epoch=)` | `query(stream, Range, epoch)` |
-| `versions(stream)` | `versions(stream, Range)` |
-| `changes(epoch=, ordinal=)` | `changes(epoch, ordinal, limit)` |
-| `epochs(epoch=)` | `epochs(epoch, limit)` |
-| `explain(stream, time, epoch=)` | `explain(&key, epoch)` |
+The Rust API mirrors the [Python API](api.md): `Engine::open(path, Limits,
+executor)`, then `submit` a `Request::Mutations` or `Request::Activate`, `step`
+or `Processor::start`, and read. Read ranges take a `Range`. Run
+`cargo doc --open` for every signature.
 
 Share an `Engine` across threads with `Arc`. Dropping it releases the database.
 
 The executor runs functions. `NativeExecutor` runs only native functions;
-`PythonExecutor` runs both. `Limits` holds every [limit](data-model.md#limits),
+`PythonExecutor` runs both. `Limits` holds every [limit](operations.md#tuning),
 and is the only way to set the ones Python does not expose. A PostgreSQL store
 needs the `postgres` cargo feature.
 

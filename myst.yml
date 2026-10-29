@@ -34,17 +34,16 @@ project:
     - title: Reference
       children:
         - file: docs/reference/api.md
+        - file: docs/reference/operations.md
         - file: docs/reference/functions.md
-        - file: docs/reference/python-workers.md
-        - file: docs/reference/data-model.md
         - file: docs/reference/rust-and-cli.md
-        - file: docs/reference/repository-map.md
     - title: Design
       children:
         - file: CORE.md
           title: The semantic core
         - file: docs/design/intended-use.md
         - file: docs/design/future-work.md
+        - file: docs/design/repository-map.md
   exclude:
     - .agents/**
     - .venv/**

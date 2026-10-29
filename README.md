@@ -80,7 +80,7 @@ uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.to
 | Document | Purpose |
 | --- | --- |
 | [Semantic core](CORE.md) | The selected baseline: change algebra, epoch commit, provenance, and the conditions for parallel execution |
-| [Python API](docs/reference/api.md) | Every call, type, and exception |
+| [Python API](docs/reference/api.md) | The calls, types, and exceptions of the basic loop; [operations](docs/reference/operations.md) covers the rest |
 | [Design and intended use](docs/design/intended-use.md) | Why the engine is shaped this way, and how to build processing semantics on it |
 | [Decisions and future work](docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows (now implemented), tiered history, completeness, and upgrades |
 
@@ -97,4 +97,4 @@ and a network service; see [future work](docs/design/future-work.md).
 versions, applying corrections in any batching or order converges to a full
 recomputation of the same result, and retry and restart preserve it.
 
-Python functions use a bounded warm worker pool. See [Python workers](docs/reference/python-workers.md) for timing, queue, and RSS definitions.
+Python functions use a bounded warm worker pool. See [running Python functions](docs/reference/functions.md#running-python-functions) for timing, queue, and RSS definitions.

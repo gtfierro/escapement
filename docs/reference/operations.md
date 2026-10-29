@@ -1,0 +1,139 @@
+# Operations
+
+Inspecting and tuning a running engine: previews, history, the change feed,
+status, limits, and storage. The basic loop is in the [Python API](api.md);
+[storage and history](../concepts/storage.md) explains the ideas.
+
+## Previewing a plan
+
+`engine.preview(plan)` returns what activating `plan` would do, without
+accepting it or running a function: each operator's change (`new`,
+`redefined`, `rebound`, or `unchanged`) and the groups it would re-evaluate,
+and whether that work is `within_limits`. It fails as `activate` would for an
+invalid plan. See
+[previewing an activation](../concepts/incremental.md#previewing-an-activation).
+
+## History and provenance
+
+| `Engine` method | Returns |
+| --- | --- |
+| `query(stream, *, start=None, end=None, epoch=None, limit=10_000, descending=False)` | `list[Reading]` as published by `epoch`; the latest by default |
+| `versions(stream, *, start=None, end=None, limit=10_000)` | `list[Version]`: every value of each key, oldest first |
+| `explain(stream, event_time_ns, *, sample_key=0, epoch=None)` | the reading and, if derived, its plan, operator, group, and exact input rows; or `None` |
+| `epochs(*, epoch=0, limit=1000)` | the provenance record of each epoch after `epoch` |
+| `epochs_of(sequences)` | the epoch that published each request sequence, or `None` until one has |
+
+A `Version` has the `Reading` fields plus `since_epoch` and `until_epoch`
+(`None` while current). An epoch record is
+`{epoch, applied_through, activated, executions}`: the plan it activated, if
+any, and one `{operator, version, groups, changed_rows}` per operator that ran.
+
+## Following changes
+
+`engine.changes(*, epoch=0, ordinal=0, limit=1000)` returns the signed rows
+published after the exclusive cursor `(epoch, ordinal)`. Each change is
+`{epoch, ordinal, weight, row}`: `weight` is `+1` or `−1`, and `row` is a
+complete reading. A correction is a `−1` for the old row and a `+1` for the
+new. See [following the engine](../concepts/storage.md#following-the-engine).
+
+## Status and reports
+
+`engine.status()` returns the durable frontiers: `epoch`, `accepted`,
+`applied`, and `pending_requests`.
+
+`step()` returns a report for the epoch it ran: `epoch`, `applied`, `requests`,
+`source_mutations`, `changes`, `peak_workers`, `operator_ms`,
+`operator_input_rows`, `executions` (as in an epoch record), and `timings`
+(`prepare_ms`, `compute_ms`, `publish_ms`, `total_ms`). The
+[benchmark guide](../../benchmarks/README.md#measurements-and-files) defines
+each timing.
+
+A `Processor` adds:
+
+| Method | Returns |
+| --- | --- |
+| `status()` | the table below |
+| `retry()` | resumes after a failed epoch |
+| `take_reports()` | drains buffered reports; needs `start(report_capacity=n)` |
+| `clock_ns()` | the processor's monotonic clock, for correlating reports with outside timings |
+
+| `status()` key | Holds |
+| --- | --- |
+| `engine` | the frontiers, as `Engine.status()` |
+| `running`, `error` | whether it is stepping; the error that paused it |
+| `last_report` | the last epoch report |
+| `stats` | cumulative counts since start: epochs, requests, mutations, changes, groups, failures, peak workers, stage times, and `operators` per operator ID |
+| `report_capacity`, `reports_buffered`, `uptime_ns` | the report buffer and lifetime |
+
+`start(*, interval=0.05, report_capacity=0)` sets the idle poll interval and how
+many recent reports to keep; a full buffer drops its oldest. Stats reset when
+the processor stops and are not persisted.
+
+Python worker counters are under
+[running Python functions](functions.md#diagnostics). `build_info()` returns
+the native build's `{version, debug_assertions, arch, os}`.
+
+## Tuning
+
+| Limit | Default | Bounds | Set with |
+| --- | --- | --- | --- |
+| `workers` | 4 | operators running at once | `Engine(...)` |
+| `epoch_requests` | 128 | requests per epoch | `Engine(...)` |
+| `max_pending_requests` | 10,000 | accepted, unapplied requests | `Engine(...)` |
+| `retry_window` | 100,000 | retry identities remembered; must cover `max_pending_requests` | `Engine(...)` |
+| `max_request_bytes` | 4 MiB | one normalized request | Rust `Limits` |
+| `max_mutations` | 10,000 | mutations per request | Rust `Limits` |
+| `max_input_rows` | 1,000,000 | input rows per operator per epoch | Rust `Limits` |
+| `max_output_rows` | 1,000,000 | output rows per operator per epoch | Rust `Limits` |
+| `max_groups_per_operator` | 100,000 | affected groups per operator per epoch | Rust `Limits` |
+
+The Python worker pool has its own
+[settings](functions.md#running-python-functions). Not limited: process memory,
+CPU, native function time, total epoch time, and disk use. History is never
+pruned.
+
+## Storage backends
+
+| | DuckDB | PostgreSQL |
+| --- | --- | --- |
+| Open with | a file path, or `":memory:"` | a `postgres://` or `postgresql://` URL |
+| Ownership | a file lock | a session advisory lock on database and schema |
+| Schema | the file | the connection's current schema, which must exist |
+| Indexes | none | `changes(epoch, ordinal)`, `changes(stream, event_time, sample, epoch, ordinal)`, `epochs(applied)` |
+| Unsigned integers | native | `BIGINT` |
+
+Choose a PostgreSQL schema with `search_path`, which keeps several stores in
+one database:
+
+```python
+Engine("postgres://user@host/plant?options=-csearch_path%3Descapement")
+```
+
+PostgreSQL text sorts with collation `"C"`, so results match DuckDB's byte
+order. Maintaining indexes makes publishing slower than in DuckDB. Connections
+are unencrypted, and a lost connection fails the next call; reopen the engine
+to recover.
+
+## Tables
+
+| Table | Holds |
+| --- | --- |
+| `changes` | every signed row ever published, by `(epoch, ordinal)`: the only table of readings |
+| `versions` (view) | each value of each key with `since_epoch` and `until_epoch` (`NULL` while current) |
+| `readings` (view) | `versions` where `until_epoch IS NULL` |
+| `pending` | accepted, unapplied request payloads; deleted when applied |
+| `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
+| `state` | schema version, epoch, applied frontier, next sequence |
+| `stream_kinds` | which streams are sources and which derived; reserved forever |
+| `plans`, `definitions` | digests that keep plan IDs and operator versions immutable |
+| `epochs`, `activations`, `executions` | provenance; back the `epochs` feed |
+
+A reading as of epoch E: `since_epoch <= E AND (until_epoch IS NULL OR until_epoch > E)`.
+
+Publishing only appends, except for deleting applied `pending` rows. Retry
+identities rotate: when the current generation reaches `retry_window`, the other
+is dropped and becomes current, so an identity older than that is accepted
+again as a new request.
+
+The views can be queried directly with DuckDB on a copy of the file, or while no
+engine owns it. There are no schema migrations yet.

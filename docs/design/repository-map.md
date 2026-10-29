@@ -54,4 +54,4 @@ through an `Executor` and stages their writes into a candidate `Snapshot`.
 
 These tests establish implementation evidence for the current slice. The
 [semantic core](../../CORE.md) states the conditional correctness argument; the
-[future-work page](../design/future-work.md) records planned extensions.
+[future-work page](future-work.md) records planned extensions.
