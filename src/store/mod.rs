@@ -334,7 +334,7 @@ impl Store {
         let immutables = match request {
             Request::Mutations { mutations } => {
                 for mutation in mutations {
-                    reserve(&self.kinds, &mut reserved, &mutation.key().stream, "source")?;
+                    reserve(&self.kinds, &mut reserved, mutation.stream(), "source")?;
                 }
                 Vec::new()
             }

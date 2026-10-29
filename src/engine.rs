@@ -94,8 +94,19 @@ impl Engine {
                 }
                 let mut keys = BTreeSet::new();
                 for mutation in mutations {
-                    if mutation.key().stream.is_empty() || !keys.insert(mutation.key().clone()) {
+                    if mutation.stream().is_empty()
+                        || mutation.key().is_some_and(|key| !keys.insert(key.clone()))
+                    {
                         return Err(invalid("mutation keys must be nonempty and unique"));
+                    }
+                    if let Mutation::DeleteRange {
+                        start: Some(start),
+                        end: Some(end),
+                        ..
+                    } = mutation
+                        && start > end
+                    {
+                        return Err(invalid("delete range start must not exceed end"));
                     }
                     if let Mutation::Put { data, .. } = mutation
                         && !data.value.is_finite()
@@ -224,6 +235,11 @@ impl Engine {
                             }
                             Mutation::Delete { key } => {
                                 if candidate.delete(&key) {
+                                    scheduler::record(&mut delta, &key);
+                                }
+                            }
+                            Mutation::DeleteRange { stream, start, end } => {
+                                for key in candidate.delete_range(&stream, start, end) {
                                     scheduler::record(&mut delta, &key);
                                 }
                             }

@@ -114,14 +114,37 @@ pub struct Reading {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Mutation {
-    Put { key: Key, data: Value },
-    Delete { key: Key },
+    Put {
+        key: Key,
+        data: Value,
+    },
+    Delete {
+        key: Key,
+    },
+    /// Deletes every reading of `stream` with event time in [start, end);
+    /// an omitted bound is unbounded.
+    DeleteRange {
+        stream: String,
+        #[serde(default)]
+        start: Option<i64>,
+        #[serde(default)]
+        end: Option<i64>,
+    },
 }
 
 impl Mutation {
-    pub fn key(&self) -> &Key {
+    /// The single key a point mutation writes; None for a range.
+    pub fn key(&self) -> Option<&Key> {
         match self {
-            Self::Put { key, .. } | Self::Delete { key } => key,
+            Self::Put { key, .. } | Self::Delete { key } => Some(key),
+            Self::DeleteRange { .. } => None,
+        }
+    }
+
+    pub fn stream(&self) -> &str {
+        match self {
+            Self::Put { key, .. } | Self::Delete { key } => &key.stream,
+            Self::DeleteRange { stream, .. } => stream,
         }
     }
 }
@@ -691,6 +714,32 @@ impl Snapshot {
         self.streams
             .get_mut(&key.stream)
             .is_some_and(|rows| rows.remove(&(key.time, key.sample)))
+    }
+    /// Removes `stream`'s readings with event time in [start, end) and
+    /// returns their keys.
+    pub(crate) fn delete_range(
+        &mut self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> Vec<Key> {
+        let slots: Vec<Slot> = self
+            .rows(stream, start, end)
+            .map(|(slot, _)| *slot)
+            .collect();
+        if let Some(rows) = self.streams.get_mut(stream) {
+            for slot in &slots {
+                rows.remove(slot);
+            }
+        }
+        slots
+            .into_iter()
+            .map(|(time, sample)| Key {
+                stream: stream.to_owned(),
+                time,
+                sample,
+            })
+            .collect()
     }
     /// Activates `plan`, compiling its scheduling structures once.
     pub(crate) fn set_plan(&mut self, plan: Arc<Plan>) -> Result<()> {

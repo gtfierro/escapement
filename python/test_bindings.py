@@ -102,11 +102,13 @@ class BindingsTest(unittest.TestCase):
                 engine.step()
                 self.assertEqual(engine.read_after(corrected).value("urn:mean", 0), 21)
                 self.assertEqual(pinned.value("urn:mean", 0), 26)
+                # One range clears A; a point delete removes B's only reading.
                 engine.ingest("source", "clear", [
-                    Mutation.delete("urn:example:A", 61), Mutation.delete("urn:example:A", 62),
+                    Mutation.delete_range("urn:example:A", start=61, end=63),
                     Mutation.delete("urn:example:B", 63),
                 ])
                 engine.step()
+                self.assertEqual(engine.snapshot().readings("urn:example:A"), [])
                 self.assertEqual(engine.snapshot().readings("urn:mean"), [])
                 self.assertTrue(any(change["weight"] == -1 and change["row"]["key"]["stream"] == "urn:mean"
                                     for change in engine.changes()))

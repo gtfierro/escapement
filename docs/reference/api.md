@@ -110,6 +110,7 @@ One published epoch, immutable.
 | --- | --- |
 | `Mutation.put(stream, event_time_ns, value, *, sample_key=0, quality=0)` | insert or replace; `value` is a finite float or a str |
 | `Mutation.delete(stream, event_time_ns, *, sample_key=0)` | remove; deleting an absent key is a no-op |
+| `Mutation.delete_range(stream, *, start=None, end=None)` | remove every reading with event time in `[start, end)`; an omitted bound is unbounded |
 | `Receipt(sequence)` | `sequence`: position in the inbox, valid only for this database; build one from a stored sequence to `read_after` it |
 | `Reading` | `stream`, `event_time_ns`, `sample_key`, `value`, `quality`, `revision` |
 | `Version` | the `Reading` fields plus `since_epoch` and `until_epoch` (`None` while current) |

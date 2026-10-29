@@ -10,7 +10,7 @@ All input arrives as a **request**. There are two kinds:
 
 | Request | Carries | Python |
 | --- | --- | --- |
-| Mutations | up to 10,000 puts and deletes on source keys | `engine.ingest(source, request_id, mutations)` |
+| Mutations | up to 10,000 puts and deletes on source keys, or deletes of a time range | `engine.ingest(source, request_id, mutations)` |
 | Activation | a complete plan | `engine.activate(request_id, plan)` |
 
 Submitting a request validates it, writes it to the **inbox** (a database

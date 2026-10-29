@@ -140,7 +140,7 @@ impl std::fmt::Display for Scalar {
     }
 }
 
-/// A source upsert or deletion, identified by stream, time and sample key.
+/// A source upsert or deletion of one key, or a deletion of a time range.
 #[pyclass(name = "Mutation", module = "escapement._native", frozen)]
 struct Mutation {
     inner: core::Mutation,
@@ -174,6 +174,15 @@ impl Mutation {
             inner: core::Mutation::Delete {
                 key: key(stream, event_time_ns, sample_key),
             },
+        }
+    }
+    /// Deletes every reading of `stream` with event time in [start, end);
+    /// an omitted bound is unbounded.
+    #[staticmethod]
+    #[pyo3(signature = (stream, *, start=None, end=None))]
+    fn delete_range(stream: String, start: Option<i64>, end: Option<i64>) -> Self {
+        Self {
+            inner: core::Mutation::DeleteRange { stream, start, end },
         }
     }
     fn __repr__(&self) -> String {

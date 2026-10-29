@@ -834,3 +834,94 @@ fn preview_counts_the_groups_and_rows_the_activation_evaluates() {
         assert_eq!(op.input_rows, report.operator_input_rows[&op.id], "{}", op.id);
     }
 }
+
+fn delete_range(stream: &str, start: Option<i64>, end: Option<i64>) -> Mutation {
+    let at = |minute: i64| BASE + minute * MINUTE;
+    Mutation::DeleteRange {
+        stream: stream.into(),
+        start: start.map(at),
+        end: end.map(at),
+    }
+}
+
+fn minutes(e: &Engine, stream: &str) -> Vec<(i64, f64)> {
+    e.snapshot()
+        .unwrap()
+        .readings(stream)
+        .iter()
+        .map(|r| ((r.key.time - BASE) / MINUTE, r.data.value.number().unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_range_delete_removes_one_streams_half_open_span_in_request_order() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let e = engine(&directory, Limits::default());
+        ingest(
+            &e,
+            "a",
+            (1..=5)
+                .map(|m| put(A, m, m as f64))
+                .chain([put(B, 2, 0.0)])
+                .collect(),
+        );
+        e.step().unwrap();
+        // Writes apply in order: a put after the range survives it.
+        ingest(
+            &e,
+            "b",
+            vec![delete_range(A, Some(2), Some(4)), put(A, 3, 9.0)],
+        );
+        let epoch = e.step().unwrap().unwrap().epoch;
+        assert_eq!(minutes(&e, A), [(1, 1.0), (3, 9.0), (4, 4.0), (5, 5.0)]);
+        assert_eq!(minutes(&e, B), [(2, 0.0)]);
+        // Each removed reading is a retraction in the change feed.
+        let retracted: Vec<_> = e
+            .changes(epoch - 1, u64::MAX, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.epoch == epoch && c.weight == -1)
+            .map(|c| (c.row.key.time - BASE) / MINUTE)
+            .collect();
+        assert_eq!(retracted, [2, 3]);
+        assert!(
+            e.submit(
+                "sensors",
+                "c",
+                Request::Mutations {
+                    mutations: vec![delete_range(A, Some(4), Some(2))]
+                }
+            )
+            .is_err()
+        );
+    }
+    // Reopened, the rows are a loaded base; an unbounded range clears it.
+    let e = engine(&directory, Limits::default());
+    ingest(&e, "d", vec![delete_range(A, None, Some(4))]);
+    e.step().unwrap();
+    assert_eq!(minutes(&e, A), [(4, 4.0), (5, 5.0)]);
+    ingest(&e, "e", vec![delete_range(A, None, None)]);
+    e.step().unwrap();
+    assert_eq!(e.snapshot().unwrap().stats(A), None);
+    drop(e);
+    assert_eq!(
+        engine(&directory, Limits::default())
+            .snapshot()
+            .unwrap()
+            .stats(A),
+        None
+    );
+}
+
+#[test]
+fn a_range_delete_cannot_touch_a_derived_stream() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit("admin", "p", Request::Activate { plan: plan(false) })
+        .unwrap();
+    let derived = Request::Mutations {
+        mutations: vec![delete_range(R, None, None)],
+    };
+    assert!(e.submit("sensors", "r", derived).is_err());
+}
