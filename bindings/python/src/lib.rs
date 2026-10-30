@@ -4,7 +4,7 @@ use pyo3::{
     create_exception,
     exceptions::{PyOSError, PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
-    types::PyDict,
+    types::{PyBytes, PyDict},
 };
 use serde::Serialize;
 use std::{
@@ -338,6 +338,37 @@ impl Snapshot {
             .map(|rows| rows.into_iter().map(Reading::from).collect())
             .map_err(error)
     }
+
+    /// `query` as one `pyarrow.RecordBatch`; see `record_batch`.
+    #[pyo3(signature = (stream, *, start=None, end=None, limit=10_000, descending=false))]
+    fn query_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: usize,
+        descending: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ipc = py
+            .detach(|| {
+                let batch = self
+                    .inner
+                    .query_batch(&stream, start, end, limit, descending)?;
+                core::ipc_stream(&batch)
+            })
+            .map_err(error)?;
+        record_batch(py, ipc)
+    }
+}
+
+/// Readings as a `pyarrow.RecordBatch` with columns `event_time_ns`,
+/// `sample_key`, `value` (numbers; null on text rows), `text` and `quality`.
+/// It arrives as an Arrow IPC stream, which pyarrow reads without copying.
+fn record_batch(py: Python<'_>, ipc: Vec<u8>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("pyarrow.ipc")?
+        .call_method1("open_stream", (PyBytes::new(py, &ipc),))?
+        .call_method0("read_next_batch")
 }
 
 /// Background driver owns a shared engine reference until it is dropped.
@@ -588,6 +619,27 @@ impl Engine {
         py.detach(|| engine.query(&stream, range, epoch))
             .map(|rows| rows.into_iter().map(Reading::from).collect())
             .map_err(error)
+    }
+
+    /// `query` as one `pyarrow.RecordBatch`; see `Snapshot.query_arrow`.
+    #[pyo3(signature = (stream, *, start=None, end=None, epoch=None, limit=10_000, descending=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        stream: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        epoch: Option<u64>,
+        limit: usize,
+        descending: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let engine = self.engine()?;
+        let range = range(start, end, limit, descending);
+        let ipc = py
+            .detach(|| core::ipc_stream(&engine.query_batch(&stream, range, epoch)?))
+            .map_err(error)?;
+        record_batch(py, ipc)
     }
 
     /// Every version of the stream's readings in [start, end), oldest first per key.

@@ -18,6 +18,7 @@ invalid plan. See
 | `Engine` method | Returns |
 | --- | --- |
 | `query(stream, *, start=None, end=None, epoch=None, limit=10_000, descending=False)` | `list[Reading]` as published by `epoch`; the latest by default |
+| `query_arrow(...)` | the same arguments, as one `pyarrow.RecordBatch`; see [`Snapshot.query_arrow`](api.md#snapshot) |
 | `versions(stream, *, start=None, end=None, limit=10_000)` | `list[Version]`: every value of each key, oldest first |
 | `explain(stream, event_time_ns, *, sample_key=0, epoch=None)` | the reading and, if derived, its plan, operator, group, and exact input rows; or `None` |
 | `epochs(*, epoch=0, limit=1000)` | the provenance record of each epoch after `epoch` |

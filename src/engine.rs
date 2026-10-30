@@ -1,8 +1,10 @@
 use crate::{
+    model::readings_batch,
     scheduler::{self, Delta},
     store::{self, Store},
     *,
 };
+use duckdb::arrow::record_batch::RecordBatch;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -400,6 +402,41 @@ impl Engine {
                 .into_iter()
                 .map(|version| version.reading)
                 .collect()),
+        }
+    }
+
+    /// `query` as one Arrow batch; see `Snapshot::query_batch`.
+    pub fn query_batch(
+        &self,
+        stream: &str,
+        range: Range,
+        epoch: Option<u64>,
+    ) -> Result<RecordBatch> {
+        let store = self.store()?;
+        let latest = store.snapshot.epoch;
+        match epoch {
+            None => store.snapshot.query_batch(
+                stream,
+                range.start,
+                range.end,
+                range.limit,
+                range.descending,
+            ),
+            Some(epoch) if epoch > latest => Err(invalid("epoch has not been published")),
+            Some(epoch) => {
+                if range
+                    .start
+                    .zip(range.end)
+                    .is_some_and(|(start, end)| start > end)
+                {
+                    return Err(invalid("query start must not exceed end"));
+                }
+                let versions = store.versions(&[stream], range, Some(epoch))?;
+                readings_batch(versions.iter().map(|version| {
+                    let key = &version.reading.key;
+                    ((key.time, key.sample), &version.reading.data)
+                }))
+            }
         }
     }
 

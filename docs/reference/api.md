@@ -56,6 +56,7 @@ One published epoch, immutable. It stays readable after the engine closes.
 | `epoch`, `applied`, `plan` | the epoch, its applied frontier, and the active plan as a dict (or `None`) |
 | `value(stream, event_time_ns, *, sample_key=0)` | a number, text, or `None` |
 | `query(stream, *, start=None, end=None, limit=10_000, descending=False)` | `list[Reading]` |
+| `query_arrow(stream, *, start=None, end=None, limit=10_000, descending=False)` | the same rows as one `pyarrow.RecordBatch`: `event_time_ns`, `sample_key`, `value` (numbers; null on text rows), `text`, `quality`. Built in Rust, for bulk reads |
 | `readings(stream=None)` | every reading of one stream, or of every stream |
 | `stats(stream)` | `{count, first_ns, last_ns}` without reading rows, or `None` |
 

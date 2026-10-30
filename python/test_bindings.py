@@ -197,6 +197,38 @@ class BindingsTest(unittest.TestCase):
                 version, = reopened.versions("urn:example:A", start=2)
                 self.assertEqual(version.value, "Bad")
 
+    def test_arrow_queries_return_record_batches(self):
+        import pyarrow as pa
+        with Engine(":memory:") as engine:
+            engine.ingest("source", "initial", [
+                Mutation.put("urn:example:A", 1, 20.5),
+                Mutation.put("urn:example:A", 2, "Bad", quality=3),
+                Mutation.put("urn:example:A", 3, 22.0),
+            ])
+            engine.step()
+            engine.ingest("source", "correct", [Mutation.put("urn:example:A", 1, 21.0)])
+            engine.step()
+            batch = engine.snapshot().query_arrow("urn:example:A")
+            self.assertIsInstance(batch, pa.RecordBatch)
+            self.assertEqual(batch.schema, pa.schema([
+                pa.field("event_time_ns", pa.int64(), nullable=False),
+                pa.field("sample_key", pa.int64(), nullable=False),
+                pa.field("value", pa.float64()),
+                pa.field("text", pa.string()),
+                pa.field("quality", pa.uint32(), nullable=False),
+            ]))
+            self.assertEqual(batch.to_pydict(), {
+                "event_time_ns": [1, 2, 3], "sample_key": [0, 0, 0],
+                "value": [21.0, None, 22.0], "text": [None, "Bad", None], "quality": [0, 3, 0],
+            })
+            latest = engine.snapshot().query_arrow("urn:example:A", start=2, limit=1, descending=True)
+            self.assertEqual(latest.column("event_time_ns").to_pylist(), [3])
+            historical = engine.query_arrow("urn:example:A", epoch=1, end=2)
+            self.assertEqual(historical.column("value").to_pylist(), [20.5])
+            self.assertEqual(engine.snapshot().query_arrow("urn:missing").num_rows, 0)
+            with self.assertRaises(ValidationError):
+                engine.query_arrow("urn:example:A", epoch=5)
+
     def test_preview_reports_a_rebuild_without_accepting_it(self):
         with Engine(":memory:") as engine:
             engine.activate("deploy", plan())

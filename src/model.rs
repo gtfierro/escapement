@@ -2,6 +2,11 @@ use crate::{
     Result, invalid,
     plan::{CompiledPlan, compile},
 };
+use duckdb::arrow::{
+    array::{ArrayRef, Float64Array, Int64Array, StringArray, UInt32Array},
+    datatypes::{DataType, Field, Schema},
+    record_batch::RecordBatch,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
@@ -642,6 +647,29 @@ impl Snapshot {
         })
     }
 
+    /// `query` as one Arrow batch (see `readings_batch`), built from the
+    /// stored rows without materializing a `Reading` for each.
+    pub fn query_batch(
+        &self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: usize,
+        descending: bool,
+    ) -> Result<RecordBatch> {
+        if start.zip(end).is_some_and(|(start, end)| start > end) {
+            return Err(invalid("query start must not exceed end"));
+        }
+        let rows = self
+            .rows(stream, start, end)
+            .map(|(slot, row)| (*slot, &row.data));
+        if descending {
+            readings_batch(rows.rev().take(limit))
+        } else {
+            readings_batch(rows.take(limit))
+        }
+    }
+
     /// Readings of one stream with event time in [start, end), in key order.
     pub fn range(
         &self,
@@ -956,6 +984,45 @@ pub struct EngineStatus {
     pub accepted: u64,
     pub applied: u64,
     pub pending_requests: u64,
+}
+
+/// One stream's readings as Arrow, in the order given: `event_time_ns` and
+/// `sample_key` (Int64), `value` (Float64) and `text` (Utf8), exactly one of
+/// which is set on each row, and `quality` (UInt32).
+pub(crate) fn readings_batch<'a>(
+    rows: impl Iterator<Item = ((i64, i64), &'a Value)>,
+) -> Result<RecordBatch> {
+    let (mut times, mut samples, mut values, mut texts, mut qualities) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    for ((time, sample), data) in rows {
+        times.push(time);
+        samples.push(sample);
+        values.push(data.value.number());
+        texts.push(data.value.text());
+        qualities.push(data.quality);
+    }
+    let schema = Schema::new(vec![
+        Field::new("event_time_ns", DataType::Int64, false),
+        Field::new("sample_key", DataType::Int64, false),
+        Field::new("value", DataType::Float64, true),
+        Field::new("text", DataType::Utf8, true),
+        Field::new("quality", DataType::UInt32, false),
+    ]);
+    let arrays: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(times)),
+        Arc::new(Int64Array::from(samples)),
+        Arc::new(Float64Array::from(values)),
+        Arc::new(StringArray::from(texts)),
+        Arc::new(UInt32Array::from(qualities)),
+    ];
+    Ok(RecordBatch::try_new(Arc::new(schema), arrays)?)
+}
+
+/// A batch as an Arrow IPC stream, for handing to another Arrow runtime.
+pub fn ipc_stream(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema())?;
+    writer.write(batch)?;
+    Ok(writer.into_inner()?)
 }
 
 #[cfg(test)]

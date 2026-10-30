@@ -613,6 +613,129 @@ fn stream_stats_follow_writes_deletes_and_reopening() {
 }
 
 #[test]
+fn arrow_queries_match_reading_queries() {
+    use duckdb::arrow::{
+        array::{Array, AsArray},
+        datatypes::{Float64Type, Int64Type, UInt32Type},
+    };
+    // Each reading's key, number, text and quality.
+    type Row = (i64, i64, Option<f64>, Option<String>, u32);
+    fn rows(batch: &duckdb::arrow::record_batch::RecordBatch) -> Vec<Row> {
+        let (times, samples) = (
+            batch.column(0).as_primitive::<Int64Type>(),
+            batch.column(1).as_primitive::<Int64Type>(),
+        );
+        let (values, texts) = (
+            batch.column(2).as_primitive::<Float64Type>(),
+            batch.column(3).as_string::<i32>(),
+        );
+        let qualities = batch.column(4).as_primitive::<UInt32Type>();
+        (0..batch.num_rows())
+            .map(|i| {
+                let value = values.is_valid(i).then(|| values.value(i));
+                let text = texts.is_valid(i).then(|| texts.value(i).to_owned());
+                (
+                    times.value(i),
+                    samples.value(i),
+                    value,
+                    text,
+                    qualities.value(i),
+                )
+            })
+            .collect()
+    }
+    fn expected(readings: Vec<Reading>) -> Vec<Row> {
+        readings
+            .into_iter()
+            .map(|r| {
+                (
+                    r.key.time,
+                    r.key.sample,
+                    r.data.value.number(),
+                    r.data.value.text().map(str::to_owned),
+                    r.data.quality,
+                )
+            })
+            .collect()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    let mut flagged = put(A, 2, 3.5);
+    if let Mutation::Put { data, .. } = &mut flagged {
+        data.quality = 7;
+    }
+    ingest(
+        &e,
+        "a",
+        vec![put(A, 1, 1.0), flagged, put(A, 3, "Bad"), put(B, 1, 9.0)],
+    );
+    e.step().unwrap();
+    ingest(&e, "b", vec![put(A, 1, 4.0), delete(A, 3)]);
+    e.step().unwrap();
+    let snapshot = e.snapshot().unwrap();
+    let range = |start, end, limit, descending| Range {
+        start,
+        end,
+        limit,
+        descending,
+    };
+    for (start, end, limit, descending) in [
+        (None, None, 10, false),
+        (None, None, 1, true),
+        (Some(BASE + 2 * MINUTE), None, 10, false),
+        (None, Some(BASE + 2 * MINUTE), 10, true),
+    ] {
+        let batch = snapshot
+            .query_batch(A, start, end, limit, descending)
+            .unwrap();
+        let readings = snapshot.query(A, start, end, limit, descending).unwrap();
+        assert_eq!(rows(&batch), expected(readings));
+        let batch = e
+            .query_batch(A, range(start, end, limit, descending), None)
+            .unwrap();
+        assert_eq!(
+            rows(&batch),
+            expected(
+                e.query(A, range(start, end, limit, descending), None)
+                    .unwrap()
+            )
+        );
+    }
+    // Epoch 1 still holds the text reading and the uncorrected value.
+    let historical = e
+        .query_batch(A, range(None, None, 10, false), Some(1))
+        .unwrap();
+    assert_eq!(
+        rows(&historical),
+        vec![
+            (BASE + MINUTE, 0, Some(1.0), None, 0),
+            (BASE + 2 * MINUTE, 0, Some(3.5), None, 7),
+            (BASE + 3 * MINUTE, 0, None, Some("Bad".into()), 0),
+        ]
+    );
+    let empty = snapshot
+        .query_batch("urn:missing", None, None, 10, false)
+        .unwrap();
+    assert_eq!((empty.num_rows(), empty.num_columns()), (0, 5));
+    assert!(
+        snapshot
+            .query_batch(A, Some(2), Some(1), 10, false)
+            .is_err()
+    );
+    assert!(
+        e.query_batch(A, range(Some(2), Some(1), 10, false), Some(1))
+            .is_err()
+    );
+    assert!(
+        e.query_batch(A, range(None, None, 10, false), Some(3))
+            .is_err()
+    );
+    let ipc = ipc_stream(&historical).unwrap();
+    let mut reader = arrow_ipc::reader::StreamReader::try_new(ipc.as_slice(), None).unwrap();
+    assert_eq!(reader.next().unwrap().unwrap(), historical);
+}
+
+#[test]
 fn feed_reads_accept_any_limit() {
     let directory = tempfile::tempdir().unwrap();
     let e = engine(&directory, Limits::default());
