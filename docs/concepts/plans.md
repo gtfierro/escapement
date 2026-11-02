@@ -50,7 +50,9 @@ reads from has finished this epoch.**
   R's mean finishes, without waiting for Room S.
 - **Finishing counts even with no work.** Room S's mean evaluates zero groups,
   but the total still waits for it. Otherwise the total could read Room S's
-  mean before the epoch decided whether it changed.
+  mean before the epoch decided whether it changed. An operator none of whose
+  inputs changed, and whose inputs the plan did not rebind, finishes at once
+  without taking a thread.
 - **A consumer reads fresh results.** When the total runs, it sees Room R's new
   mean, 15, not the published 25.
 

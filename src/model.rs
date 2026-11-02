@@ -852,8 +852,12 @@ pub struct Snapshot {
     pub plan: Option<Arc<Plan>>,
     /// Scheduling structures derived once from `plan` when it is activated.
     pub(crate) compiled: Option<Arc<CompiledPlan>>,
-    pub(crate) streams: BTreeMap<String, Partition>,
+    pub(crate) streams: Streams,
 }
+
+/// Each stream's rows. Persistent, so that a snapshot copy, made per task and
+/// per read, costs the same however many streams there are.
+pub(crate) type Streams = imbl::OrdMap<String, Partition>;
 
 impl Snapshot {
     /// Half-open event-time range, ordered by (timestamp, sample key).

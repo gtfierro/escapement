@@ -120,7 +120,7 @@ impl DuckDb {
 
     /// Feed rows in scan order, or with `ORDER BY` when `ordered`; None if
     /// the scan returned rows out of (epoch, ordinal) order.
-    fn replay_scan(&self, ordered: bool) -> Result<Option<BTreeMap<String, Partition>>> {
+    fn replay_scan(&self, ordered: bool) -> Result<Option<Streams>> {
         use ::duckdb::arrow::{
             array::{Array, AsArray},
             datatypes::{Float64Type, Int8Type, Int64Type, UInt32Type, UInt64Type},
@@ -280,7 +280,7 @@ impl Backend for DuckDb {
             .optional()?)
     }
 
-    fn replay(&self) -> Result<BTreeMap<String, Partition>> {
+    fn replay(&self) -> Result<Streams> {
         // Replaying the feed is far cheaper than the `readings` view, whose
         // window sorts all of history. The single writer appends in (epoch,
         // ordinal) order, which a plain scan returns; sort only if it did not.

@@ -412,6 +412,21 @@ struct TaskResult {
     input_rows: usize,
 }
 
+/// The inputs `op` read under the previous plan if its definition is
+/// unchanged, so that it diffs them; a new or redefined operator starts from
+/// none, which rebuilds it.
+fn previous_inputs<'a>(old: &'a Snapshot, op: &Operator) -> &'a [Input] {
+    old.plan
+        .as_ref()
+        .zip(old.compiled.as_ref())
+        .and_then(|(plan, compiled)| {
+            let old_index = *compiled.index.get(&op.id)?;
+            crate::plan::same_definition(&plan.operators[old_index], op)
+                .then(|| compiled.inputs[old_index].as_slice())
+        })
+        .unwrap_or_default()
+}
+
 fn evaluate_node(
     old: &Snapshot,
     candidate: &Snapshot,
@@ -425,18 +440,7 @@ fn evaluate_node(
     let compiled = candidate.compiled.as_ref().expect("compiled plan");
     let op = &plan.operators[index];
     let current = &compiled.inputs[index];
-    // An operator whose definition is unchanged from the previous plan diffs its inputs;
-    // a new or redefined one starts from none, which rebuilds it.
-    let previous = old
-        .plan
-        .as_ref()
-        .zip(old.compiled.as_ref())
-        .and_then(|(plan, compiled)| {
-            let old_index = *compiled.index.get(&op.id)?;
-            crate::plan::same_definition(&plan.operators[old_index], op)
-                .then(|| compiled.inputs[old_index].as_slice())
-        })
-        .unwrap_or_default();
+    let previous = previous_inputs(old, op);
     let groups = affected_groups(
         old,
         candidate,
@@ -883,6 +887,16 @@ pub(crate) struct Evaluation {
     pub operator_input_rows: BTreeMap<String, usize>,
 }
 
+/// Completion, including zero delta, releases every dependent node.
+fn release(children: &[usize], pending: &mut [usize], ready: &mut VecDeque<usize>) {
+    for &child in children {
+        pending[child] -= 1;
+        if pending[child] == 0 {
+            ready.push_back(child);
+        }
+    }
+}
+
 /// Evaluates the active plan's operators in dependency order, in parallel.
 /// `delta` holds the keys the epoch's requests and activation changed; each
 /// operator sees the changes of its inputs, including same-epoch upstream ones.
@@ -936,6 +950,21 @@ pub(crate) fn evaluate(
                 let inputs: Delta = streams
                     .filter_map(|s| Some((s.clone(), delta.get(s)?.clone())))
                     .collect();
+                // With no changed input and the same inputs as before, the
+                // operator has no groups to evaluate; skip its task.
+                if inputs.is_empty() && previous_inputs(old, op) == compiled.inputs[index] {
+                    completed += 1;
+                    operator_ms.insert(op.id.clone(), 0.0);
+                    operator_input_rows.insert(op.id.clone(), 0);
+                    executions.push(Execution {
+                        operator: op.id.clone(),
+                        version: op.version.clone(),
+                        groups: 0,
+                        changed_rows: 0,
+                    });
+                    release(&compiled.children[index], &mut pending, &mut ready);
+                    continue;
+                }
                 let frozen = candidate.clone();
                 let sender = sender.clone();
                 let executor = executor.clone();
@@ -970,13 +999,7 @@ pub(crate) fn evaluate(
                         delta.entry(stream).or_default().extend(keys);
                     }
                     executions.push(result.execution);
-                    // Completion, including zero delta, releases every dependent node.
-                    for &child in &compiled.children[index] {
-                        pending[child] -= 1;
-                        if pending[child] == 0 {
-                            ready.push_back(child);
-                        }
-                    }
+                    release(&compiled.children[index], &mut pending, &mut ready);
                 }
                 Ok(_) => {}
                 Err(error) => {

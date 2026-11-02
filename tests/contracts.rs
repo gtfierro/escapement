@@ -971,6 +971,68 @@ fn preview_counts_the_groups_and_rows_the_activation_evaluates() {
     }
 }
 
+#[test]
+fn operators_whose_inputs_did_not_change_report_no_groups() {
+    let directory = tempfile::tempdir().unwrap();
+    let e = engine(&directory, Limits::default());
+    e.submit("admin", "p1", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(
+        &e,
+        "readings",
+        vec![put(A, 1, 20.0), put(B, 1, 30.0), put(C, 1, 40.0)],
+    );
+    e.step().unwrap();
+    let groups = |report: EpochReport| -> Vec<(String, usize)> {
+        report
+            .executions
+            .into_iter()
+            .map(|execution| (execution.operator, execution.groups))
+            .collect()
+    };
+    let row = |id: &str, groups| (id.to_owned(), groups);
+
+    // Only room R's sensors changed; S's operators are listed, idle.
+    ingest(&e, "a", vec![put(A, 2, 40.0)]);
+    let report = e.step().unwrap().unwrap();
+    assert_eq!(report.operator_input_rows["S-mean"], 0);
+    assert_eq!(
+        groups(report),
+        [
+            row("R-alarm", 1),
+            row("R-mean", 1),
+            row("S-alarm", 0),
+            row("S-mean", 0),
+            row("building", 1),
+        ]
+    );
+
+    // Rebinding B to S changes no reading, but both means' inputs moved. R's
+    // mean stays 30 without B, so its alarm has nothing new to read.
+    e.submit(
+        "admin",
+        "p2",
+        Request::Activate {
+            plan: graph_without_b(plan(false)),
+        },
+    )
+    .unwrap();
+    let report = e.step().unwrap().unwrap();
+    assert_eq!(
+        groups(report),
+        [
+            row("R-alarm", 0),
+            row("R-mean", 1),
+            row("S-alarm", 1),
+            row("S-mean", 1),
+            row("building", 1),
+        ]
+    );
+    let snapshot = e.snapshot().unwrap();
+    assert_eq!(value(&snapshot, R), Some(30.0));
+    assert_eq!(value(&snapshot, S), Some(35.0));
+}
+
 fn delete_range(stream: &str, start: Option<i64>, end: Option<i64>) -> Mutation {
     let at = |minute: i64| BASE + minute * MINUTE;
     Mutation::DeleteRange {

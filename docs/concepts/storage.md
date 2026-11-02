@@ -15,9 +15,10 @@ An epoch copies the published snapshot and writes into the copy (stage 2 of
 long as they like. Both are only affordable if a copy is nearly free.
 
 A snapshot maps each stream to an ordered map from `(time, sample)` to its
-reading. The maps are persistent trees
-([`imbl::OrdMap`](https://docs.rs/imbl)): copying one takes constant time, and
-writing a key copies only the path from the root to that key.
+reading. Both the map of streams and each stream's map are persistent trees
+([`imbl::OrdMap`](https://docs.rs/imbl)): copying one takes constant time,
+however many streams or rows it holds, and writing a key copies only the path
+from the root to that key.
 
 ```{figure} ../_generated/diagrams/snapshots.svg
 :label: fig-snapshots

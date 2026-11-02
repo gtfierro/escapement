@@ -1,14 +1,10 @@
 use crate::{
-    model::{self, Partition},
+    model::{self, Partition, Streams},
     plan::{CompiledPlan, compile, digest},
     *,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 mod duckdb;
 #[cfg(feature = "postgres")]
@@ -124,7 +120,7 @@ trait Backend: Send {
     /// JSON of the plan active after `epoch` was published.
     fn plan(&self, epoch: u64) -> Result<Option<String>>;
     /// Current rows, from the change feed.
-    fn replay(&self) -> Result<BTreeMap<String, Partition>>;
+    fn replay(&self) -> Result<Streams>;
     /// Checks `immutables` against the recorded digests, then rolls back.
     fn check(&mut self, immutables: &[Immutable]) -> Result<()>;
     /// Records `immutables`, new stream kinds, the retry identity and the
@@ -182,8 +178,8 @@ impl Replay {
             .ok_or_else(|| invalid("change feed changed while opening"))
     }
 
-    fn finish(self) -> BTreeMap<String, Partition> {
-        let mut partitions = BTreeMap::new();
+    fn finish(self) -> Streams {
+        let mut partitions = Streams::new();
         for (stream, mut feed) in self.streams {
             // Stable, so each slot's rows stay in feed order and the last is current.
             feed.sort_by_key(|(slot, _)| *slot);

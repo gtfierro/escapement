@@ -212,7 +212,7 @@ impl Backend for Postgres {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
-    fn replay(&self) -> Result<BTreeMap<String, Partition>> {
+    fn replay(&self) -> Result<Streams> {
         let mut client = self.client.borrow_mut();
         let mut feed = Replay::default();
         for row in client.query("SELECT stream, count(*) FROM changes GROUP BY stream", &[])? {
