@@ -11,15 +11,59 @@ const DAILY: &str = "urn:derived:daily";
 const VOLUME: &str = "urn:derived:volume";
 
 fn open(path: &std::path::Path, workers: usize) -> Engine {
+    open_with(path, workers, Arc::new(NativeExecutor))
+}
+
+fn open_with(path: &std::path::Path, workers: usize, executor: Arc<dyn Executor>) -> Engine {
     Engine::open(
         path,
         Limits {
             workers,
             ..Limits::default()
         },
-        Arc::new(NativeExecutor),
+        executor,
     )
     .unwrap()
+}
+
+/// Evaluates runs natively, each group building on the outputs before it,
+/// and returns a pseudo-random prefix: sometimes one group, sometimes past
+/// where results stopped changing. The scheduler must come out the same.
+#[derive(Default)]
+struct Prefix(std::sync::atomic::AtomicU64);
+
+impl Executor for Prefix {
+    fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+        NativeExecutor.evaluate(op, input)
+    }
+    fn batches_sequences(&self) -> bool {
+        true
+    }
+    fn evaluate_run(&self, op: &Operator, run: &SequenceRun) -> Result<Vec<Output>> {
+        let draw = self
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_mul(2654435761);
+        let count = 1 + (draw >> 7) as usize % run.inputs.len();
+        let mut previous = run.inputs[0].previous.clone();
+        let mut outputs = Vec::new();
+        for input in &run.inputs[..count] {
+            let input = GroupInput {
+                previous: previous.clone(),
+                ..input.clone()
+            };
+            let output = NativeExecutor.evaluate(op, &input)?;
+            if output.values().any(|rows| !rows.is_empty()) {
+                previous = Some(Previous {
+                    group: input.group,
+                    rows: input.rows.clone(),
+                    outputs: output.clone(),
+                });
+            }
+            outputs.push(output);
+        }
+        Ok(outputs)
+    }
 }
 
 fn operator(
@@ -229,8 +273,10 @@ fn randomized_totals_match_a_full_recompute() {
     let paths = [
         directory.path().join("serial.duckdb"),
         directory.path().join("parallel.duckdb"),
+        directory.path().join("runs.duckdb"),
     ];
-    let mut engines = [open(&paths[0], 1), open(&paths[1], 4)];
+    let runs = || open_with(&paths[2], 2, Arc::new(Prefix::default()));
+    let mut engines = [open(&paths[0], 1), open(&paths[1], 4), runs()];
     for engine in &engines {
         activate(engine, plan("P"));
     }
@@ -275,7 +321,7 @@ fn randomized_totals_match_a_full_recompute() {
         }
         if index % 41 == 0 {
             drop(engines);
-            engines = [open(&paths[0], 1), open(&paths[1], 4)];
+            engines = [open(&paths[0], 1), open(&paths[1], 4), runs()];
             for engine in &engines {
                 assert_outputs(engine, &expected);
             }

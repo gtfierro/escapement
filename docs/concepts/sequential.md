@@ -120,6 +120,15 @@ tells a function whether a reset boundary lies between the previous window
 and this one. A Python function resets itself; the engine's repair stops at
 the first unchanged window either way.
 
+The engine hands a sequential Python function its windows in **runs**, in one
+worker call each: the windows a repair reaches if results keep changing, with
+the starting state, each window's stored outputs, and which windows' inputs
+changed. The worker calls the function once per window, passing each the
+previous result, and stops where the engine would, at the first window that
+hands on unchanged state. A run starts at 16 windows and doubles each time
+the worker uses it whole, up to 4,096, so a repair that stops after a few
+windows sends few and a rebuild sends many. The function itself is unchanged.
+
 `python/transforms.py` has three examples: `running_total` above, `ewma`, an
 exponentially weighted mean over irregular samples, and `line_fit`, a
 recursive least-squares fit of `y = slope·x + intercept` with a forgetting
@@ -150,8 +159,10 @@ window.
 - **Previews count the most a repair can reach.** `preview` reports every
   group from the earliest affected one to the end, since it cannot know where
   results will stop changing without running the function.
-- **One call per window for Python.** A sequential Python function cannot be
-  batch, so each window costs a worker call, about a millisecond with pooled
-  workers: a rebuild over 3,000 readings takes about 3 seconds.
+- **Python windows cost the function's own calls.** With windows run in
+  batches, a window costs little more than the function: about 0.2 ms for the
+  example `ewma`, most of it Polars building one-row frames, so a rebuild over
+  3,000 readings takes about half a second. `batch=True` does not apply: the
+  function is still called once per window.
 
 Next: [plans and scheduling](plans.md) put operators in order.

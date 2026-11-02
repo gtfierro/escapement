@@ -32,6 +32,49 @@ pub trait Executor: Send + Sync {
             .map(|input| self.evaluate(operator, input))
             .collect()
     }
+    /// Whether `evaluate_run` evaluates more than a run's first group, so
+    /// the scheduler hands it runs of many groups.
+    fn batches_sequences(&self) -> bool {
+        false
+    }
+    /// Evaluates a sequential operator's run of groups in order, each group
+    /// building on the one before, and returns outputs for a nonempty prefix
+    /// of the run. An executor may stop where `run` shows a result handing
+    /// on unchanged state, as the scheduler does; the scheduler checks every
+    /// returned output and decides where to go on. The default evaluates the
+    /// first group.
+    fn evaluate_run(&self, operator: &Operator, run: &SequenceRun) -> Result<Vec<Output>> {
+        Ok(vec![self.evaluate(operator, &run.inputs[0])?])
+    }
+}
+
+/// Consecutive groups of a sequential operator, as evaluation reaches them
+/// while results keep changing.
+pub struct SequenceRun<'a> {
+    /// The groups in order. The first carries the run's starting state as
+    /// `previous`; each later group's state is the latest earlier output.
+    pub inputs: &'a [GroupInput],
+    /// Each group's stored outputs, to tell whether its result changed.
+    pub stored: &'a [Output],
+    /// Whether each group's inputs changed, so it is evaluated whatever the
+    /// state it receives.
+    pub direct: &'a [bool],
+    /// Whether the state handed to the first group differs from the stored one.
+    pub dirty: bool,
+}
+
+impl SequenceRun<'_> {
+    /// Whether evaluation goes on past a group, given its output and whether
+    /// the state before it was dirty: while the state it hands on, its
+    /// output if it has one and its own state otherwise, differs from the
+    /// stored one.
+    pub fn dirty_after(dirty: bool, direct: bool, carries: bool, wrote: bool) -> bool {
+        if carries {
+            direct || wrote
+        } else {
+            dirty || wrote
+        }
+    }
 }
 
 #[derive(Default)]
@@ -291,15 +334,6 @@ fn window_context(input: &GroupInput, window: &Window) -> Result<serde_json::Val
 /// frames: the previous window's `window_ns`, its input `rows`, and the
 /// `outputs` it wrote on each port.
 fn previous_context(previous: &Previous) -> serde_json::Value {
-    let row = |time: i64, sample: i64, data: &Value| {
-        serde_json::json!({
-            "event_time_ns": time,
-            "sample_key": sample,
-            "value": data.value.number(),
-            "text": data.value.text(),
-            "quality": data.quality,
-        })
-    };
     let rows: Vec<_> = previous
         .rows
         .iter()
@@ -311,8 +345,27 @@ fn previous_context(previous: &Previous) -> serde_json::Value {
             json
         })
         .collect();
-    let outputs: serde_json::Map<_, _> = previous
-        .outputs
+    serde_json::json!({
+        "window_ns": previous.group,
+        "rows": rows,
+        "outputs": outputs_context(&previous.outputs),
+    })
+}
+
+/// One row in the columns of an output frame.
+fn row(time: i64, sample: i64, data: &Value) -> serde_json::Value {
+    serde_json::json!({
+        "event_time_ns": time,
+        "sample_key": sample,
+        "value": data.value.number(),
+        "text": data.value.text(),
+        "quality": data.quality,
+    })
+}
+
+/// Output rows by port, each in the columns of an output frame.
+fn outputs_context(outputs: &Output) -> serde_json::Value {
+    outputs
         .iter()
         .map(|(port, written)| {
             let written: Vec<_> = written
@@ -321,12 +374,33 @@ fn previous_context(previous: &Previous) -> serde_json::Value {
                 .collect();
             (port.clone(), written.into())
         })
-        .collect();
-    serde_json::json!({
-        "window_ns": previous.group,
-        "rows": rows,
-        "outputs": outputs,
-    })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// One worker job for a sequential run: every window's rows, tagged by
+/// `window_ns`, and under `sequence` each window's context, its stored
+/// outputs, whether its inputs changed, and whether the starting state is
+/// dirty. The first window's context carries the starting `previous`.
+fn run_job(
+    run: &SequenceRun,
+    op: &Operator,
+    operator: &serde_json::Value,
+) -> Result<(RecordBatch, serde_json::Value)> {
+    let (rows, mut context) = batch_job(run.inputs, op, operator)?;
+    let windows = context
+        .as_object_mut()
+        .expect("job object")
+        .remove("windows")
+        .expect("windows");
+    let stored: Vec<_> = run.stored.iter().map(outputs_context).collect();
+    context["sequence"] = serde_json::json!({
+        "windows": windows,
+        "stored": stored,
+        "direct": run.direct,
+        "dirty": run.dirty,
+    });
+    Ok((rows, context))
 }
 
 /// One worker job per window: its rows, and its context with the operator
@@ -415,20 +489,79 @@ impl Executor for PythonExecutor {
     }
 
     fn evaluate_groups(&self, op: &Operator, inputs: &[GroupInput]) -> Result<Vec<Output>> {
-        let Function::Python {
-            path,
-            sha256,
-            entrypoint,
-            batch,
-            ..
-        } = &op.function
-        else {
+        let Function::Python { batch, .. } = &op.function else {
             return NativeExecutor.evaluate_groups(op, inputs);
         };
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
         let prepared = Instant::now();
+        let operator = serde_json::to_value(op)?;
+        let jobs = if *batch {
+            vec![batch_job(inputs, op, &operator)?]
+        } else {
+            inputs
+                .iter()
+                .map(|input| window_job(input, op, &operator))
+                .collect::<Result<Vec<_>>>()?
+        };
+        self.execute(op, inputs, prepared, &jobs, |mut outputs, _| {
+            if *batch {
+                outputs = split_windows(outputs.pop().expect("one batch job"), inputs)?;
+            }
+            Ok(outputs)
+        })
+    }
+
+    fn batches_sequences(&self) -> bool {
+        true
+    }
+
+    /// One worker call for the run: the worker evaluates its windows in
+    /// order, handing each the previous output, and stops where a result
+    /// hands on unchanged state.
+    fn evaluate_run(&self, op: &Operator, run: &SequenceRun) -> Result<Vec<Output>> {
+        if !matches!(op.function, Function::Python { .. }) {
+            return NativeExecutor.evaluate_run(op, run);
+        }
+        let prepared = Instant::now();
+        let operator = serde_json::to_value(op)?;
+        let jobs = [run_job(run, op, &operator)?];
+        self.execute(op, run.inputs, prepared, &jobs, |mut outputs, directory| {
+            let evaluated: usize =
+                serde_json::from_slice(&fs::read(directory.join("evaluated-0.json"))?)?;
+            if evaluated == 0 || evaluated > run.inputs.len() {
+                return Err(invalid("worker evaluated the wrong number of windows"));
+            }
+            split_windows(
+                outputs.pop().expect("one run job"),
+                &run.inputs[..evaluated],
+            )
+        })
+    }
+}
+
+impl PythonExecutor {
+    /// Runs `jobs` for `inputs` in a worker, and hands each job's output and
+    /// the job directory to `finish`. A worker is returned to the pool only
+    /// once `finish` succeeds.
+    fn execute<T>(
+        &self,
+        op: &Operator,
+        inputs: &[GroupInput],
+        prepared: Instant,
+        jobs: &[(RecordBatch, serde_json::Value)],
+        finish: impl FnOnce(Vec<Output>, &std::path::Path) -> Result<T>,
+    ) -> Result<T> {
+        let Function::Python {
+            path,
+            sha256,
+            entrypoint,
+            ..
+        } = &op.function
+        else {
+            return Err(invalid("not a Python function"));
+        };
         let code = fs::read(path)?;
         if crate::plan::digest(&code) != *sha256 {
             return Err(Error::Execution("Python artifact digest mismatch".into()));
@@ -441,15 +574,6 @@ impl Executor for PythonExecutor {
                 include_str!("../python/worker.py"),
             )?;
         }
-        let operator = serde_json::to_value(op)?;
-        let jobs = if *batch {
-            vec![batch_job(inputs, op, &operator)?]
-        } else {
-            inputs
-                .iter()
-                .map(|input| window_job(input, op, &operator))
-                .collect::<Result<Vec<_>>>()?
-        };
         for (index, (rows, context)) in jobs.iter().enumerate() {
             let mut writer = FileWriter::try_new(
                 File::create(temp.path().join(format!("input-{index}.arrow")))?,
@@ -570,13 +694,11 @@ impl Executor for PythonExecutor {
             let file = File::open(temp.path().join(format!("output-{index}.arrow")))?;
             outputs.push(read_output(FileReader::try_new(file, None)?, &ports)?);
         }
-        if *batch {
-            outputs = split_windows(outputs.pop().expect("one batch job"), inputs)?;
-        }
+        let result = finish(outputs, temp.path())?;
         if let Some(lease) = &mut lease {
             lease.keep();
         }
-        Ok(outputs)
+        Ok(result)
     }
 }
 

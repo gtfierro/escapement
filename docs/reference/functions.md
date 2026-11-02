@@ -153,8 +153,10 @@ the latest earlier group that wrote outputs:
 Write everything the next group needs as outputs, using a text port for state
 that is not a reading, such as a model's covariance as JSON. A group that
 writes nothing is skipped: the next group sees the one before it. Sequential
-functions need a pointwise or fixed window and cannot be batch. `sequential`
-is part of the definition, and is omitted when false. See
+functions need a pointwise or fixed window and cannot be declared `batch`:
+the engine already sends their windows to the worker in runs, and the worker
+calls the function once per window. `sequential` is part of the definition,
+and is omitted when false. See
 [sequential operators](../concepts/sequential.md#python-sequential-functions).
 
 ## What fails an epoch

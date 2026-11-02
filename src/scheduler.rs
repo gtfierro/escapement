@@ -617,12 +617,37 @@ impl Work<'_> {
         Ok(wrote)
     }
 
-    /// Evaluates a sequential operator one group at a time in event-time
-    /// order, from the earliest affected group. Each group receives the
-    /// latest earlier group with outputs as its state. Evaluation goes on
-    /// past the affected groups while the state handed forward differs from
-    /// the stored one, so a repair stops where results stop changing.
-    /// Returns the number of groups evaluated.
+    /// The rows staged on each output port at `group`.
+    fn stored(&self, group: i64) -> Output {
+        self.op
+            .outputs
+            .iter()
+            .map(|(port, stream)| {
+                let rows = self
+                    .staged
+                    .rows(stream, Some(group), group.checked_add(1))
+                    .map(|(&(time, sample), row)| OutputRow {
+                        time,
+                        sample,
+                        data: row.data.clone(),
+                    })
+                    .collect();
+                (port.clone(), rows)
+            })
+            .collect()
+    }
+
+    /// Evaluates a sequential operator in event-time order, from the
+    /// earliest affected group. Each group receives the latest earlier group
+    /// with outputs as its state. Evaluation goes on past the affected groups
+    /// while the state handed forward differs from the stored one, so a
+    /// repair stops where results stop changing.
+    ///
+    /// Groups go to the executor in runs: the groups evaluation reaches if
+    /// results keep changing. An executor that batches evaluates a run in
+    /// one call, and runs double while it uses them whole, so a repair that
+    /// stops early sends few groups and a rebuild sends many. Returns the
+    /// number of groups evaluated.
     fn sequence(
         &mut self,
         plan_id: &str,
@@ -631,55 +656,102 @@ impl Work<'_> {
         executor: &dyn Executor,
     ) -> Result<usize> {
         let (op, candidate, limits) = (self.op, self.candidate, self.limits);
+        let batches = executor.batches_sequences();
+        let mut size = if batches { FIRST_RUN } else { 1 };
         let mut evaluated = 0;
         // Whether the state handed to the next group differs from the stored one.
         let mut dirty = false;
         let mut next = affected.first().copied();
-        while let Some(group) = next {
-            evaluated += 1;
-            if evaluated > limits.max_groups_per_operator {
-                return Err(Error::Capacity(format!("operator {} groups", op.id)));
+        while let Some(start) = next {
+            let mut inputs = Vec::new();
+            let mut rows = 0;
+            let mut group = Some(start);
+            while let Some(at) = group {
+                let input = GroupInput {
+                    epoch: candidate.epoch,
+                    applied_through: candidate.applied,
+                    plan_id: plan_id.to_owned(),
+                    group: at,
+                    rows: group_inputs(candidate, declared, op, at, limits.max_input_rows)?,
+                    inputs: inputs_in_group(op, declared, at),
+                    previous: None,
+                };
+                rows += input.rows.len();
+                inputs.push(input);
+                if inputs.len() >= size || rows >= RUN_ROWS {
+                    break;
+                }
+                let following = next_group(candidate, declared, op, at)?;
+                let affected = affected.range(at.saturating_add(1)..).next().copied();
+                group = earliest(following, affected);
             }
-            let direct = affected.remove(&group);
-            let rows = group_inputs(candidate, declared, op, group, limits.max_input_rows)?;
-            self.read(rows.len())?;
-            let previous = previous_group(&self.staged, candidate, declared, op, group, limits)?;
+            let previous = previous_group(&self.staged, candidate, declared, op, start, limits)?;
             self.read(previous.as_ref().map_or(0, |p| p.rows.len()))?;
-            let input = GroupInput {
-                epoch: candidate.epoch,
-                applied_through: candidate.applied,
-                plan_id: plan_id.to_owned(),
-                group,
-                rows,
-                inputs: inputs_in_group(op, declared, group),
-                previous,
+            inputs[0].previous = previous;
+            let stored: Vec<Output> = inputs
+                .iter()
+                .map(|input| self.stored(input.group))
+                .collect();
+            let direct: Vec<bool> = inputs.iter().map(|i| affected.contains(&i.group)).collect();
+            let run = SequenceRun {
+                inputs: &inputs,
+                stored: &stored,
+                direct: &direct,
+                dirty,
             };
-            let output = executor.evaluate(op, &input)?;
-            let wrote = self.write(group, output)?;
-            // The next group's state is this group if it has outputs, and
-            // otherwise the state this group received.
-            let carries = op.outputs.values().any(|stream| {
-                self.staged
-                    .rows(stream, Some(group), group.checked_add(1))
-                    .next()
-                    .is_some()
-            });
-            dirty = if carries {
-                direct || wrote
-            } else {
-                dirty || wrote
-            };
+            let outputs = executor.evaluate_run(op, &run)?;
+            if outputs.is_empty() || outputs.len() > inputs.len() {
+                return Err(invalid(format!(
+                    "{} returned the wrong number of groups",
+                    op.id
+                )));
+            }
+            let used = outputs.len();
+            // Every returned output is written: each was computed from the
+            // outputs before it, so even one past where results stopped
+            // changing is the group's result.
+            let mut last = start;
+            for (input, output) in inputs.iter().zip(outputs) {
+                evaluated += 1;
+                if evaluated > limits.max_groups_per_operator {
+                    return Err(Error::Capacity(format!("operator {} groups", op.id)));
+                }
+                self.read(input.rows.len())?;
+                let direct = affected.remove(&input.group);
+                let wrote = self.write(input.group, output)?;
+                // The next group's state is this group if it has outputs, and
+                // otherwise the state this group received.
+                let carries = self
+                    .stored(input.group)
+                    .values()
+                    .any(|rows| !rows.is_empty());
+                dirty = SequenceRun::dirty_after(dirty, direct, carries, wrote);
+                last = input.group;
+            }
             let following = if dirty {
-                next_group(candidate, declared, op, group)?
+                next_group(candidate, declared, op, last)?
             } else {
                 None
             };
-            next = match (following, affected.first().copied()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            next = earliest(following, affected.first().copied());
+            if batches && used == inputs.len() {
+                size = (size * 2).min(MAX_RUN);
+            }
         }
         Ok(evaluated)
+    }
+}
+
+/// The first groups a batching executor receives, and the most.
+const FIRST_RUN: usize = 16;
+const MAX_RUN: usize = 4096;
+/// Input rows a run stops growing at.
+const RUN_ROWS: usize = 100_000;
+
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 

@@ -265,6 +265,54 @@ class BindingsTest(unittest.TestCase):
                     function=PythonFunction.from_file(transforms, "running_total",
                                                       batch=True, sequential=True))]))
 
+    def test_sequential_python_runs_match_native_totals_through_random_corrections(self):
+        # The worker evaluates runs of windows in one call; its results and the
+        # windows it evaluates must match the native function's, one at a time.
+        transforms = ROOT / "python/transforms.py"
+        flow = [Input("urn:example:flow", "flow")]
+        operators = []
+        for reset in (None, 50):
+            suffix = "" if reset is None else "-reset"
+            native = Native.cumulative_sum("out", reset=None if reset is None else FixedBucket(reset))
+            operators += [
+                Operator(id=f"native{suffix}", inputs=flow, outputs={"out": f"urn:native{suffix}"},
+                         window=Pointwise(), function=native),
+                Operator(id=f"python{suffix}", inputs=flow, outputs={"total": f"urn:python{suffix}"},
+                         window=Pointwise(),
+                         function=PythonFunction.from_file(transforms, "running_total", sequential=True),
+                         parameters={} if reset is None else {"reset_ns": reset}),
+            ]
+        random, source = 3, {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "runs.duckdb"
+            engine = Engine(path)
+            engine.activate("deploy", Plan("runs", operators))
+            engine.ingest("meter", "initial",
+                          [Mutation.put("urn:example:flow", t, 1.0) for t in range(0, 600, 2)])
+            report = engine.step()
+            for round in range(30):
+                mutations = []
+                for _ in range(3):
+                    random = (random * 6364136223846793005 + 1442695040888963407) % 2**64
+                    time = (random >> 33) % 600
+                    if (random >> 20) % 4 == 0:
+                        mutations.append(Mutation.delete("urn:example:flow", time))
+                    else:
+                        mutations.append(Mutation.put("urn:example:flow", time, float(random % 7)))
+                engine.ingest("meter", f"round-{round}", mutations)
+                report = engine.step()
+                groups = {e["operator"]: e["groups"] for e in report["executions"]}
+                snapshot = engine.snapshot()
+                for suffix in ("", "-reset"):
+                    self.assertEqual(groups.get(f"python{suffix}"), groups.get(f"native{suffix}"))
+                    self.assertEqual(
+                        [(r.event_time_ns, r.value) for r in snapshot.readings(f"urn:python{suffix}")],
+                        [(r.event_time_ns, r.value) for r in snapshot.readings(f"urn:native{suffix}")])
+                if round == 15:
+                    engine.close()
+                    engine = Engine(path)
+            engine.close()
+
     def test_as_of_roles_read_the_latest_reading_within_their_age(self):
         function = PythonFunction.from_file(ROOT / "python/transforms.py", "calibrated")
         operator = Operator(
