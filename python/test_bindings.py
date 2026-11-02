@@ -200,6 +200,71 @@ class BindingsTest(unittest.TestCase):
             self.assertEqual(snapshot.value("urn:count", 20), 12.0)
             self.assertEqual(snapshot.value("urn:volume", 20), 50.0)
 
+    def test_sequential_python_functions_carry_their_outputs_forward(self):
+        transforms = ROOT / "python/transforms.py"
+        self.assertEqual(
+            PythonFunction.from_file(transforms, "ewma", sequential=True).to_dict()["sequential"], True)
+        self.assertNotIn("sequential", PythonFunction.from_file(transforms, "ewma").to_dict())
+        flow = [Input("urn:example:flow", "flow")]
+        fit = [Input("urn:example:x", "x"), Input("urn:example:y", "y")]
+
+        def python(entrypoint):
+            return PythonFunction.from_file(transforms, entrypoint, sequential=True)
+
+        p = Plan("stateful", [
+            Operator(id="native-total", inputs=flow, outputs={"out": "urn:native-total"},
+                     window=Pointwise(), function=Native.cumulative_sum("out", reset=FixedBucket(10))),
+            Operator(id="python-total", inputs=flow, outputs={"total": "urn:python-total"},
+                     window=Pointwise(), function=python("running_total"),
+                     parameters={"reset_ns": 10}),
+            Operator(id="smoothed", inputs=flow, outputs={"smoothed": "urn:smoothed"},
+                     window=Pointwise(), function=python("ewma"), parameters={"tau_ns": 2}),
+            Operator(id="fit", inputs=fit, window=Pointwise(), function=python("line_fit"),
+                     outputs={"slope": "urn:slope", "intercept": "urn:intercept",
+                              "state": "urn:fit-state"}),
+        ])
+
+        def series(snapshot, stream):
+            return [(r.event_time_ns, r.value) for r in snapshot.readings(stream)]
+
+        with Engine(":memory:") as engine:
+            engine.activate("deploy", p)
+            engine.ingest("meter", "readings", [
+                Mutation.put("urn:example:flow", t, float(t % 3)) for t in range(25)]
+                + [Mutation.put("urn:example:x", t, float(t)) for t in range(10)]
+                + [Mutation.put("urn:example:y", t, 2.0 * t + 1) for t in range(10)])
+            engine.step()
+            snapshot = engine.snapshot()
+            self.assertEqual(series(snapshot, "urn:python-total"),
+                             series(snapshot, "urn:native-total"))
+            self.assertEqual(snapshot.value("urn:python-total", 9), 9.0)
+            self.assertAlmostEqual(snapshot.value("urn:slope", 9), 2.0, places=3)
+            self.assertAlmostEqual(snapshot.value("urn:intercept", 9), 1.0, places=3)
+            self.assertIsInstance(snapshot.value("urn:fit-state", 9), str)
+            # A late reading repairs the rest of its reset period, and the
+            # smoothed value from there to the end.
+            before = series(snapshot, "urn:smoothed")
+            engine.ingest("meter", "late", [Mutation.put("urn:example:flow", 12, 100.0)])
+            report = engine.step()
+            snapshot = engine.snapshot()
+            groups = {e["operator"]: e["groups"] for e in report["executions"]}
+            self.assertEqual(groups["python-total"], groups["native-total"])
+            self.assertEqual(groups["python-total"], 9)  # 12 through 20, which is unchanged
+            self.assertEqual(series(snapshot, "urn:python-total"),
+                             series(snapshot, "urn:native-total"))
+            after = series(snapshot, "urn:smoothed")
+            self.assertEqual(after[:12], before[:12])
+            self.assertTrue(all(a[1] > b[1] for a, b in zip(after[12:], before[12:])))
+            explained = engine.explain("urn:python-total", 13)
+            self.assertEqual(explained["derivation"]["previous"]["group"], 12)
+
+        with self.assertRaises(ValidationError):
+            with Engine(":memory:") as engine:
+                engine.activate("bad", Plan("bad", [Operator(
+                    id="both", inputs=flow, outputs={"total": "urn:total"}, window=Pointwise(),
+                    function=PythonFunction.from_file(transforms, "running_total",
+                                                      batch=True, sequential=True))]))
+
     def test_text_readings_round_trip_and_natives_skip_them(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sensors.duckdb"

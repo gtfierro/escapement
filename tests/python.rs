@@ -103,6 +103,7 @@ fn custom_plan(directory: &tempfile::TempDir, code: &str) -> Plan {
         sha256: artifact_digest(code.as_bytes()),
         entrypoint: "run".into(),
         batch: false,
+        sequential: false,
     };
     p
 }
@@ -704,6 +705,7 @@ fn rolling_plan(directory: &std::path::Path, code: Option<(&str, bool)>) -> Plan
             sha256: artifact_digest(code.as_bytes()),
             entrypoint: "run".into(),
             batch,
+            sequential: false,
         };
     }
     p

@@ -12,7 +12,9 @@ from ._native import (
     Mutation, PendingError, Processor, Reading, Receipt, RetryConflictError, Snapshot, Version,
     ValidationError, artifact_digest, build_info,
 )
-from .functions import SCHEMA, emit, emit_windows, empty
+from .functions import (
+    SCHEMA, emit, emit_windows, empty, previous_outputs, previous_rows, previous_value, same_period,
+)
 
 
 @dataclass(frozen=True)
@@ -86,22 +88,35 @@ class PythonFunction:
     affected window's rows, tagged by a ``window_ns`` column, and ``context``
     lists the windows under ``"windows"``. It returns rows for all windows;
     a window it returns nothing for is retracted.
+
+    With ``sequential=True`` the entrypoint is called once per window in
+    event-time order, and ``context["previous"]`` holds the latest earlier
+    window that wrote outputs: its ``window_ns``, its input ``rows`` and its
+    ``outputs`` by port. That previous output is the function's state, so a
+    sequential function writes what it carries forward, a running total or a
+    model's parameters, as outputs. ``previous`` is absent for the first
+    window. A function cannot be both batch and sequential.
     """
     path: str
     sha256: str
     entrypoint: str
     batch: bool = False
+    sequential: bool = False
 
     @classmethod
-    def from_file(cls, path: str | Path, entrypoint: str, *, batch: bool = False) -> "PythonFunction":
+    def from_file(
+        cls, path: str | Path, entrypoint: str, *, batch: bool = False, sequential: bool = False
+    ) -> "PythonFunction":
         path = Path(path).resolve()
-        return cls(str(path), artifact_digest(path.read_bytes()), entrypoint, batch)
+        return cls(str(path), artifact_digest(path.read_bytes()), entrypoint, batch, sequential)
 
     def to_dict(self) -> dict[str, Any]:
         function = {"kind": "python", "path": self.path,
                     "sha256": self.sha256, "entrypoint": self.entrypoint}
         if self.batch:
             function["batch"] = True
+        if self.sequential:
+            function["sequential"] = True
         return function
 
 
@@ -228,7 +243,8 @@ class Plan:
 __all__ = [
     "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
     "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction", "Native",
-    "SCHEMA", "emit", "emit_windows", "empty",
+    "SCHEMA", "emit", "emit_windows", "empty", "previous_outputs", "previous_rows", "previous_value",
+    "same_period",
     "artifact_digest", "build_info", "EngineError", "ValidationError",
     "RetryConflictError", "PendingError", "CapacityError", "BusyError",
     "ExecutionError", "ClosedError",

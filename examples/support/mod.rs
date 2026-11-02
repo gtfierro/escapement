@@ -157,6 +157,7 @@ pub fn plan(python: bool) -> Plan {
                 sha256: hash.clone(),
                 entrypoint: entry.into(),
                 batch: false,
+                sequential: false,
             }
         } else {
             native

@@ -3,6 +3,9 @@
 A function returns one frame per output port with exactly the columns of
 ``SCHEMA``, in that order. ``emit`` and ``empty`` build those frames for a
 per-window function; ``emit_windows`` builds them for a batch function.
+A sequential function reads its state with ``previous_value``,
+``previous_outputs`` and ``previous_rows``, and ``same_period`` tells it
+whether a reset boundary lies between the previous window and this one.
 """
 
 from typing import Any, Mapping
@@ -60,3 +63,45 @@ def emit_windows(frame: pl.DataFrame) -> pl.DataFrame:
         text.alias("text"),
         quality.alias("quality"),
     ).cast(SCHEMA)
+
+
+def previous_outputs(context: Mapping[str, Any], port: str) -> pl.DataFrame:
+    """A sequential function's state: the rows the previous window wrote on
+    ``port``, in the columns of ``SCHEMA``, or an empty frame for the first
+    window."""
+    previous = context.get("previous")
+    rows = previous["outputs"].get(port, []) if previous else []
+    return pl.DataFrame(rows, schema=SCHEMA, orient="row") if rows else empty()
+
+
+def previous_value(
+    context: Mapping[str, Any], port: str, default: float | str | None = None
+) -> float | str | None:
+    """The number or text the previous window wrote on ``port``, its last
+    row if it wrote several, or ``default`` for the first window."""
+    previous = context.get("previous")
+    rows = previous["outputs"].get(port) if previous else None
+    if not rows:
+        return default
+    row = rows[-1]
+    return row["text"] if row["value"] is None else row["value"]
+
+
+def previous_rows(context: Mapping[str, Any]) -> pl.DataFrame:
+    """The input rows the previous window read, with ``role``, ``stream`` and
+    the columns of ``SCHEMA``; empty for the first window."""
+    previous = context.get("previous")
+    schema = {"role": pl.String, "stream": pl.String, **SCHEMA}
+    rows = previous["rows"] if previous else []
+    return pl.DataFrame(rows, schema=schema, orient="row") if rows else pl.DataFrame(schema=schema)
+
+
+def same_period(context: Mapping[str, Any], width_ns: int, origin_ns: int = 0) -> bool:
+    """Whether the previous window lies in this window's reset period,
+    ``[origin_ns + k*width_ns, origin_ns + (k+1)*width_ns)``. False for the
+    first window, so a state carried only within a period starts over."""
+    previous = context.get("previous")
+    if not previous:
+        return False
+    period = lambda time: (time - origin_ns) // width_ns
+    return period(previous["window_ns"]) == period(context["window_ns"])

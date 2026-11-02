@@ -135,12 +135,15 @@ bundles.
 - **Native maintained aggregates.** Recomputing a dense rolling window reads about
   `r·W/p` rows per second (rate, width, refresh period); a large `W/p` is the signal
   to add incremental sums, counts and means under the same change equation.
-- **Sequential Python functions.** A step function that returns its outputs
-  and a JSON state on a port of its own, for recursive estimators and filters.
-  Their state fades but never matches exactly in floating point, so the
-  function rounds it to the precision that matters and the repair stops once
-  the rounded states agree. Running them one group per worker call is slow; a
-  batched form would take the starting state and every group in order.
+- **Batched sequential Python functions.** A sequential Python function costs
+  one worker call per group. A batched form would take the starting state and
+  every group in order, with the stored outputs to compare against, and stop
+  where its results match them.
+- **Repairs that stop within a tolerance.** A filter with a long time
+  constant forgets a correction more slowly than floating point rounds it
+  away, so its repair runs to the next reset. Stopping once results are within
+  a declared tolerance would bound it, at the cost of results that depend on
+  the order corrections arrived in.
 - **As-of joins**, so parameters a periodic refit writes once a day can be
   applied to minute-level readings: the latest value at or before each time,
   within a maximum age.

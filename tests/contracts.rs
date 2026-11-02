@@ -409,6 +409,7 @@ fn one_to_many_results_replace_complete_groups_across_ports() {
         sha256: "0".repeat(64),
         entrypoint: "expand".into(),
         batch: false,
+        sequential: false,
     };
     e.submit("admin", "plan", Request::Activate { plan: p })
         .unwrap();
@@ -492,19 +493,28 @@ fn roles_name_input_sets_and_a_stream_may_take_two_roles() {
 }
 
 #[test]
-fn python_batch_flag_is_omitted_when_false_so_existing_plans_keep_their_form() {
-    let function = |batch| Function::Python {
+fn python_flags_are_omitted_when_false_so_existing_plans_keep_their_form() {
+    let function = |batch, sequential| Function::Python {
         path: "fixture.py".into(),
         sha256: "0".repeat(64),
         entrypoint: "run".into(),
         batch,
+        sequential,
     };
-    let plain = serde_json::to_value(function(false)).unwrap();
+    let plain = serde_json::to_value(function(false, false)).unwrap();
     assert!(plain.get("batch").is_none());
-    assert_eq!(serde_json::from_value::<Function>(plain).unwrap(), function(false));
-    let batch = serde_json::to_value(function(true)).unwrap();
-    assert_eq!(batch["batch"], true);
-    assert_eq!(serde_json::from_value::<Function>(batch).unwrap(), function(true));
+    assert!(plain.get("sequential").is_none());
+    assert_eq!(serde_json::from_value::<Function>(plain).unwrap(), function(false, false));
+    for (batch, sequential, key) in [(true, false, "batch"), (false, true, "sequential")] {
+        let json = serde_json::to_value(function(batch, sequential)).unwrap();
+        assert_eq!(json[key], true);
+        assert_eq!(
+            serde_json::from_value::<Function>(json).unwrap(),
+            function(batch, sequential)
+        );
+    }
+    assert!(function(false, true).is_sequential());
+    assert!(!function(true, false).is_sequential());
 }
 
 #[test]

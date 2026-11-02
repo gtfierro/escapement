@@ -281,7 +281,52 @@ fn window_context(input: &GroupInput, window: &Window) -> Result<serde_json::Val
         let span_end = declared.valid_to.map_or(end, |to| end.min(to));
         json.insert("span_end_ns".into(), span_end.into());
     }
+    if let Some(previous) = &input.previous {
+        object.insert("previous".into(), previous_context(previous));
+    }
     Ok(context)
+}
+
+/// A sequential function's state, in the columns of its input and output
+/// frames: the previous window's `window_ns`, its input `rows`, and the
+/// `outputs` it wrote on each port.
+fn previous_context(previous: &Previous) -> serde_json::Value {
+    let row = |time: i64, sample: i64, data: &Value| {
+        serde_json::json!({
+            "event_time_ns": time,
+            "sample_key": sample,
+            "value": data.value.number(),
+            "text": data.value.text(),
+            "quality": data.quality,
+        })
+    };
+    let rows: Vec<_> = previous
+        .rows
+        .iter()
+        .map(|input| {
+            let key = &input.reading.key;
+            let mut json = row(key.time, key.sample, &input.reading.data);
+            json["role"] = input.role.clone().into();
+            json["stream"] = key.stream.clone().into();
+            json
+        })
+        .collect();
+    let outputs: serde_json::Map<_, _> = previous
+        .outputs
+        .iter()
+        .map(|(port, written)| {
+            let written: Vec<_> = written
+                .iter()
+                .map(|output| row(output.time, output.sample, &output.data))
+                .collect();
+            (port.clone(), written.into())
+        })
+        .collect();
+    serde_json::json!({
+        "window_ns": previous.group,
+        "rows": rows,
+        "outputs": outputs,
+    })
 }
 
 /// One worker job per window: its rows, and its context with the operator
@@ -375,6 +420,7 @@ impl Executor for PythonExecutor {
             sha256,
             entrypoint,
             batch,
+            ..
         } = &op.function
         else {
             return NativeExecutor.evaluate_groups(op, inputs);

@@ -86,7 +86,7 @@ Frozen dataclasses. They only describe; the engine validates on submit.
 | `Rolling(lookback_ns, step_ns, lookahead_ns=0, origin_ns=0)` | `[t − lookback, t + lookahead]`, output at `t` |
 | `Native.mean/sum/max/min/count(port)`, `Native.threshold(port, above)` | [native functions](functions.md#native-functions) |
 | `Native.cumulative_sum(port, reset=None)`, `Native.integral(port, per_ns, reset=None, max_gap_ns=None)` | [sequential functions](functions.md#sequential-functions); `reset` is a `FixedBucket` |
-| `PythonFunction.from_file(path, entrypoint, *, batch=False)` | [Python functions](functions.md#python-functions) |
+| `PythonFunction.from_file(path, entrypoint, *, batch=False, sequential=False)` | [Python functions](functions.md#python-functions); [sequential](functions.md#sequential-python-functions) ones receive `context["previous"]` |
 | `Operator(id, inputs, outputs, window, function, version="1", parameters={})` | `outputs` maps port → stream; `parameters` are JSON values |
 | `Plan(id, operators)` | a complete set of operators under an immutable ID |
 

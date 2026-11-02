@@ -134,8 +134,14 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
                 path,
                 sha256,
                 entrypoint,
-                ..
+                batch,
+                sequential,
             } => {
+                // A sequential window needs the result before it, which a
+                // batch call over every window cannot provide.
+                if *batch && *sequential {
+                    return Err(invalid("a Python function cannot be both batch and sequential"));
+                }
                 if sha256.len() != 64
                     || !sha256.bytes().all(|c| c.is_ascii_hexdigit())
                     || path.is_empty()

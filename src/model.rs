@@ -423,6 +423,11 @@ pub enum Function {
         /// when false, so existing declarations keep their serialized form.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         batch: bool,
+        /// Evaluate windows one at a time in event-time order, handing each
+        /// call the latest earlier window with outputs as `context.previous`.
+        /// Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sequential: bool,
     },
 }
 
@@ -431,7 +436,15 @@ impl Function {
     /// sequential function sees the latest earlier window with outputs as
     /// `GroupInput::previous`, and its windows are evaluated in time order.
     pub fn is_sequential(&self) -> bool {
-        matches!(self, Self::CumulativeSum { .. } | Self::Integral { .. })
+        matches!(
+            self,
+            Self::CumulativeSum { .. }
+                | Self::Integral { .. }
+                | Self::Python {
+                    sequential: true,
+                    ..
+                }
+        )
     }
 }
 

@@ -86,6 +86,58 @@ outage. A step across a reset boundary counts in the period it ends in. See the 
 Text readings take no part: a group with only text writes nothing and is not
 anyone's state.
 
+## Python sequential functions
+
+`PythonFunction.from_file(path, entrypoint, sequential=True)` makes a Python
+function sequential. It is called once per window, in order, and
+`context["previous"]` holds the state: the previous window's `window_ns`, the
+input `rows` it read, and the `outputs` it wrote by port, each row in the
+columns of the input and output frames. `previous` is absent for the first
+window.
+
+A function carries forward only what it writes, so it writes its whole state.
+A running total writes its total. A recursive estimator writes its parameters
+and, on a text port, whatever else its next step needs, such as a covariance
+as JSON:
+
+```python
+from escapement import emit, empty, previous_value, same_period
+
+def running_total(frame, context):
+    numbers = frame["value"].drop_nulls()
+    if numbers.is_empty():
+        return {"total": empty()}
+    reset = context["parameters"].get("reset_ns")
+    carried = reset is None or same_period(context, reset)
+    total = previous_value(context, "total", 0.0) if carried else 0.0
+    return {"total": emit(context, total + numbers.sum())}
+```
+
+`previous_value(context, port, default)` reads the number or text a port
+wrote, `previous_outputs` and `previous_rows` return the previous window's
+outputs and inputs as frames, and `same_period(context, width_ns, origin_ns)`
+tells a function whether a reset boundary lies between the previous window
+and this one. A Python function resets itself; the engine's repair stops at
+the first unchanged window either way.
+
+`python/transforms.py` has three examples: `running_total` above, `ewma`, an
+exponentially weighted mean over irregular samples, and `line_fit`, a
+recursive least-squares fit of `y = slope·x + intercept` with a forgetting
+factor.
+
+### State that fades
+
+A filter or estimator forgets a correction gradually, and its repair goes on
+until the difference rounds away entirely. Whether it ever does depends on how
+fast it fades. An EWMA keeps a fraction `w` of the previous value each step;
+in a test over 3,000 readings, a correction near the start repaired 80 windows
+with `w = 0.61` and every later window with `w = 0.95`. Rounding the output
+does not help: a difference up to `u / (2(1 − w))` survives rounding to a unit
+`u`, since each step shrinks it by less than half a unit. To bound such a
+repair, reset the state each period, or compute the filter over a rolling
+window of a few time constants, which is not sequential and repairs only that
+window.
+
 ## Limits
 
 - **No rolling windows.** Rolling groups overlap, so none comes before
@@ -98,6 +150,8 @@ anyone's state.
 - **Previews count the most a repair can reach.** `preview` reports every
   group from the earliest affected one to the end, since it cannot know where
   results will stop changing without running the function.
-- **Native only.** Python functions cannot yet be sequential.
+- **One call per window for Python.** A sequential Python function cannot be
+  batch, so each window costs a worker call, about a millisecond with pooled
+  workers: a rebuild over 3,000 readings takes about 3 seconds.
 
 Next: [plans and scheduling](plans.md) put operators in order.

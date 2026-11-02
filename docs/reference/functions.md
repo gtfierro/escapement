@@ -44,7 +44,8 @@ its state, and need a pointwise or fixed window. See
   hour into a volume.
 
 A sequential function's `GroupInput` carries `previous`: the earlier group's
-`group`, `rows` and `outputs`, as `explain` returns them.
+`group`, `rows` and `outputs`, as `explain` returns them. A Python function is
+sequential with `sequential=True` ([sequential Python functions](#sequential-python-functions)).
 
 ## Python functions
 
@@ -82,6 +83,7 @@ A stream listed under two roles contributes each reading once per role.
 | `inputs` | the operator's inputs valid in this window, including ones with no rows |
 | `inputs[i]["span_start_ns"]`, `["span_end_ns"]` | that input's span inside the window ([partial windows](../concepts/windows.md#partial-windows)) |
 | `parameters` | the operator's `parameters` |
+| `previous` | a sequential function's state ([below](#sequential-python-functions)); absent otherwise and for the first window |
 | `operator` | the operator declaration |
 | `epoch`, `applied_through`, `plan_id` | diagnostics only; a result must not depend on them |
 
@@ -111,6 +113,10 @@ listed below fails the epoch.
 | `emit(context, value, quality=0)` | one row at the window, number or text; `empty()` if `value` is `None` |
 | `empty()` | an empty frame: no output, retracting any old row |
 | `emit_windows(frame)` | batch output from `window_ns`, `value`, and optional `text`, `quality` columns |
+| `previous_value(context, port, default=None)` | the number or text the previous window wrote on `port`, its last row; `default` for the first window |
+| `previous_outputs(context, port)` | the previous window's rows on `port`, as an output frame |
+| `previous_rows(context)` | the previous window's input rows, as an input frame without `context` |
+| `same_period(context, width_ns, origin_ns=0)` | whether the previous window lies in this window's reset period; false for the first window |
 
 ## Batch functions
 
@@ -130,11 +136,31 @@ Batching saves a call and an Arrow file per group, which matters for pointwise
 and rolling operators with many affected groups. `batch` is part of the
 definition: switching it needs a new version, which rebuilds the operator.
 
+## Sequential Python functions
+
+With `PythonFunction.from_file(path, entrypoint, sequential=True)` the function
+is called once per group, in event-time order, and `context["previous"]` holds
+the latest earlier group that wrote outputs:
+
+| Key | Value |
+| --- | --- |
+| `window_ns` | that group's timestamp |
+| `rows` | its input rows, each with `role`, `stream`, `event_time_ns`, `sample_key`, `value`, `text`, `quality` |
+| `outputs` | its output rows by port, each with `event_time_ns`, `sample_key`, `value`, `text`, `quality` |
+
+Write everything the next group needs as outputs, using a text port for state
+that is not a reading, such as a model's covariance as JSON. A group that
+writes nothing is skipped: the next group sees the one before it. Sequential
+functions need a pointwise or fixed window and cannot be batch. `sequential`
+is part of the definition, and is omitted when false. See
+[sequential operators](../concepts/sequential.md#python-sequential-functions).
+
 ## What fails an epoch
 
 | Cause | Error |
 | --- | --- |
 | a port missing or extra | `ValidationError` |
+| `batch` and `sequential` together, or `sequential` with a rolling window | `ValidationError` at activation |
 | wrong columns or types | `ValidationError` |
 | a row off the group timestamp, a duplicate sample key, a non-finite value, both or neither of `value` and `text`, another null | `ValidationError` |
 | the function raises, crashes, or exceeds its timeout | `ExecutionError` |
@@ -147,7 +173,7 @@ A failed epoch publishes nothing; see [failure and recovery](../concepts/epochs.
 
 A function's result may depend only on its frame, its inputs' context, and its
 parameters. Not allowed: wall-clock reads, randomness, network or live-graph
-reads, and state carried between calls. Immutable models and caches that do not
+reads, and state carried between calls other than a sequential function's `previous`. Immutable models and caches that do not
 change results may stay loaded in a warm worker. The engine does not sandbox or
 verify this.
 

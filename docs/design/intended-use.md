@@ -211,6 +211,9 @@ evaluates its windows in event-time order and hands each the previous result.
 - A reset period, such as a day, bounds how far a repair can reach.
 - The state is the operator's own output, so it is recovered and versioned
   like any derived stream.
+- A Python function can be sequential, for filters and recursive estimators
+  such as a least-squares fit with a forgetting factor. Its state is what it
+  writes, including a text port for a covariance or other model state.
 
 ### Result depends on order: a change-feed consumer
 
