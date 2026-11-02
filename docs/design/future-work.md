@@ -54,9 +54,10 @@ bucket.
 Related rules for later operators:
 
 - **Alignment.** Exact timestamps or fixed buckets today. As-of joins need a finite
-  maximum age. Unbounded forward fill, interpolation without neighbor bounds,
-  recursive filters and mutable state are rejected unless scheduled as full replay
-  or backed by versioned state checkpoints.
+  maximum age. Unbounded forward fill and interpolation without neighbor bounds
+  are rejected. Recursive state is carried by
+  [sequential operators](../concepts/sequential.md), whose state is their
+  previous output.
 - **Clock-driven outputs.** A missing-data detector must emit without new readings.
   Advance an output horizon through a durable control event, never an unrecorded
   `now()` inside Python.
@@ -134,5 +135,14 @@ bundles.
 - **Native maintained aggregates.** Recomputing a dense rolling window reads about
   `r·W/p` rows per second (rate, width, refresh period); a large `W/p` is the signal
   to add incremental sums, counts and means under the same change equation.
+- **Sequential Python functions.** A step function that returns its outputs
+  and a JSON state on a port of its own, for recursive estimators and filters.
+  Their state fades but never matches exactly in floating point, so the
+  function rounds it to the precision that matters and the repair stops once
+  the rounded states agree. Running them one group per worker call is slow; a
+  batched form would take the starting state and every group in order.
+- **As-of joins**, so parameters a periodic refit writes once a day can be
+  applied to minute-level readings: the latest value at or before each time,
+  within a maximum age.
 - **Independent component commits**, so a slow repair does not delay unrelated live
   outputs; see the [semantic core](../../CORE.md).

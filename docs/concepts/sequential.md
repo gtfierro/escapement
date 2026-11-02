@@ -1,0 +1,103 @@
+# Sequential operators
+
+Some results depend on everything before them. A totalizer's volume at noon
+is every flow reading up to noon, and no window short of all of history holds
+them. A **sequential** operator evaluates its groups in event-time order and
+hands each call the result before it.
+
+## The state is the previous output
+
+A sequential function receives two things: its group's rows, and the latest
+earlier group that wrote outputs, with the rows that group read and the
+outputs it wrote. That earlier group is the function's **state**.
+
+```text
+f(this group's rows, previous group's rows and outputs)  →  this group's outputs
+```
+
+A running total adds the group's sum to the previous total. An integral adds
+the area from the previous reading to this one. Neither needs anything else.
+
+The engine stores no separate state. The state is the operator's own output
+rows, so it is versioned, recovered after a restart, and read as of any epoch
+exactly like every other derived row. `explain` shows the previous group a
+sequential reading was built on, as `derivation.previous`.
+
+The order is event time, not arrival order. A late reading lands in its
+place, and every later result is recomputed as if it had arrived on time.
+Logic that must follow arrival order, such as a notification that cannot be
+taken back, belongs in a [change-feed consumer](../design/intended-use.md#result-depends-on-order-a-change-feed-consumer)
+instead.
+
+## Repairs run forward until results stop changing
+
+The affected groups are found as for any operator
+([incremental evaluation](incremental.md#affected-groups)). A sequential
+operator then evaluates them one at a time from the earliest, and goes on past
+them while the state it hands forward differs from the stored one. It stops at
+the first group whose state and outputs equal what is stored.
+
+With a reading of 1 every minute and a running total:
+
+- **A correction at 10:25** changes every total after it, so the repair runs to
+  the end of the history.
+- **Moving five units from 10:20 to 10:10** changes the totals from 10:10
+  through 10:19. The total at 10:20 is evaluated, found equal, and the repair
+  stops there.
+
+A repair costs one evaluation per group it reaches, so a running total's
+correction costs as many groups as have come since. A correction a month back
+replays a month.
+
+## Reset periods bound repairs
+
+A reset restarts the state at every `origin + k·width`. The functions take it
+as a `FixedBucket`:
+
+```python
+volume_today = Native.integral("volume", per_ns=HOUR, reset=FixedBucket(DAY))
+```
+
+A group whose previous group lies before a boundary starts from zero, so a
+running total's repair reaches at most the first group after the next
+boundary. That group is evaluated, found equal, and the repair stops. An
+integral's first step after a boundary starts at the period's last reading, so
+correcting that reading also repairs the next period.
+
+An integral counts a step across a boundary in the period it ends in, so no
+amount is lost or counted twice: the period totals add up to the integral
+without a reset. For a non-negative rate, a daily `max` of the reset integral
+is each day's volume. For a lifetime total that stays cheap to correct, keep a
+running total of those daily volumes. A correction then repairs the rest of
+its day and one total per day since.
+
+## Native sequential functions
+
+| Declaration | Result |
+| --- | --- |
+| `Native.cumulative_sum(port, reset=None)` | the previous total plus the group's sum |
+| `Native.integral(port, per_ns, reset=None, max_gap_ns=None)` | the previous total plus the trapezoid from the previous reading |
+
+`integral` needs `Pointwise()` and at most one number per group, such as one
+meter, or meters whose input validities do not overlap. A step longer than
+`max_gap_ns` adds nothing, so an offline meter is not integrated across its
+outage. A step across a reset boundary counts in the period it ends in. See the [function reference](../reference/functions.md#sequential-functions).
+
+Text readings take no part: a group with only text writes nothing and is not
+anyone's state.
+
+## Limits
+
+- **No rolling windows.** Rolling groups overlap, so none comes before
+  another. Pointwise and fixed windows only.
+- **One group at a time.** An operator's groups are evaluated in order, not in
+  parallel. Different operators still run in parallel.
+- **Groups per epoch.** `max_groups_per_operator` counts every group a repair
+  reaches. A correction further back than that fails the epoch and pauses the
+  processor, unless a reset bounds it.
+- **Previews count the most a repair can reach.** `preview` reports every
+  group from the earliest affected one to the end, since it cannot know where
+  results will stop changing without running the function.
+- **Native only.** Python functions cannot yet be sequential.
+
+Next: [plans and scheduling](plans.md) put operators in order.

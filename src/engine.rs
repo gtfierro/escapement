@@ -345,6 +345,22 @@ impl Engine {
         let inputs = as_of(&streams, start, end)?;
         let rows =
             scheduler::group_inputs(&inputs, declared, op, group, self.limits.max_input_rows)?;
+        let mut previous = None;
+        if op.function.is_sequential() {
+            let ports: Vec<&str> = op.outputs.values().map(String::as_str).collect();
+            let earlier = as_of(&ports, i64::MIN, group.saturating_sub(1))?;
+            if let Some(at) = scheduler::previous_anchor(&earlier, op, group)? {
+                let (start, end) = op.window.span(at);
+                previous = Some(scheduler::previous_at(
+                    &earlier,
+                    &as_of(&streams, start, end)?,
+                    declared,
+                    op,
+                    at,
+                    self.limits.max_input_rows,
+                )?);
+            }
+        }
         Ok(Some(Explanation {
             epoch,
             reading,
@@ -355,6 +371,7 @@ impl Engine {
                 group,
                 rows,
                 inputs: scheduler::inputs_in_group(op, declared, group),
+                previous,
             }),
         }))
     }

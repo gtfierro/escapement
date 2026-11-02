@@ -16,6 +16,7 @@ project:
         - file: docs/concepts/operators.md
         - file: docs/concepts/windows.md
         - file: docs/concepts/incremental.md
+        - file: docs/concepts/sequential.md
         - file: docs/concepts/plans.md
         - file: docs/concepts/epochs.md
         - file: docs/concepts/storage.md

@@ -9,7 +9,7 @@ import unittest
 
 from escapement import (
     CapacityError, ClosedError, Engine, FixedBucket, Mutation, Native, Operator, PendingError,
-    Input, Plan, PythonFunction, Receipt, RetryConflictError, Rolling, ValidationError,
+    Input, Plan, Pointwise, PythonFunction, Receipt, RetryConflictError, Rolling, ValidationError,
     artifact_digest,
 )
 
@@ -169,6 +169,36 @@ class BindingsTest(unittest.TestCase):
             self.assertEqual(snapshot.value("urn:sum", 5), -2)
             self.assertEqual(snapshot.value("urn:count", 12), 1)
             self.assertIsNone(snapshot.value("urn:count", 13))
+
+    def test_sequential_natives_build_on_earlier_windows(self):
+        self.assertEqual(
+            Native.integral("out", per_ns=60, reset=FixedBucket(600), max_gap_ns=300).to_dict(),
+            {"kind": "integral", "port": "out", "per_ns": 60,
+             "reset": {"width_ns": 600, "origin_ns": 0}, "max_gap_ns": 300})
+        self.assertEqual(Native.cumulative_sum("out").to_dict(),
+                         {"kind": "cumulative_sum", "port": "out"})
+        flow = [Input("urn:example:flow", "flow")]
+        p = Plan("totals", [
+            Operator(id="count", inputs=flow, outputs={"out": "urn:count"},
+                     window=FixedBucket(10), function=Native.cumulative_sum("out")),
+            Operator(id="volume", inputs=flow, outputs={"out": "urn:volume"},
+                     window=Pointwise(), function=Native.integral("out", per_ns=1)),
+        ])
+        with Engine(":memory:") as engine:
+            engine.activate("deploy", p)
+            engine.ingest("meter", "readings", [
+                Mutation.put("urn:example:flow", t, 2.0) for t in (0, 5, 10, 20)])
+            engine.step()
+            snapshot = engine.snapshot()
+            self.assertEqual(snapshot.value("urn:count", 20), 8.0)
+            self.assertEqual(snapshot.value("urn:volume", 20), 40.0)
+            # A late reading raises every later total.
+            engine.ingest("meter", "late", [Mutation.put("urn:example:flow", 15, 4.0)])
+            engine.step()
+            snapshot = engine.snapshot()
+            self.assertEqual(snapshot.value("urn:count", 10), 10.0)
+            self.assertEqual(snapshot.value("urn:count", 20), 12.0)
+            self.assertEqual(snapshot.value("urn:volume", 20), 50.0)
 
     def test_text_readings_round_trip_and_natives_skip_them(self):
         with tempfile.TemporaryDirectory() as directory:

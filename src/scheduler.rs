@@ -227,7 +227,13 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
             .chain(op.outputs.values().map(String::as_str))
             .filter_map(|s| Some((s.to_owned(), delta.get(s)?.clone())))
             .collect();
-        let groups = affected_groups(old, &candidate, op, inputs, current, &streams, usize::MAX)?;
+        let mut groups =
+            affected_groups(old, &candidate, op, inputs, current, &streams, usize::MAX)?;
+        if let Some(&first) = groups.first()
+            && op.function.is_sequential()
+        {
+            groups.extend(sequence_groups(&candidate, current, op, first)?);
+        }
         // Read from the published rows: an operator downstream of a cleared
         // one reads its results again once they are recomputed.
         let mut input_rows = 0;
@@ -321,46 +327,109 @@ fn evaluate_node(
         );
     }
     // Outputs an activation cleared count as changed, alongside new writes.
-    let mut changed: Delta = op
+    let changed: Delta = op
         .outputs
         .values()
         .filter_map(|stream| Some((stream.clone(), inputs.get(stream)?.clone())))
         .collect();
-    let mut input_count = 0;
-    let mut inputs = Vec::with_capacity(groups.len());
-    for &group in &groups {
-        let rows = group_inputs(candidate, current, op, group, limits.max_input_rows)?;
-        input_count += rows.len();
-        if input_count > limits.max_input_rows {
-            return Err(Error::Capacity(format!("operator {} input rows", op.id)));
+    let mut work = Work {
+        old,
+        candidate,
+        op,
+        limits,
+        staged,
+        changed,
+        input_rows: 0,
+        output_rows: 0,
+    };
+    let evaluated = if op.function.is_sequential() {
+        work.sequence(&plan.id, current, groups, executor)?
+    } else {
+        let mut inputs = Vec::with_capacity(groups.len());
+        for &group in &groups {
+            let rows = group_inputs(candidate, current, op, group, limits.max_input_rows)?;
+            work.read(rows.len())?;
+            inputs.push(GroupInput {
+                epoch: candidate.epoch,
+                applied_through: candidate.applied,
+                plan_id: plan.id.clone(),
+                group,
+                rows,
+                inputs: inputs_in_group(op, current, group),
+                previous: None,
+            });
         }
-        inputs.push(GroupInput {
-            epoch: candidate.epoch,
-            applied_through: candidate.applied,
-            plan_id: plan.id.clone(),
-            group,
-            rows,
-            inputs: inputs_in_group(op, current, group),
-        });
+        // All of the operator's groups go to the executor at once, so a Python
+        // function pays process startup and import once per epoch, not per group.
+        let outputs = executor.evaluate_groups(op, &inputs)?;
+        if outputs.len() != inputs.len() {
+            return Err(invalid(format!(
+                "{} returned the wrong number of groups",
+                op.id
+            )));
+        }
+        for (input, output) in inputs.iter().zip(outputs) {
+            work.write(input.group, output)?;
+        }
+        groups.len()
+    };
+    let Work {
+        staged,
+        changed,
+        input_rows,
+        ..
+    } = work;
+    let changed_rows = changes(old, &staged, &changed).len();
+    Ok(TaskResult {
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        input_rows,
+        streams: staged,
+        changed,
+        execution: Execution {
+            operator: op.id.clone(),
+            version: op.version.clone(),
+            groups: evaluated,
+            changed_rows,
+        },
+    })
+}
+
+/// One operator's evaluation in an epoch: its staged outputs, the keys it
+/// changed, and the rows counted against the limits.
+struct Work<'a> {
+    old: &'a Snapshot,
+    candidate: &'a Snapshot,
+    op: &'a Operator,
+    limits: &'a Limits,
+    staged: Snapshot,
+    changed: Delta,
+    input_rows: usize,
+    output_rows: usize,
+}
+
+impl Work<'_> {
+    fn read(&mut self, rows: usize) -> Result<()> {
+        self.input_rows += rows;
+        if self.input_rows > self.limits.max_input_rows {
+            return Err(Error::Capacity(format!(
+                "operator {} input rows",
+                self.op.id
+            )));
+        }
+        Ok(())
     }
-    // All of the operator's groups go to the executor at once, so a Python
-    // function pays process startup and import once per epoch, not per group.
-    let outputs = executor.evaluate_groups(op, &inputs)?;
-    if outputs.len() != inputs.len() {
-        return Err(invalid(format!(
-            "{} returned the wrong number of groups",
-            op.id
-        )));
-    }
-    let mut output_count = 0;
-    for (input, output) in inputs.iter().zip(outputs) {
-        let group = input.group;
+
+    /// Replaces `group`'s rows on each output stream with `output`, and
+    /// returns whether any changed.
+    fn write(&mut self, group: i64, output: Output) -> Result<bool> {
+        let op = self.op;
         if output.keys().ne(op.outputs.keys()) {
             return Err(invalid(format!("{} returned wrong ports", op.id)));
         }
+        let mut wrote = false;
         for (port, rows) in output {
-            output_count += rows.len();
-            if output_count > limits.max_output_rows {
+            self.output_rows += rows.len();
+            if self.output_rows > self.limits.max_output_rows {
                 return Err(Error::Capacity(format!("operator {} output rows", op.id)));
             }
             let stream = &op.outputs[&port];
@@ -380,7 +449,8 @@ fn evaluate_node(
                     return Err(invalid("duplicate output key"));
                 }
             }
-            let previous: Vec<_> = staged
+            let previous: Vec<_> = self
+                .staged
                 .rows(stream, Some(group), group.checked_add(1))
                 .map(|(&(time, sample), row)| {
                     let key = Key {
@@ -393,41 +463,215 @@ fn evaluate_node(
                 .collect();
             for (key, data) in previous {
                 if replacement.get(&key) != Some(&data) {
-                    staged.delete(&key);
-                    record(&mut changed, &key);
+                    self.staged.delete(&key);
+                    record(&mut self.changed, &key);
+                    wrote = true;
                 }
             }
             for (key, data) in replacement {
-                if staged.row(&key).is_none_or(|row| row.data != data) {
+                if self.staged.row(&key).is_none_or(|row| row.data != data) {
                     // A rebuilt but unchanged row keeps its material revision,
                     // matching the durable relation and avoiding fictitious lineage.
-                    let revision = old
+                    let revision = self
+                        .old
                         .row(&key)
                         .filter(|row| row.data == data)
-                        .map_or(candidate.epoch, |row| row.revision);
-                    record(&mut changed, &key);
-                    staged.put(Reading {
+                        .map_or(self.candidate.epoch, |row| row.revision);
+                    record(&mut self.changed, &key);
+                    self.staged.put(Reading {
                         key,
                         data,
                         revision,
                     });
+                    wrote = true;
                 }
             }
         }
+        Ok(wrote)
     }
-    let changed_rows = changes(old, &staged, &changed).len();
-    Ok(TaskResult {
-        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        input_rows: input_count,
-        streams: staged,
-        changed,
-        execution: Execution {
-            operator: op.id.clone(),
-            version: op.version.clone(),
-            groups: groups.len(),
-            changed_rows,
-        },
+
+    /// Evaluates a sequential operator one group at a time in event-time
+    /// order, from the earliest affected group. Each group receives the
+    /// latest earlier group with outputs as its state. Evaluation goes on
+    /// past the affected groups while the state handed forward differs from
+    /// the stored one, so a repair stops where results stop changing.
+    /// Returns the number of groups evaluated.
+    fn sequence(
+        &mut self,
+        plan_id: &str,
+        declared: &[Input],
+        mut affected: BTreeSet<i64>,
+        executor: &dyn Executor,
+    ) -> Result<usize> {
+        let (op, candidate, limits) = (self.op, self.candidate, self.limits);
+        let mut evaluated = 0;
+        // Whether the state handed to the next group differs from the stored one.
+        let mut dirty = false;
+        let mut next = affected.first().copied();
+        while let Some(group) = next {
+            evaluated += 1;
+            if evaluated > limits.max_groups_per_operator {
+                return Err(Error::Capacity(format!("operator {} groups", op.id)));
+            }
+            let direct = affected.remove(&group);
+            let rows = group_inputs(candidate, declared, op, group, limits.max_input_rows)?;
+            self.read(rows.len())?;
+            let previous = previous_group(&self.staged, candidate, declared, op, group, limits)?;
+            self.read(previous.as_ref().map_or(0, |p| p.rows.len()))?;
+            let input = GroupInput {
+                epoch: candidate.epoch,
+                applied_through: candidate.applied,
+                plan_id: plan_id.to_owned(),
+                group,
+                rows,
+                inputs: inputs_in_group(op, declared, group),
+                previous,
+            };
+            let output = executor.evaluate(op, &input)?;
+            let wrote = self.write(group, output)?;
+            // The next group's state is this group if it has outputs, and
+            // otherwise the state this group received.
+            let carries = op.outputs.values().any(|stream| {
+                self.staged
+                    .rows(stream, Some(group), group.checked_add(1))
+                    .next()
+                    .is_some()
+            });
+            dirty = if carries {
+                direct || wrote
+            } else {
+                dirty || wrote
+            };
+            let following = if dirty {
+                next_group(candidate, declared, op, group)?
+            } else {
+                None
+            };
+            next = match (following, affected.first().copied()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(evaluated)
+    }
+}
+
+/// The first group after `group` with an input row, if any.
+fn next_group(
+    snapshot: &Snapshot,
+    declared: &[Input],
+    op: &Operator,
+    group: i64,
+) -> Result<Option<i64>> {
+    let Some(after) = op.window.span(group).1.checked_add(1) else {
+        return Ok(None);
+    };
+    let mut first: Option<i64> = None;
+    for m in declared {
+        let start = after.max(m.valid_from);
+        if m.valid_to.is_some_and(|to| start >= to) {
+            continue;
+        }
+        if let Some((&(time, _), _)) = snapshot.rows(&m.stream, Some(start), m.valid_to).next() {
+            first = Some(first.map_or(time, |t| t.min(time)));
+        }
+    }
+    first
+        .map(|time| Ok(op.window.groups(time)?.next()))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// A sequential operator's state for `group`: the latest earlier group with
+/// an output row in `outputs`, with the rows it reads in `inputs`.
+fn previous_group(
+    outputs: &Snapshot,
+    inputs: &Snapshot,
+    declared: &[Input],
+    op: &Operator,
+    group: i64,
+    limits: &Limits,
+) -> Result<Option<Previous>> {
+    match previous_anchor(outputs, op, group)? {
+        Some(previous) => previous_at(
+            outputs,
+            inputs,
+            declared,
+            op,
+            previous,
+            limits.max_input_rows,
+        )
+        .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The latest group before `group` with an output row in `outputs`.
+pub(crate) fn previous_anchor(
+    outputs: &Snapshot,
+    op: &Operator,
+    group: i64,
+) -> Result<Option<i64>> {
+    let latest = op
+        .outputs
+        .values()
+        .filter_map(|stream| outputs.rows(stream, None, Some(group)).next_back())
+        .map(|(&(time, _), _)| time)
+        .max();
+    Ok(latest
+        .map(|time| op.window.anchor(time))
+        .transpose()?
+        .flatten())
+}
+
+/// The state group `previous` hands on: the rows it reads in `inputs` and
+/// its rows in `outputs`.
+pub(crate) fn previous_at(
+    outputs: &Snapshot,
+    inputs: &Snapshot,
+    declared: &[Input],
+    op: &Operator,
+    previous: i64,
+    limit: usize,
+) -> Result<Previous> {
+    let rows = group_inputs(inputs, declared, op, previous, limit)?;
+    let written = op
+        .outputs
+        .iter()
+        .map(|(port, stream)| {
+            let rows = outputs
+                .rows(stream, Some(previous), previous.checked_add(1))
+                .map(|(&(time, sample), row)| OutputRow {
+                    time,
+                    sample,
+                    data: row.data.clone(),
+                })
+                .collect();
+            (port.clone(), rows)
+        })
+        .collect();
+    Ok(Previous {
+        group: previous,
+        rows,
+        outputs: written,
     })
+}
+
+/// Every group from `first` on: the most a sequential operator's repair can
+/// evaluate, since it may run to the end of its history.
+fn sequence_groups(
+    snapshot: &Snapshot,
+    declared: &[Input],
+    op: &Operator,
+    first: i64,
+) -> Result<BTreeSet<i64>> {
+    let mut groups = BTreeSet::from([first]);
+    let mut group = first;
+    while let Some(next) = next_group(snapshot, declared, op, group)? {
+        groups.insert(next);
+        group = next;
+    }
+    Ok(groups)
 }
 
 pub(crate) struct Evaluation {

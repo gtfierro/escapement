@@ -21,6 +21,31 @@ timestamp, to its one port.
 `threshold` fails the epoch if a group holds more than one number. Use it with
 `Pointwise()` on a single stream.
 
+### Sequential functions
+
+These build each group's result on the latest earlier group that wrote one,
+its state, and need a pointwise or fixed window. See
+[sequential operators](../concepts/sequential.md) for how they repair.
+
+| Declaration | Output per group | With no numeric rows |
+| --- | --- | --- |
+| `Native.cumulative_sum(port, reset=None)` | the previous total, or zero, plus the group's sum | no row |
+| `Native.integral(port, per_ns, reset=None, max_gap_ns=None)` | the previous total plus `(v₀ + v) / 2 × (t − t₀) / per_ns`; zero at the first reading | no row |
+
+- **`reset`**, a `FixedBucket(width_ns, origin_ns=0)`, restarts the total at
+  each bucket boundary: a group whose previous group lies in an earlier
+  bucket starts from zero. Buckets are compared by the groups' timestamps.
+- **`integral`** needs `Pointwise()`, and fails the epoch if a group holds more
+  than one number. `(t₀, v₀)` is the previous group's reading. A step longer
+  than `max_gap_ns` adds nothing. A step across a reset boundary counts in
+  the period it ends in, so the period totals add up to the integral without
+  a reset.
+- **`per_ns`** is the rate's time unit: `3_600_000_000_000` turns a flow per
+  hour into a volume.
+
+A sequential function's `GroupInput` carries `previous`: the earlier group's
+`group`, `rows` and `outputs`, as `explain` returns them.
+
 ## Python functions
 
 ```python

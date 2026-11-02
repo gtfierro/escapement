@@ -64,6 +64,12 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
             }
         }
         op.window.validate()?;
+        // Rolling windows overlap, so no window comes before another.
+        if op.function.is_sequential() && matches!(op.window, Window::Rolling { .. }) {
+            return Err(invalid(
+                "a sequential function needs a pointwise or fixed window",
+            ));
+        }
         if op.parameters.keys().any(String::is_empty) {
             return Err(invalid("parameter names must be nonempty"));
         }
@@ -95,7 +101,9 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
             | Function::Max { port }
             | Function::Min { port }
             | Function::Count { port }
-            | Function::Threshold { port, .. } => {
+            | Function::Threshold { port, .. }
+            | Function::CumulativeSum { port, .. }
+            | Function::Integral { port, .. } => {
                 if op.outputs.len() != 1 || !op.outputs.contains_key(port) {
                     return Err(invalid("native function requires its single declared port"));
                 }
@@ -103,6 +111,23 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
                     && !above.is_finite()
                 {
                     return Err(invalid("threshold must be finite"));
+                }
+                if let Function::CumulativeSum { reset, .. } | Function::Integral { reset, .. } =
+                    op.function
+                    && reset.is_some_and(|reset| reset.width_ns <= 0)
+                {
+                    return Err(invalid("reset width must be positive"));
+                }
+                if let Function::Integral {
+                    per_ns, max_gap_ns, ..
+                } = op.function
+                {
+                    if op.window != Window::Pointwise {
+                        return Err(invalid("integral needs a pointwise window"));
+                    }
+                    if per_ns <= 0 || max_gap_ns.is_some_and(|gap| gap <= 0) {
+                        return Err(invalid("integral per_ns and max_gap_ns must be positive"));
+                    }
                 }
             }
             Function::Python {

@@ -114,12 +114,15 @@ engine depends on this to:
 
 Wall-clock reads, randomness, network calls, and state kept between calls
 break all three. The engine validates what it can (ports, schema, timestamps)
-but cannot check purity.
+but cannot check purity. A result that depends on earlier ones, such as a
+running total, gets its state from the engine instead; see
+[sequential operators](sequential.md).
 
 ## Native and Python functions
 
 **Native** functions run inside the engine: `mean`, `sum`, `max`, `min`,
-`count`, and `threshold`. Use them when they fit.
+`count`, and `threshold`, and the sequential `cumulative_sum` and `integral`.
+Use them when they fit.
 
 **Python** functions receive a Polars frame and return one per output port:
 

@@ -348,6 +348,25 @@ impl Window {
     }
 }
 
+/// Restarts a sequential function's state at every `origin + k·width`, so a
+/// repair reaches no further than the next boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reset {
+    pub width_ns: i64,
+    #[serde(default)]
+    pub origin_ns: i64,
+}
+
+impl Reset {
+    /// Start of the period holding `t`, saturating at the start of time.
+    pub fn period(&self, t: i64) -> i64 {
+        let width = i128::from(self.width_ns);
+        let start = i128::from(self.origin_ns)
+            + (i128::from(t) - i128::from(self.origin_ns)).div_euclid(width) * width;
+        i64::try_from(start).unwrap_or(i64::MIN)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Function {
@@ -372,6 +391,28 @@ pub enum Function {
         port: String,
         above: f64,
     },
+    /// The running total of every number up to and including the window:
+    /// the previous total plus the window's sum. Nothing for a window
+    /// without numbers. Sequential.
+    CumulativeSum {
+        port: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset: Option<Reset>,
+    },
+    /// The running trapezoidal integral over event time of one number per
+    /// pointwise window, divided by `per_ns`: a rate per hour integrates to an
+    /// amount with `per_ns` one hour. Zero at the first reading; nothing for a
+    /// window without a number. A step longer than `max_gap_ns` adds nothing,
+    /// and a step across a `reset` boundary counts in the period it ends in,
+    /// so period totals add up to the whole integral. Sequential.
+    Integral {
+        port: String,
+        per_ns: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset: Option<Reset>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_gap_ns: Option<i64>,
+    },
     /// Content digest covers the exact module bytes; no implicit live code reload.
     Python {
         path: String,
@@ -383,6 +424,15 @@ pub enum Function {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         batch: bool,
     },
+}
+
+impl Function {
+    /// Whether each window's result depends on the windows before it. A
+    /// sequential function sees the latest earlier window with outputs as
+    /// `GroupInput::previous`, and its windows are evaluated in time order.
+    pub fn is_sequential(&self) -> bool {
+        matches!(self, Self::CumulativeSum { .. } | Self::Integral { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -834,6 +884,20 @@ pub struct GroupInput {
     /// The operator's inputs valid in this group, including streams with no
     /// readings in it.
     pub inputs: Vec<Input>,
+    /// For a sequential function, the latest earlier group with outputs: its
+    /// state. None for other functions and for the first group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Previous>,
+}
+
+/// A sequential function's state: the latest earlier group that wrote
+/// outputs, with the rows it read and the outputs it wrote. The state is the
+/// outputs themselves, so it is versioned, recovered and read like them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Previous {
+    pub group: i64,
+    pub rows: Vec<InputRow>,
+    pub outputs: Output,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -897,6 +961,9 @@ pub struct Derivation {
     pub group: i64,
     pub rows: Vec<InputRow>,
     pub inputs: Vec<Input>,
+    /// The state a sequential function received; see `GroupInput::previous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Previous>,
 }
 
 #[derive(Clone, Debug, Serialize)]

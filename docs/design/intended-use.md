@@ -187,8 +187,9 @@ or without the barrier.
 
 ## Stateful processing
 
-Operators cannot keep state. Build state in one of two places. Choose by asking:
-must the result be the same for any arrival order?
+Functions cannot keep state between calls. Build state in one of three ways.
+Choose by asking: must the result be the same for any arrival order, and does
+it depend on everything before it?
 
 ### Same result for any order: state inside the engine
 
@@ -198,6 +199,18 @@ lookback.
 - A correction refits only the windows that read it.
 - Each refit costs a full fit over the window.
 - Late data is never ignored. A late reading inside the lookback is used.
+
+### Same result for any order, built on everything before: a sequential operator
+
+A running total or an integral depends on every earlier reading, which no
+bounded window holds. A [sequential operator](../concepts/sequential.md)
+evaluates its windows in event-time order and hands each the previous result.
+
+- A late reading or correction repairs every later result it changes, and the
+  repair stops where results stop changing.
+- A reset period, such as a day, bounds how far a repair can reach.
+- The state is the operator's own output, so it is recovered and versioned
+  like any derived stream.
 
 ### Result depends on order: a change-feed consumer
 
@@ -250,7 +263,7 @@ read them.
 | Graphs and queries | A plan is a list of streams and spans; any metadata model can produce one | The integrator compiles queries into plans |
 | Time-aware queries | Graph versions and spans give the same result with plain queries | The integrator runs each query per version |
 | Stream metadata (units, kinds) | The engine stores numbers and text; it does not interpret them | Acquirium's graph |
-| Operator state | Replay, correction and parallel evaluation require pure operators | Windowed state, or a feed consumer |
+| Operator state | Replay, correction and parallel evaluation require pure operators | Windowed state, a sequential operator's previous output, or a feed consumer |
 | Wall-clock triggers | Results must not depend on when the engine ran | The integrator submits requests on its schedule |
 
 ## Open questions

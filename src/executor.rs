@@ -84,6 +84,19 @@ impl Executor for NativeExecutor {
                 }
                 (port, value.filter(|v| v > above))
             }
+            Function::CumulativeSum { port, reset } => {
+                let sum = numbers().reduce(|sum, value| sum + value);
+                (
+                    port,
+                    sum.map(|sum| carried(input, port, *reset).unwrap_or(0.0) + sum),
+                )
+            }
+            Function::Integral {
+                port,
+                per_ns,
+                reset,
+                max_gap_ns,
+            } => (port, integral(input, port, *per_ns, *reset, *max_gap_ns)?),
             Function::Python { .. } => {
                 return Err(Error::Execution("Python executor not configured".into()));
             }
@@ -100,6 +113,56 @@ impl Executor for NativeExecutor {
                 .collect(),
         )]))
     }
+}
+
+/// The previous total on `port`, unless a `reset` boundary lies between the
+/// previous window and this one.
+fn carried(input: &GroupInput, port: &str, reset: Option<Reset>) -> Option<f64> {
+    let previous = input.previous.as_ref()?;
+    if reset.is_some_and(|reset| reset.period(previous.group) != reset.period(input.group)) {
+        return None;
+    }
+    previous.outputs.get(port)?.last()?.data.value.number()
+}
+
+/// A window's one number and its time; None for a window without one.
+fn single_number(rows: &[InputRow]) -> Result<Option<(i64, f64)>> {
+    let mut numbers = rows
+        .iter()
+        .filter_map(|r| Some((r.reading.key.time, r.reading.data.value.number()?)));
+    let first = numbers.next();
+    if numbers.next().is_some() {
+        return Err(invalid("integral expects at most one number per window"));
+    }
+    Ok(first)
+}
+
+fn integral(
+    input: &GroupInput,
+    port: &str,
+    per_ns: i64,
+    reset: Option<Reset>,
+    max_gap_ns: Option<i64>,
+) -> Result<Option<f64>> {
+    let Some((time, value)) = single_number(&input.rows)? else {
+        return Ok(None);
+    };
+    let Some(previous) = &input.previous else {
+        return Ok(Some(0.0));
+    };
+    // The previous window wrote a total, so it held a number.
+    let (before, start) = single_number(&previous.rows)?
+        .ok_or_else(|| invalid("integral's previous window has no number"))?;
+    // A step counts in the period it ends in, so period totals add up to
+    // the whole integral.
+    let total = carried(input, port, reset).unwrap_or(0.0);
+    let elapsed = (i128::from(time) - i128::from(before)) as f64;
+    if max_gap_ns.is_some_and(|max| elapsed > max as f64) {
+        return Ok(Some(total));
+    }
+    Ok(Some(
+        total + (start + value) / 2.0 * elapsed / per_ns as f64,
+    ))
 }
 
 /// Pure Python functions in bounded, reusable subprocesses. Artifact bytes are

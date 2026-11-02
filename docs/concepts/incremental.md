@@ -109,4 +109,4 @@ Before activating a plan, ask what it would cost:
 caused further downstream is flagged (`downstream`) but not counted, since it
 depends on results not yet computed.
 
-Next: [plans and scheduling](plans.md) put operators in order.
+Next: [sequential operators](sequential.md) build each result on the one before.

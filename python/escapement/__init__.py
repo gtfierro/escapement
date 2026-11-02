@@ -113,11 +113,19 @@ class Native:
     the window, and produce nothing for a window with none. ``threshold``
     expects at most one row and passes its value through when it is above
     ``above``. ``per_stream`` (mean only) averages each stream first.
+
+    ``cumulative_sum`` and ``integral`` are sequential: each window's result
+    builds on the latest earlier one, and a correction repairs every later
+    result it changes. ``reset``, a ``FixedBucket``, restarts them at each
+    bucket boundary.
     """
     kind: str
     port: str
     above: float | None = None
     per_stream: bool = False
+    per_ns: int | None = None
+    reset: "FixedBucket | None" = None
+    max_gap_ns: int | None = None
 
     @classmethod
     def mean(cls, port: str, *, per_stream: bool = False) -> "Native":
@@ -143,12 +151,34 @@ class Native:
     def threshold(cls, port: str, above: float) -> "Native":
         return cls("threshold", port, above=above)
 
+    @classmethod
+    def cumulative_sum(cls, port: str, *, reset: "FixedBucket | None" = None) -> "Native":
+        """The running total of every number up to and including each window."""
+        return cls("cumulative_sum", port, reset=reset)
+
+    @classmethod
+    def integral(cls, port: str, *, per_ns: int, reset: "FixedBucket | None" = None,
+                 max_gap_ns: int | None = None) -> "Native":
+        """The running trapezoidal integral of one number per pointwise window
+        over event time, divided by ``per_ns``: a rate per hour integrates to
+        an amount with ``per_ns`` one hour. Zero at the first reading. A step
+        longer than ``max_gap_ns`` adds nothing; a step across a ``reset``
+        boundary counts in the period it ends in, so period totals add up to
+        the whole integral."""
+        return cls("integral", port, per_ns=per_ns, reset=reset, max_gap_ns=max_gap_ns)
+
     def to_dict(self) -> dict[str, Any]:
         function: dict[str, Any] = {"kind": self.kind, "port": self.port}
         if self.kind == "mean":
             function["per_stream"] = self.per_stream
         if self.kind == "threshold":
             function["above"] = self.above
+        if self.per_ns is not None:
+            function["per_ns"] = self.per_ns
+        if self.reset is not None:
+            function["reset"] = {"width_ns": self.reset.width_ns, "origin_ns": self.reset.origin_ns}
+        if self.max_gap_ns is not None:
+            function["max_gap_ns"] = self.max_gap_ns
         return function
 
 
