@@ -520,16 +520,38 @@ impl Row {
 }
 
 type Slot = (i64, i64);
+type Run = Arc<Vec<(Slot, Row)>>;
 
-/// One stream's rows by (time, sample). Rows loaded on open form a sorted,
-/// shared base that is never modified; later writes go to a persistent map
-/// over it (None deletes a base row). Clones are O(1) and writes copy only
-/// the path to the changed key, so snapshots share history. The base is
-/// packed: a persistent map's leaves fill only half way when built in order.
+/// Appends to a partition move from its overlay to a new run once they
+/// number its base divided by this, within `RUN_MIN..=RUN_MAX`.
+const RUN_FRACTION: usize = 8;
+const RUN_MIN: usize = 256;
+const RUN_MAX: usize = 16_384;
+/// A partition's other overlay entries are folded into one run when they
+/// number more than its base divided by this, and more than `FOLD_MIN`.
+const FOLD_FRACTION: usize = 4;
+const FOLD_MIN: usize = 4096;
+
+/// One stream's rows by (time, sample). The base is a sequence of sorted
+/// runs, each after the one before it, shared by every snapshot and never
+/// modified; opening the engine loads one run per stream. Later writes go to
+/// a persistent map over the base (None deletes a base row). Clones are O(1)
+/// and writes copy only the path to the changed key, so snapshots share
+/// history.
+///
+/// A persistent map's leaves fill only half way when built in order, so the
+/// map is kept small. Writes after the last run are appends: once they reach
+/// an eighth of the base, but at most `RUN_MAX`, they move to a new run,
+/// copying each row once and no older ones. Corrections and deletes inside the base stay in the map until they
+/// outgrow a quarter of the base, when every row is folded into one run.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Partition {
-    base: Arc<Vec<(Slot, Row)>>,
+    runs: Arc<Vec<Run>>,
+    /// Rows in `runs`.
+    base_len: usize,
     overlay: imbl::OrdMap<Slot, Option<Row>>,
+    /// Overlay entries after the last run's last row.
+    appended: usize,
     /// Current rows, kept on every write so counting never scans.
     len: usize,
 }
@@ -540,13 +562,30 @@ impl Partition {
         debug_assert!(base.windows(2).all(|w| w[0].0 < w[1].0));
         Self {
             len: base.len(),
-            base: Arc::new(base),
+            base_len: base.len(),
+            runs: Arc::new(if base.is_empty() {
+                Vec::new()
+            } else {
+                vec![Arc::new(base)]
+            }),
             overlay: imbl::OrdMap::new(),
+            appended: 0,
         }
     }
+    /// Whether `slot` falls after every row of the base.
+    fn after_base(&self, slot: &Slot) -> bool {
+        self.runs
+            .last()
+            .and_then(|run| run.last())
+            .is_none_or(|(last, _)| last < slot)
+    }
     fn base_get(&self, slot: &Slot) -> Option<&Row> {
-        let i = self.base.binary_search_by(|(s, _)| s.cmp(slot)).ok()?;
-        Some(&self.base[i].1)
+        let run = &self.runs[self
+            .runs
+            .partition_point(|run| run[run.len() - 1].0 < *slot)..];
+        let run = run.first()?;
+        let i = run.binary_search_by(|(s, _)| s.cmp(slot)).ok()?;
+        Some(&run[i].1)
     }
     pub(crate) fn get(&self, slot: &Slot) -> Option<&Row> {
         match self.overlay.get(slot) {
@@ -558,7 +597,10 @@ impl Partition {
         if self.get(&slot).is_none() {
             self.len += 1;
         }
-        self.overlay.insert(slot, Some(row));
+        if self.overlay.insert(slot, Some(row)).is_none() && self.after_base(&slot) {
+            self.appended += 1;
+        }
+        self.pack_if_large();
     }
     pub(crate) fn remove(&mut self, slot: &Slot) -> bool {
         if self.get(slot).is_none() {
@@ -567,27 +609,81 @@ impl Partition {
         self.len -= 1;
         if self.base_get(slot).is_some() {
             self.overlay.insert(*slot, None);
+            self.pack_if_large();
         } else {
             self.overlay.remove(slot);
+            if self.after_base(slot) {
+                self.appended -= 1;
+            }
         }
         true
+    }
+    /// Moves the appends to a new run once they reach `run_rows`, or folds every row into one
+    /// run once the other overlay entries outgrow their limit. A fold copies
+    /// every row, but needs as many corrections inside the base as a quarter
+    /// of it. Snapshots holding the old runs keep them until they are dropped.
+    fn pack_if_large(&mut self) {
+        if self.overlay.len() - self.appended > FOLD_MIN.max(self.base_len / FOLD_FRACTION) {
+            let mut rows = Vec::with_capacity(self.len);
+            rows.extend(self.iter().map(|(slot, row)| (*slot, row.clone())));
+            *self = Self::from_sorted(rows);
+        } else if self.appended >= self.run_rows() {
+            let last = self
+                .runs
+                .last()
+                .and_then(|run| run.last())
+                .map(|(slot, _)| *slot);
+            let after = match last {
+                Some(last) => (Bound::Excluded(last), Bound::Unbounded),
+                None => (Bound::Unbounded, Bound::Unbounded),
+            };
+            let mut run = Vec::with_capacity(self.appended);
+            run.extend(
+                self.overlay.range(after).map(|(slot, row)| {
+                    (*slot, row.clone().expect("deleting an append removes it"))
+                }),
+            );
+            for (slot, _) in &run {
+                self.overlay.remove(slot);
+            }
+            self.base_len += run.len();
+            let mut runs = Vec::with_capacity(self.runs.len() + 1);
+            runs.extend(self.runs.iter().cloned());
+            runs.push(Arc::new(run));
+            self.runs = Arc::new(runs);
+            self.appended = 0;
+        }
+    }
+    fn run_rows(&self) -> usize {
+        (self.base_len / RUN_FRACTION).clamp(RUN_MIN, RUN_MAX)
+    }
+    /// The position of the first base row not matching `before`, which must
+    /// hold for a prefix of the base: (run, offset), or (runs, 0) past the end.
+    fn position(&self, before: impl Fn(&Slot) -> bool) -> (usize, usize) {
+        let run = self
+            .runs
+            .partition_point(|run| before(&run[run.len() - 1].0));
+        match self.runs.get(run) {
+            Some(rows) => (run, rows.partition_point(|(slot, _)| before(slot))),
+            None => (run, 0),
+        }
     }
     pub(crate) fn range(
         &self,
         bounds: (Bound<Slot>, Bound<Slot>),
     ) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
         let start = match bounds.0 {
-            Bound::Included(s) => self.base.partition_point(|(k, _)| *k < s),
-            Bound::Excluded(s) => self.base.partition_point(|(k, _)| *k <= s),
-            Bound::Unbounded => 0,
+            Bound::Included(s) => self.position(|k| *k < s),
+            Bound::Excluded(s) => self.position(|k| *k <= s),
+            Bound::Unbounded => (0, 0),
         };
         let end = match bounds.1 {
-            Bound::Included(s) => self.base.partition_point(|(k, _)| *k <= s),
-            Bound::Excluded(s) => self.base.partition_point(|(k, _)| *k < s),
-            Bound::Unbounded => self.base.len(),
+            Bound::Included(s) => self.position(|k| *k <= s),
+            Bound::Excluded(s) => self.position(|k| *k < s),
+            Bound::Unbounded => (self.runs.len(), 0),
         };
         Merge {
-            base: &self.base[start..end.max(start)],
+            base: Base::between(&self.runs, start, end.max(start)),
             overlay: self.overlay.range(bounds),
             front: None,
             back: None,
@@ -604,10 +700,68 @@ impl Partition {
     }
 }
 
+/// Base rows between two positions, taken from either end like a slice.
+#[derive(Clone, Copy)]
+struct Base<'a> {
+    front: &'a [(Slot, Row)],
+    middle: &'a [Run],
+    back: &'a [(Slot, Row)],
+}
+
+impl<'a> Base<'a> {
+    fn between(
+        runs: &'a [Run],
+        (run, offset): (usize, usize),
+        (end, end_offset): (usize, usize),
+    ) -> Self {
+        let rows = |run: usize| runs.get(run).map_or(&[][..], |rows| &rows[..]);
+        if run == end {
+            return Self {
+                front: &rows(run)[offset..end_offset],
+                middle: &[],
+                back: &[],
+            };
+        }
+        Self {
+            front: &rows(run)[offset..],
+            middle: &runs[run + 1..end],
+            back: &rows(end)[..end_offset],
+        }
+    }
+    fn split_first(mut self) -> Option<(&'a (Slot, Row), Self)> {
+        while self.front.is_empty() {
+            match self.middle.split_first() {
+                Some((run, rest)) => (self.front, self.middle) = (&run[..], rest),
+                None => (self.front, self.back) = (std::mem::take(&mut self.back), &[]),
+            }
+            if self.front.is_empty() && self.middle.is_empty() && self.back.is_empty() {
+                return None;
+            }
+        }
+        let (first, rest) = self.front.split_first()?;
+        self.front = rest;
+        Some((first, self))
+    }
+    fn split_last(mut self) -> Option<(&'a (Slot, Row), Self)> {
+        while self.back.is_empty() {
+            match self.middle.split_last() {
+                Some((run, rest)) => (self.back, self.middle) = (&run[..], rest),
+                None => (self.back, self.front) = (std::mem::take(&mut self.front), &[]),
+            }
+            if self.front.is_empty() && self.middle.is_empty() && self.back.is_empty() {
+                return None;
+            }
+        }
+        let (last, rest) = self.back.split_last()?;
+        self.back = rest;
+        Some((last, self))
+    }
+}
+
 /// A partition's rows in slot order from both ends: overlay entries replace
 /// base rows with the same slot, and None entries hide them.
 struct Merge<'a, I> {
-    base: &'a [(Slot, Row)],
+    base: Base<'a>,
     overlay: I,
     // An overlay entry taken from one end but not yet yielded.
     front: Option<(&'a Slot, &'a Option<Row>)>,
@@ -1129,17 +1283,99 @@ mod tests {
         }
     }
 
+    /// Appends, corrections and deletes past the packing threshold read the
+    /// same as one ordered map, keep the overlay and the number of runs
+    /// bounded, and leave clones taken before a pack reading their own rows.
+    #[test]
+    fn partition_folds_its_overlay_into_the_base() {
+        let mut partition = Partition::default();
+        let mut expected = BTreeMap::new();
+        let mut kept = Vec::new();
+        let mut seed = 11u64;
+        for step in 0..60_000u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let slot = match seed >> 61 {
+                // Mostly appends in time order, as readings arrive.
+                0..=5 => (step as i64, 0),
+                // A correction or delete anywhere in the history so far.
+                _ => (((seed >> 20) % (step + 1)) as i64, 0),
+            };
+            if seed >> 61 == 7 {
+                assert_eq!(partition.remove(&slot), expected.remove(&slot).is_some());
+            } else {
+                partition.insert(slot, row(step));
+                expected.insert(slot, row(step));
+            }
+            assert!(partition.appended < partition.run_rows());
+            assert!(
+                partition.overlay.len() - partition.appended
+                    <= FOLD_MIN.max(partition.base_len / FOLD_FRACTION)
+            );
+            assert_eq!(
+                partition.base_len,
+                partition.runs.iter().map(|run| run.len()).sum::<usize>()
+            );
+            if step % 9_999 == 0 {
+                kept.push((partition.clone(), expected.clone()));
+            }
+        }
+        // About 45,000 appends, in runs that grow with the base.
+        let sizes: Vec<usize> = partition.runs.iter().map(|run| run.len()).collect();
+        assert!(sizes.len() > 8 && sizes.windows(2).all(|w| w[0] <= w[1]));
+        assert!(sizes.iter().all(|size| (RUN_MIN..=RUN_MAX).contains(size)));
+        assert_eq!(partition.len(), expected.len());
+        assert!(partition.iter().eq(expected.iter()));
+        for (clone, rows) in &kept {
+            assert_eq!(clone.len(), rows.len());
+            assert!(clone.iter().eq(rows.iter()));
+            assert!(clone.iter().rev().eq(rows.iter().rev()));
+        }
+        // A delete marker over a base row also counts toward a fold.
+        let mut deletes = Partition::from_sorted((0..20_000).map(|t| ((t, 0), row(0))).collect());
+        for t in 0..10_000 {
+            assert!(deletes.remove(&(t, 0)));
+        }
+        assert!(deletes.overlay.len() <= FOLD_MIN.max(deletes.base_len / FOLD_FRACTION));
+        assert_eq!(deletes.runs.len(), 1);
+        assert!(
+            deletes
+                .iter()
+                .map(|(slot, _)| *slot)
+                .eq((10_000..20_000).map(|t| (t, 0)))
+        );
+    }
+
     /// Overlay writes over a loaded base read the same as one ordered map,
     /// from either end and interleaved, over every bound.
     #[test]
     fn partition_merges_base_and_overlay() {
+        // The base as one run, two, and four, one of a single row.
+        for cuts in [&[][..], &[10], &[3, 4, 12]] {
+            merges_base_and_overlay(cuts);
+        }
+    }
+
+    fn merges_base_and_overlay(cuts: &[usize]) {
         let mut expected = BTreeMap::new();
         let base: Vec<_> = (0..40)
             .step_by(2)
             .map(|t| ((t, 0), row(t as u64)))
             .collect();
         expected.extend(base.iter().cloned());
-        let mut partition = Partition::from_sorted(base);
+        let mut partition = Partition::from_sorted(base.clone());
+        let bounds: Vec<usize> = [0]
+            .into_iter()
+            .chain(cuts.iter().copied())
+            .chain([base.len()])
+            .collect();
+        partition.runs = Arc::new(
+            bounds
+                .windows(2)
+                .map(|w| Arc::new(base[w[0]..w[1]].to_vec()))
+                .collect(),
+        );
         let mut seed = 7u64;
         for step in 0..200 {
             seed = seed

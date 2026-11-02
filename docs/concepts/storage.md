@@ -33,7 +33,24 @@ So:
 - **Candidates are cheap.** An epoch costs memory only for what it changes.
 - **Pinned snapshots are cheap.** A held snapshot costs only the nodes later
   epochs replaced.
-- **Range reads are ordered.** Reading one stream's time range walks one map.
+- **Range reads are ordered.** Reading one stream's time range walks its map,
+  merged with the runs below it.
+
+Under the map, each stream also keeps sorted arrays of rows, its runs,
+shared by every snapshot and never modified. Opening the engine loads each
+stream as one run, and the map holds only writes since: new rows, corrections,
+and deletions that hide a run's rows. A tree built in time order fills its
+nodes only halfway, so the engine moves rows out of it as they accumulate:
+
+- **Appends** after a stream's last run move to a new run once they number an
+  eighth of the stream's runs, between 256 and 16,384 rows. Each row is copied
+  once, and older runs not at all.
+- **Corrections and deletes** inside the runs stay in the map until they
+  number a quarter of the stream. Then every row is copied into one run.
+
+A row costs about 66 bytes in a run and twice that in the map, so a running
+engine holds its history almost as compactly as a reopened one. Snapshots that
+hold the old runs keep them until they are dropped.
 
 All current rows must fit in memory. This is the main scaling limit today.
 
