@@ -40,6 +40,7 @@ pub(crate) fn same_definition(a: &Operator, b: &Operator) -> bool {
         && a.window == b.window
         && a.function == b.function
         && a.parameters == b.parameters
+        && a.as_of == b.as_of
 }
 
 pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
@@ -72,6 +73,19 @@ pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
         }
         if op.parameters.keys().any(String::is_empty) {
             return Err(invalid("parameter names must be nonempty"));
+        }
+        if !op.as_of.is_empty() {
+            if op
+                .as_of
+                .iter()
+                .any(|(role, as_of)| role.is_empty() || as_of.max_age_ns <= 0)
+            {
+                return Err(invalid("as-of roles need a name and a positive max_age_ns"));
+            }
+            // Native functions read every row of a group alike.
+            if !matches!(op.function, Function::Python { .. }) {
+                return Err(invalid("as-of inputs need a Python function"));
+            }
         }
         // A stream may appear more than once in one role, for example after
         // it moves away and back, but never with two contexts at one time.

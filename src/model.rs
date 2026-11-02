@@ -464,6 +464,19 @@ pub struct Operator {
     /// empty, so existing declarations keep their serialized form.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, serde_json::Value>,
+    /// Roles read as of each group's timestamp instead of within its span.
+    /// Part of the definition; omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub as_of: BTreeMap<String, AsOf>,
+}
+
+/// How an as-of role is read: each of its inputs contributes its latest
+/// reading at or before the group's timestamp, no older than `max_age_ns`,
+/// with every sample at that time. An as-of role creates no groups, and a
+/// group with no other rows reads none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsOf {
+    pub max_age_ns: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

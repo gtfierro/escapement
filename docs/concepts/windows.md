@@ -89,5 +89,44 @@ full = context["window_end_ns"] - context["window_start_ns"]
 [Design and intended use](../design/intended-use.md#point-in-time-graph-snapshots)
 shows a complete coverage check.
 
+## As-of inputs
+
+A window groups rows by their own time, so a slow stream rarely meets a fast
+one. A permeability estimated each hour shares a pointwise group with a
+five-minute pressure reading only on the hour. An **as-of** role joins them
+instead: each of its inputs contributes its latest reading at or before the
+group's timestamp, no older than a maximum age.
+
+```python
+Operator(
+    id="expected-flux",
+    inputs=[Input(pressure, "tmp"), Input(permeability, "permeability")],
+    outputs={"flux": "urn:expected-flux"},
+    window=Pointwise(),
+    function=PythonFunction.from_file("functions.py", "expected_flux"),
+    as_of={"permeability": 2 * HOUR},
+)
+```
+
+- **The group's timestamp decides.** A pointwise group reads the latest
+  reading at or before its time, a fixed bucket at or before its start, a
+  rolling group at or before its grid point. The reading keeps its own
+  `event_time_ns`, so a function can see how old it is.
+- **One reading per input.** Each input of the role contributes the rows at
+  its latest time within `[t − max_age, t]` and its validity, all samples at
+  that time. Two inputs in the role contribute one each.
+- **As-of roles create no groups.** A group exists because of its other
+  inputs. A group with no other rows reads nothing, so a parameter alone
+  produces no output.
+- **The maximum age bounds a reading's reach.** A reading at `p` is read by
+  groups from `p` until the stream's next reading, and no later than
+  `p + max_age`. Past that a group reads nothing from the role, as when a
+  refit stops running. Without the bound, a stale value would be applied
+  without limit.
+
+As-of roles are part of the operator's definition: changing a role's maximum
+age needs a new version. They need a Python function, since native functions
+read every row of a group alike.
+
 Next: [incremental evaluation](incremental.md) uses groups to decide what an
 epoch recomputes.

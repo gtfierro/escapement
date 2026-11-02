@@ -199,6 +199,8 @@ lookback.
 - A correction refits only the windows that read it.
 - Each refit costs a full fit over the window.
 - Late data is never ignored. A late reading inside the lookback is used.
+- To apply the fitted parameters to finer readings, read them in a second
+  operator through an [as-of input](../concepts/windows.md#as-of-inputs).
 
 ### Same result for any order, built on everything before: a sequential operator
 

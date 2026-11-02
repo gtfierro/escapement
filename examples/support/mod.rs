@@ -169,6 +169,7 @@ pub fn plan(python: bool) -> Plan {
         id: id.into(),
         version: "1".into(),
         parameters: BTreeMap::new(),
+        as_of: BTreeMap::new(),
         inputs: room_inputs(&placements, room),
         outputs: BTreeMap::from([("mean".into(), stream.into())]),
         window: Window::Fixed {
@@ -189,6 +190,7 @@ pub fn plan(python: bool) -> Plan {
         id: id.into(),
         version: "1".into(),
         parameters: BTreeMap::new(),
+        as_of: BTreeMap::new(),
         inputs: vec![Input::new(input, "mean")],
         outputs: BTreeMap::from([("alarm".into(), output.into())]),
         window: Window::Pointwise,
@@ -216,6 +218,7 @@ pub fn plan(python: bool) -> Plan {
                 id: "building".into(),
                 version: "1".into(),
                 parameters: BTreeMap::new(),
+                as_of: BTreeMap::new(),
                 inputs: vec![Input::new(R, "rooms"), Input::new(S, "rooms")],
                 outputs: BTreeMap::from([("total".into(), TOTAL.into())]),
                 window: Window::Pointwise,

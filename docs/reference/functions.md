@@ -72,7 +72,9 @@ One row per input row of the group:
 | `quality` | UInt32 | |
 | `context` | String | the input's `context` map, as JSON |
 
-A stream listed under two roles contributes each reading once per role.
+A stream listed under two roles contributes each reading once per role. An
+[as-of role](../concepts/windows.md#as-of-inputs) contributes each input's
+latest reading at or before the group's timestamp, at its own `event_time_ns`.
 
 ### Context
 

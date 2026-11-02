@@ -339,10 +339,19 @@ impl Engine {
         let Some(group) = op.window.anchor(key.time)? else {
             return Err(invalid("reading is not on its operator's grid"));
         };
-        let (start, end) = op.window.span(group);
         let declared = &compiled.inputs[index];
         let streams: Vec<&str> = declared.iter().map(|m| m.stream.as_str()).collect();
-        let inputs = as_of(&streams, start, end)?;
+        // A group reads its span, and as-of roles up to their maximum age before it.
+        let reads = |group: i64| {
+            let (start, end) = op.window.span(group);
+            let start = op
+                .as_of
+                .values()
+                .map(|as_of| group.saturating_sub(as_of.max_age_ns))
+                .fold(start, i64::min);
+            as_of(&streams, start, end)
+        };
+        let inputs = reads(group)?;
         let rows =
             scheduler::group_inputs(&inputs, declared, op, group, self.limits.max_input_rows)?;
         let mut previous = None;
@@ -350,10 +359,9 @@ impl Engine {
             let ports: Vec<&str> = op.outputs.values().map(String::as_str).collect();
             let earlier = as_of(&ports, i64::MIN, group.saturating_sub(1))?;
             if let Some(at) = scheduler::previous_anchor(&earlier, op, group)? {
-                let (start, end) = op.window.span(at);
                 previous = Some(scheduler::previous_at(
                     &earlier,
-                    &as_of(&streams, start, end)?,
+                    &reads(at)?,
                     declared,
                     op,
                     at,

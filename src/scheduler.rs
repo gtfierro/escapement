@@ -17,7 +17,9 @@ pub(crate) fn record(delta: &mut Delta, key: &Key) {
         .insert((key.time, key.sample));
 }
 
-/// The input rows one group's function receives, in evaluation order.
+/// The input rows one group's function receives, in evaluation order: every
+/// row in the group's span, and for each as-of input valid at the group's
+/// timestamp its latest rows within the role's maximum age.
 pub(crate) fn group_inputs(
     snapshot: &Snapshot,
     declared: &[Input],
@@ -27,12 +29,8 @@ pub(crate) fn group_inputs(
 ) -> Result<Vec<InputRow>> {
     let (start, end) = op.window.span(group);
     let mut relation = BTreeMap::new();
-    for m in declared.iter().filter(|m| m.overlaps(start, end)) {
-        let upper = match (end.checked_add(1), m.valid_to) {
-            (Some(end), Some(to)) => Some(end.min(to)),
-            (end, to) => end.or(to),
-        };
-        for row in snapshot.range(&m.stream, Some(start.max(m.valid_from)), upper) {
+    let mut add = |m: &Input, rows: &mut dyn Iterator<Item = Reading>| {
+        for row in rows {
             relation.insert(
                 (m.role.clone(), row.key.clone()),
                 InputRow {
@@ -45,22 +43,124 @@ pub(crate) fn group_inputs(
                 return Err(Error::Capacity(format!("operator {} input rows", op.id)));
             }
         }
+        Ok(())
+    };
+    let mut driven = false;
+    for m in declared
+        .iter()
+        .filter(|m| driving(op, m) && m.overlaps(start, end))
+    {
+        let upper = match (end.checked_add(1), m.valid_to) {
+            (Some(end), Some(to)) => Some(end.min(to)),
+            (end, to) => end.or(to),
+        };
+        let mut rows = snapshot
+            .range(&m.stream, Some(start.max(m.valid_from)), upper)
+            .inspect(|_| driven = true);
+        add(m, &mut rows)?;
+    }
+    // As-of roles create no groups: a group without other rows reads none.
+    if !driven {
+        return Ok(Vec::new());
+    }
+    for m in declared.iter().filter(|m| m.contains(group)) {
+        let Some(as_of) = op.as_of.get(&m.role) else {
+            continue;
+        };
+        let earliest = group.saturating_sub(as_of.max_age_ns).max(m.valid_from);
+        let latest = snapshot
+            .rows(&m.stream, Some(earliest), group.checked_add(1))
+            .next_back()
+            .map(|(&(time, _), _)| time);
+        if let Some(time) = latest {
+            add(
+                m,
+                &mut snapshot.range(&m.stream, Some(time), time.checked_add(1)),
+            )?;
+        }
     }
     Ok(relation.into_values().collect())
 }
 
-/// Inputs valid in a group, including streams with no readings in it.
-pub(crate) fn inputs_in_group(
-    op: &Operator,
-    declared: &[Input],
-    group: i64,
-) -> Vec<Input> {
+/// Whether an input's rows create groups: every input but an as-of one.
+fn driving(op: &Operator, m: &Input) -> bool {
+    !op.as_of.contains_key(&m.role)
+}
+
+/// Inputs valid in a group, including streams with no readings in it: those
+/// overlapping its span, and as-of ones valid at its timestamp.
+pub(crate) fn inputs_in_group(op: &Operator, declared: &[Input], group: i64) -> Vec<Input> {
     let (start, end) = op.window.span(group);
     declared
         .iter()
-        .filter(|m| m.overlaps(start, end))
+        .filter(|m| {
+            if driving(op, m) {
+                m.overlaps(start, end)
+            } else {
+                m.contains(group)
+            }
+        })
         .cloned()
         .collect()
+}
+
+/// The group timestamps an as-of input's row at `time` may be read at:
+/// from `time` until the stream's next row in `snapshot`, within the role's
+/// maximum age and the input's validity. None if it is read at none.
+fn served(snapshot: &Snapshot, m: &Input, as_of: AsOf, time: i64) -> Option<(i64, i64)> {
+    if time < m.valid_from {
+        return None;
+    }
+    let mut last = time.saturating_add(as_of.max_age_ns);
+    if let Some((&(next, _), _)) = snapshot.rows(&m.stream, time.checked_add(1), None).next() {
+        last = last.min(next - 1);
+    }
+    if let Some(to) = m.valid_to {
+        last = last.min(to - 1);
+    }
+    (time <= last).then_some((time, last))
+}
+
+/// Groups with a timestamp in `[first, last]` and a row of a driving input
+/// in `snapshot`: the groups an as-of row read over that range reaches.
+fn groups_between(
+    snapshot: &Snapshot,
+    declared: &[Input],
+    op: &Operator,
+    (first, last): (i64, i64),
+    groups: &mut BTreeSet<i64>,
+    limit: usize,
+) -> Result<()> {
+    // Rows of a group at `first` start no earlier than this, and rows of one
+    // at `last` end no later than that.
+    let (from, to) = match op.window {
+        Window::Pointwise => (first, last),
+        Window::Fixed { width_ns, .. } => (first, last.saturating_add(width_ns - 1)),
+        Window::Rolling {
+            lookback_ns,
+            lookahead_ns,
+            ..
+        } => (
+            first.saturating_sub(lookback_ns),
+            last.saturating_add(lookahead_ns),
+        ),
+    };
+    for m in declared.iter().filter(|m| driving(op, m)) {
+        for (&(time, _), _) in snapshot.rows(&m.stream, Some(from), to.checked_add(1)) {
+            if !m.contains(time) {
+                continue;
+            }
+            for group in op.window.groups(time)? {
+                if (first..=last).contains(&group) {
+                    groups.insert(group);
+                }
+            }
+            if groups.len() > limit {
+                return Err(Error::Capacity(format!("operator {} groups", op.id)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Output streams an activation clears: those of removed and redefined
@@ -98,6 +198,10 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
 /// went away is still evaluated and its outputs retracted. A new or redefined
 /// operator has no previous inputs, so all its groups qualify.
 ///
+/// A changed row of an as-of input affects every group with other rows whose
+/// timestamp reads it now or read it before: from its time until the
+/// stream's next row, within the maximum age.
+///
 /// Fails past `limit` groups, checked while the set is built because one
 /// rolling reading can affect many.
 fn affected_groups(
@@ -118,7 +222,26 @@ fn affected_groups(
         by_stream.entry(&m.stream).or_default().1.push(m);
     }
     let valid = |members: &(Vec<&Input>, Vec<&Input>), time| {
-        members.0.iter().chain(&members.1).any(|m| m.contains(time))
+        members
+            .0
+            .iter()
+            .chain(&members.1)
+            .any(|m| driving(op, m) && m.contains(time))
+    };
+    // An as-of row reaches the groups that read it in either snapshot, in
+    // each snapshot's groups.
+    let as_of = |members: &(Vec<&Input>, Vec<&Input>), time, groups: &mut BTreeSet<i64>| {
+        for (snapshot, declared) in [(old, previous), (candidate, current)] {
+            for m in members.0.iter().chain(&members.1) {
+                let Some(&as_of) = op.as_of.get(&m.role) else {
+                    continue;
+                };
+                if let Some(range) = served(snapshot, m, as_of, time) {
+                    groups_between(snapshot, declared, op, range, groups, limit)?;
+                }
+            }
+        }
+        Ok::<_, Error>(())
     };
     let mut groups = BTreeSet::new();
     for (stream, members) in &by_stream {
@@ -129,6 +252,7 @@ fn affected_groups(
                     return Err(full());
                 }
             }
+            as_of(members, time, &mut groups)?;
         }
     }
     if previous == current {
@@ -141,6 +265,9 @@ fn affected_groups(
             .rows(stream, None, None)
             .chain(candidate.rows(stream, None, None))
         {
+            if rebound {
+                as_of(members, time, &mut groups)?;
+            }
             if valid(members, time) {
                 let affected = op.window.groups(time)?;
                 if rebound {
@@ -556,7 +683,7 @@ impl Work<'_> {
     }
 }
 
-/// The first group after `group` with an input row, if any.
+/// The first group after `group` with a row of a driving input, if any.
 fn next_group(
     snapshot: &Snapshot,
     declared: &[Input],
@@ -567,7 +694,7 @@ fn next_group(
         return Ok(None);
     };
     let mut first: Option<i64> = None;
-    for m in declared {
+    for m in declared.iter().filter(|m| driving(op, m)) {
         let start = after.max(m.valid_from);
         if m.valid_to.is_some_and(|to| start >= to) {
             continue;

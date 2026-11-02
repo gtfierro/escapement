@@ -87,11 +87,11 @@ Frozen dataclasses. They only describe; the engine validates on submit.
 | `Native.mean/sum/max/min/count(port)`, `Native.threshold(port, above)` | [native functions](functions.md#native-functions) |
 | `Native.cumulative_sum(port, reset=None)`, `Native.integral(port, per_ns, reset=None, max_gap_ns=None)` | [sequential functions](functions.md#sequential-functions); `reset` is a `FixedBucket` |
 | `PythonFunction.from_file(path, entrypoint, *, batch=False, sequential=False)` | [Python functions](functions.md#python-functions); [sequential](functions.md#sequential-python-functions) ones receive `context["previous"]` |
-| `Operator(id, inputs, outputs, window, function, version="1", parameters={})` | `outputs` maps port → stream; `parameters` are JSON values |
+| `Operator(id, inputs, outputs, window, function, version="1", parameters={}, as_of={})` | `outputs` maps port → stream; `parameters` are JSON values; `as_of` maps a role to its maximum age in ns ([as-of inputs](../concepts/windows.md#as-of-inputs)) |
 | `Plan(id, operators)` | a complete set of operators under an immutable ID |
 
-`(id, version)` names an operator's definition: window, function, outputs, and
-parameters. Change any of them under a new version. Inputs may change under the
+`(id, version)` names an operator's definition: window, function, outputs,
+parameters, and as-of roles. Change any of them under a new version. Inputs may change under the
 same version ([definition changes](../concepts/incremental.md#definition-changes)).
 
 A plan is rejected if it has a cycle, two owners for a stream, an output that is

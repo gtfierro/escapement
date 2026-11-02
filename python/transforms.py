@@ -89,3 +89,14 @@ def line_fit(frame, context):
         "intercept": emit(context, theta[1]),
         "state": emit(context, json.dumps(p)),
     }
+
+
+def calibrated(frame, context):
+    # Each reading times the latest gain at or before it. The operator reads
+    # its "gain" role as of the window (Operator.as_of), so the gain row
+    # keeps its own, earlier, event_time_ns.
+    readings = frame.filter(pl.col("role") == "reading")["value"].drop_nulls()
+    gain = frame.filter(pl.col("role") == "gain")["value"].drop_nulls()
+    if readings.is_empty() or gain.is_empty():
+        return {"calibrated": empty()}
+    return {"calibrated": emit(context, readings.mean() * gain[-1])}

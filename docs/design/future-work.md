@@ -53,9 +53,10 @@ bucket.
 
 Related rules for later operators:
 
-- **Alignment.** Exact timestamps or fixed buckets today. As-of joins need a finite
-  maximum age. Unbounded forward fill and interpolation without neighbor bounds
-  are rejected. Recursive state is carried by
+- **Alignment.** Exact timestamps, fixed buckets, and
+  [as-of inputs](../concepts/windows.md#as-of-inputs) with a finite maximum
+  age. Unbounded forward fill and interpolation without neighbor bounds are
+  rejected. Recursive state is carried by
   [sequential operators](../concepts/sequential.md), whose state is their
   previous output.
 - **Clock-driven outputs.** A missing-data detector must emit without new readings.
@@ -144,8 +145,10 @@ bundles.
   away, so its repair runs to the next reset. Stopping once results are within
   a declared tolerance would bound it, at the cost of results that depend on
   the order corrections arrived in.
-- **As-of joins**, so parameters a periodic refit writes once a day can be
-  applied to minute-level readings: the latest value at or before each time,
-  within a maximum age.
+- **Interpolated as-of inputs**, reading the readings on both sides of a
+  group's timestamp within a maximum gap, for a slow sensor whose value
+  between readings is better estimated than carried forward.
+- **Native functions with as-of inputs**, such as a scale by the latest gain,
+  which need the native functions to tell their roles apart.
 - **Independent component commits**, so a slow repair does not delay unrelated live
   outputs; see the [semantic core](../../CORE.md).

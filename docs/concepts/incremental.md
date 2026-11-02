@@ -24,6 +24,12 @@ The engine turns that fact into a procedure:
    its complete current input. Its new output is diffed against the stored
    output.
 
+A changed key of an [as-of input](windows.md#as-of-inputs) maps instead to the
+groups that read it, before or after the change: those with other rows and a
+timestamp from the key's time until the stream's next reading, within the
+maximum age. Correcting an hourly parameter repairs that hour's groups; adding
+one between two others repairs the groups up to the next.
+
 Groups with no changed key are never read.
 
 ```{figure} ../_generated/diagrams/affected-groups.svg

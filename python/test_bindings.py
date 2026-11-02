@@ -265,6 +265,38 @@ class BindingsTest(unittest.TestCase):
                     function=PythonFunction.from_file(transforms, "running_total",
                                                       batch=True, sequential=True))]))
 
+    def test_as_of_roles_read_the_latest_reading_within_their_age(self):
+        function = PythonFunction.from_file(ROOT / "python/transforms.py", "calibrated")
+        operator = Operator(
+            id="calibrated", outputs={"calibrated": "urn:calibrated"}, window=Pointwise(),
+            inputs=[Input("urn:example:raw", "reading"), Input("urn:example:gain", "gain")],
+            function=function, as_of={"gain": 3})
+        self.assertEqual(operator.to_dict()["as_of"], {"gain": {"max_age_ns": 3}})
+        with Engine(":memory:") as engine:
+            engine.activate("deploy", Plan("calibration", [operator]))
+            engine.ingest("meter", "readings",
+                          [Mutation.put("urn:example:raw", t, 1.0) for t in range(10)]
+                          + [Mutation.put("urn:example:gain", 0, 2.0),
+                             Mutation.put("urn:example:gain", 5, 3.0)])
+            engine.step()
+            values = lambda: {r.event_time_ns: r.value
+                              for r in engine.snapshot().readings("urn:calibrated")}
+            # Readings more than three after a gain have none.
+            self.assertEqual(values(), {0: 2.0, 1: 2.0, 2: 2.0, 3: 2.0,
+                                        5: 3.0, 6: 3.0, 7: 3.0, 8: 3.0})
+            # A late gain repairs only the readings before the next one.
+            engine.ingest("meter", "late", [Mutation.put("urn:example:gain", 4, 10.0)])
+            execution, = engine.step()["executions"]
+            self.assertEqual(execution["groups"], 1)
+            self.assertEqual(values()[4], 10.0)
+            rows = engine.explain("urn:calibrated", 2)["derivation"]["rows"]
+            self.assertEqual([r["reading"]["key"]["time"] for r in rows if r["role"] == "gain"], [0])
+        with self.assertRaises(ValidationError):
+            with Engine(":memory:") as engine:
+                engine.activate("bad", Plan("bad", [Operator(
+                    id="native", inputs=operator.inputs, outputs={"out": "urn:out"},
+                    window=Pointwise(), function=Native.sum("out"), as_of={"gain": 3})]))
+
     def test_text_readings_round_trip_and_natives_skip_them(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sensors.duckdb"

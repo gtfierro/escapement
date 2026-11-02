@@ -205,6 +205,12 @@ class Operator:
     parameters. Inputs are not part of it, so a new plan may give an operator
     new inputs under the same version; changing anything else needs a new
     version. ``parameters`` reach a Python function as ``context["parameters"]``.
+
+    ``as_of`` maps roles to a maximum age in nanoseconds. Each input of such a
+    role contributes its latest reading at or before the window's timestamp,
+    no older than that, instead of the readings in the window: a parameter a
+    daily refit writes, applied to every minute's readings. As-of roles create
+    no windows, and need a Python function.
     """
     id: str
     inputs: Sequence[Input]
@@ -213,6 +219,7 @@ class Operator:
     function: PythonFunction | Native | Mapping[str, Any]
     version: str = "1"
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    as_of: Mapping[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         function = (self.function.to_dict() if isinstance(self.function, (PythonFunction, Native))
@@ -223,6 +230,8 @@ class Operator:
                     "function": function}
         if self.parameters:
             operator["parameters"] = dict(self.parameters)
+        if self.as_of:
+            operator["as_of"] = {role: {"max_age_ns": age} for role, age in self.as_of.items()}
         return operator
 
 
