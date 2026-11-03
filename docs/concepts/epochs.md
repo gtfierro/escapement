@@ -19,6 +19,13 @@ table), and returns a **receipt**: its position in the inbox.
 A receipt means **accepted**: the request is durable and will be applied, even
 after a crash. It does not mean **applied**: readers cannot see it yet.
 
+Making a request durable costs a database commit, which takes milliseconds
+however small the request. Requests submitted together share one: concurrent
+`ingest` calls are written in one transaction, and `engine.ingest_many(source,
+requests)` submits several requests at once. Each request still gets the
+receipt, or the error, it would get alone. An activation is always written in
+a transaction of its own.
+
 ## Retries are safe
 
 Each request has a **retry identity**, `(source, request_id)`. Resending the

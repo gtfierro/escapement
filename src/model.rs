@@ -1235,6 +1235,12 @@ pub struct EngineStatus {
     pub accepted: u64,
     pub applied: u64,
     pub pending_requests: u64,
+    /// Since the engine opened: admission transactions committed, and the
+    /// requests they admitted. Concurrent submissions share a transaction.
+    #[serde(default)]
+    pub admission_commits: u64,
+    #[serde(default)]
+    pub admitted_requests: u64,
 }
 
 /// One stream's readings as Arrow, in the order given: `event_time_ns` and

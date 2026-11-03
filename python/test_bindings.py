@@ -67,6 +67,23 @@ class BindingsTest(unittest.TestCase):
             with Engine(path) as reopened:
                 self.assertEqual(reopened.snapshot().value("urn:sensor:x", 10, sample_key=2), 30)
 
+    def test_ingest_many_returns_a_receipt_or_exception_for_each_request(self):
+        with tempfile.TemporaryDirectory() as directory, Engine(Path(directory) / "s.duckdb") as engine:
+            x = [Mutation.put("urn:sensor:x", 10, 20)]
+            results = engine.ingest_many("source", [
+                ("one", x), ("one", x), ("one", []),
+                ("bad", [Mutation.put("urn:sensor:x", 11, float("nan"))]),
+                ("two", [Mutation.put("urn:sensor:y", 10, 30)]),
+            ])
+            self.assertEqual(results[:2], [Receipt(1), Receipt(1)])
+            self.assertIsInstance(results[2], RetryConflictError)
+            self.assertIsInstance(results[3], ValidationError)
+            self.assertEqual(results[4], Receipt(2))
+            status = engine.status()
+            self.assertEqual((status["admission_commits"], status["admitted_requests"]), (1, 2))
+            engine.step()
+            self.assertEqual(engine.snapshot().value("urn:sensor:y", 10), 30)
+
     def test_pending_plan_and_real_polars_work_survive_close(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sensors.duckdb"

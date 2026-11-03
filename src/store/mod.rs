@@ -83,11 +83,21 @@ fn immutables(plan: &Plan) -> Result<Vec<Immutable>> {
     Ok(result)
 }
 
-/// One accepted request, written in one transaction.
+/// A request ready for admission. `payload` is its JSON and `hash` its
+/// `request_digest`, both computed by the caller outside the store lock.
+pub(crate) struct Submission {
+    pub source: String,
+    pub request_id: String,
+    pub request: Request,
+    pub payload: String,
+    pub hash: [u8; 16],
+}
+
+/// One accepted request; several are written in one transaction.
 struct Admission<'a> {
-    immutables: &'a [Immutable],
+    immutables: Vec<Immutable>,
     /// Streams first seen in this request.
-    kinds: &'a HashMap<String, &'static str>,
+    kinds: HashMap<String, &'static str>,
     /// The retry generation written to. When `rotated`, it is a new
     /// generation and its table is emptied first.
     generation: u64,
@@ -123,9 +133,10 @@ trait Backend: Send {
     fn replay(&self) -> Result<Streams>;
     /// Checks `immutables` against the recorded digests, then rolls back.
     fn check(&mut self, immutables: &[Immutable]) -> Result<()>;
-    /// Records `immutables`, new stream kinds, the retry identity and the
-    /// pending payload, and advances `next_seq`.
-    fn admit(&mut self, admission: &Admission<'_>) -> Result<()>;
+    /// Records each admission's `immutables`, new stream kinds, retry
+    /// identity and pending payload, in order, and advances `next_seq` past
+    /// the last; all in one transaction. `admissions` is nonempty.
+    fn admit(&mut self, admissions: &[Admission<'_>]) -> Result<()>;
     /// Pending payloads after sequence `after`, in order.
     fn pending(&self, after: u64, limit: usize) -> Result<Vec<(u64, String)>>;
     /// Appends the changes and provenance, deletes applied payloads and
@@ -221,6 +232,26 @@ pub(crate) struct Store {
     /// Generation `g` is `retries[g % 2]`, mirroring table `retries_{g % 2}`.
     retries: [RetryIndex; 2],
     retry_count: usize,
+    /// Since open: admission transactions committed, and requests they held.
+    pub admission_commits: u64,
+    pub admitted_requests: u64,
+    /// A test seam: fails the next admission transaction instead of writing it.
+    pub fail_next_admission: bool,
+}
+
+/// Requests staged in memory for one admission transaction. Staging updates
+/// the Store's caches as `submit_batch` goes, so that later requests see
+/// earlier ones; a failed commit undoes them from `admissions`.
+#[derive(Default)]
+struct Run<'a> {
+    admissions: Vec<Admission<'a>>,
+    /// Batch positions whose result stands only if the run commits: those
+    /// admitted, and retries of or conflicts with them.
+    members: Vec<(usize, Result<Receipt>)>,
+    /// Retry indexes emptied by each rotation, in order.
+    cleared: Vec<RetryIndex>,
+    /// `next_seq`, `retry_generation` and `retry_count` before the run.
+    before: Option<(u64, u64, usize)>,
 }
 
 impl Store {
@@ -283,6 +314,9 @@ impl Store {
             retry_generation: state.retry_generation,
             retries,
             retry_count,
+            admission_commits: 0,
+            admitted_requests: 0,
+            fail_next_admission: false,
         })
     }
 
@@ -293,81 +327,185 @@ impl Store {
         self.backend.check(&immutables)
     }
 
-    /// `payload` is the request's JSON and `hash` its `request_digest`, both
-    /// computed by the caller outside the store lock.
-    pub fn submit(
+    /// Admits `batch` in order, with the results submitting each alone would
+    /// give, but writes each run of mutation requests in one transaction. An
+    /// activation, which may fail inside its transaction, is written alone.
+    /// When a transaction fails, every request in it fails and nothing of it
+    /// is admitted. Results are in batch order.
+    pub fn submit_batch(&mut self, batch: &[Submission], limits: &Limits) -> Vec<Result<Receipt>> {
+        let mut results: Vec<Option<Result<Receipt>>> = batch.iter().map(|_| None).collect();
+        let mut run = Run::default();
+        for (index, submission) in batch.iter().enumerate() {
+            let activation = matches!(submission.request, Request::Activate { .. });
+            if activation {
+                // Validated against what has committed, not a run that may not.
+                self.commit(&mut run, &mut results);
+            }
+            let (result, staged) = self.stage(submission, limits, &mut run);
+            if staged {
+                run.members.push((index, result));
+            } else {
+                results[index] = Some(result);
+            }
+            if activation {
+                self.commit(&mut run, &mut results);
+            }
+        }
+        self.commit(&mut run, &mut results);
+        results
+            .into_iter()
+            .map(|result| result.expect("every request has a result"))
+            .collect()
+    }
+
+    /// Checks one request against the caches, which hold the run's earlier
+    /// requests, and stages it in `run` if it is new. Also returns whether
+    /// the result stands only if the run commits.
+    fn stage<'a>(
         &mut self,
-        source: &str,
-        request_id: &str,
-        request: &Request,
-        payload: &str,
-        hash: [u8; 16],
+        submission: &'a Submission,
         limits: &Limits,
-    ) -> Result<Receipt> {
+        run: &mut Run<'a>,
+    ) -> (Result<Receipt>, bool) {
+        let Submission {
+            source,
+            request_id,
+            request,
+            payload,
+            hash,
+        } = submission;
         let previous = self
             .retries
             .iter()
             .find_map(|index| index.get(source)?.get(request_id).copied());
         if let Some((sequence, previous)) = previous {
-            return if previous == hash {
-                Ok(Receipt { sequence })
+            let staged = run
+                .admissions
+                .first()
+                .is_some_and(|a| sequence >= a.sequence);
+            return if previous == *hash {
+                (Ok(Receipt { sequence }), staged)
             } else {
-                Err(Error::RetryConflict)
+                (Err(Error::RetryConflict), staged)
             };
         }
-        if payload.len() > limits.max_request_bytes {
-            return Err(invalid("request is larger than max_request_bytes"));
-        }
-        let sequence = self.next_seq;
-        if sequence - self.snapshot.applied > limits.max_pending_requests as u64 {
-            return Err(Error::Capacity("pending requests".into()));
-        }
-        let next = sequence
-            .checked_add(1)
-            .ok_or_else(|| invalid("inbox sequence overflow"))?;
-        // Streams first seen in this request; cached only after commit.
-        let mut reserved = HashMap::new();
-        let immutables = match request {
-            Request::Mutations { mutations } => {
-                for mutation in mutations {
-                    reserve(&self.kinds, &mut reserved, mutation.stream(), "source")?;
+        let checked = || -> Result<_> {
+            if payload.len() > limits.max_request_bytes {
+                return Err(invalid("request is larger than max_request_bytes"));
+            }
+            let sequence = self.next_seq;
+            if sequence - self.snapshot.applied > limits.max_pending_requests as u64 {
+                return Err(Error::Capacity("pending requests".into()));
+            }
+            let next = sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("inbox sequence overflow"))?;
+            // Streams first seen in this request.
+            let mut reserved = HashMap::new();
+            let immutables = match request {
+                Request::Mutations { mutations } => {
+                    for mutation in mutations {
+                        reserve(&self.kinds, &mut reserved, mutation.stream(), "source")?;
+                    }
+                    Vec::new()
                 }
-                Vec::new()
-            }
-            Request::Activate { plan } => {
-                reserve_outputs(&self.kinds, &mut reserved, plan)?;
-                immutables(plan)?
-            }
+                Request::Activate { plan } => {
+                    reserve_outputs(&self.kinds, &mut reserved, plan)?;
+                    immutables(plan)?
+                }
+            };
+            Ok((sequence, next, reserved, immutables))
         };
+        let (sequence, next, reserved, immutables) = match checked() {
+            Ok(checked) => checked,
+            Err(error) => return (Err(error), false),
+        };
+        run.before
+            .get_or_insert((self.next_seq, self.retry_generation, self.retry_count));
         let (mut generation, mut count) = (self.retry_generation, self.retry_count);
         let rotated = count >= limits.retry_window;
         if rotated {
             generation += 1;
             count = 0;
         }
-        self.backend.admit(&Admission {
-            immutables: &immutables,
-            kinds: &reserved,
+        let index = &mut self.retries[(generation % 2) as usize];
+        if rotated {
+            run.cleared.push(std::mem::take(index));
+        }
+        index
+            .entry(source.clone())
+            .or_default()
+            .insert(request_id.clone(), (sequence, *hash));
+        self.kinds
+            .extend(reserved.iter().map(|(s, k)| (s.clone(), *k)));
+        self.next_seq = next;
+        (self.retry_generation, self.retry_count) = (generation, count + 1);
+        run.admissions.push(Admission {
+            immutables,
+            kinds: reserved,
             generation,
             rotated,
             sequence,
             source,
             request_id,
-            hash,
+            hash: *hash,
             payload,
-        })?;
-        self.kinds.extend(reserved);
-        self.next_seq = next;
-        let index = &mut self.retries[(generation % 2) as usize];
-        if rotated {
-            index.clear();
+        });
+        (Ok(Receipt { sequence }), true)
+    }
+
+    /// Writes the staged run, if any, and settles its members' results. On
+    /// failure, undoes the run in the caches and fails every member.
+    fn commit(&mut self, run: &mut Run<'_>, results: &mut [Option<Result<Receipt>>]) {
+        let Run {
+            admissions,
+            members,
+            cleared,
+            before,
+        } = std::mem::take(run);
+        if admissions.is_empty() {
+            return;
         }
-        index
-            .entry(source.to_owned())
-            .or_default()
-            .insert(request_id.to_owned(), (sequence, hash));
-        (self.retry_generation, self.retry_count) = (generation, count + 1);
-        Ok(Receipt { sequence })
+        let written = if std::mem::take(&mut self.fail_next_admission) {
+            Err(Error::Storage("injected admission failure".into()))
+        } else {
+            self.backend.admit(&admissions)
+        };
+        let error = match written {
+            Ok(()) => {
+                self.admission_commits += 1;
+                self.admitted_requests += admissions.len() as u64;
+                for (index, result) in members {
+                    results[index] = Some(result);
+                }
+                return;
+            }
+            Err(error) => error,
+        };
+        let mut cleared = cleared.into_iter().rev();
+        for admission in admissions.iter().rev() {
+            let index = &mut self.retries[(admission.generation % 2) as usize];
+            if let Some(ids) = index.get_mut(admission.source) {
+                ids.remove(admission.request_id);
+            }
+            if admission.rotated {
+                *index = cleared.next().expect("each rotation cleared an index");
+            }
+            for stream in admission.kinds.keys() {
+                self.kinds.remove(stream);
+            }
+        }
+        (self.next_seq, self.retry_generation, self.retry_count) =
+            before.expect("a staged run records the state before it");
+        // Error is not Clone; a lone request keeps the original.
+        if let [(index, _)] = members[..] {
+            results[index] = Some(Err(error));
+        } else {
+            let message = error.to_string();
+            for (index, _) in members {
+                results[index] = Some(Err(Error::Storage(message.clone())));
+            }
+        }
     }
 
     pub fn prefix(&self, limit: usize) -> Result<Vec<(u64, Request)>> {

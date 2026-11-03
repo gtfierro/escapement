@@ -40,7 +40,9 @@ new. See [following the engine](../concepts/storage.md#following-the-engine).
 ## Status and reports
 
 `engine.status()` returns the durable frontiers: `epoch`, `accepted`,
-`applied`, and `pending_requests`.
+`applied`, and `pending_requests`. It also counts, since the engine opened,
+`admission_commits`, the transactions that admitted requests, and
+`admitted_requests`, the requests they held.
 
 `step()` returns a report for the epoch it ran: `epoch`, `applied`, `requests`,
 `source_mutations`, `changes`, `peak_workers`, `operator_ms`,
@@ -83,6 +85,8 @@ the native build's `{version, debug_assertions, arch, os}`.
 | `max_pending_requests` | 10,000 | accepted, unapplied requests | `Engine(...)` |
 | `retry_window` | 100,000 | retry identities remembered; must cover `max_pending_requests` | `Engine(...)` |
 | `max_request_bytes` | 4 MiB | one normalized request | Rust `Limits` |
+| `admission_requests` | 128 | requests admitted in one transaction | Rust `Limits` |
+| `admission_bytes` | 16 MiB | request JSON admitted in one transaction; a larger request is admitted alone | Rust `Limits` |
 | `max_mutations` | 10,000 | mutations per request | Rust `Limits` |
 | `max_input_rows` | 1,000,000 | input rows per operator per epoch | Rust `Limits` |
 | `max_output_rows` | 1,000,000 | output rows per operator per epoch | Rust `Limits` |

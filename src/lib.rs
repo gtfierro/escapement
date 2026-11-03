@@ -38,6 +38,9 @@ pub enum Error {
     Busy,
     #[error("internal synchronization failure")]
     Poisoned,
+    /// A failed write shared by every request admitted in the same transaction.
+    #[error("storage failed: {0}")]
+    Storage(String),
     #[error(transparent)]
     Database(#[from] duckdb::Error),
     #[cfg(feature = "postgres")]

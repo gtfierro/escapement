@@ -297,43 +297,46 @@ impl Backend for DuckDb {
         ensure_immutable(&self.db.transaction()?, immutables)
     }
 
-    fn admit(&mut self, admission: &Admission<'_>) -> Result<()> {
+    fn admit(&mut self, admissions: &[Admission<'_>]) -> Result<()> {
         let tx = self.db.transaction()?;
-        ensure_immutable(&tx, admission.immutables)?;
-        if !admission.kinds.is_empty() {
-            let mut insert = tx.prepare("INSERT INTO stream_kinds VALUES (?, ?)")?;
-            for (stream, kind) in admission.kinds {
-                insert.execute(params![stream, kind])?;
+        let mut pending = tx.prepare("INSERT INTO pending VALUES (?, ?)")?;
+        for admission in admissions {
+            ensure_immutable(&tx, &admission.immutables)?;
+            if !admission.kinds.is_empty() {
+                let mut insert = tx.prepare("INSERT INTO stream_kinds VALUES (?, ?)")?;
+                for (stream, kind) in &admission.kinds {
+                    insert.execute(params![stream, kind])?;
+                }
             }
-        }
-        let generation = admission.generation;
-        if admission.rotated {
-            tx.execute_batch(&format!(
-                "DROP TABLE retries_{}; CREATE TABLE {};",
-                generation % 2,
-                retries(generation)
-            ))?;
+            let generation = admission.generation;
+            if admission.rotated {
+                tx.execute_batch(&format!(
+                    "DROP TABLE retries_{}; CREATE TABLE {};",
+                    generation % 2,
+                    retries(generation)
+                ))?;
+                tx.execute(
+                    "UPDATE state SET retry_generation=? WHERE singleton=1",
+                    [generation],
+                )?;
+            }
+            // Not prepared once: a rotation recreates the table.
             tx.execute(
-                "UPDATE state SET retry_generation=? WHERE singleton=1",
-                [generation],
+                &format!("INSERT INTO retries_{} VALUES (?, ?, ?, ?)", generation % 2),
+                params![
+                    admission.sequence,
+                    admission.source,
+                    admission.request_id,
+                    &admission.hash[..]
+                ],
             )?;
+            pending.execute(params![admission.sequence, admission.payload])?;
         }
-        tx.execute(
-            &format!("INSERT INTO retries_{} VALUES (?, ?, ?, ?)", generation % 2),
-            params![
-                admission.sequence,
-                admission.source,
-                admission.request_id,
-                &admission.hash[..]
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO pending VALUES (?, ?)",
-            params![admission.sequence, admission.payload],
-        )?;
+        drop(pending);
+        let last = admissions.last().expect("admissions are nonempty");
         tx.execute(
             "UPDATE state SET next_seq=? WHERE singleton=1",
-            [admission.sequence + 1],
+            [last.sequence + 1],
         )?;
         tx.commit()?;
         Ok(())

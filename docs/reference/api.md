@@ -23,6 +23,7 @@ across threads: its calls release the GIL. Use it as a context manager, or call
 | Method | Returns | Notes |
 | --- | --- | --- |
 | `ingest(source, request_id, mutations)` | `Receipt` | durable on return; not yet visible |
+| `ingest_many(source, requests)` | a `Receipt` or exception for each | `requests` is a list of `(request_id, mutations)`, written in as few transactions as limits allow |
 | `activate(request_id, plan, *, source="admin")` | `Receipt` | `plan` is a `Plan` or its dict form |
 | `start()` | `Processor` | runs epochs in the background whenever work is pending |
 | `step()` | report, or `None` if idle | runs one epoch yourself instead of `start()` ([reports](operations.md#status-and-reports)) |
@@ -32,6 +33,12 @@ across threads: its calls release the GIL. Use it as a context manager, or call
 `(source, request_id)` identifies a request for retries. Resending the same
 payload returns the original receipt; a different payload raises
 `RetryConflictError`.
+
+`ingest_many` returns, in order, what `ingest` would return for each request,
+and the exception it would raise in place of raising it: check each result
+with `isinstance(result, Receipt)`. A rejected request does not stop the
+others. Concurrent `ingest` calls also share transactions, so writers on
+several threads pay for fewer commits.
 
 ## Processor
 

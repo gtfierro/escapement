@@ -1,14 +1,14 @@
 use crate::{
     model::readings_batch,
     scheduler::{self, Delta},
-    store::{self, Store},
+    store::{self, Store, Submission},
     *,
 };
 use duckdb::arrow::record_batch::RecordBatch;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, VecDeque},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +22,10 @@ pub struct Limits {
     /// recent requests. An older request ID is accepted again as a new request.
     pub retry_window: usize,
     pub max_request_bytes: usize,
+    /// Most requests, and bytes of request JSON, admitted in one transaction.
+    /// A larger request is admitted alone.
+    pub admission_requests: usize,
+    pub admission_bytes: usize,
     pub max_mutations: usize,
     pub max_input_rows: usize,
     pub max_output_rows: usize,
@@ -36,6 +40,8 @@ impl Default for Limits {
             max_pending_requests: 10_000,
             retry_window: 100_000,
             max_request_bytes: 4 * 1024 * 1024,
+            admission_requests: 128,
+            admission_bytes: 16 * 1024 * 1024,
             max_mutations: 10_000,
             max_input_rows: 1_000_000,
             max_output_rows: 1_000_000,
@@ -44,10 +50,23 @@ impl Default for Limits {
     }
 }
 
+/// Requests waiting for admission, and results not yet collected. One caller
+/// at a time is the committer: it takes the store lock, then admits what
+/// waits, in order, in as few transactions as it can.
+#[derive(Default)]
+struct Admissions {
+    waiting: VecDeque<(u64, Submission)>,
+    done: HashMap<u64, Result<Receipt>>,
+    next_ticket: u64,
+    committing: bool,
+}
+
 /// One writer process. Thread-safe ingestion/querying may run while step computes.
 /// Snapshots own immutable partitions and remain valid after subsequent epochs.
 pub struct Engine {
     store: Mutex<Store>,
+    admissions: Mutex<Admissions>,
+    admitted: Condvar,
     epoch: Mutex<()>,
     executor: Arc<dyn Executor>,
     limits: Limits,
@@ -60,9 +79,13 @@ impl Engine {
         limits: Limits,
         executor: Arc<dyn Executor>,
     ) -> Result<Self> {
-        if limits.workers == 0 || limits.epoch_requests == 0 || limits.max_pending_requests == 0 {
+        if limits.workers == 0
+            || limits.epoch_requests == 0
+            || limits.max_pending_requests == 0
+            || limits.admission_requests == 0
+        {
             return Err(invalid(
-                "workers, epoch size and inbox capacity must be positive",
+                "workers, epoch size, inbox capacity and admission size must be positive",
             ));
         }
         // Every pending request must stay deduplicated until it is applied.
@@ -71,6 +94,8 @@ impl Engine {
         }
         Ok(Self {
             store: Mutex::new(Store::open(path.as_ref())?),
+            admissions: Mutex::default(),
+            admitted: Condvar::new(),
             epoch: Mutex::new(()),
             executor,
             limits,
@@ -84,7 +109,57 @@ impl Engine {
 
     /// Retry identity is (source, request_id); conflict policy is last accepted write.
     /// Derived stream names remain reserved even after their operator is removed.
-    pub fn submit(&self, source: &str, request_id: &str, mut request: Request) -> Result<Receipt> {
+    /// Durable on return. Concurrent calls share admission transactions.
+    pub fn submit(&self, source: &str, request_id: &str, request: Request) -> Result<Receipt> {
+        let submission = self.prepare(source, request_id, request)?;
+        let [result] = self
+            .admit(vec![submission])?
+            .try_into()
+            .expect("one result");
+        result
+    }
+
+    /// `submit` for each request, in order, from one source, in as few
+    /// transactions as limits allow. Each result is the one `submit` would
+    /// give: a rejected request does not prevent the others.
+    pub fn submit_many(
+        &self,
+        source: &str,
+        requests: Vec<(String, Request)>,
+    ) -> Vec<Result<Receipt>> {
+        let mut results: Vec<Option<Result<Receipt>>> = Vec::with_capacity(requests.len());
+        let mut submissions = Vec::with_capacity(requests.len());
+        let mut positions = Vec::with_capacity(requests.len());
+        for (request_id, request) in requests {
+            match self.prepare(source, &request_id, request) {
+                Ok(submission) => {
+                    positions.push(results.len());
+                    submissions.push(submission);
+                    results.push(None);
+                }
+                Err(error) => results.push(Some(Err(error))),
+            }
+        }
+        if !submissions.is_empty() {
+            let admitted = self.admit(submissions).unwrap_or_else(|error| {
+                let message = error.to_string();
+                (0..positions.len())
+                    .map(|_| Err(Error::Storage(message.clone())))
+                    .collect()
+            });
+            for (position, result) in positions.into_iter().zip(admitted) {
+                results[position] = Some(result);
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every request has a result"))
+            .collect()
+    }
+
+    /// Validates and normalizes a request, then serializes and hashes it, all
+    /// before taking any lock.
+    fn prepare(&self, source: &str, request_id: &str, mut request: Request) -> Result<Submission> {
         if source.is_empty() || request_id.is_empty() {
             return Err(invalid("request identity must be nonempty"));
         }
@@ -119,11 +194,83 @@ impl Engine {
             }
             Request::Activate { plan } => normalize_plan(plan)?,
         }
-        // Serialize and hash before taking the store lock.
         let payload = serde_json::to_string(&request)?;
         let hash = store::request_digest(payload.as_bytes());
-        self.store()?
-            .submit(source, request_id, &request, &payload, hash, &self.limits)
+        Ok(Submission {
+            source: source.to_owned(),
+            request_id: request_id.to_owned(),
+            request,
+            payload,
+            hash,
+        })
+    }
+
+    fn queue(&self) -> Result<MutexGuard<'_, Admissions>> {
+        self.admissions.lock().map_err(|_| Error::Poisoned)
+    }
+
+    /// Queues `submissions` together and waits for their results. Whoever
+    /// finds no committer becomes it and admits for everyone waiting, so
+    /// requests that arrive while a transaction or an epoch holds the store
+    /// share the next transaction. Sequences follow queue order.
+    fn admit(&self, submissions: Vec<Submission>) -> Result<Vec<Result<Receipt>>> {
+        let mut queue = self.queue()?;
+        let first = queue.next_ticket;
+        queue.next_ticket += submissions.len() as u64;
+        let last = queue.next_ticket - 1;
+        queue.waiting.extend((first..).zip(submissions));
+        loop {
+            // Batches are drained from the front and settled whole, so the
+            // last ticket settles last.
+            if queue.done.contains_key(&last) {
+                return Ok((first..=last)
+                    .map(|ticket| queue.done.remove(&ticket).expect("settled in order"))
+                    .collect());
+            }
+            if queue.committing {
+                queue = self.admitted.wait(queue).map_err(|_| Error::Poisoned)?;
+                continue;
+            }
+            queue.committing = true;
+            drop(queue);
+            // The store first, so that whatever arrives while waiting for it
+            // joins this batch. Nothing takes the store while holding the queue.
+            let store = self.store();
+            let mut handoff = Handoff {
+                engine: self,
+                tickets: Vec::new(),
+                results: Vec::new(),
+            };
+            let batch = {
+                let mut queue = self.queue()?;
+                let mut bytes = 0;
+                let mut batch = Vec::new();
+                while let Some((_, next)) = queue.waiting.front()
+                    && (batch.is_empty()
+                        || batch.len() < self.limits.admission_requests
+                            && bytes + next.payload.len() <= self.limits.admission_bytes)
+                {
+                    let (ticket, submission) = queue.waiting.pop_front().expect("nonempty");
+                    bytes += submission.payload.len();
+                    handoff.tickets.push(ticket);
+                    batch.push(submission);
+                }
+                batch
+            };
+            if let Ok(mut store) = store {
+                handoff.results = store.submit_batch(&batch, &self.limits);
+            }
+            drop(handoff);
+            queue = self.queue()?;
+        }
+    }
+
+    /// A diagnostic seam for testing a failed admission: the next admission
+    /// transaction fails as if its commit had.
+    #[doc(hidden)]
+    pub fn fail_next_admission(&self) -> Result<()> {
+        self.store()?.fail_next_admission = true;
+        Ok(())
     }
 
     /// What activating `plan` would do, without accepting it or running any
@@ -157,6 +304,8 @@ impl Engine {
             accepted: next - 1,
             applied: store.snapshot.applied,
             pending_requests: next - 1 - store.snapshot.applied,
+            admission_commits: store.admission_commits,
+            admitted_requests: store.admitted_requests,
         })
     }
 
@@ -477,6 +626,32 @@ impl Engine {
             return Err(invalid("query start must not exceed end"));
         }
         self.store()?.versions(&[stream], range, None)
+    }
+}
+
+/// Settles a committer's batch and gives up the role, also when it panics or
+/// the store is poisoned, so that no caller waits forever. Requests without a
+/// result fail as Poisoned.
+struct Handoff<'a> {
+    engine: &'a Engine,
+    tickets: Vec<u64>,
+    results: Vec<Result<Receipt>>,
+}
+
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        let mut queue = self
+            .engine
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut results = std::mem::take(&mut self.results).into_iter();
+        for ticket in self.tickets.drain(..) {
+            let result = results.next().unwrap_or(Err(Error::Poisoned));
+            queue.done.insert(ticket, result);
+        }
+        queue.committing = false;
+        self.engine.admitted.notify_all();
     }
 }
 

@@ -4,7 +4,7 @@ use pyo3::{
     create_exception,
     exceptions::{PyOSError, PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::{PyBytes, PyDict, PyString},
 };
 use serde::Serialize;
 use std::{
@@ -107,10 +107,24 @@ fn timeout(seconds: f64) -> PyResult<Duration> {
 }
 
 /// A reading's value: a float, or a str for text.
-#[derive(Clone, FromPyObject, IntoPyObject, IntoPyObjectRef)]
+#[derive(Clone, IntoPyObject, IntoPyObjectRef)]
 enum Scalar {
     Text(String),
     Number(f64),
+}
+
+impl<'py> FromPyObject<'_, 'py> for Scalar {
+    type Error = PyErr;
+
+    // A str is told apart by its type: trying it as one and failing would
+    // raise an exception for every number, which costs several times the
+    // rest of `Mutation.put` and contends for the GIL across threads.
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        match obj.cast::<PyString>() {
+            Ok(text) => Ok(Self::Text(text.to_str()?.to_owned())),
+            Err(_) => Ok(Self::Number(obj.extract()?)),
+        }
+    }
 }
 
 impl From<core::Scalar> for Scalar {
@@ -492,6 +506,34 @@ impl Engine {
             .detach(|| engine.submit(&source, &request_id, core::Request::Mutations { mutations }))
             .map_err(error)?;
         Ok(receipt.into())
+    }
+
+    /// `ingest` for each `(request_id, mutations)`, in order, in as few
+    /// transactions as limits allow. Returns, for each, its `Receipt` or the
+    /// exception `ingest` would have raised; a rejected request does not
+    /// prevent the others.
+    #[pyo3(signature = (source, requests))]
+    fn ingest_many(
+        &self,
+        py: Python<'_>,
+        source: String,
+        requests: Vec<(String, Vec<PyRef<'_, Mutation>>)>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let engine = self.engine()?;
+        let requests = requests
+            .into_iter()
+            .map(|(request_id, mutations)| {
+                let mutations = mutations.iter().map(|m| m.inner.clone()).collect();
+                (request_id, core::Request::Mutations { mutations })
+            })
+            .collect();
+        py.detach(|| engine.submit_many(&source, requests))
+            .into_iter()
+            .map(|result| match result {
+                Ok(receipt) => Ok(Py::new(py, Receipt::from(receipt))?.into_any()),
+                Err(e) => Ok(error(e).into_value(py).into_any()),
+            })
+            .collect()
     }
 
     #[pyo3(signature = (request_id, plan, *, source="admin"))]

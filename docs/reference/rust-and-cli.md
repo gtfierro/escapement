@@ -25,8 +25,8 @@ fn main() -> Result<()> {
 ```
 
 The Rust API mirrors the [Python API](api.md): `Engine::open(path, Limits,
-executor)`, then `submit` a `Request::Mutations` or `Request::Activate`, `step`
-or `Processor::start`, and read. Read ranges take a `Range`. Run
+executor)`, then `submit` a `Request::Mutations` or `Request::Activate`, or
+several with `submit_many`, then `step` or `Processor::start`, and read. Read ranges take a `Range`. Run
 `cargo doc --open` for every signature.
 
 Share an `Engine` across threads with `Arc`. Dropping it releases the database.

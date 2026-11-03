@@ -263,40 +263,41 @@ impl Backend for Postgres {
         ensure_immutable(&mut self.client.get_mut().transaction()?, immutables)
     }
 
-    fn admit(&mut self, admission: &Admission<'_>) -> Result<()> {
+    fn admit(&mut self, admissions: &[Admission<'_>]) -> Result<()> {
         let mut tx = self.client.get_mut().transaction()?;
-        ensure_immutable(&mut tx, admission.immutables)?;
-        for (stream, kind) in admission.kinds {
-            tx.execute("INSERT INTO stream_kinds VALUES ($1, $2)", &[stream, kind])?;
-        }
-        let generation = admission.generation;
-        if admission.rotated {
-            tx.batch_execute(&format!("TRUNCATE retries_{}", generation % 2))?;
+        let pending = tx.prepare("INSERT INTO pending VALUES ($1, $2)")?;
+        for admission in admissions {
+            ensure_immutable(&mut tx, &admission.immutables)?;
+            for (stream, kind) in &admission.kinds {
+                tx.execute("INSERT INTO stream_kinds VALUES ($1, $2)", &[stream, kind])?;
+            }
+            let generation = admission.generation;
+            if admission.rotated {
+                tx.batch_execute(&format!("TRUNCATE retries_{}", generation % 2))?;
+                tx.execute(
+                    "UPDATE state SET retry_generation=$1 WHERE singleton=1",
+                    &[&int(generation)?],
+                )?;
+            }
+            let sequence = int(admission.sequence)?;
             tx.execute(
-                "UPDATE state SET retry_generation=$1 WHERE singleton=1",
-                &[&int(generation)?],
+                &format!(
+                    "INSERT INTO retries_{} VALUES ($1, $2, $3, $4)",
+                    generation % 2
+                ),
+                &[
+                    &sequence,
+                    &admission.source,
+                    &admission.request_id,
+                    &&admission.hash[..],
+                ],
             )?;
+            tx.execute(&pending, &[&sequence, &admission.payload])?;
         }
-        let sequence = int(admission.sequence)?;
-        tx.execute(
-            &format!(
-                "INSERT INTO retries_{} VALUES ($1, $2, $3, $4)",
-                generation % 2
-            ),
-            &[
-                &sequence,
-                &admission.source,
-                &admission.request_id,
-                &&admission.hash[..],
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO pending VALUES ($1, $2)",
-            &[&sequence, &admission.payload],
-        )?;
+        let last = admissions.last().expect("admissions are nonempty");
         tx.execute(
             "UPDATE state SET next_seq=$1 WHERE singleton=1",
-            &[&(sequence + 1)],
+            &[&(int(last.sequence)? + 1)],
         )?;
         tx.commit()?;
         Ok(())
