@@ -175,7 +175,8 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
     let mut cleared = BTreeSet::new();
     // Inputs are not part of a definition: rebinding keeps the outputs and
     // recomputes only the groups whose inputs moved.
-    let kept = |a: Option<&&Operator>, b: &Operator| a.is_some_and(|a| crate::plan::same_definition(a, b));
+    let kept =
+        |a: Option<&&Operator>, b: &Operator| a.is_some_and(|a| crate::plan::same_definition(a, b));
     for op in &new.operators {
         if !kept(previous.get(&op.id), op) {
             cleared.extend(op.outputs.values().cloned());
@@ -380,12 +381,7 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
             cleared_rows: op.outputs.values().filter_map(|s| cleared.get(s)).sum(),
             downstream,
         });
-        for &child in &compiled.children[index] {
-            pending[child] -= 1;
-            if pending[child] == 0 {
-                ready.push_back(child);
-            }
-        }
+        release(&compiled.children[index], &mut pending, &mut ready);
     }
     let removed = previous
         .iter()
@@ -571,11 +567,7 @@ impl Work<'_> {
                         "output must be finite and anchored at its group timestamp",
                     ));
                 }
-                let key = Key {
-                    stream: stream.clone(),
-                    time: row.time,
-                    sample: row.sample,
-                };
+                let key = Key::at(stream, (row.time, row.sample));
                 if replacement.insert(key, row.data).is_some() {
                     return Err(invalid("duplicate output key"));
                 }
@@ -583,14 +575,7 @@ impl Work<'_> {
             let previous: Vec<_> = self
                 .staged
                 .rows(stream, Some(group), group.checked_add(1))
-                .map(|(&(time, sample), row)| {
-                    let key = Key {
-                        stream: stream.clone(),
-                        time,
-                        sample,
-                    };
-                    (key, row.data.clone())
-                })
+                .map(|(&(time, sample), row)| (Key::at(stream, (time, sample)), row.data.clone()))
                 .collect();
             for (key, data) in previous {
                 if replacement.get(&key) != Some(&data) {
@@ -623,22 +608,7 @@ impl Work<'_> {
 
     /// The rows staged on each output port at `group`.
     fn stored(&self, group: i64) -> Output {
-        self.op
-            .outputs
-            .iter()
-            .map(|(port, stream)| {
-                let rows = self
-                    .staged
-                    .rows(stream, Some(group), group.checked_add(1))
-                    .map(|(&(time, sample), row)| OutputRow {
-                        time,
-                        sample,
-                        data: row.data.clone(),
-                    })
-                    .collect();
-                (port.clone(), rows)
-            })
-            .collect()
+        outputs_at(self.op, &self.staged, group)
     }
 
     /// Evaluates a sequential operator in event-time order, from the
@@ -838,12 +808,20 @@ pub(crate) fn previous_at(
     limit: usize,
 ) -> Result<Previous> {
     let rows = group_inputs(inputs, declared, op, previous, limit)?;
-    let written = op
-        .outputs
+    Ok(Previous {
+        group: previous,
+        rows,
+        outputs: outputs_at(op, outputs, previous),
+    })
+}
+
+/// The rows of `snapshot` on each of `op`'s output ports at `group`.
+fn outputs_at(op: &Operator, snapshot: &Snapshot, group: i64) -> Output {
+    op.outputs
         .iter()
         .map(|(port, stream)| {
-            let rows = outputs
-                .rows(stream, Some(previous), previous.checked_add(1))
+            let rows = snapshot
+                .rows(stream, Some(group), group.checked_add(1))
                 .map(|(&(time, sample), row)| OutputRow {
                     time,
                     sample,
@@ -852,12 +830,7 @@ pub(crate) fn previous_at(
                 .collect();
             (port.clone(), rows)
         })
-        .collect();
-    Ok(Previous {
-        group: previous,
-        rows,
-        outputs: written,
-    })
+        .collect()
 }
 
 /// Every group from `first` on: the most a sequential operator's repair can
@@ -1034,11 +1007,7 @@ pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Vec<Chan
     let mut changes = Vec::new();
     for (stream, keys) in delta {
         for &(time, sample) in keys {
-            let key = Key {
-                stream: stream.clone(),
-                time,
-                sample,
-            };
+            let key = Key::at(stream, (time, sample));
             let before = old.row(&key);
             let after = new.row(&key);
             if before.map(|r| &r.data) == after.map(|r| &r.data) {

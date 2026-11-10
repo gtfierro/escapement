@@ -553,15 +553,7 @@ impl Engine {
     /// A stream's readings in `range` as published by `epoch` (default: the
     /// latest, served from memory; earlier epochs are read from history).
     pub fn query(&self, stream: &str, range: Range, epoch: Option<u64>) -> Result<Vec<Reading>> {
-        if range
-            .start
-            .zip(range.end)
-            .is_some_and(|(start, end)| start > end)
-        {
-            return Err(invalid("query start must not exceed end"));
-        }
         let store = self.store()?;
-        let latest = store.snapshot.epoch;
         match epoch {
             None => store.snapshot.query(
                 stream,
@@ -570,9 +562,7 @@ impl Engine {
                 range.limit,
                 range.descending,
             ),
-            Some(epoch) if epoch > latest => Err(invalid("epoch has not been published")),
-            Some(epoch) => Ok(store
-                .versions(&[stream], range, Some(epoch))?
+            Some(epoch) => Ok(versions_as_of(&store, stream, range, epoch)?
                 .into_iter()
                 .map(|version| version.reading)
                 .collect()),
@@ -587,7 +577,6 @@ impl Engine {
         epoch: Option<u64>,
     ) -> Result<RecordBatch> {
         let store = self.store()?;
-        let latest = store.snapshot.epoch;
         match epoch {
             None => store.snapshot.query_batch(
                 stream,
@@ -596,16 +585,8 @@ impl Engine {
                 range.limit,
                 range.descending,
             ),
-            Some(epoch) if epoch > latest => Err(invalid("epoch has not been published")),
             Some(epoch) => {
-                if range
-                    .start
-                    .zip(range.end)
-                    .is_some_and(|(start, end)| start > end)
-                {
-                    return Err(invalid("query start must not exceed end"));
-                }
-                let versions = store.versions(&[stream], range, Some(epoch))?;
+                let versions = versions_as_of(&store, stream, range, epoch)?;
                 readings_batch(versions.iter().map(|version| {
                     let key = &version.reading.key;
                     ((key.time, key.sample), &version.reading.data)
@@ -618,15 +599,18 @@ impl Engine {
     /// epochs it was current for, so corrections and deletions stay visible.
     /// Ordered by key, then oldest version first.
     pub fn versions(&self, stream: &str, range: Range) -> Result<Vec<Version>> {
-        if range
-            .start
-            .zip(range.end)
-            .is_some_and(|(start, end)| start > end)
-        {
-            return Err(invalid("query start must not exceed end"));
-        }
+        range.validate()?;
         self.store()?.versions(&[stream], range, None)
     }
+}
+
+/// The versions of `stream` in `range` current after the published `epoch`.
+fn versions_as_of(store: &Store, stream: &str, range: Range, epoch: u64) -> Result<Vec<Version>> {
+    range.validate()?;
+    if epoch > store.snapshot.epoch {
+        return Err(invalid("epoch has not been published"));
+    }
+    store.versions(&[stream], range, Some(epoch))
 }
 
 /// Settles a committer's batch and gives up the role, also when it panics or

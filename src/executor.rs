@@ -1,3 +1,4 @@
+use crate::python_pool::{self, PythonPool};
 use crate::*;
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use duckdb::arrow::{
@@ -9,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Read,
+    path::Path,
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
@@ -220,7 +222,7 @@ pub struct PythonExecutor {
     pub pool_size: usize,
     pub max_worker_jobs: u64,
     pub max_worker_age: Duration,
-    pool: crate::python_pool::PythonPool,
+    pool: PythonPool,
 }
 
 impl PythonExecutor {
@@ -232,7 +234,7 @@ impl PythonExecutor {
             pool_size: 4,
             max_worker_jobs: 10_000,
             max_worker_age: Duration::from_secs(1800),
-            pool: crate::python_pool::PythonPool::default(),
+            pool: PythonPool::default(),
         }
     }
 }
@@ -542,6 +544,67 @@ impl Executor for PythonExecutor {
 }
 
 impl PythonExecutor {
+    /// Runs `jobs` in a fresh process that exits afterwards, bounded by the
+    /// timeout for `groups` groups and by the output limit.
+    fn run_isolated(
+        &self,
+        directory: &Path,
+        entrypoint: &str,
+        jobs: usize,
+        groups: usize,
+    ) -> Result<()> {
+        let log_path = directory.join("worker.log");
+        let log = File::create(&log_path)?;
+        let mut command = Command::new(&self.python);
+        command
+            .arg(directory.join("worker.py"))
+            .arg(directory)
+            .arg(entrypoint)
+            .arg(jobs.to_string())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        python_pool::limit_threads(&mut command);
+        let mut child = command.spawn()?;
+        let started = Instant::now();
+        let timeout = self.timeout.saturating_mul(groups as u32);
+        let oversized = || python_pool::oversized(directory, self.max_output_bytes);
+        let outcome = loop {
+            let oversized = oversized();
+            if oversized || started.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(Error::Execution(
+                    if oversized {
+                        "worker output byte limit"
+                    } else {
+                        "worker timeout"
+                    }
+                    .into(),
+                ));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(error.into());
+                }
+            }
+        }?;
+        // Files can grow between the last poll and the worker's exit.
+        if oversized() {
+            return Err(Error::Capacity("worker output bytes".into()));
+        }
+        if !outcome.success() {
+            let mut log = String::new();
+            let _ = File::open(log_path)?.take(4000).read_to_string(&mut log);
+            return Err(Error::Execution(log));
+        }
+        Ok(())
+    }
+
     /// Runs `jobs` for `inputs` in a worker, and hands each job's output and
     /// the job directory to `finish`. A worker is returned to the pool only
     /// once `finish` succeeds.
@@ -551,7 +614,7 @@ impl PythonExecutor {
         inputs: &[GroupInput],
         prepared: Instant,
         jobs: &[(RecordBatch, serde_json::Value)],
-        finish: impl FnOnce(Vec<Output>, &std::path::Path) -> Result<T>,
+        finish: impl FnOnce(Vec<Output>, &Path) -> Result<T>,
     ) -> Result<T> {
         let Function::Python {
             path,
@@ -563,7 +626,7 @@ impl PythonExecutor {
             return Err(invalid("not a Python function"));
         };
         let code = fs::read(path)?;
-        if crate::plan::digest(&code) != *sha256 {
+        if plan::digest(&code) != *sha256 {
             return Err(Error::Execution("Python artifact digest mismatch".into()));
         }
         let temp = tempfile::tempdir()?;
@@ -595,12 +658,12 @@ impl PythonExecutor {
                 .checked_add(timeout)
                 .ok_or_else(|| invalid("worker timeout overflow"))?;
             let mut lease = self.pool.acquire(
-                crate::python_pool::Key {
+                python_pool::Key {
                     python: self.python.clone(),
                     digest: sha256.clone(),
                 },
                 &code,
-                crate::python_pool::Settings {
+                python_pool::Settings {
                     capacity: self.pool_size,
                     max_jobs: self.max_worker_jobs,
                     max_age: self.max_worker_age,
@@ -618,72 +681,9 @@ impl PythonExecutor {
             lease.run(temp.path(), entrypoint, jobs.len(), deadline)?;
             Some(lease)
         } else {
+            self.run_isolated(temp.path(), entrypoint, jobs.len(), inputs.len())?;
             None
         };
-        if lease.is_none() {
-            let log_path = temp.path().join("worker.log");
-            let log = File::create(&log_path)?;
-            let mut child = Command::new(&self.python)
-                .arg(temp.path().join("worker.py"))
-                .arg(temp.path())
-                .arg(entrypoint)
-                .arg(jobs.len().to_string())
-                .env("POLARS_MAX_THREADS", "1")
-                .env("OMP_NUM_THREADS", "1")
-                .env("OPENBLAS_NUM_THREADS", "1")
-                .env("MKL_NUM_THREADS", "1")
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()?;
-            let started = Instant::now();
-            let timeout = self.timeout.saturating_mul(inputs.len() as u32);
-            let oversized = || {
-                fs::read_dir(temp.path()).is_ok_and(|entries| {
-                    entries.flatten().any(|entry| {
-                        let name = entry.file_name();
-                        let name = name.to_string_lossy();
-                        (name.starts_with("output") || name == "ports.json" || name == "worker.log")
-                            && entry
-                                .metadata()
-                                .is_ok_and(|m| m.len() > self.max_output_bytes)
-                    })
-                })
-            };
-            let outcome = loop {
-                let oversized = oversized();
-                if oversized || started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(Error::Execution(
-                        if oversized {
-                            "worker output byte limit"
-                        } else {
-                            "worker timeout"
-                        }
-                        .into(),
-                    ));
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => thread::sleep(Duration::from_millis(5)),
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(error.into());
-                    }
-                }
-            }?;
-            // Files can grow between the last poll and the worker's exit.
-            if oversized() {
-                return Err(Error::Capacity("worker output bytes".into()));
-            }
-            if !outcome.success() {
-                let mut log = String::new();
-                let _ = File::open(log_path)?.take(4000).read_to_string(&mut log);
-                return Err(Error::Execution(log));
-            }
-        }
         let ports: Vec<String> =
             serde_json::from_slice(&fs::read(temp.path().join("ports.json"))?)?;
         if ports != op.outputs.keys().cloned().collect::<Vec<_>>() {

@@ -20,6 +20,14 @@ pub struct Key {
 }
 
 impl Key {
+    pub(crate) fn at(stream: impl Into<String>, (time, sample): (i64, i64)) -> Self {
+        Self {
+            stream: stream.into(),
+            time,
+            sample,
+        }
+    }
+
     pub fn new(stream: impl Into<String>, time: i64) -> Self {
         Self {
             stream: stream.into(),
@@ -508,11 +516,7 @@ pub(crate) struct Row {
 impl Row {
     pub(crate) fn reading(&self, stream: &str, (time, sample): (i64, i64)) -> Reading {
         Reading {
-            key: Key {
-                stream: stream.to_owned(),
-                time,
-                sample,
-            },
+            key: Key::at(stream, (time, sample)),
             data: self.data.clone(),
             revision: self.revision,
         }
@@ -870,9 +874,7 @@ impl Snapshot {
         limit: usize,
         descending: bool,
     ) -> Result<Vec<Reading>> {
-        if start.zip(end).is_some_and(|(start, end)| start > end) {
-            return Err(invalid("query start must not exceed end"));
-        }
+        Range::check(start, end)?;
         let range = self.range(stream, start, end);
         Ok(if descending {
             range.rev().take(limit).collect()
@@ -891,9 +893,7 @@ impl Snapshot {
         limit: usize,
         descending: bool,
     ) -> Result<RecordBatch> {
-        if start.zip(end).is_some_and(|(start, end)| start > end) {
-            return Err(invalid("query start must not exceed end"));
-        }
+        Range::check(start, end)?;
         let rows = self
             .rows(stream, start, end)
             .map(|(slot, row)| (*slot, &row.data));
@@ -996,11 +996,7 @@ impl Snapshot {
         }
         slots
             .into_iter()
-            .map(|(time, sample)| Key {
-                stream: stream.to_owned(),
-                time,
-                sample,
-            })
+            .map(|slot| Key::at(stream, slot))
             .collect()
     }
     /// Activates `plan`, compiling its scheduling structures once.
@@ -1019,6 +1015,20 @@ pub struct Range {
     pub end: Option<i64>,
     pub limit: usize,
     pub descending: bool,
+}
+
+impl Range {
+    /// Rejects a start after the end.
+    pub(crate) fn check(start: Option<i64>, end: Option<i64>) -> Result<()> {
+        if start.zip(end).is_some_and(|(start, end)| start > end) {
+            return Err(invalid("query start must not exceed end"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        Self::check(self.start, self.end)
+    }
 }
 
 impl Default for Range {

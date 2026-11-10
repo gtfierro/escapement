@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -101,6 +101,22 @@ impl PythonPool {
         self.changed.notify_all();
     }
 
+    /// Discards `worker`, which is no longer in `idle`. Its slot stays
+    /// reserved until the process is reaped, outside the lock, and is then freed.
+    fn retire<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        worker: Worker,
+    ) -> MutexGuard<'a, State> {
+        state.stats.discarded += 1;
+        drop(state);
+        drop(worker);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.total -= 1;
+        self.changed.notify_all();
+        state
+    }
+
     pub fn acquire(
         &self,
         key: Key,
@@ -130,12 +146,7 @@ impl PythonPool {
                 .position(|worker| worker.expired(settings))
             {
                 let worker = state.idle.swap_remove(index);
-                state.stats.discarded += 1;
-                drop(state);
-                drop(worker);
-                state = self.state.lock().map_err(|_| Error::Poisoned)?;
-                state.total -= 1;
-                self.changed.notify_all();
+                state = self.retire(state, worker);
                 continue;
             }
             if let Some(index) = state.idle.iter().position(|worker| worker.key == key) {
@@ -161,12 +172,7 @@ impl PythonPool {
             if state.total >= settings.capacity && !state.idle.is_empty() {
                 // A global resident bound, not a separate unbounded pool per artifact.
                 let worker = state.idle.remove(0);
-                state.stats.discarded += 1;
-                drop(state);
-                drop(worker);
-                state = self.state.lock().map_err(|_| Error::Poisoned)?;
-                state.total -= 1;
-                self.changed.notify_all();
+                state = self.retire(state, worker);
                 continue;
             }
             if state.total < settings.capacity {
@@ -330,17 +336,10 @@ impl Drop for Lease<'_> {
         if self.healthy && self.generation == state.generation && !worker.expired(self.settings) {
             state.idle.push(worker);
         } else {
-            state.stats.discarded += 1;
             if !self.healthy {
                 state.stats.failures += 1;
             }
-            drop(state);
-            drop(worker);
-            self.pool
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .total -= 1;
+            drop(self.pool.retire(state, worker));
         }
         self.pool.changed.notify_all();
     }
@@ -386,13 +385,10 @@ impl Worker {
             .arg(directory.path().join("worker.py"))
             .arg("--pool")
             .arg(directory.path())
-            .env("POLARS_MAX_THREADS", "1")
-            .env("OMP_NUM_THREADS", "1")
-            .env("OPENBLAS_NUM_THREADS", "1")
-            .env("MKL_NUM_THREADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log);
+        limit_threads(&mut command);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -512,6 +508,19 @@ impl Drop for Worker {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+/// Keeps a worker's numeric libraries to one thread, since the pool and the
+/// scheduler already run workers in parallel.
+pub(crate) fn limit_threads(command: &mut Command) {
+    for variable in [
+        "POLARS_MAX_THREADS",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+    ] {
+        command.env(variable, "1");
     }
 }
 
