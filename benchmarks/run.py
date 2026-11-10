@@ -307,7 +307,9 @@ def run(config, output, *, keep_database=False, progress=False):
     }
     fields = ["batch", "rows", "scheduled_ns", "started_ns", "returned_ns", "sequence", "rejected", "completed_ns"]
     write_csv(output / "requests.csv", requests, fields)
-    write_csv(output / "backlog.csv", samples, ["clock_ns", "epoch", "accepted", "applied", "pending_requests"])
+    backlog = ["clock_ns", "epoch", "accepted", "applied", "pending_requests",
+               "admission_commits", "admitted_requests"]
+    write_csv(output / "backlog.csv", samples, backlog)
     with (output / "epochs.jsonl").open("w") as handle:
         for item in reports:
             handle.write(json.dumps(item, allow_nan=False) + "\n")
