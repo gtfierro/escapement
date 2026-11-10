@@ -283,3 +283,57 @@ fn range_queries_preserve_boundaries_order_samples_and_snapshot_epoch() {
         1
     );
 }
+
+/// Fails every operator whose version is "broken"; a plan is repaired by
+/// redeploying its operators under another version.
+struct BrokenVersion;
+
+impl Executor for BrokenVersion {
+    fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+        if op.version == "broken" {
+            return Err(Error::Execution("broken operator".into()));
+        }
+        NativeExecutor.evaluate(op, input)
+    }
+}
+
+#[test]
+fn retry_reaches_a_repair_accepted_beyond_one_epoch() {
+    let limits = Limits {
+        epoch_requests: 2,
+        ..Limits::default()
+    };
+    let engine = Arc::new(Engine::open(":memory:", limits, Arc::new(BrokenVersion)).unwrap());
+    let mut broken = plan(false);
+    broken.id = "broken".into();
+    for op in &mut broken.operators {
+        op.version = "broken".into();
+    }
+    engine
+        .submit("admin", "broken", Request::Activate { plan: broken })
+        .unwrap();
+    let first = ingest(&engine, "first", vec![put(A, 1, 20.0)]);
+    let processor = Processor::start(engine.clone(), Duration::from_millis(1)).unwrap();
+    assert!(matches!(
+        processor.read_after(first, Duration::from_secs(5)),
+        Err(Error::Execution(_))
+    ));
+    // Writes keep arriving while the engine is paused, so the repair lands
+    // several epochs' worth of requests behind the failure.
+    for index in 0..5 {
+        ingest(
+            &engine,
+            &format!("more-{index}"),
+            vec![put(B, 1, 30.0 + index as f64)],
+        );
+    }
+    engine
+        .submit("admin", "repair", Request::Activate { plan: plan(false) })
+        .unwrap();
+    let last = ingest(&engine, "last", vec![put(B, 1, 40.0)]);
+    processor.retry().unwrap();
+    let snapshot = processor.read_after(last, Duration::from_secs(5)).unwrap();
+    assert_eq!(value(&snapshot, R), Some(30.0));
+    assert_eq!(engine.status().unwrap().pending_requests, 0);
+    processor.stop(true).unwrap();
+}

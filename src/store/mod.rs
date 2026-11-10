@@ -144,6 +144,8 @@ trait Backend: Send {
     fn admit(&mut self, admissions: &[Admission<'_>]) -> Result<()>;
     /// Pending payloads after sequence `after`, in order.
     fn pending(&self, after: u64, limit: usize) -> Result<Vec<(u64, String)>>;
+    /// The last pending plan activation after sequence `after`.
+    fn last_activation(&self, after: u64) -> Result<Option<u64>>;
     /// Appends the changes and provenance, deletes applied payloads and
     /// advances the state row; calls `before_commit` last.
     fn publish(
@@ -513,9 +515,17 @@ impl Store {
         }
     }
 
-    pub fn prefix(&self, limit: usize) -> Result<Vec<(u64, Request)>> {
+    /// The next `limit` pending requests; with `through_activation`, also
+    /// any after them up to and including the last pending plan activation.
+    pub fn prefix(&self, limit: usize, through_activation: bool) -> Result<Vec<(u64, Request)>> {
+        let applied = self.snapshot.applied;
+        let mut limit = limit;
+        if through_activation && let Some(last) = self.backend.last_activation(applied)? {
+            // Sequences are dense, so the activation is this far into the backlog.
+            limit = limit.max(usize::try_from(last - applied).unwrap_or(usize::MAX));
+        }
         self.backend
-            .pending(self.snapshot.applied, limit)?
+            .pending(applied, limit)?
             .into_iter()
             .map(|(seq, payload)| Ok((seq, serde_json::from_str(&payload)?)))
             .collect()

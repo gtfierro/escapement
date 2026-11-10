@@ -309,6 +309,15 @@ impl Backend for Postgres {
             .collect()
     }
 
+    fn last_activation(&self, after: u64) -> Result<Option<u64>> {
+        // Payloads are internally tagged JSON, so the tag comes first.
+        let row = self.client.borrow_mut().query_one(
+            "SELECT max(seq) FROM pending WHERE seq>$1 AND payload LIKE '{\"kind\":\"activate\"%'",
+            &[&int(after)?],
+        )?;
+        row.try_get::<_, Option<i64>>(0)?.map(uint).transpose()
+    }
+
     fn publish(
         &mut self,
         publication: &Publication<'_>,

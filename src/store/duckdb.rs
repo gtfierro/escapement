@@ -346,6 +346,14 @@ impl Backend for DuckDb {
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
+    fn last_activation(&self, after: u64) -> Result<Option<u64>> {
+        // Payloads are internally tagged JSON, so the tag comes first.
+        let mut statement = self.db.prepare_cached(
+            "SELECT max(seq) FROM pending WHERE seq>? AND payload LIKE '{\"kind\":\"activate\"%'",
+        )?;
+        Ok(statement.query_row(params![after], |r| r.get(0))?)
+    }
+
     fn publish(
         &mut self,
         publication: &Publication<'_>,

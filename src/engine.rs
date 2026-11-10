@@ -8,7 +8,10 @@ use duckdb::arrow::record_batch::RecordBatch;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -71,6 +74,9 @@ pub struct Engine {
     executor: Arc<dyn Executor>,
     limits: Limits,
     pub(crate) driver_active: AtomicBool,
+    /// The last epoch attempt failed. A repair is often a plan activation
+    /// accepted behind the failure, so the next attempt runs through it.
+    failed: AtomicBool,
 }
 
 impl Engine {
@@ -100,6 +106,7 @@ impl Engine {
             executor,
             limits,
             driver_active: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -338,11 +345,22 @@ impl Engine {
     ) -> Result<Option<EpochReport>> {
         let started = Instant::now();
         let _epoch = self.epoch.try_lock().map_err(|_| Error::Busy)?;
+        let result = self.run_epoch(started, before_commit);
+        self.failed.store(result.is_err(), Ordering::SeqCst);
+        result
+    }
+
+    fn run_epoch(
+        &self,
+        started: Instant,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<EpochReport>> {
         let (old, requests) = {
             let store = self.store()?;
+            let failed = self.failed.load(Ordering::SeqCst);
             (
                 store.snapshot.clone(),
-                store.prefix(self.limits.epoch_requests)?,
+                store.prefix(self.limits.epoch_requests, failed)?,
             )
         };
         if requests.is_empty() {
