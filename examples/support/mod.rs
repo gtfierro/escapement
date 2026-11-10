@@ -1,11 +1,11 @@
 #![allow(dead_code)]
+use escapement_core::*;
 use oxigraph::{
     io::RdfFormat,
     model::Term,
     sparql::{QueryResults, SparqlEvaluator},
     store::Store,
 };
-use escapement_core::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -253,7 +253,9 @@ pub fn ingest(engine: &Engine, id: &str, mutations: Vec<Mutation>) -> Receipt {
 }
 pub fn value(snapshot: &Snapshot, stream: &str) -> Option<f64> {
     // Every derived result in this fixture is anchored at bucket start, sample 0.
-    snapshot.get(&Key::new(stream, BASE)).and_then(|r| r.data.value.number())
+    snapshot
+        .get(&Key::new(stream, BASE))
+        .and_then(|r| r.data.value.number())
 }
 
 pub fn graph_without_b(mut plan: Plan) -> Plan {

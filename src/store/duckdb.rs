@@ -17,11 +17,6 @@ fn retries(generation: u64) -> String {
     )
 }
 
-/// A row limit as a BIGINT; larger limits read everything anyway.
-fn limit(rows: usize) -> i64 {
-    i64::try_from(rows).unwrap_or(i64::MAX)
-}
-
 /// Decodes stream, event_time, sample, value, text, quality, revision from `first`.
 fn reading_at(row: &Row<'_>, first: usize) -> ::duckdb::Result<Reading> {
     let value = scalar(row.get(first + 3)?, row.get(first + 4)?).map_err(|error| {

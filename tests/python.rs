@@ -715,38 +715,39 @@ fn rolling_plan(directory: &std::path::Path, code: Option<(&str, bool)>) -> Plan
 #[ignore = "requires uv sync; cargo test --test python -- --ignored"]
 fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
     let directory = tempfile::tempdir().unwrap();
-    let engines: Vec<_> = [
-        Some((WINDOW_MEAN, false)),
-        Some((BATCH_MEAN, true)),
-        None,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, code)| {
-        let executor: Arc<dyn Executor> = if code.is_some() {
-            Arc::new(PythonExecutor::new(python()))
-        } else {
-            Arc::new(NativeExecutor)
-        };
-        let e = Engine::open(
-            directory.path().join(format!("{index}.duckdb")),
-            Limits::default(),
-            executor,
-        )
-        .unwrap();
-        e.submit(
-            "admin",
-            "plan",
-            Request::Activate {
-                plan: rolling_plan(directory.path(), code),
-            },
-        )
-        .unwrap();
-        e
-    })
-    .collect();
+    let engines: Vec<_> = [Some((WINDOW_MEAN, false)), Some((BATCH_MEAN, true)), None]
+        .into_iter()
+        .enumerate()
+        .map(|(index, code)| {
+            let executor: Arc<dyn Executor> = if code.is_some() {
+                Arc::new(PythonExecutor::new(python()))
+            } else {
+                Arc::new(NativeExecutor)
+            };
+            let e = Engine::open(
+                directory.path().join(format!("{index}.duckdb")),
+                Limits::default(),
+                executor,
+            )
+            .unwrap();
+            e.submit(
+                "admin",
+                "plan",
+                Request::Activate {
+                    plan: rolling_plan(directory.path(), code),
+                },
+            )
+            .unwrap();
+            e
+        })
+        .collect();
     let steps = [
-        vec![put(A, 0, 20.0), put(A, 1, 22.0), put(B, 1, 30.0), put(A, 5, 24.0)],
+        vec![
+            put(A, 0, 20.0),
+            put(A, 1, 22.0),
+            put(B, 1, 30.0),
+            put(A, 5, 24.0),
+        ],
         // A correction repairs every overlapping window that read it.
         vec![put(A, 1, 40.0)],
         // Late data on a window edge.
@@ -768,9 +769,15 @@ fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
                     .collect::<Vec<_>>(),
             );
         }
-        assert!(results[0].len() > 6, "step {index} produced too little to compare");
+        assert!(
+            results[0].len() > 6,
+            "step {index} produced too little to compare"
+        );
         assert_eq!(results[0], results[1], "batch differs at step {index}");
-        assert_eq!(results[0], results[2], "per-window differs from native at step {index}");
+        assert_eq!(
+            results[0], results[2],
+            "per-window differs from native at step {index}"
+        );
     }
 }
 
@@ -825,14 +832,22 @@ fn parameters_reach_both_modes_typed_and_a_new_value_rebuilds_history() {
         ingest(&e, "reading", vec![put(A, 0, 10.0), put(A, 1, 20.0)]);
         e.step().unwrap();
         // The window at minute 1 reads both readings: mean 15, scaled by 2.
-        let at = |e: &Engine| e.snapshot().unwrap().get(&Key::new(R, BASE + MINUTE)).and_then(|r| r.data.value.number());
+        let at = |e: &Engine| {
+            e.snapshot()
+                .unwrap()
+                .get(&Key::new(R, BASE + MINUTE))
+                .and_then(|r| r.data.value.number())
+        };
         assert_eq!(at(&e), Some(30.0));
 
         // A new version with a new value rebuilds history without new data.
         p.id = "P2".into();
         p.operators[0].version = "2".into();
-        p.operators[0].parameters.insert("scale".into(), serde_json::json!(3.0));
-        e.submit("admin", "rescale", Request::Activate { plan: p }).unwrap();
+        p.operators[0]
+            .parameters
+            .insert("scale".into(), serde_json::json!(3.0));
+        e.submit("admin", "rescale", Request::Activate { plan: p })
+            .unwrap();
         e.step().unwrap();
         assert_eq!(at(&e), Some(45.0), "batch={batch}");
     }

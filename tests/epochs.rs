@@ -741,7 +741,13 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
         let versions = engine.versions(stream, range).unwrap();
         versions
             .into_iter()
-            .map(|v| (v.reading.data.value.number().unwrap(), v.since_epoch, v.until_epoch))
+            .map(|v| {
+                (
+                    v.reading.data.value.number().unwrap(),
+                    v.since_epoch,
+                    v.until_epoch,
+                )
+            })
             .collect()
     };
     assert_eq!(history(B, 3), [(30.0, 1, Some(2)), (20.0, 2, None)]);

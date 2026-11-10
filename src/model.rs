@@ -546,8 +546,9 @@ const FOLD_MIN: usize = 4096;
 /// A persistent map's leaves fill only half way when built in order, so the
 /// map is kept small. Writes after the last run are appends: once they reach
 /// an eighth of the base, but at most `RUN_MAX`, they move to a new run,
-/// copying each row once and no older ones. Corrections and deletes inside the base stay in the map until they
-/// outgrow a quarter of the base, when every row is folded into one run.
+/// copying each row once and no older ones. Corrections and deletes inside
+/// the base stay in the map until they outgrow a quarter of the base, when
+/// every row is folded into one run.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Partition {
     runs: Arc<Vec<Run>>,
@@ -622,10 +623,11 @@ impl Partition {
         }
         true
     }
-    /// Moves the appends to a new run once they reach `run_rows`, or folds every row into one
-    /// run once the other overlay entries outgrow their limit. A fold copies
-    /// every row, but needs as many corrections inside the base as a quarter
-    /// of it. Snapshots holding the old runs keep them until they are dropped.
+    /// Moves the appends to a new run once they reach `run_rows`, or folds
+    /// every row into one run once the other overlay entries outgrow their
+    /// limit. A fold copies every row, but needs as many corrections inside
+    /// the base as a quarter of it. Snapshots holding the old runs keep them
+    /// until they are dropped.
     fn pack_if_large(&mut self) {
         if self.overlay.len() - self.appended > FOLD_MIN.max(self.base_len / FOLD_FRACTION) {
             let mut rows = Vec::with_capacity(self.len);

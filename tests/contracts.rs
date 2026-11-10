@@ -434,8 +434,14 @@ fn operator_versions_name_definitions_not_inputs() {
     // New inputs under the same version: accepted, and only R's groups move.
     let mut rebound = graph_without_b(plan(false));
     rebound.id = "rebound".into();
-    e.submit("admin", "rebound", Request::Activate { plan: rebound.clone() })
-        .unwrap();
+    e.submit(
+        "admin",
+        "rebound",
+        Request::Activate {
+            plan: rebound.clone(),
+        },
+    )
+    .unwrap();
     e.step().unwrap();
     assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
     // A changed definition under the same version is refused.
@@ -474,7 +480,8 @@ fn roles_name_input_sets_and_a_stream_may_take_two_roles() {
         id: "roles".into(),
         operators: vec![op],
     };
-    e.submit("admin", "roles", Request::Activate { plan: p }).unwrap();
+    e.submit("admin", "roles", Request::Activate { plan: p })
+        .unwrap();
     ingest(&e, "readings", vec![put(A, 0, 20.0), put(B, 0, 30.0)]);
     e.step().unwrap();
     // A as x, B as x, A as y: 20 + 30 + 20.
@@ -505,7 +512,10 @@ fn python_flags_are_omitted_when_false_so_existing_plans_keep_their_form() {
     let plain = serde_json::to_value(function(false, false)).unwrap();
     assert!(plain.get("batch").is_none());
     assert!(plain.get("sequential").is_none());
-    assert_eq!(serde_json::from_value::<Function>(plain).unwrap(), function(false, false));
+    assert_eq!(
+        serde_json::from_value::<Function>(plain).unwrap(),
+        function(false, false)
+    );
     for (batch, sequential, key) in [(true, false, "batch"), (false, true, "sequential")] {
         let json = serde_json::to_value(function(batch, sequential)).unwrap();
         assert_eq!(json[key], true);
@@ -530,7 +540,10 @@ fn operator_parameters_are_part_of_its_immutable_definition() {
     );
     let mut p = plan(false);
     p.operators[0].parameters = BTreeMap::from([("scale".into(), serde_json::json!(2.5))]);
-    assert_eq!(serde_json::to_value(&p.operators[0]).unwrap()["parameters"]["scale"], 2.5);
+    assert_eq!(
+        serde_json::to_value(&p.operators[0]).unwrap()["parameters"]["scale"],
+        2.5
+    );
     e.submit("admin", "p1", Request::Activate { plan: p.clone() })
         .unwrap();
     e.step().unwrap();
@@ -542,7 +555,13 @@ fn operator_parameters_are_part_of_its_immutable_definition() {
         .parameters
         .insert("scale".into(), serde_json::json!(3.0));
     let reused = e
-        .submit("admin", "p2", Request::Activate { plan: changed.clone() })
+        .submit(
+            "admin",
+            "p2",
+            Request::Activate {
+                plan: changed.clone(),
+            },
+        )
         .and_then(|_| e.step().map(|_| ()));
     assert!(reused.unwrap_err().to_string().contains("immutable"));
 
@@ -598,7 +617,11 @@ fn stream_stats_follow_writes_deletes_and_reopening() {
     {
         let e = engine(&directory, Limits::default());
         assert_eq!(e.snapshot().unwrap().stats(A), None);
-        ingest(&e, "a", vec![put(A, 3, 1.0), put(A, 1, 2.0), put(A, 7, "Bad")]);
+        ingest(
+            &e,
+            "a",
+            vec![put(A, 3, 1.0), put(A, 1, 2.0), put(A, 7, "Bad")],
+        );
         e.step().unwrap();
         let expected = StreamStats {
             count: 3,
@@ -860,25 +883,33 @@ fn preview_reports_each_operators_direct_work_without_accepting_the_plan() {
         vec![put(A, 1, 20.0), put(B, 1, 30.0), put(C, 1, 40.0)],
     );
     e.step().unwrap();
-    let summary = |preview: &PlanPreview| -> Vec<(String, OperatorChange, usize, usize, usize, bool)> {
-        preview
-            .operators
-            .iter()
-            .map(|op| {
-                let OperatorPreview {
-                    id,
-                    change,
-                    groups,
-                    input_rows,
-                    cleared_rows,
-                    downstream,
-                } = op.clone();
-                (id, change, groups, input_rows, cleared_rows, downstream)
-            })
-            .collect()
-    };
+    let summary =
+        |preview: &PlanPreview| -> Vec<(String, OperatorChange, usize, usize, usize, bool)> {
+            preview
+                .operators
+                .iter()
+                .map(|op| {
+                    let OperatorPreview {
+                        id,
+                        change,
+                        groups,
+                        input_rows,
+                        cleared_rows,
+                        downstream,
+                    } = op.clone();
+                    (id, change, groups, input_rows, cleared_rows, downstream)
+                })
+                .collect()
+        };
     let row = |id: &str, change, groups, input_rows, cleared_rows, downstream| {
-        (id.to_owned(), change, groups, input_rows, cleared_rows, downstream)
+        (
+            id.to_owned(),
+            change,
+            groups,
+            input_rows,
+            cleared_rows,
+            downstream,
+        )
     };
     use OperatorChange::*;
 
@@ -886,9 +917,12 @@ fn preview_reports_each_operators_direct_work_without_accepting_the_plan() {
     same.id = "same".into();
     let preview = e.preview(same).unwrap();
     assert!(preview.within_limits && preview.removed.is_empty());
-    assert!(preview.operators.iter().all(|op| op.change == Unchanged
-        && op.groups == 0
-        && !op.downstream));
+    assert!(
+        preview
+            .operators
+            .iter()
+            .all(|op| op.change == Unchanged && op.groups == 0 && !op.downstream)
+    );
 
     // B moves from R to S: both means repair their one bucket, and everything
     // reading them may follow.
@@ -915,7 +949,10 @@ fn preview_reports_each_operators_direct_work_without_accepting_the_plan() {
     redefined.operators.retain(|op| op.id != "S-alarm");
     let preview = e.preview(redefined.clone()).unwrap();
     assert_eq!(preview.operators[0].id, "R-mean");
-    assert_eq!(summary(&preview)[0], row("R-mean", Redefined, 2, 2, 1, false));
+    assert_eq!(
+        summary(&preview)[0],
+        row("R-mean", Redefined, 2, 2, 1, false)
+    );
     assert_eq!(
         preview.removed,
         [RemovedOperator {
@@ -931,8 +968,14 @@ fn preview_reports_each_operators_direct_work_without_accepting_the_plan() {
         width_ns: MINUTE,
         origin_ns: 0,
     };
-    e.submit("admin", "redefined", Request::Activate { plan: redefined.clone() })
-        .unwrap();
+    e.submit(
+        "admin",
+        "redefined",
+        Request::Activate {
+            plan: redefined.clone(),
+        },
+    )
+    .unwrap();
     // A changed definition under an existing version fails as submit would.
     redefined.id = "conflict".into();
     redefined.operators[0].window = Window::Pointwise;
@@ -967,7 +1010,11 @@ fn preview_counts_the_groups_and_rows_the_activation_evaluates() {
             .find(|execution| execution.operator == op.id)
             .unwrap();
         assert_eq!(op.groups, execution.groups, "{}", op.id);
-        assert_eq!(op.input_rows, report.operator_input_rows[&op.id], "{}", op.id);
+        assert_eq!(
+            op.input_rows, report.operator_input_rows[&op.id],
+            "{}",
+            op.id
+        );
     }
 }
 

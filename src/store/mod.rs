@@ -31,6 +31,11 @@ fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
     }
 }
 
+/// A row limit as a BIGINT; larger limits read everything anyway.
+fn limit(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
+}
+
 /// 128 bits of SHA-256: ample to tell a genuine retry from a reused ID.
 pub(crate) fn request_digest(payload: &[u8]) -> [u8; 16] {
     Sha256::digest(payload)[..16]

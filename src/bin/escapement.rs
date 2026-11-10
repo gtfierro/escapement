@@ -1,6 +1,6 @@
 //! JSON-lines command driver for embedding/service integration experiments.
-use serde::{Deserialize, Serialize};
 use escapement_core::*;
+use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, Write},
     sync::Arc,

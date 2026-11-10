@@ -27,10 +27,6 @@ fn uint<T: TryFrom<i64>>(value: i64) -> Result<T> {
     T::try_from(value).map_err(|_| invalid("PostgreSQL value out of range"))
 }
 
-fn limit(rows: usize) -> i64 {
-    i64::try_from(rows).unwrap_or(i64::MAX)
-}
-
 /// Decodes stream, event_time, sample, value, text, quality, revision from `first`.
 fn reading_at(row: &Row, first: usize) -> Result<Reading> {
     Ok(Reading {
