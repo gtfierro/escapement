@@ -150,4 +150,7 @@ is dropped and becomes current, so an identity older than that is accepted
 again as a new request.
 
 The views can be queried directly with DuckDB on a copy of the file, or while no
-engine owns it. There are no schema migrations yet.
+engine owns it. Schema version 8 upgrades automatically to version 9, which
+records failed and blocked operators. Earlier engines reject version 9 so they
+cannot mistake retained stale results for current ones. Other schema versions
+are rejected.
