@@ -29,6 +29,7 @@ across threads: its calls release the GIL. Use it as a context manager, or call
 | `step()` | report, or `None` if idle | runs one epoch yourself instead of `start()` ([reports](operations.md#status-and-reports)) |
 | `read_after(receipt, *, timeout=0.0)` | `Snapshot` | waits for `receipt` when you call `step()` yourself |
 | `snapshot()` | `Snapshot` | the latest published epoch |
+| `plan_at(epoch)` | `dict` or `None` | the immutable plan active at a published epoch; `None` before the first activation; rejects future epochs |
 
 `(source, request_id)` identifies a request for retries. Resending the same
 payload returns the original receipt; a different payload raises

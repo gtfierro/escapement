@@ -303,6 +303,15 @@ impl Engine {
         Ok(self.store()?.snapshot.clone())
     }
 
+    /// The immutable plan active at a published epoch, including epoch zero.
+    pub fn plan_at(&self, epoch: u64) -> Result<Option<Arc<Plan>>> {
+        let store = self.store()?;
+        if epoch > store.snapshot.epoch {
+            return Err(invalid("epoch has not been published"));
+        }
+        Ok(store.plan_at(epoch)?.map(|(plan, _)| plan))
+    }
+
     /// Process-local diagnostic counters; not durable execution state.
     pub fn python_worker_stats(&self) -> Option<PythonWorkerStats> {
         self.executor.python_worker_stats()

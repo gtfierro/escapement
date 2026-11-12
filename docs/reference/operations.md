@@ -22,6 +22,7 @@ invalid plan. See
 | `versions(stream, *, start=None, end=None, limit=10_000)` | `list[Version]`: every value of each key, oldest first |
 | `explain(stream, event_time_ns, *, sample_key=0, epoch=None)` | the reading and, if derived, its plan, operator, group, and exact input rows; or `None` |
 | `epochs(*, epoch=0, limit=1000)` | the provenance record of each epoch after `epoch` |
+| `plan_at(epoch)` | the complete plan active at that published epoch, or `None` before the first activation; available after reopening |
 | `epochs_of(sequences)` | the epoch that published each request sequence, or `None` until one has |
 
 A `Version` has the `Reading` fields plus `since_epoch` and `until_epoch`

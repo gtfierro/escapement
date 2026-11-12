@@ -28,6 +28,32 @@ def plan(python=False):
 
 
 class BindingsTest(unittest.TestCase):
+    def test_historical_plans_survive_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plans.duckdb"
+            with Engine(path) as engine:
+                self.assertIsNone(engine.plan_at(0))
+                engine.activate("first", plan())
+                engine.step()
+                first = engine.snapshot().epoch
+                expected = engine.snapshot().plan
+                engine.ingest("source", "data", [Mutation.put("urn:example:A", 0, 1)])
+                engine.step()
+                data_epoch = engine.snapshot().epoch
+                engine.activate("empty", Plan("empty", []))
+                engine.step()
+                latest = engine.snapshot().epoch
+                self.assertEqual(engine.plan_at(first), expected)
+                self.assertEqual(engine.plan_at(data_epoch), expected)
+                self.assertEqual(engine.plan_at(latest)["id"], "empty")
+                with self.assertRaises(ValidationError):
+                    engine.plan_at(latest + 1)
+            with Engine(path) as engine:
+                self.assertEqual(engine.plan_at(first), expected)
+                self.assertEqual(engine.plan_at(data_epoch), expected)
+                self.assertIsNone(engine.plan_at(0))
+                self.assertEqual(engine.plan_at(latest)["id"], "empty")
+
     def test_native_receipts_snapshots_validation_and_reopen(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sensors.duckdb"

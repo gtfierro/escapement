@@ -588,6 +588,11 @@ impl Engine {
         })
     }
 
+    fn plan_at(&self, py: Python<'_>, epoch: u64) -> PyResult<Py<PyAny>> {
+        let engine = self.engine()?;
+        to_python(py, py.detach(|| engine.plan_at(epoch)).map_err(error)?)
+    }
+
     fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let engine = self.engine()?;
         to_python(py, py.detach(|| engine.status()).map_err(error)?)
