@@ -121,7 +121,8 @@ or it did not.
 
 | What happens | Effect | What to do |
 | --- | --- | --- |
-| A function raises, times out, or returns bad rows | nothing is published; the requests stay pending | fix the cause, then `processor.retry()` or `step()` |
+| A function raises, times out, or returns bad rows | its outputs and downstream outputs are retained and marked failed or blocked; independent branches publish | fix the cause, then `processor.retry()`, change its input, or activate corrected code |
+| A database commit fails | nothing is published; requests remain pending | repair storage, then retry |
 | A request is invalid | rejected at submission; no receipt | fix and resubmit |
 | Crash before commit | the private copy is lost; state and inbox are intact | reopen; the same prefix runs again |
 | Crash after commit | the epoch is durable | reopen; nothing to redo |
@@ -131,9 +132,15 @@ Replaying an unfinished epoch gives the same result, because functions are pure
 and their inputs come from committed rows. No worker holds state that would
 need saving.
 
-The price: a failure blocks the whole inbox. A failing operator holds up every
-later request, including ones for unrelated streams, until it is fixed. There
-is no "skip this request".
+The trade-off is freshness: raw readings and healthy results advance while
+failed branches keep older values. The snapshot's `failures` map records that
+difference. A blocked consumer never runs on stale inputs. Recovery rebuilds
+the affected branch from current inputs, including changes and deletions made
+while it was blocked, and clears its failure status on success.
+
+The older all-or-nothing evaluation policy is available with
+`isolate_failures=False`; under that policy a function error holds the whole
+inbox until it is repaired.
 
 ## What an epoch costs
 

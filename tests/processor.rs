@@ -76,7 +76,11 @@ fn failed_prefix_pauses_without_publication_and_retries_after_repair() {
         broken: AtomicBool::new(true),
         calls: AtomicUsize::new(0),
     });
-    let engine = Arc::new(Engine::open(":memory:", Limits::default(), executor.clone()).unwrap());
+    let limits = Limits {
+        isolate_failures: false,
+        ..Limits::default()
+    };
+    let engine = Arc::new(Engine::open(":memory:", limits, executor.clone()).unwrap());
     engine
         .submit("admin", "plan", Request::Activate { plan: plan(false) })
         .unwrap();
@@ -186,7 +190,11 @@ fn failed_drain_joins_worker_and_keeps_pending_work_for_restart() {
         broken: AtomicBool::new(true),
         calls: AtomicUsize::new(0),
     });
-    let engine = Arc::new(Engine::open(&path, Limits::default(), executor).unwrap());
+    let limits = Limits {
+        isolate_failures: false,
+        ..Limits::default()
+    };
+    let engine = Arc::new(Engine::open(&path, limits, executor).unwrap());
     engine
         .submit("admin", "plan", Request::Activate { plan: plan(false) })
         .unwrap();
@@ -300,6 +308,7 @@ impl Executor for BrokenVersion {
 #[test]
 fn retry_reaches_a_repair_accepted_beyond_one_epoch() {
     let limits = Limits {
+        isolate_failures: false,
         epoch_requests: 2,
         ..Limits::default()
     };

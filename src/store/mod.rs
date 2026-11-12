@@ -4,7 +4,11 @@ use crate::{
     *,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 mod duckdb;
 #[cfg(feature = "postgres")]
@@ -18,7 +22,9 @@ mod postgres;
 // `postgres` feature. Both hold the same tables and views.
 // 7: plans carry per-operator inputs instead of shared bindings.
 // 8: readings are numbers or text, in the value and text columns.
-const SCHEMA_VERSION: u32 = 8;
+// 9: durable operator failures. Version 8 migrates on open; older engines must
+// not open this state and treat retained stale outputs as current.
+const SCHEMA_VERSION: u32 = 9;
 
 /// A stored reading from its value and text columns, exactly one of them set.
 fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
@@ -123,6 +129,8 @@ struct Publication<'a> {
     executions: Vec<&'a Execution>,
     /// The activated plan's JSON.
     activated: Option<String>,
+    /// A changed failure map, including an empty map on recovery.
+    failures: Option<String>,
 }
 
 /// The SQL behind a Store. Readers take `&self`; the Store is the single
@@ -134,6 +142,7 @@ trait Backend: Send {
     fn kinds(&self) -> Result<Vec<(String, String)>>;
     /// JSON of the plan active after `epoch` was published.
     fn plan(&self, epoch: u64) -> Result<Option<String>>;
+    fn failures(&self, epoch: u64) -> Result<Option<String>>;
     /// Current rows, from the change feed.
     fn replay(&self) -> Result<Streams>;
     /// Checks `immutables` against the recorded digests, then rolls back.
@@ -304,6 +313,11 @@ impl Store {
             snapshot.set_plan(Arc::new(serde_json::from_str(&plan)?))?;
         }
         snapshot.streams = backend.replay()?;
+        snapshot.failures = backend
+            .failures(state.epoch)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
         let mut kinds = HashMap::new();
         for (stream, kind) in backend.kinds()? {
             let kind = match kind.as_str() {
@@ -550,6 +564,9 @@ impl Store {
             // Operators with nothing to evaluate add no history.
             executions: executions.iter().filter(|e| e.groups > 0).collect(),
             activated,
+            failures: (snapshot.failures != self.snapshot.failures)
+                .then(|| serde_json::to_string(&snapshot.failures))
+                .transpose()?,
         };
         // Used by recovery tests at the actual transaction boundary, after writes.
         let mut before_commit = Some(before_commit);
@@ -621,6 +638,18 @@ impl Store {
         let plan: Plan = serde_json::from_str(&plan)?;
         let compiled = compile(&plan)?;
         Ok(Some((Arc::new(plan), Arc::new(compiled))))
+    }
+
+    pub fn failures_at(&self, epoch: u64) -> Result<BTreeMap<String, OperatorFailure>> {
+        if epoch == self.snapshot.epoch {
+            return Ok(self.snapshot.failures.clone());
+        }
+        Ok(self
+            .backend
+            .failures(epoch)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default())
     }
 
     /// Versions of `streams` with event time in [start, end), by key then

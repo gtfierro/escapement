@@ -50,9 +50,20 @@ Returned by `Engine.start()`. Don't also call `step()`.
 | `wake()` | run the next epoch now instead of at the next poll |
 | `stop(*, drain=True)` | stop; with `drain`, first apply everything accepted |
 
-A failed epoch pauses the processor until
-[`retry()`](operations.md#status-and-reports). Stop it before reopening the
-database.
+Function failures are isolated by default. The failed operator and its
+downstream consumers retain their last successful outputs; raw data and
+independent branches continue publishing. Their entries in `status()["failures"]`
+contain `error`, `blocked_by`, and `since_epoch`. A published receipt does not
+promise that every derived stream is current.
+
+After repairing the cause, [`retry()`](operations.md#status-and-reports) requests
+another attempt, even without new source data. Changed inputs or a corrected
+activation also trigger recovery. The branch is rebuilt from current inputs,
+including missed deletions. Failure status survives restart.
+
+Database commit failures still pause publication. `isolate_failures=False`
+selects the older policy in which any function error aborts the whole epoch.
+Stop the processor before reopening the database.
 
 ## Snapshot
 
@@ -61,6 +72,7 @@ One published epoch, immutable. It stays readable after the engine closes.
 | Member | Returns |
 | --- | --- |
 | `epoch`, `applied`, `plan` | the epoch, its applied frontier, and the active plan as a dict (or `None`) |
+| `failures` | failed and blocked operators at this epoch, keyed by operator ID |
 | `value(stream, event_time_ns, *, sample_key=0)` | a number, text, or `None` |
 | `query(stream, *, start=None, end=None, limit=10_000, descending=False)` | `list[Reading]` |
 | `query_arrow(stream, *, start=None, end=None, limit=10_000, descending=False)` | the same rows as one `pyarrow.RecordBatch`: `event_time_ns`, `sample_key`, `value` (numbers; null on text rows), `text`, `quality`. Built in Rust, for bulk reads |
@@ -112,7 +124,7 @@ already a source stream, or a reused version with a different definition.
 | `RetryConflictError` | `ValueError` | a retry identity is reused with a different payload |
 | `PendingError` | `TimeoutError` | `read_after` timed out |
 | `CapacityError` | `EngineError` | the inbox is full (retry later), or an epoch exceeds a [limit](operations.md#tuning) |
-| `ExecutionError` | `EngineError` | a function failed; the epoch published nothing |
+| `ExecutionError` | `EngineError` | execution cannot complete; ordinary function errors are recorded in `failures` under the default isolation policy |
 | `BusyError` | `EngineError` | another epoch is running |
 | `ClosedError` | `EngineError` | the engine is closed |
 

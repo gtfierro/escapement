@@ -199,7 +199,10 @@ fn malformed_python_results_never_publish_source_or_frontier() {
         let p = custom_plan(&directory, &format!("{PRELUDE}{body}"));
         let e = Engine::open(
             directory.path().join("data.duckdb"),
-            Limits::default(),
+            Limits {
+                isolate_failures: false,
+                ..Limits::default()
+            },
             Arc::new(PythonExecutor::new(python())),
         )
         .unwrap();
@@ -226,7 +229,10 @@ fn worker_timeout_and_changed_artifact_block_epoch_without_losing_receipt() {
     executor.timeout = Duration::from_millis(500);
     let e = Engine::open(
         directory.path().join("data.duckdb"),
-        Limits::default(),
+        Limits {
+            isolate_failures: false,
+            ..Limits::default()
+        },
         Arc::new(executor),
     )
     .unwrap();
@@ -261,6 +267,7 @@ fn worker_output_row_and_byte_limits_are_enforced() {
         }
         let limits = Limits {
             max_output_rows: 2,
+            isolate_failures: false,
             ..Limits::default()
         };
         let e = Engine::open(
@@ -486,7 +493,10 @@ fn failed_warm_epochs_discard_processes_and_retry_without_partial_publication() 
         executor.max_output_bytes = 4096;
         let e = Engine::open(
             directory.path().join("retry.duckdb"),
-            Limits::default(),
+            Limits {
+                isolate_failures: false,
+                ..Limits::default()
+            },
             Arc::new(executor),
         )
         .unwrap();
@@ -561,7 +571,10 @@ fn warm_cache_never_bypasses_artifact_validation() {
     let p = custom_plan(&directory, &code);
     let e = Engine::open(
         directory.path().join("digest.duckdb"),
-        Limits::default(),
+        Limits {
+            isolate_failures: false,
+            ..Limits::default()
+        },
         Arc::new(PythonExecutor::new(python())),
     )
     .unwrap();
@@ -658,7 +671,10 @@ fn failed_model_initialization_is_counted_without_leaking_registry_or_slot() {
     );
     let e = Engine::open(
         directory.path().join("startup.duckdb"),
-        Limits::default(),
+        Limits {
+            isolate_failures: false,
+            ..Limits::default()
+        },
         Arc::new(PythonExecutor::new(python())),
     )
     .unwrap();
@@ -783,7 +799,7 @@ fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
 
 #[test]
 #[ignore = "requires uv sync; cargo test --test python -- --ignored"]
-fn batch_rows_outside_affected_windows_never_publish() {
+fn batch_rows_outside_affected_windows_fail_without_publishing_outputs() {
     let directory = tempfile::tempdir().unwrap();
     let off_window = "def run(frame, ctx):\n    t = max(w['window_ns'] for w in ctx['windows']) + 1\n    return {'mean': pl.DataFrame({'event_time_ns': [t], 'sample_key': [0], 'value': [1.0], 'quality': [0]}, schema=SCHEMA)}\n";
     let e = Engine::open(
@@ -801,10 +817,26 @@ fn batch_rows_outside_affected_windows_never_publish() {
     )
     .unwrap();
     ingest(&e, "reading", vec![put(A, 1, 20.0)]);
-    let error = e.step().unwrap_err().to_string();
+    e.step().unwrap();
+    let error = e
+        .status()
+        .unwrap()
+        .failures
+        .values()
+        .find_map(|f| f.error.clone())
+        .unwrap();
     assert!(error.contains("not at an affected window"), "{error}");
-    assert_eq!(e.snapshot().unwrap().epoch, 0);
-    assert!(e.changes(0, 0, 10).unwrap().is_empty());
+    assert_eq!(e.snapshot().unwrap().epoch, 1);
+    assert!(e.snapshot().unwrap().get(&Key::new(R, BASE)).is_none());
+    assert_eq!(
+        e.snapshot()
+            .unwrap()
+            .get(&Key::new(A, BASE + MINUTE))
+            .unwrap()
+            .data
+            .value,
+        20.0
+    );
 }
 
 // Scales the window mean by a typed parameter; asserts it arrives as a number.

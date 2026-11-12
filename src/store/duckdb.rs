@@ -212,6 +212,8 @@ impl Backend for DuckDb {
             -- and each operator that invoked its function. Append-only.
             CREATE TABLE IF NOT EXISTS epochs (epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS activations (epoch UBIGINT NOT NULL, plan VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS operator_failures (epoch UBIGINT NOT NULL, failures VARCHAR NOT NULL);
+            UPDATE state SET schema_version={SCHEMA_VERSION} WHERE schema_version=8;
             CREATE TABLE IF NOT EXISTS executions (
                 epoch UBIGINT NOT NULL, operator VARCHAR NOT NULL, version VARCHAR NOT NULL,
                 groups UBIGINT NOT NULL, changed_rows UBIGINT NOT NULL);
@@ -270,6 +272,16 @@ impl Backend for DuckDb {
             .db
             .prepare_cached(
                 "SELECT plan FROM activations WHERE epoch<=? ORDER BY epoch DESC LIMIT 1",
+            )?
+            .query_row([epoch], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn failures(&self, epoch: u64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT failures FROM operator_failures WHERE epoch<=? ORDER BY epoch DESC LIMIT 1",
             )?
             .query_row([epoch], |r| r.get(0))
             .optional()?)
@@ -384,6 +396,12 @@ impl Backend for DuckDb {
             "INSERT INTO epochs VALUES (?, ?)",
             params![publication.epoch, publication.applied],
         )?;
+        if let Some(failures) = &publication.failures {
+            tx.execute(
+                "INSERT INTO operator_failures VALUES (?, ?)",
+                params![publication.epoch, failures],
+            )?;
+        }
         if let Some(plan) = &publication.activated {
             tx.execute(
                 "INSERT INTO activations VALUES (?, ?)",

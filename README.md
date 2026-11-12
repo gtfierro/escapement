@@ -8,6 +8,10 @@ the groups a change affects, and publishes inputs and outputs together in one
 atomic **epoch**. It is a Rust library with Python bindings. State is held in
 memory and persisted in DuckDB or, optionally, PostgreSQL.
 
+Function failures are isolated by default. The failed branch retains its last
+successful values and reports failure status; independent branches keep
+updating. A retry rebuilds the affected branch from current inputs.
+
 The name comes from the clock mechanism that holds a gear train back and
 releases it one tick at a time. The engine does the same with accepted work:
 requests wait in a durable inbox and are released in discrete, all-or-nothing

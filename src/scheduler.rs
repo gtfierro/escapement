@@ -430,14 +430,19 @@ fn evaluate_node(
     inputs: &Delta,
     executor: &dyn Executor,
     limits: &Limits,
+    rebuild: bool,
 ) -> Result<TaskResult> {
     let started = Instant::now();
     let plan = candidate.plan.as_ref().expect("active plan");
     let compiled = candidate.compiled.as_ref().expect("compiled plan");
     let op = &plan.operators[index];
     let current = &compiled.inputs[index];
-    let previous = previous_inputs(old, op);
-    let groups = affected_groups(
+    let previous = if rebuild {
+        &[]
+    } else {
+        previous_inputs(old, op)
+    };
+    let mut groups = affected_groups(
         old,
         candidate,
         op,
@@ -446,19 +451,43 @@ fn evaluate_node(
         inputs,
         limits.max_groups_per_operator,
     )?;
+    // A blocked branch may have missed deletions across several epochs. Its
+    // existing output groups must be revisited even if no inputs remain there.
+    if rebuild {
+        for stream in op.outputs.values() {
+            for (&(time, _), _) in old.rows(stream, None, None) {
+                groups.extend(op.window.anchor(time)?);
+                if groups.len() > limits.max_groups_per_operator {
+                    return Err(Error::Capacity(format!("operator {} groups", op.id)));
+                }
+            }
+        }
+    }
     let mut staged = Snapshot::default();
     for stream in op.outputs.values() {
         staged.streams.insert(
             stream.clone(),
-            candidate.streams.get(stream).cloned().unwrap_or_default(),
+            if rebuild {
+                Default::default()
+            } else {
+                candidate.streams.get(stream).cloned().unwrap_or_default()
+            },
         );
     }
     // Outputs an activation cleared count as changed, alongside new writes.
-    let changed: Delta = op
+    let mut changed: Delta = op
         .outputs
         .values()
         .filter_map(|stream| Some((stream.clone(), inputs.get(stream)?.clone())))
         .collect();
+    if rebuild {
+        for stream in op.outputs.values() {
+            changed
+                .entry(stream.clone())
+                .or_default()
+                .extend(old.rows(stream, None, None).map(|(key, _)| *key));
+        }
+    }
     let mut work = Work {
         old,
         candidate,
@@ -879,6 +908,7 @@ pub(crate) fn evaluate(
     mut delta: Delta,
     executor: &Arc<dyn Executor>,
     limits: &Limits,
+    retry: bool,
 ) -> Result<Evaluation> {
     let (Some(plan), Some(compiled)) = (candidate.plan.clone(), candidate.compiled.clone()) else {
         return Ok(Evaluation {
@@ -890,6 +920,9 @@ pub(crate) fn evaluate(
             operator_input_rows: BTreeMap::new(),
         });
     };
+    candidate
+        .failures
+        .retain(|id, _| compiled.index.contains_key(id));
     let mut pending = compiled.indegree.clone();
     let mut ready: VecDeque<_> = pending
         .iter()
@@ -923,9 +956,45 @@ pub(crate) fn evaluate(
                 let inputs: Delta = streams
                     .filter_map(|s| Some((s.clone(), delta.get(s)?.clone())))
                     .collect();
+                let blocked_by: BTreeSet<String> = compiled.inputs[index]
+                    .iter()
+                    .filter_map(|input| compiled.owners.get(&input.stream))
+                    .filter_map(|&parent| candidate.failures.get(&plan.operators[parent].id))
+                    .flat_map(|failure| failure.blocked_by.iter().cloned())
+                    .collect();
+                let stale = old.failures.get(&op.id);
+                let unchanged = previous_inputs(old, op) == compiled.inputs[index]
+                    && old
+                        .plan
+                        .as_ref()
+                        .and_then(|p| p.operators.iter().find(|o| o.id == op.id))
+                        .is_some_and(|previous| crate::plan::same_definition(previous, op));
+                let dormant = stale.is_some_and(|f| f.error.is_some())
+                    && !retry
+                    && inputs.is_empty()
+                    && unchanged;
+                if limits.isolate_failures && (!blocked_by.is_empty() || dormant) {
+                    let failure = if dormant && blocked_by.is_empty() {
+                        stale.expect("failed operator").clone()
+                    } else {
+                        OperatorFailure {
+                            error: None,
+                            blocked_by,
+                            since_epoch: stale.map_or(candidate.epoch, |f| f.since_epoch),
+                        }
+                    };
+                    retain_failed(old, &mut candidate, op, failure);
+                    completed += 1;
+                    release(&compiled.children[index], &mut pending, &mut ready);
+                    continue;
+                }
+                let rebuild = stale.is_some();
                 // With no changed input and the same inputs as before, the
                 // operator has no groups to evaluate; skip its task.
-                if inputs.is_empty() && previous_inputs(old, op) == compiled.inputs[index] {
+                if !rebuild
+                    && inputs.is_empty()
+                    && previous_inputs(old, op) == compiled.inputs[index]
+                {
                     completed += 1;
                     operator_ms.insert(op.id.clone(), 0.0);
                     operator_input_rows.insert(op.id.clone(), 0);
@@ -943,7 +1012,15 @@ pub(crate) fn evaluate(
                 let executor = executor.clone();
                 scope.spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        evaluate_node(old, &frozen, index, &inputs, executor.as_ref(), limits)
+                        evaluate_node(
+                            old,
+                            &frozen,
+                            index,
+                            &inputs,
+                            executor.as_ref(),
+                            limits,
+                            rebuild,
+                        )
                     }))
                     .unwrap_or_else(|_| {
                         Err(Error::Execution(format!("operator {} panicked", op.id)))
@@ -963,6 +1040,7 @@ pub(crate) fn evaluate(
             completed += 1;
             match result {
                 Ok(result) if failure.is_none() => {
+                    candidate.failures.remove(&plan.operators[index].id);
                     operator_ms.insert(plan.operators[index].id.clone(), result.elapsed_ms);
                     operator_input_rows.insert(plan.operators[index].id.clone(), result.input_rows);
                     for (stream, rows) in result.streams.streams {
@@ -976,7 +1054,29 @@ pub(crate) fn evaluate(
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    if failure.is_none() {
+                    if limits.isolate_failures
+                        && matches!(
+                            &error,
+                            Error::Execution(_)
+                                | Error::Invalid(_)
+                                | Error::Capacity(_)
+                                | Error::Io(_)
+                                | Error::Arrow(_)
+                                | Error::Json(_)
+                        )
+                    {
+                        let op = &plan.operators[index];
+                        let failure = OperatorFailure {
+                            error: Some(error.to_string()),
+                            blocked_by: BTreeSet::from([op.id.clone()]),
+                            since_epoch: old
+                                .failures
+                                .get(&op.id)
+                                .map_or(candidate.epoch, |f| f.since_epoch),
+                        };
+                        retain_failed(old, &mut candidate, op, failure);
+                        release(&compiled.children[index], &mut pending, &mut ready);
+                    } else if failure.is_none() {
                         failure = Some(error);
                     }
                 }
@@ -999,6 +1099,24 @@ pub(crate) fn evaluate(
         operator_ms,
         operator_input_rows,
     })
+}
+
+/// Discard this attempt, including activation clears, for the retained ports.
+/// No partial writes from a failed operator reach the published relation.
+fn retain_failed(
+    old: &Snapshot,
+    candidate: &mut Snapshot,
+    op: &Operator,
+    failure: OperatorFailure,
+) {
+    for stream in op.outputs.values() {
+        if let Some(rows) = old.streams.get(stream) {
+            candidate.streams.insert(stream.clone(), rows.clone());
+        } else {
+            candidate.streams.remove(stream);
+        }
+    }
+    candidate.failures.insert(op.id.clone(), failure);
 }
 
 /// Signed changes between `old` and `new` at the `delta` keys, in stream and

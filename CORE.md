@@ -4,6 +4,12 @@ Selected semantic baseline, 2026-10-12. This replaces the asynchronous per-bindi
 
 **One abstraction: a materialized function over changing relations.**
 
+The current failure policy isolates operators by default. If an evaluation
+fails, its outputs and downstream outputs retain their last successful values,
+with a durable failure map committed alongside healthy results. The relation
+below describes healthy operators; failed operators retain an earlier input
+cut until recovery rebuilds their branch. A database publication remains atomic.
+
 DBSP models database evolution as a sequence of snapshots and their differences. Integration accumulates changes; differentiation produces changes between snapshots. For a snapshot function F, its incremental form is conceptually `D(lift(F)(I(changes)))`. This defines correctness even when the implementation simply recomputes F; efficient delta algorithms are additional optimizations. Relations can use integer-weighted tuples, called Z-sets, to represent insertion and retraction. [DBSP paper, sections 2–4](https://arxiv.org/html/2203.16684v1)
 
 Our proposed application of this model follows. The service maintains a relation snapshot X and a materialized result Y=F(X). One processing epoch accepts a batch of changes dX and must satisfy:
@@ -105,7 +111,7 @@ by the [book build pipeline](docs/how-to/build-the-book.md).
 
 The two room transforms can run concurrently. Each alarm starts when its own producer completes. The building total waits for both room transforms, even if one returned an empty delta. No level-wide barrier is needed. Fixed-bucket or entity groups within one transform can also run in parallel when they own disjoint output keys and their declared input context is complete. Splitting an undeclared global aggregate by room is not valid.
 
-The initial scheduler needs only a ready queue, pending-predecessor counts, bounded worker slots, immutable staged inputs, and staged output deltas. Completion releases dependent tasks. There is still one atomic epoch publication and one durable applied frontier. Failure discards or retries the epoch; successful independent task results need not become independently visible.
+The scheduler uses a ready queue, pending-predecessor counts, bounded worker slots, immutable staged inputs, and staged output deltas. Completion releases dependent tasks. A failed operator discards its private attempt and blocks its downstream consumers; independent tasks continue. One atomic publication commits raw changes, successful results, retained stale results, and their failure status, under one applied frontier.
 
 **Independent commits are a separate extension.**
 
@@ -128,7 +134,7 @@ Large backfill imports may be split into explicitly separate input epochs. Each 
 Consequences of this simplification:
 
 - A slow Python function, unavailable archive segment, or expensive metadata repair delays the entire applied frontier. Ingestion can continue only within bounded inbox capacity.
-- A failed transform blocks its epoch until repaired or handled by an explicit administrative policy. It cannot silently disappear from the committed DAG.
+- A failed transform remains in the committed DAG with explicit failure status. Its downstream consumers do not execute against retained stale results. Recovery recomputes that branch from current inputs, including missed deletions.
 - One expensive atomic update cannot be made low-latency merely by reducing the ingestion batch size.
 - A large staging commit and redoing unfinished epochs may become expensive. Resumable staging and the independently progressing components described above are later extensions if measured workloads need them.
 

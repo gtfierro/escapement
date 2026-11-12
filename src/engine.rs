@@ -18,6 +18,9 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Retain failed operators' outputs and block only their downstream DAG.
+    /// False keeps the original all-or-nothing evaluation policy.
+    pub isolate_failures: bool,
     pub workers: usize,
     pub epoch_requests: usize,
     pub max_pending_requests: usize,
@@ -38,6 +41,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            isolate_failures: true,
             workers: 4,
             epoch_requests: 128,
             max_pending_requests: 10_000,
@@ -77,6 +81,7 @@ pub struct Engine {
     /// The last epoch attempt failed. A repair is often a plan activation
     /// accepted behind the failure, so the next attempt runs through it.
     failed: AtomicBool,
+    retry_operators: AtomicBool,
 }
 
 impl Engine {
@@ -107,6 +112,7 @@ impl Engine {
             limits,
             driver_active: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            retry_operators: AtomicBool::new(false),
         })
     }
 
@@ -311,9 +317,14 @@ impl Engine {
             accepted: next - 1,
             applied: store.snapshot.applied,
             pending_requests: next - 1 - store.snapshot.applied,
+            failures: store.snapshot.failures.clone(),
             admission_commits: store.admission_commits,
             admitted_requests: store.admitted_requests,
         })
+    }
+
+    pub(crate) fn retry_operators(&self) {
+        self.retry_operators.store(true, Ordering::SeqCst);
     }
 
     /// Waits for the running driver to publish the receipt. It does not run work.
@@ -363,7 +374,8 @@ impl Engine {
                 store.prefix(self.limits.epoch_requests, failed)?,
             )
         };
-        if requests.is_empty() {
+        let retry = self.retry_operators.swap(false, Ordering::SeqCst);
+        if requests.is_empty() && !(retry && !old.failures.is_empty()) {
             return Ok(None);
         }
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -433,14 +445,20 @@ impl Engine {
                 }
             }
         }
-        let evaluated =
-            match scheduler::evaluate(&old, candidate, delta, &self.executor, &self.limits) {
-                Ok(evaluated) => evaluated,
-                Err(error) => {
-                    self.executor.reset();
-                    return Err(error);
-                }
-            };
+        let evaluated = match scheduler::evaluate(
+            &old,
+            candidate,
+            delta,
+            &self.executor,
+            &self.limits,
+            retry,
+        ) {
+            Ok(evaluated) => evaluated,
+            Err(error) => {
+                self.executor.reset();
+                return Err(error);
+            }
+        };
         let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta);
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
@@ -498,11 +516,24 @@ impl Engine {
         let (Some((plan, compiled)), Some(index)) = (plan, owner) else {
             return Ok(Some(Explanation {
                 epoch,
+                stale_since_epoch: None,
                 reading,
                 derivation: None,
             }));
         };
         let op = &plan.operators[index];
+        if let Some(failure) = store.failures_at(epoch)?.get(&op.id) {
+            let since = failure.since_epoch;
+            drop(store);
+            // Stale values must not acquire provenance from newer inputs or a
+            // newly activated function that has never produced them.
+            let mut explanation = self.explain(key, Some(since - 1))?;
+            if let Some(explanation) = &mut explanation {
+                explanation.epoch = epoch;
+                explanation.stale_since_epoch = Some(since);
+            }
+            return Ok(explanation);
+        }
         let Some(group) = op.window.anchor(key.time)? else {
             return Err(invalid("reading is not on its operator's grid"));
         };
@@ -538,6 +569,7 @@ impl Engine {
         }
         Ok(Some(Explanation {
             epoch,
+            stale_since_epoch: None,
             reading,
             derivation: Some(Derivation {
                 plan_id: plan.id.clone(),

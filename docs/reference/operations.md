@@ -29,6 +29,10 @@ A `Version` has the `Reading` fields plus `since_epoch` and `until_epoch`
 `{epoch, applied_through, activated, executions}`: the plan it activated, if
 any, and one `{operator, version, groups, changed_rows}` per operator that ran.
 
+For a retained stale reading, `explain` includes `stale_since_epoch` and uses
+the plan and inputs from before the failure. It does not attribute old results
+to newer readings or an unsuccessful replacement function.
+
 ## Following changes
 
 `engine.changes(*, epoch=0, ordinal=0, limit=1000)` returns the signed rows
@@ -44,6 +48,9 @@ new. See [following the engine](../concepts/storage.md#following-the-engine).
 `admission_commits`, the transactions that admitted requests, and
 `admitted_requests`, the requests they held.
 
+`failures` maps failed and blocked operator IDs to `error`, `blocked_by`, and
+`since_epoch`. These entries are durable and agree with the published snapshot.
+
 `step()` returns a report for the epoch it ran: `epoch`, `applied`, `requests`,
 `source_mutations`, `changes`, `peak_workers`, `operator_ms`,
 `operator_input_rows`, `executions` (as in an epoch record), and `timings`
@@ -56,13 +63,13 @@ A `Processor` adds:
 | Method | Returns |
 | --- | --- |
 | `status()` | the table below |
-| `retry()` | resumes after a failed epoch |
+| `retry()` | requests another attempt for failed operators; also resumes after a global publication error |
 | `take_reports()` | drains buffered reports; needs `start(report_capacity=n)` |
 | `clock_ns()` | the processor's monotonic clock, for correlating reports with outside timings |
 
 | `status()` key | Holds |
 | --- | --- |
-| `engine` | the frontiers, as `Engine.status()` |
+| `engine` | the frontiers and per-operator `failures`, as `Engine.status()` |
 | `running`, `error` | whether it is stepping; the error that paused it |
 | `last_report` | the last epoch report |
 | `stats` | cumulative counts since start: epochs, requests, mutations, changes, groups, failures, peak workers, stage times, and `operators` per operator ID |
@@ -81,6 +88,7 @@ the native build's `{version, debug_assertions, arch, os}`.
 | Limit | Default | Bounds | Set with |
 | --- | --- | --- | --- |
 | `workers` | 4 | operators running at once | `Engine(...)` |
+| `isolate_failures` | `True` | retain failed operators' outputs and block only downstream consumers | `Engine(...)` |
 | `epoch_requests` | 128 | requests per epoch | `Engine(...)` |
 | `max_pending_requests` | 10,000 | accepted, unapplied requests | `Engine(...)` |
 | `retry_window` | 100,000 | retry identities remembered; must cover `max_pending_requests` | `Engine(...)` |
@@ -129,6 +137,7 @@ to recover.
 | `pending` | accepted, unapplied request payloads; deleted when applied |
 | `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
 | `state` | schema version, epoch, applied frontier, next sequence |
+| `operator_failures` | failure map changes by epoch, including recovery |
 | `stream_kinds` | which streams are sources and which derived; reserved forever |
 | `plans`, `definitions` | digests that keep plan IDs and operator versions immutable |
 | `epochs`, `activations`, `executions` | provenance; back the `epochs` feed |

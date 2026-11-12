@@ -68,7 +68,8 @@ pub struct ProcessorStatus {
     pub uptime_ns: u64,
 }
 
-/// One background driver per Engine. Failures pause the driver until retry().
+/// One background driver per Engine. Publication failures pause until retry();
+/// isolated operator failures are recorded in the committed snapshot instead.
 /// Drop stops after the current epoch; stop(true) also drains the accepted cut.
 /// Stop producers before draining. Do not also drive Engine::step() manually.
 pub struct Processor {
@@ -171,14 +172,15 @@ impl Processor {
         Ok(state.reports.drain(..).collect())
     }
 
-    /// Retry the same durable prefix after repairing its function/environment.
-    /// No accepted request is discarded or skipped.
+    /// Retry failed operators against current inputs, even with no pending
+    /// requests. Also resume a globally paused publication attempt.
     pub fn retry(&self) -> Result<()> {
         let mut state = self.control.0.lock().map_err(|_| Error::Poisoned)?;
         if state.stop || !state.running {
             return Err(invalid("processor is stopped"));
         }
         state.error = None;
+        self.engine.retry_operators();
         self.control.1.notify_all();
         Ok(())
     }

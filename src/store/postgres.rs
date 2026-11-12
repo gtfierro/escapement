@@ -132,6 +132,8 @@ impl Backend for Postgres {
             CREATE TABLE IF NOT EXISTS epochs (epoch BIGINT PRIMARY KEY, applied BIGINT NOT NULL);
             CREATE INDEX IF NOT EXISTS epochs_applied ON epochs (applied);
             CREATE TABLE IF NOT EXISTS activations (epoch BIGINT PRIMARY KEY, plan TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS operator_failures (epoch BIGINT PRIMARY KEY, failures TEXT NOT NULL);
+            UPDATE state SET schema_version={SCHEMA_VERSION} WHERE schema_version=8;
             CREATE TABLE IF NOT EXISTS executions (
                 epoch BIGINT NOT NULL, operator TEXT COLLATE "C" NOT NULL, version TEXT NOT NULL,
                 groups BIGINT NOT NULL, changed_rows BIGINT NOT NULL);
@@ -203,6 +205,14 @@ impl Backend for Postgres {
     fn plan(&self, epoch: u64) -> Result<Option<String>> {
         let row = self.client.borrow_mut().query_opt(
             "SELECT plan FROM activations WHERE epoch<=$1 ORDER BY epoch DESC LIMIT 1",
+            &[&int(epoch)?],
+        )?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?)
+    }
+
+    fn failures(&self, epoch: u64) -> Result<Option<String>> {
+        let row = self.client.borrow_mut().query_opt(
+            "SELECT failures FROM operator_failures WHERE epoch<=$1 ORDER BY epoch DESC LIMIT 1",
             &[&int(epoch)?],
         )?;
         Ok(row.map(|r| r.try_get(0)).transpose()?)
@@ -363,6 +373,12 @@ impl Backend for Postgres {
         let (epoch, applied) = (int(publication.epoch)?, int(publication.applied)?);
         tx.execute("DELETE FROM pending WHERE seq<=$1", &[&applied])?;
         tx.execute("INSERT INTO epochs VALUES ($1, $2)", &[&epoch, &applied])?;
+        if let Some(failures) = &publication.failures {
+            tx.execute(
+                "INSERT INTO operator_failures VALUES ($1, $2)",
+                &[&epoch, failures],
+            )?;
+        }
         if let Some(plan) = &publication.activated {
             tx.execute("INSERT INTO activations VALUES ($1, $2)", &[&epoch, plan])?;
         }

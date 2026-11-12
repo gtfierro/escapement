@@ -8,7 +8,11 @@ use duckdb::arrow::{
     record_batch::RecordBatch,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ops::Bound, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+    sync::Arc,
+};
 
 /// Signed UTC nanoseconds, with deterministic sample identity within a timestamp.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -854,11 +858,23 @@ pub struct StreamStats {
 pub struct Snapshot {
     pub epoch: u64,
     pub applied: u64,
+    /// Failed operators and consumers retaining their last successful outputs.
+    pub failures: BTreeMap<String, OperatorFailure>,
     /// Shared: snapshots are cloned per task and per read.
     pub plan: Option<Arc<Plan>>,
     /// Scheduling structures derived once from `plan` when it is activated.
     pub(crate) compiled: Option<Arc<CompiledPlan>>,
     pub(crate) streams: Streams,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorFailure {
+    /// Set on the operator whose evaluation failed; absent on blocked consumers.
+    pub error: Option<String>,
+    /// Failed ancestors, or this operator itself for an evaluation failure.
+    pub blocked_by: BTreeSet<String>,
+    /// First epoch since these outputs stopped being maintained.
+    pub since_epoch: u64,
 }
 
 /// Each stream's rows. Persistent, so that a snapshot copy, made per task and
@@ -1142,6 +1158,9 @@ pub struct EpochRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Explanation {
     pub epoch: u64,
+    /// A retained reading's derivation uses the inputs before this epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_since_epoch: Option<u64>,
     pub reading: Reading,
     /// None for source readings, which a request wrote directly.
     pub derivation: Option<Derivation>,
@@ -1247,6 +1266,8 @@ pub struct EngineStatus {
     pub accepted: u64,
     pub applied: u64,
     pub pending_requests: u64,
+    #[serde(default)]
+    pub failures: BTreeMap<String, OperatorFailure>,
     /// Since the engine opened: admission transactions committed, and the
     /// requests they admitted. Concurrent submissions share a transaction.
     #[serde(default)]

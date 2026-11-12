@@ -195,10 +195,12 @@ fn request_and_computation_limits_fail_without_partial_publication() {
     for limits in [
         Limits {
             max_input_rows: 1,
+            isolate_failures: false,
             ..Limits::default()
         },
         Limits {
             max_groups_per_operator: 1,
+            isolate_failures: false,
             ..Limits::default()
         },
     ] {
