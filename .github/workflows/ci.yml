@@ -101,9 +101,12 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
-      # test_client drives the target/debug/escapement command-line driver.
-      - run: cargo build --locked
+      # test_client drives the command-line driver. A release build reuses the
+      # DuckDB that uv sync just compiled; a debug one would compile it again.
+      - run: cargo build --release --locked --bin escapement
       - run: uv run --locked python -m unittest python.test_bindings python.test_client
+        env:
+          ESCAPEMENT_BIN: target/release/escapement
 
   msrv:
     name: Rust 1.89 (MSRV)
