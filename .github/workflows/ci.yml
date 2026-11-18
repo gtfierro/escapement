@@ -19,6 +19,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # DuckDB's bundled C++ with debug info, plus incremental state, fills a
+  # runner's disk once a job builds more than one profile. CI needs neither.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
   # Must match EMBEDDED_VERSION in tests/postgres.rs; it keys the binary cache.
   POSTGRES_EMBEDDED_VERSION: "18.7.0"
 
@@ -116,7 +121,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # No rust-cache: both steps build from the packaged sources, which a
+      # restored target directory doesn't help and only adds to the disk.
       - uses: astral-sh/setup-uv@v7
       - name: crates.io package builds from its own contents
         run: cargo publish --dry-run --locked -p escapement-core
