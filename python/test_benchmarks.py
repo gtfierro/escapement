@@ -5,6 +5,7 @@ from dataclasses import replace
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -97,7 +98,11 @@ class BenchmarkTest(unittest.TestCase):
             result = run(config, Path(directory) / "python")
             self.assertEqual(result["status"], "ok", result["error"])
             self.assertEqual(result["runtime"]["requests"], 2)
-            self.assertGreater(result["resources"]["children_cpu_s"], 0)
+            if sys.platform == "win32":
+                # Windows has no getrusage, so worker CPU is not measured.
+                self.assertIsNone(result["resources"]["children_cpu_s"])
+            else:
+                self.assertGreater(result["resources"]["children_cpu_s"], 0)
 
     def test_burst_deadlines_remain_fixed_when_producer_falls_behind(self):
         with tempfile.TemporaryDirectory() as directory:
