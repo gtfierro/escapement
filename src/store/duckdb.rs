@@ -141,14 +141,9 @@ impl DuckDb {
                 revision FROM changes{order}"
         );
         // Streamed: a materialized result would hold all of history again.
-        // Streaming needs the result schema up front, so take it from an empty run.
-        let schema = self
-            .db
-            .prepare(&format!("{sql} LIMIT 0"))?
-            .query_arrow([])?
-            .get_schema();
         let mut statement = self.db.prepare(&sql)?;
-        for batch in statement.stream_arrow([], schema)? {
+        for batch in statement.stream_arrow([])? {
+            let batch = batch?;
             let column = |i: usize| batch.column(i).as_ref();
             let (epoch, ordinal) = (
                 column(0).as_primitive::<UInt64Type>(),

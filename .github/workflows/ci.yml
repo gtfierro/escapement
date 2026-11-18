@@ -32,9 +32,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.13"
+      # The runner's python3 (3.12) has tomllib; uv isn't needed here.
       - name: Check versions agree
         run: python3 scripts/check_release.py
       - run: cargo fmt --all -- --check
@@ -98,6 +96,8 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
+      # test_client drives the target/debug/escapement command-line driver.
+      - run: cargo build --locked
       - run: uv run --locked python -m unittest python.test_bindings python.test_client
 
   msrv:
