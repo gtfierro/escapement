@@ -158,7 +158,7 @@ impl PythonPool {
                 let mut job = job;
                 job.queue_wait_ms = arrived.elapsed().as_secs_f64() * 1000.0;
                 python_telemetry::lock(&self.telemetry).waited(job.queue_wait_ms);
-                python_telemetry::lock(&self.telemetry).busy(worker.child.id());
+                python_telemetry::lock(&self.telemetry).busy(worker.pid);
                 return Ok(Lease {
                     pool: self,
                     worker: Some(worker),
@@ -196,7 +196,7 @@ impl PythonPool {
                 );
                 job.cold_start_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
                 python_telemetry::lock(&self.telemetry).startup(
-                    worker.as_ref().ok().map(|w| w.child.id()),
+                    worker.as_ref().ok().map(|w| w.pid),
                     job.cold_start_ms,
                     worker.is_ok(),
                 );
@@ -204,7 +204,7 @@ impl PythonPool {
                 match worker {
                     Ok(worker) => {
                         state.stats.spawned += 1;
-                        python_telemetry::lock(&self.telemetry).busy(worker.child.id());
+                        python_telemetry::lock(&self.telemetry).busy(worker.pid);
                         return Ok(Lease {
                             pool: self,
                             worker: Some(worker),
@@ -331,7 +331,7 @@ impl Drop for Lease<'_> {
         self.job.service_ms = self.job.prepare_ms + self.job.execution_ms;
         self.job.total_ms = self.job.service_ms + self.job.queue_wait_ms + self.job.cold_start_ms;
         self.job.returned = self.healthy;
-        python_telemetry::lock(&self.pool.telemetry).finished(worker.child.id(), self.job.clone());
+        python_telemetry::lock(&self.pool.telemetry).finished(worker.pid, self.job.clone());
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.healthy && self.generation == state.generation && !worker.expired(self.settings) {
             state.idle.push(worker);
@@ -351,11 +351,19 @@ struct Response {
     #[serde(rename = "type")]
     kind: String,
     id: Option<u64>,
+    /// The interpreter's own process ID, sent with "ready".
+    #[serde(default)]
+    pid: Option<u32>,
 }
 
 struct Worker {
     key: Key,
     child: Child,
+    /// The interpreter's process ID, which telemetry reports. It is the
+    /// child's own except on Windows, where a virtual environment's
+    /// python.exe is a launcher that runs the interpreter as its child, in a
+    /// job object that kills it with the launcher.
+    pid: u32,
     stdin: Option<ChildStdin>,
     replies: Option<mpsc::Receiver<std::result::Result<Response, String>>>,
     reader: Option<JoinHandle<()>>,
@@ -434,6 +442,7 @@ impl Worker {
         };
         let mut worker = Self {
             key,
+            pid: child.id(),
             child,
             stdin,
             replies: Some(receiver),
@@ -447,6 +456,10 @@ impl Worker {
         let ready = worker.response(&root, max_bytes, deadline)?;
         if ready.protocol != PROTOCOL || ready.kind != "ready" || ready.id.is_some() {
             return Err(Error::Execution("invalid worker handshake".into()));
+        }
+        if let Some(pid) = ready.pid.filter(|&pid| pid != worker.pid) {
+            python_telemetry::lock(&worker.telemetry).rename(worker.pid, pid);
+            worker.pid = pid;
         }
         Ok(worker)
     }
@@ -501,7 +514,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        python_telemetry::lock(&self.telemetry).remove(self.child.id());
+        python_telemetry::lock(&self.telemetry).remove(self.pid);
         terminate(&mut self.child);
         drop(self.stdin.take());
         drop(self.replies.take()); // Release a reader blocked on the bounded channel.
