@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # release.yml runs the same checks on the tagged commit before building.
+  workflow_call:
+
+concurrency:
+  # A called run gets its own group so it never cancels, or is cancelled by,
+  # the push run on the same commit.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match EMBEDDED_VERSION in tests/postgres.rs; it keys the binary cache.
+  POSTGRES_EMBEDDED_VERSION: "18.7.0"
+
+jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - name: Check versions agree
+        run: python3 scripts/check_release.py
+      - run: cargo fmt --all -- --check
+      - name: Clippy (workspace, all features)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Clippy (DuckDB store only)
+        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.13"
+      - name: Cache embedded PostgreSQL
+        uses: actions/cache@v4
+        with:
+          path: ~/.theseus
+          key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
+      - name: Build the Python extension into .venv
+        run: uv sync --locked
+      - name: Rust, PostgreSQL and Python-executor tests
+        # The PostgreSQL tests start an embedded server; the token lifts the
+        # GitHub rate limit on its first download.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo test --locked -- --include-ignored
+      - name: Python binding tests
+        run: >-
+          uv run --locked python -m unittest -v
+          python.test_bindings python.test_client python.test_benchmarks
+          python.test_live_example python.test_provenance_graph
+      - name: Examples
+        run: |
+          cargo run --locked --example demo
+          uv run --locked python examples/demo.py
+
+  python-versions:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The wheel is abi3 for 3.11+; check the oldest and newest.
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run --locked python -m unittest python.test_bindings python.test_client
+
+  msrv:
+    name: Rust 1.89 (MSRV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Library builds at the declared rust-version
+        run: cargo check --locked --lib --all-features
+
+  package:
+    name: Package dry run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v7
+      - name: crates.io package builds from its own contents
+        run: cargo publish --dry-run --locked -p escapement-core
+      - name: sdist builds a wheel from its own contents
+        # Without --sdist/--wheel, uv builds the sdist and then a wheel from it.
+        run: uv build --out-dir dist

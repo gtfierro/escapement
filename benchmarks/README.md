@@ -124,7 +124,7 @@ backlog together. A slow producer can miss its target without filling the inbox.
 | `plan.json` | Operators with their inputs, including Python artifact digest |
 | `requests.csv` | Offered batch deadlines, call entry/return, acceptance/rejection, receipt sequence and completion |
 | `epochs.jsonl` | Committed epoch frontiers, counts, stage times, per-operator times and evaluated groups |
-| `backlog.csv` | Sampled accepted/applied frontiers, pending requests and admission counters |
+| `backlog.csv` | Sampled accepted/applied frontiers, pending requests, admission counters and the number of failed operators |
 | `summary.json` | Rates, p50/p95/p99/max latency, counts, drain time, CPU/RSS, disk size and correctness result |
 
 All request and completion timestamps use the **same Rust monotonic clock**.

@@ -50,11 +50,12 @@ Declaring operators and plans is covered in
 ## Examples and tests
 
 ```sh
-cargo test --locked -- --include-ignored     # Rust suite plus the Python-dependent tests
+make test                                    # everything below, as CI runs it
+cargo test --locked -- --include-ignored     # Rust, PostgreSQL and Python-executor tests
 cargo run --locked --example demo            # eight-step correctness scenario in Rust
 uv run --locked python examples/demo.py      # the same scenario from Python
 uv run --locked python -m examples.live      # live RDF-selected DAG; Ctrl-C to stop
-uv run --locked python -m unittest discover -s python -p test_bindings.py
+uv run --locked python -m unittest python.test_bindings
 ```
 
 The [demos](examples/demo.rs) select temperature sensors from a Brick RDF
@@ -64,13 +65,19 @@ apply corrections, a graph change, late input, deletions, and a restart. The
 DAG, Python/Polars functions, and a consumer. Use `--ticks 12 --interval 0.25`
 for a finite run.
 
-`cargo test` alone runs the Rust-only suite. The Python-dependent tests are
-ignored unless requested and need `uv sync`. The PostgreSQL store is checked
-against DuckDB by `ESCAPEMENT_TEST_POSTGRES=postgres://... cargo test --locked
---features postgres --test postgres -- --ignored`, each test in a new schema of
-that database. Dependencies are pinned in
-`Cargo.lock` and `uv.lock`. This slice was tested with Rust 1.99 and Python 3.13
-on macOS.
+`cargo test` runs the Rust suite, including the PostgreSQL store checked
+against DuckDB. Those tests start a throwaway PostgreSQL 18 server with
+[postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded). The
+first run downloads the server into `~/.theseus` (set `GITHUB_TOKEN` if GitHub
+rate-limits it); later runs work offline. To use your own server instead, set
+`ESCAPEMENT_TEST_POSTGRES=postgres://user@host/db`; each test makes a new
+schema there. The embedded server will not start as root, as in some
+containers, so use your own server there. The Python-executor tests are
+ignored unless requested with `--include-ignored`, and need `uv sync`.
+Dependencies are pinned in `Cargo.lock` and `uv.lock`. CI runs the tests on
+Linux, macOS and Windows, checks that the library builds with Rust 1.89 (the
+minimum supported version), and tests the bindings on Python 3.11 and 3.14.
+[RELEASING.md](RELEASING.md) covers cutting a release.
 
 The [load experiments](benchmarks/README.md) provide seeded fanout, chain, burst,
 backfill, and ingestion workloads, with sweeps and result checks:

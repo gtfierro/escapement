@@ -34,7 +34,8 @@ Share an `Engine` across threads with `Arc`. Dropping it releases the database.
 The executor runs functions. `NativeExecutor` runs only native functions;
 `PythonExecutor` runs both. `Limits` holds every [limit](operations.md#tuning),
 and is the only way to set the ones Python does not expose. A PostgreSQL store
-needs the `postgres` cargo feature.
+needs the `postgres` cargo feature, which is on by default; depend on
+`escapement-core` with `default-features = false` for the DuckDB store alone.
 
 ## Command-line driver
 

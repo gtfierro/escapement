@@ -775,6 +775,7 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyAny>> {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<Engine>()?;
     module.add_class::<Processor>()?;
     module.add_class::<Receipt>()?;

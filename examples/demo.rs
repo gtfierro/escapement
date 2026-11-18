@@ -15,10 +15,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .first()
         .map(PathBuf::from)
         .unwrap_or_else(|| directory.path().join("demo.duckdb"));
-    let python = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python"));
+    let python = args.get(1).map(PathBuf::from).unwrap_or_else(venv_python);
     let open = || {
         // PythonExecutor invokes our Polars functions in Arrow worker processes.
         // The Rust core owns persistence and scheduling; workers only compute.

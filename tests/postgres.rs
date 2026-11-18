@@ -1,42 +1,112 @@
 //! The PostgreSQL store against the DuckDB one. Each test runs in a new
-//! schema of the database named by ESCAPEMENT_TEST_POSTGRES, for example
-//! postgres://postgres@localhost:5432/escapement_test.
+//! schema. ESCAPEMENT_TEST_POSTGRES names an existing database, for example
+//! postgres://postgres@localhost:5432/escapement_test; without it the tests
+//! start a throwaway server with postgresql_embedded, whose binaries are
+//! downloaded once into ~/.theseus (set GITHUB_TOKEN to lift the download rate
+//! limit).
 #![cfg(feature = "postgres")]
 #[path = "../examples/support/mod.rs"]
 mod support;
 use escapement_core::*;
+use postgresql_embedded::{VersionReq, blocking::PostgreSQL};
 use std::{
+    ops::Deref,
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
 use support::*;
 
-const IGNORED: &str = "requires PostgreSQL; ESCAPEMENT_TEST_POSTGRES=<url> cargo test --features postgres --test postgres -- --ignored";
+/// The embedded server's version, exact so a cached install is used offline.
+const EMBEDDED_VERSION: &str = "=18.7.0";
 
-fn base_url() -> String {
-    std::env::var("ESCAPEMENT_TEST_POSTGRES").expect(IGNORED)
+/// Where the tests' schemas live; an embedded server stops with its last user.
+enum Server {
+    External(String),
+    Embedded {
+        url: String,
+        _server: Box<PostgreSQL>,
+    },
 }
 
-/// A URL whose search_path is a new, empty schema.
-fn database() -> String {
+impl Server {
+    fn url(&self) -> &str {
+        match self {
+            Server::External(url) | Server::Embedded { url, .. } => url,
+        }
+    }
+}
+
+/// The server shared by the tests running now. Holding it in a Weak lets the
+/// last test to finish drop, and so stop, an embedded server.
+fn server() -> Arc<Server> {
+    static CURRENT: Mutex<Weak<Server>> = Mutex::new(Weak::new());
+    let mut current = CURRENT.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(server) = current.upgrade() {
+        return server;
+    }
+    let server = Arc::new(match std::env::var("ESCAPEMENT_TEST_POSTGRES") {
+        Ok(url) => Server::External(url),
+        Err(_) => {
+            let settings = postgresql_embedded::Settings {
+                version: VersionReq::parse(EMBEDDED_VERSION).unwrap(),
+                ..Default::default()
+            };
+            let mut server = PostgreSQL::new(settings);
+            server
+                .setup()
+                .expect("install the embedded PostgreSQL server");
+            server
+                .start()
+                .expect("start the embedded PostgreSQL server");
+            Server::Embedded {
+                url: server.settings().url("postgres"),
+                _server: Box::new(server),
+            }
+        }
+    });
+    *current = Arc::downgrade(&server);
+    server
+}
+
+/// A URL whose search_path is a new, empty schema, valid while it is held.
+struct Database {
+    url: String,
+    _server: Arc<Server>,
+}
+
+impl Deref for Database {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.url
+    }
+}
+
+fn with_search_path(base: &str, schema: &str) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{separator}options=-csearch_path%3D{schema}")
+}
+
+fn database() -> Database {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let base = base_url();
+    let server = server();
     let schema = format!(
         "escapement_test_{}_{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let mut client = postgres::Client::connect(&base, postgres::NoTls).unwrap();
+    let mut client = postgres::Client::connect(server.url(), postgres::NoTls).unwrap();
     client
         .batch_execute(&format!(
             "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
         ))
         .unwrap();
-    let separator = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{separator}options=-csearch_path%3D{schema}")
+    Database {
+        url: with_search_path(server.url(), &schema),
+        _server: server,
+    }
 }
 
 fn connect(url: &str) -> postgres::Client {
@@ -124,7 +194,6 @@ fn same_history(engine: &Engine, expected: &serde_json::Value) {
 }
 
 #[test]
-#[ignore = "requires PostgreSQL"]
 fn postgres_history_matches_duckdb_and_survives_reopening() {
     let directory = tempfile::tempdir().unwrap();
     let duckdb = directory.path().join("data.duckdb");
@@ -147,11 +216,10 @@ fn postgres_history_matches_duckdb_and_survives_reopening() {
 }
 
 #[test]
-#[ignore = "requires PostgreSQL"]
 fn one_engine_owns_a_postgres_schema() {
     let url = database();
     let engine = open(&url, Limits::default());
-    let second = Engine::open(&url, Limits::default(), Arc::new(NativeExecutor));
+    let second = Engine::open(&*url, Limits::default(), Arc::new(NativeExecutor));
     assert!(
         matches!(&second, Err(Error::Invalid(message)) if message.contains("already owned")),
         "{:?}",
@@ -164,13 +232,9 @@ fn one_engine_owns_a_postgres_schema() {
 }
 
 #[test]
-#[ignore = "requires PostgreSQL"]
 fn a_missing_schema_is_an_error() {
-    let url = format!(
-        "{}{}options=-csearch_path%3Descapement_no_such_schema",
-        base_url(),
-        if base_url().contains('?') { '&' } else { '?' }
-    );
+    let server = server();
+    let url = with_search_path(server.url(), "escapement_no_such_schema");
     let error = Engine::open(&url, Limits::default(), Arc::new(NativeExecutor)).err();
     assert!(
         matches!(&error, Some(Error::Invalid(message)) if message.contains("no existing schema")),
@@ -193,7 +257,6 @@ fn crash_worker() {
 }
 
 #[test]
-#[ignore = "requires PostgreSQL"]
 fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
     for phase in ["before", "after"] {
         let url = database();
@@ -207,7 +270,7 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         drop(engine);
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_worker", "--nocapture"])
-            .env("ESCAPEMENT_TEST_POSTGRES_STORE", &url)
+            .env("ESCAPEMENT_TEST_POSTGRES_STORE", &*url)
             .env("ESCAPEMENT_TEST_PHASE", phase)
             .output()
             .unwrap();
@@ -235,7 +298,6 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
 }
 
 #[test]
-#[ignore = "requires PostgreSQL"]
 fn retry_identities_and_payloads_are_bounded() {
     let url = database();
     let limits = Limits {

@@ -11,6 +11,16 @@ use std::{
     path::Path,
 };
 
+/// The interpreter `uv sync` puts in the repository's virtual environment.
+pub fn venv_python() -> std::path::PathBuf {
+    let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join(".venv");
+    if cfg!(windows) {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    }
+}
+
 pub const MINUTE: i64 = 60_000_000_000;
 // Signed UTC nanoseconds: 600 minutes after Unix epoch = 1970-01-01 10:00 UTC.
 // All demonstration readings fall into the five-minute [10:00, 10:05) bucket.

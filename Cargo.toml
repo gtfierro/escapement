@@ -1,14 +1,33 @@
 [package]
 name = "escapement-core"
-version = "0.1.0"
-edition = "2024"
 description = "An atomic-epoch materialized view engine for contextual time series"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["time-series", "materialized-view", "incremental", "duckdb", "sensors"]
+categories = ["database-implementations", "science"]
+# The crate is the engine; docs, benchmarks, slides and Python sources stay in
+# the repository. worker.py is embedded by src/ with include_str!.
+include = ["/src/**", "/python/worker.py", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [workspace]
 members = ["bindings/python"]
 default-members = ["."]
 resolver = "3"
+
+# One version for the crate and the Python wheel; pyproject.toml reads it from
+# bindings/python/Cargo.toml.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "BSD-3-Clause"
+repository = "https://github.com/gtfierro/escapement"
+authors = ["Gabe Fierro"]
 
 [dependencies]
 libc = "0.2"
@@ -23,12 +42,19 @@ imbl = "6"
 postgres = { version = "0.19", optional = true }
 
 [features]
+default = ["postgres"]
 # A PostgreSQL store, opened with a postgres:// URL in place of a database path.
+# On by default so a URL works the same from Rust as from the Python wheel;
+# `default-features = false` builds the DuckDB store alone.
 postgres = ["dep:postgres"]
 
 [dev-dependencies]
 # Examples and tests resolve their RDF fixture into operator inputs; the core does not.
 oxigraph = { version = "=0.5.11", default-features = false }
+# tests/postgres.rs starts a throwaway PostgreSQL server when
+# ESCAPEMENT_TEST_POSTGRES does not name one. Binaries download once into
+# ~/.theseus; rustls avoids a system OpenSSL on every platform.
+postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
 
 [profile.dev]
 debug = 1

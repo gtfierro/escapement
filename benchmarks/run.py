@@ -41,7 +41,10 @@ class Collector:
         now = self.processor.clock_ns()
         if force or now >= self.next_sample_ns:
             status = self.processor.status()
-            self.samples.append({"clock_ns": now, **status["engine"]})
+            # Isolated failures are a per-operator map; the backlog keeps a count.
+            engine = dict(status["engine"])
+            failures = engine.pop("failures", {})
+            self.samples.append({"clock_ns": now, **engine, "failed_operators": len(failures)})
             self.next_sample_ns = now + self.interval_ns
             if status["error"]:
                 raise RuntimeError(status["error"])
@@ -308,7 +311,7 @@ def run(config, output, *, keep_database=False, progress=False):
     fields = ["batch", "rows", "scheduled_ns", "started_ns", "returned_ns", "sequence", "rejected", "completed_ns"]
     write_csv(output / "requests.csv", requests, fields)
     backlog = ["clock_ns", "epoch", "accepted", "applied", "pending_requests",
-               "admission_commits", "admitted_requests"]
+               "admission_commits", "admitted_requests", "failed_operators"]
     write_csv(output / "backlog.csv", samples, backlog)
     with (output / "epochs.jsonl").open("w") as handle:
         for item in reports:
