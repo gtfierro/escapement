@@ -97,6 +97,7 @@ the native build's `{version, debug_assertions, arch, os}`.
 | --- | --- | --- | --- |
 | `workers` | 4 | operators running at once | `Engine(...)` |
 | `isolate_failures` | `True` | retain failed operators' outputs and block only downstream consumers | `Engine(...)` |
+| `stage_rebuilds` | `False` | use Parquet staging for eligible DuckDB activations | `Engine(...)` or Rust `Limits` |
 | `epoch_requests` | 128 | requests per epoch | `Engine(...)` |
 | `max_pending_requests` | 10,000 | accepted, unapplied requests | `Engine(...)` |
 | `retry_window` | 100,000 | retry identities remembered; must cover `max_pending_requests` | `Engine(...)` |
@@ -142,6 +143,7 @@ to recover.
 | --- | --- |
 | `request_log`, `request_mutations` | DuckDB request headers and typed commands in request and mutation order |
 | `derived_versions` | DuckDB derived versions and tombstones newer than the last seal |
+| `staged_blocks` | DuckDB published Parquet replacements awaiting a seal |
 | `block_directory`, `sealed` | DuckDB's immutable Parquet paths and the epoch they cover |
 | `pending`, `changes` | PostgreSQL unapplied requests and signed row changes |
 | `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
@@ -161,7 +163,7 @@ current. Once an identity rotates out, the engine accepts it again as a
 new request.
 
 Use `engine.query` and `engine.versions` for current and historical reads.
-New DuckDB stores use schema version 11. Opening a DuckDB store from an
+New DuckDB stores use schema version 12. Opening a DuckDB store from an
 earlier schema requires the engine version that created it. PostgreSQL
 uses schema version 9 and upgrades version 8 on open.
 
@@ -178,3 +180,17 @@ continues.
 Keep the database and its adjacent `<database>.blocks` directory together
 when moving or backing up a sealed store. Take the copy while the engine is
 closed.
+
+## Large plan rebuilds
+
+Set `Limits::stage_rebuilds` in Rust or pass `stage_rebuilds=True` to
+the Python `Engine` for file-backed DuckDB. The staging path applies
+when every operator in an activated plan is new or redefined, uses a
+pointwise or fixed window, and evaluates windows independently.
+The staging path processes operators one at a time in dependency order.
+The activation publishes its output and synchronous consumers in one epoch.
+It holds the applied frontier until that commit.
+
+For staged rebuilds, the group and input-row limits size batches, and
+each window must fit the input- and output-row limits. Other epochs
+use the regular evaluator and its per-operator limits.

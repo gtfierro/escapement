@@ -309,7 +309,7 @@ impl Backend for Postgres {
 
     fn publish(
         &mut self,
-        publication: &Publication<'_>,
+        publication: &mut Publication<'_>,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut tx = self.client.get_mut().transaction()?;

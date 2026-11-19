@@ -286,7 +286,7 @@ fn seal_rewrites_a_corrected_day_without_losing_versions_or_pending_requests() {
     let schema: u32 = db
         .query_row("SELECT schema_version FROM state", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 11);
+    assert_eq!(schema, 12);
     drop(db);
     let engine = open(&path);
     assert_eq!(engine.versions(A, Range::default()).unwrap(), history);

@@ -3,8 +3,9 @@
 Status for Linux and DuckDB, November 2026. The synchronous scheduler
 uses Rayon for operators and independent window preparation. It batches
 execution and exposes active-epoch progress. The Python executor supports
-a per-process Linux address-space ceiling. Staged publication, cached
-refresh, and background admission are still design work. See the
+a per-process Linux address-space ceiling. Full plan rebuilds can opt
+into staged publication for independent pointwise and fixed windows.
+Cached refresh and background admission are still design work. See the
 [storage design](storage-0.2.md) for the log, blocks, versions, and snapshots.
 
 ## Two problems
@@ -115,12 +116,16 @@ epoch takes as long as the work takes, and everything else waits behind it.
   each operator whether it is waiting, running or done, with the windows
   evaluated out of the windows found so far, and the event time reached.
 
-The current evaluator batches the executor's inputs and outputs. It still
-collects affected keys and stages changes in memory, so the existing
-per-operator capacity limits still apply.
+On file-backed DuckDB, `stage_rebuilds` enables streaming for activations
+whose operators are all new or redefined and use independent pointwise or
+fixed windows. It discovers groups in event-time order, writes completed
+rows to private Parquet files, and reads those files for downstream
+operators in the same epoch. Group and input-row limits size evaluation
+batches. A single window must fit the input- and output-row limits.
+The regular evaluator still applies per-operator limits to other epochs.
 
-The limits on windows and rows per operator stop being reasons to fail an
-epoch. They become the batch size.
+The longer-term target applies batching and staging to more epoch shapes,
+including incremental, rolling, and sequential work.
 
 An operator whose consumers can use its last complete result can be marked
 cached.

@@ -16,8 +16,10 @@ mod duckdb;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod seal;
+pub(crate) mod stage;
 use archive::Archive;
 use seal::{PreparedSeal, SealPlan};
+use stage::{StagedBlock, Staging};
 
 // Replay the durable changes into versioned day partitions. Live and
 // historical reads select the visible version from the same partitions.
@@ -31,7 +33,7 @@ use seal::{PreparedSeal, SealPlan};
 #[cfg(feature = "postgres")]
 const POSTGRES_SCHEMA_VERSION: u32 = 9;
 // DuckDB replays source requests and derived versions after the last seal.
-const DUCKDB_SCHEMA_VERSION: u32 = 11;
+const DUCKDB_SCHEMA_VERSION: u32 = 12;
 
 /// A stored reading from its value and text columns, exactly one of them set.
 fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
@@ -139,6 +141,7 @@ struct Publication<'a> {
     applied: u64,
     changes: &'a [Change],
     kinds: &'a HashMap<String, &'static str>,
+    staged: &'a mut [StagedBlock],
     /// Operators that evaluated at least one group.
     executions: Vec<&'a Execution>,
     /// The activated plan's JSON.
@@ -173,7 +176,7 @@ trait Backend: Send {
     /// calls `before_commit` last.
     fn publish(
         &mut self,
-        publication: &Publication<'_>,
+        publication: &mut Publication<'_>,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
     /// `epochs` rows after `after`: epoch and applied frontier.
@@ -243,10 +246,10 @@ impl Replay {
         epoch: u64,
         row: Option<model::Row>,
     ) -> Result<()> {
-        let rows = self
-            .streams
-            .get_mut(stream)
-            .ok_or_else(|| invalid("change feed changed while opening"))?;
+        let rows = match self.streams.get_mut(stream) {
+            Some(rows) => rows,
+            None => self.streams.entry(stream.to_owned()).or_default(),
+        };
         let bytes = self.bytes.entry(epoch).or_default();
         *bytes += version_bytes(row.as_ref().map(|row| &row.data));
         // A correction retracts and then inserts the same key in the same epoch.
@@ -693,27 +696,36 @@ impl Store {
 
     pub fn publish(
         &mut self,
-        mut snapshot: Snapshot,
+        evaluation: crate::scheduler::Evaluation,
         changes: &[Change],
-        executions: &[Execution],
         activated: bool,
         request_bytes: usize,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let crate::scheduler::Evaluation {
+            mut snapshot,
+            executions,
+            mut staged,
+            ..
+        } = evaluation;
         if snapshot.sealed_through != self.snapshot.sealed_through {
             // An epoch may have started before a concurrent seal swapped its
             // base. Preserve that seal's storage changes in the new snapshot.
             snapshot.publish_versions(&self.snapshot, changes)?;
+            for block in &staged {
+                block.install(&mut snapshot);
+            }
         }
         let activated = match &snapshot.plan {
             Some(plan) if activated => Some(serde_json::to_string(plan)?),
             _ => None,
         };
-        let publication = Publication {
+        let mut publication = Publication {
             epoch: snapshot.epoch,
             applied: snapshot.applied,
             changes,
             kinds: &self.kinds,
+            staged: &mut staged,
             // Operators with nothing to evaluate add no history.
             executions: executions.iter().filter(|e| e.groups > 0).collect(),
             activated,
@@ -723,7 +735,7 @@ impl Store {
         };
         // Used by recovery tests at the actual transaction boundary, after writes.
         let mut before_commit = Some(before_commit);
-        self.backend.publish(&publication, &mut || {
+        self.backend.publish(&mut publication, &mut || {
             before_commit.take().map_or(Ok(()), |hook| hook())
         })?;
         let mut keys = EpochKeys::new();
@@ -732,6 +744,12 @@ impl Store {
             .add(snapshot.epoch, bytes, Some(Instant::now()));
         if !keys.is_empty() {
             self.epoch_keys.insert(snapshot.epoch, Arc::new(keys));
+        }
+        if !staged.is_empty() {
+            let archive = Arc::make_mut(&mut self.archive);
+            for block in staged {
+                archive.add_staged(&block.stream, block.day, snapshot.epoch, block.block);
+            }
         }
         self.snapshot = snapshot;
         while self
@@ -780,7 +798,20 @@ impl Store {
             directory: directory.to_owned(),
             epoch_keys: self.epoch_keys.clone(),
             sealed,
+            staged_days: self
+                .archive
+                .staged
+                .iter()
+                .flat_map(|(stream, days)| days.keys().map(|day| (stream.clone(), *day)))
+                .collect(),
         }))
+    }
+
+    pub fn staging(&self) -> Option<Staging> {
+        Some(Staging {
+            directory: self.backend.seal_directory()?.to_owned(),
+            cache: self.archive.cache.clone(),
+        })
     }
 
     pub fn supports_sealing(&self) -> bool {
@@ -832,6 +863,10 @@ impl Store {
         archive.sealed = seal.epoch;
         self.snapshot.sealed_through = seal.epoch;
         for (stream, day, file, summary) in &seal.files {
+            if archive.staged_through(stream, *day) > seal.epoch {
+                continue;
+            }
+            archive.clear_staged(stream, *day);
             let block = archive.add(stream, *day, file.to_path_buf(), summary.clone());
             let partition = self
                 .snapshot
@@ -943,7 +978,13 @@ impl HistoryRead {
             };
             let through = candidate.saturating_add(63).min(self.archive.sealed);
             for (at, keys) in self.archive.keys(candidate, through, None)? {
-                self.append_changes(&keys, at, (epoch, ordinal), limit, &mut changes)?;
+                self.append_changes(
+                    epoch_slots(&keys).map(Ok),
+                    at,
+                    (epoch, ordinal),
+                    limit,
+                    &mut changes,
+                )?;
                 if changes.len() == limit {
                     return Ok(changes);
                 }
@@ -953,43 +994,68 @@ impl HistoryRead {
             };
             first = next;
         }
-        for (&at, keys) in self.epoch_keys.range(epoch..) {
+        let mut next = epoch.max(self.archive.sealed.saturating_add(1));
+        while next <= self.snapshot.epoch {
+            let indexed = self.epoch_keys.range(next..).next().map(|(&at, _)| at);
+            let staged = self.archive.next_staged_candidate(next);
+            let Some(at) = indexed.into_iter().chain(staged).min() else {
+                break;
+            };
+            let mut memory = self
+                .epoch_keys
+                .get(&at)
+                .into_iter()
+                .flat_map(|keys| epoch_slots(keys))
+                .filter(|(stream, slot)| {
+                    self.archive.staged_through(stream, model::bucket(*slot)) < at
+                })
+                .peekable();
+            let mut files = self.archive.staged_slots(at).peekable();
+            let keys = std::iter::from_fn(|| match (memory.peek(), files.peek()) {
+                (_, Some(Err(_))) => files.next(),
+                (Some(left), Some(Ok(right))) if left < right => memory.next().map(Ok),
+                (_, Some(Ok(_))) => files.next(),
+                (_, None) => memory.next().map(Ok),
+            });
             self.append_changes(keys, at, (epoch, ordinal), limit, &mut changes)?;
             if changes.len() == limit {
                 break;
             }
+            let Some(after) = at.checked_add(1) else {
+                break;
+            };
+            next = after;
         }
         Ok(changes)
     }
 
-    fn append_changes(
+    fn append_changes<'a>(
         &self,
-        keys: &EpochKeys,
+        keys: impl Iterator<Item = Result<(&'a str, Slot)>>,
         epoch: u64,
         cursor: (u64, u64),
         limit: usize,
         changes: &mut Vec<Change>,
     ) -> Result<()> {
         let mut ordinal = 0;
-        for (stream, slots) in keys {
-            for &slot in slots {
-                let before = self.snapshot.row_at(stream, slot, epoch - 1)?;
-                let after = self.snapshot.row_at(stream, slot, epoch)?;
-                for (weight, row) in [(-1, before), (1, after)] {
-                    let Some(row) = row else { continue };
-                    if (epoch, ordinal) > cursor {
-                        changes.push(Change {
-                            epoch,
-                            ordinal,
-                            weight,
-                            row: row.into_reading(stream, slot),
-                        });
-                        if changes.len() == limit {
-                            return Ok(());
-                        }
+        for key in keys {
+            let (stream, slot) = key?;
+            let before = self.snapshot.row_at(stream, slot, epoch - 1)?;
+            let after = self.snapshot.row_at(stream, slot, epoch)?;
+            for (weight, row) in [(-1, before), (1, after)] {
+                let Some(row) = row else { continue };
+                if (epoch, ordinal) > cursor {
+                    changes.push(Change {
+                        epoch,
+                        ordinal,
+                        weight,
+                        row: row.into_reading(stream, slot),
+                    });
+                    if changes.len() == limit {
+                        return Ok(());
                     }
-                    ordinal += 1;
                 }
+                ordinal += 1;
             }
         }
         Ok(())
@@ -1014,11 +1080,8 @@ impl HistoryRead {
             .flatten()
             .map(|slot| slot.0)
             .collect();
-        if after < self.archive.sealed {
-            for (_, mut keys) in
-                self.archive
-                    .keys(after + 1, through.min(self.archive.sealed), Some(stream))?
-            {
+        if after < self.archive.sealed || !self.archive.staged.is_empty() {
+            for (_, mut keys) in self.archive.keys(after + 1, through, Some(stream))? {
                 if let Some(slots) = keys.remove(stream) {
                     times.extend(slots.into_iter().map(|slot| slot.0));
                 }
@@ -1026,6 +1089,11 @@ impl HistoryRead {
         }
         Ok(times.into_iter().collect())
     }
+}
+
+fn epoch_slots(keys: &EpochKeys) -> impl Iterator<Item = (&str, Slot)> {
+    keys.iter()
+        .flat_map(|(stream, slots)| slots.iter().map(move |slot| (stream.as_str(), *slot)))
 }
 
 /// Records `stream` in `reserved` as `kind` unless `kinds` already holds it,

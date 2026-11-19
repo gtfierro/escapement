@@ -316,26 +316,35 @@ impl Chunk {
             .ok_or_else(|| invalid("a block needs at least one row group"))??;
         // Text can first appear in any group, so the streaming schema always
         // has a nullable text column.
-        let batch = first.batch(true)?;
-        let mut writer =
-            ArrowWriter::try_new_with_options(output, batch.schema(), Self::writer_options()?)?;
-        writer.write(&batch)?;
-        writer.flush()?;
+        let mut writer = first.streaming_writer(output)?;
+        first.write_group(&mut writer)?;
         completed(&first);
         let mut previous = first.last_slot();
-        drop(batch);
         drop(first);
         for group in groups {
             let group = group?;
             if previous >= group.first_slot() {
                 return Err(invalid("block groups overlap or are out of order"));
             }
-            writer.write(&group.batch(true)?)?;
-            writer.flush()?;
+            group.write_group(&mut writer)?;
             completed(&group);
             previous = group.last_slot();
         }
         writer.close()?;
+        Ok(())
+    }
+
+    pub(crate) fn streaming_writer<W: Write + Send>(&self, output: W) -> Result<ArrowWriter<W>> {
+        Ok(ArrowWriter::try_new_with_options(
+            output,
+            self.batch(true)?.schema(),
+            Self::writer_options()?,
+        )?)
+    }
+
+    pub(crate) fn write_group(&self, writer: &mut ArrowWriter<impl Write + Send>) -> Result<()> {
+        writer.write(&self.batch(true)?)?;
+        writer.flush()?;
         Ok(())
     }
 

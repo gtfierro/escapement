@@ -9,6 +9,7 @@ use std::{
     },
     time::Instant,
 };
+pub(crate) mod rebuild;
 
 /// Keys changed in this epoch, by stream. A key may have changed and changed
 /// back; consumers compare old and new rows, so extra keys cost only work.
@@ -1126,6 +1127,7 @@ pub(crate) struct Evaluation {
     pub peak_workers: usize,
     pub operator_ms: BTreeMap<String, f64>,
     pub operator_input_rows: BTreeMap<String, usize>,
+    pub staged: Vec<crate::store::stage::StagedBlock>,
 }
 
 /// Completion, including zero delta, releases every dependent node.
@@ -1160,6 +1162,7 @@ pub(crate) fn evaluate(
             peak_workers: 0,
             operator_ms: BTreeMap::new(),
             operator_input_rows: BTreeMap::new(),
+            staged: Vec::new(),
         });
     };
     progress.plan(&plan);
@@ -1308,17 +1311,7 @@ pub(crate) fn evaluate(
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    if limits.isolate_failures
-                        && matches!(
-                            &error,
-                            Error::Execution(_)
-                                | Error::Invalid(_)
-                                | Error::Capacity(_)
-                                | Error::Io(_)
-                                | Error::Arrow(_)
-                                | Error::Json(_)
-                        )
-                    {
+                    if limits.isolate_failures && isolatable(&error) {
                         let op = &plan.operators[index];
                         let failure = OperatorFailure {
                             error: Some(error.to_string()),
@@ -1352,7 +1345,20 @@ pub(crate) fn evaluate(
         peak_workers: peak,
         operator_ms,
         operator_input_rows,
+        staged: Vec::new(),
     })
+}
+
+fn isolatable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Execution(_)
+            | Error::Invalid(_)
+            | Error::Capacity(_)
+            | Error::Io(_)
+            | Error::Arrow(_)
+            | Error::Json(_)
+    )
 }
 
 /// Discard this attempt, including activation clears, for the retained ports.

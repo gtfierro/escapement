@@ -589,7 +589,7 @@ impl RowHistory {
             }))
     }
 
-    fn into_versions(self) -> impl Iterator<Item = (RowVersion, Option<u64>)> {
+    pub(crate) fn into_versions(self) -> impl Iterator<Item = (RowVersion, Option<u64>)> {
         let mut index = 0;
         std::iter::from_fn(move || {
             let earlier = self.earlier.as_deref();
@@ -1069,7 +1069,7 @@ impl Partition {
             .filter(move |_| !matches!(bounds, (Bound::Included(from), Bound::Excluded(to)) if from >= to))
     }
 
-    fn histories(
+    pub(crate) fn histories(
         &self,
         bounds: (Bound<Slot>, Bound<Slot>),
     ) -> impl DoubleEndedIterator<Item = Result<(Slot, RowHistory)>> {

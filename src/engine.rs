@@ -59,6 +59,9 @@ pub struct Limits {
     pub max_input_rows: usize,
     pub max_output_rows: usize,
     pub max_groups_per_operator: usize,
+    /// Stage full activations of independent pointwise or fixed operators
+    /// on file-backed DuckDB stores.
+    pub stage_rebuilds: bool,
     /// Automatic sealing while a Processor drives a file-backed DuckDB store.
     pub seal_policy: Option<SealPolicy>,
 }
@@ -78,6 +81,7 @@ impl Default for Limits {
             max_input_rows: 1_000_000,
             max_output_rows: 1_000_000,
             max_groups_per_operator: 100_000,
+            stage_rebuilds: false,
             seal_policy: Some(SealPolicy::default()),
         }
     }
@@ -459,12 +463,16 @@ impl Engine {
         started: Instant,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Option<EpochReport>> {
-        let (old, requests) = {
+        let (old, requests, staging) = {
             let store = self.store()?;
             let failed = self.failed.load(Ordering::SeqCst);
             (
                 store.snapshot.clone(),
                 store.prefix(self.limits.epoch_requests, failed)?,
+                self.limits
+                    .stage_rebuilds
+                    .then(|| store.staging())
+                    .flatten(),
             )
         };
         let retry = self.retry_operators.swap(false, Ordering::SeqCst);
@@ -505,7 +513,17 @@ impl Engine {
                 }
             }
         }
-        if activated && let Some(plan) = &candidate.plan {
+        let staging = staging.filter(|_| {
+            activated
+                && candidate
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| scheduler::rebuild::eligible(&old, plan))
+        });
+        if staging.is_none()
+            && activated
+            && let Some(plan) = &candidate.plan
+        {
             // Redefined and removed operators lose their outputs, which also
             // handles changed ports and bucket geometry without stale keys.
             for stream in scheduler::cleared_streams(old.plan.as_deref(), plan) {
@@ -517,18 +535,17 @@ impl Engine {
                 }
             }
         }
-        let mut evaluated = match scheduler::evaluate(
-            &old,
-            candidate,
-            delta,
-            EvaluationContext {
-                executor: self.executor.as_ref(),
-                limits: &self.limits,
-                progress: &self.progress,
-            },
-            &self.execution_pool,
-            retry,
-        ) {
+        let context = EvaluationContext {
+            executor: self.executor.as_ref(),
+            limits: &self.limits,
+            progress: &self.progress,
+        };
+        let result = if let Some(staging) = staging {
+            scheduler::rebuild::evaluate(&old, candidate, delta, context, &staging)
+        } else {
+            scheduler::evaluate(&old, candidate, delta, context, &self.execution_pool, retry)
+        };
+        let mut evaluated = match result {
             Ok(evaluated) => evaluated,
             Err(error) => {
                 self.executor.reset();
@@ -537,15 +554,23 @@ impl Engine {
         };
         let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta)?;
         evaluated.snapshot.publish_versions(&old, &changes)?;
+        for block in &evaluated.staged {
+            block.install(&mut evaluated.snapshot);
+        }
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
             applied: evaluated.snapshot.applied,
-            changes: changes.len(),
+            changes: changes.len()
+                + evaluated
+                    .staged
+                    .iter()
+                    .map(|block| block.changes)
+                    .sum::<usize>(),
             peak_workers: evaluated.peak_workers,
             requests: request_count,
             source_mutations,
-            operator_ms: evaluated.operator_ms,
-            operator_input_rows: evaluated.operator_input_rows,
+            operator_ms: std::mem::take(&mut evaluated.operator_ms),
+            operator_input_rows: std::mem::take(&mut evaluated.operator_input_rows),
             executions: evaluated.executions.clone(),
             timings: EpochTimings {
                 prepare_ms,
@@ -554,14 +579,9 @@ impl Engine {
             },
         };
         let publish_started = Instant::now();
-        let publication = self.store()?.publish(
-            evaluated.snapshot,
-            &changes,
-            &evaluated.executions,
-            activated,
-            request_bytes,
-            before_commit,
-        );
+        let publication =
+            self.store()?
+                .publish(evaluated, &changes, activated, request_bytes, before_commit);
         if let Err(error) = publication {
             self.executor.reset();
             return Err(error);
@@ -776,6 +796,7 @@ fn normalize_plan(plan: &mut Plan) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn installing_a_prepared_seal_keeps_newer_publications() {
@@ -820,5 +841,101 @@ mod tests {
             Value::new(3.0)
         );
         assert_eq!(engine.seal().unwrap(), 3);
+    }
+
+    #[test]
+    fn installing_a_prepared_seal_keeps_a_newer_staged_day() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cut.duckdb");
+        let open = || {
+            Engine::open(
+                &path,
+                Limits {
+                    stage_rebuilds: true,
+                    ..Limits::default()
+                },
+                Arc::new(NativeExecutor),
+            )
+            .unwrap()
+        };
+        let engine = open();
+        let write = |id, number| {
+            engine
+                .submit(
+                    "source",
+                    id,
+                    Request::Mutations {
+                        mutations: vec![Mutation::Put {
+                            key: Key::new("sensor", 0),
+                            data: Value::new(number),
+                        }],
+                    },
+                )
+                .unwrap()
+        };
+        let activate = |id: &str| {
+            engine
+                .submit(
+                    "admin",
+                    id,
+                    Request::Activate {
+                        plan: Plan {
+                            id: id.into(),
+                            operators: vec![Operator {
+                                id: "sum".into(),
+                                version: id.into(),
+                                inputs: vec![Input::new("sensor", "input")],
+                                outputs: BTreeMap::from([("out".into(), "derived".into())]),
+                                function: Function::Sum { port: "out".into() },
+                                window: Window::Pointwise,
+                                parameters: BTreeMap::new(),
+                                as_of: BTreeMap::new(),
+                            }],
+                        },
+                    },
+                )
+                .unwrap();
+            engine.step().unwrap();
+        };
+        write("first", 1.0);
+        activate("first");
+        let pinned = engine.snapshot().unwrap();
+        let mut seal = engine
+            .store()
+            .unwrap()
+            .plan_seal()
+            .unwrap()
+            .unwrap()
+            .prepare()
+            .unwrap();
+        write("second", 2.0);
+        activate("second");
+        let feed = engine.changes(0, 0, usize::MAX).unwrap();
+        let retired = engine
+            .store()
+            .unwrap()
+            .install_seal(&mut seal, || Ok(()))
+            .unwrap();
+        seal.remove_retired(retired);
+        assert_eq!(
+            pinned.get(&Key::new("derived", 0)).unwrap().unwrap().data,
+            Value::new(1.0)
+        );
+        assert_eq!(
+            engine
+                .snapshot()
+                .unwrap()
+                .get(&Key::new("derived", 0))
+                .unwrap()
+                .unwrap()
+                .data,
+            Value::new(2.0)
+        );
+        assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+        drop(engine);
+        let engine = open();
+        assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+        assert_eq!(engine.seal().unwrap(), 2);
+        assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
     }
 }

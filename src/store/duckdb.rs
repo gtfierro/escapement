@@ -56,6 +56,7 @@ struct DirectoryEntry {
     day: i64,
     file: String,
     summary: String,
+    staged_epoch: Option<u64>,
 }
 
 pub(super) struct DuckDb {
@@ -111,7 +112,9 @@ impl DuckDb {
 
     fn block_directory(&self) -> Result<Vec<DirectoryEntry>> {
         let mut statement = self.db.prepare(
-            "SELECT stream, day, file, summary FROM block_directory ORDER BY stream, day",
+            "SELECT stream, day, file, summary, NULL::UBIGINT AS staged_epoch FROM block_directory
+             UNION ALL SELECT stream, day, file, summary, epoch FROM staged_blocks
+             ORDER BY staged_epoch NULLS FIRST, stream, day",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(DirectoryEntry {
@@ -119,6 +122,7 @@ impl DuckDb {
                 day: row.get(1)?,
                 file: row.get(2)?,
                 summary: row.get(3)?,
+                staged_epoch: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<::duckdb::Result<_>>()?)
@@ -143,9 +147,16 @@ impl DuckDb {
         Ok(())
     }
 
-    fn read_archive(&self, entries: Vec<DirectoryEntry>, sealed: u64) -> Result<Archive> {
-        let mut archive = Archive::default();
-        archive.sealed = sealed;
+    fn read_archive(
+        &self,
+        entries: Vec<DirectoryEntry>,
+        sealed: u64,
+        published: u64,
+    ) -> Result<Archive> {
+        let mut archive = Archive {
+            sealed,
+            ..Archive::default()
+        };
         for entry in entries {
             let directory = self
                 .blocks
@@ -156,8 +167,18 @@ impl DuckDb {
             }
             let path = directory.join(&entry.file);
             let summary: archive::BlockSummary = serde_json::from_str(&entry.summary)?;
-            summary.check(entry.day, sealed)?;
-            archive.add(&entry.stream, entry.day, path, summary);
+            if let Some(epoch) = entry.staged_epoch {
+                if epoch <= sealed || epoch > published || summary.last_epoch != epoch {
+                    return Err(invalid("invalid staged block epoch"));
+                }
+                summary.check(entry.day, epoch)?;
+                let block =
+                    archive::SealedBlock::new(path, archive.cache.clone(), entry.day, summary);
+                archive.add_staged(&entry.stream, entry.day, epoch, block);
+            } else {
+                summary.check(entry.day, sealed)?;
+                archive.add(&entry.stream, entry.day, path, summary);
+            }
         }
         Ok(archive)
     }
@@ -179,7 +200,7 @@ impl DuckDb {
             archive,
             ..Replay::default()
         };
-        {
+        if feed.archive.staged.is_empty() {
             let mut statement = self
                 .db
                 .prepare("SELECT stream, count(*) FROM derived_versions GROUP BY stream")?;
@@ -227,6 +248,11 @@ impl DuckDb {
                 if !feed.advance(epoch.value(i), ordinal.value(i)) {
                     return Ok(None);
                 }
+                let slot = (time.value(i), sample.value(i));
+                let stream = stream.value(i);
+                if feed.archive.staged_through(stream, model::bucket(slot)) >= epoch.value(i) {
+                    continue;
+                }
                 let row = if revision.is_valid(i) {
                     Some(model::Row {
                         data: Value {
@@ -241,12 +267,7 @@ impl DuckDb {
                 } else {
                     None
                 };
-                feed.record(
-                    stream.value(i),
-                    (time.value(i), sample.value(i)),
-                    epoch.value(i),
-                    row,
-                )?;
+                feed.record(stream, slot, epoch.value(i), row)?;
             }
         }
         Ok(Some(feed.finish()?))
@@ -286,6 +307,10 @@ impl Backend for DuckDb {
             CREATE TABLE IF NOT EXISTS block_directory (
                 stream VARCHAR NOT NULL, day BIGINT NOT NULL, file VARCHAR NOT NULL,
                 summary VARCHAR NOT NULL, PRIMARY KEY (stream, day));
+            CREATE TABLE IF NOT EXISTS staged_blocks (
+                epoch UBIGINT NOT NULL, stream VARCHAR NOT NULL, day BIGINT NOT NULL,
+                file VARCHAR NOT NULL, summary VARCHAR NOT NULL,
+                PRIMARY KEY (epoch, stream, day));
             CREATE TABLE IF NOT EXISTS sealed (
                 singleton INTEGER PRIMARY KEY, epoch UBIGINT NOT NULL);
             INSERT INTO sealed SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM sealed);
@@ -368,7 +393,7 @@ impl Backend for DuckDb {
         }
         let entries = self.block_directory()?;
         self.remove_orphan_blocks(&entries)?;
-        let archive = self.read_archive(entries, sealed)?;
+        let archive = self.read_archive(entries, sealed, published)?;
         // The single writer appends in (epoch, ordinal) order. Sort only if
         // a scan of the unsealed changes returns them out of order.
         let replayed = match self.replay_scan(archive.clone(), published, false)? {
@@ -422,6 +447,12 @@ impl Backend for DuckDb {
         }
         tx.execute("UPDATE sealed SET epoch=? WHERE singleton=1", [seal.epoch])?;
         tx.execute("DELETE FROM derived_versions WHERE epoch<=?", [seal.epoch])?;
+        {
+            let mut statement = tx.prepare("SELECT file FROM staged_blocks WHERE epoch<=?")?;
+            let files = statement.query_map([seal.epoch], |row| row.get::<_, String>(0))?;
+            retired.extend(files.collect::<::duckdb::Result<Vec<_>>>()?);
+        }
+        tx.execute("DELETE FROM staged_blocks WHERE epoch<=?", [seal.epoch])?;
         log::trim_requests(&tx, seal.applied)?;
         before_commit()?;
         for (_, _, file, _) in &mut seal.files {
@@ -494,7 +525,7 @@ impl Backend for DuckDb {
 
     fn publish(
         &mut self,
-        publication: &Publication<'_>,
+        publication: &mut Publication<'_>,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
@@ -521,6 +552,23 @@ impl Backend for DuckDb {
         }
         log.flush()?;
         drop(log);
+        for block in publication.staged.iter() {
+            let name = block
+                .file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("invalid staged block file name"))?;
+            tx.execute(
+                "INSERT INTO staged_blocks VALUES (?, ?, ?, ?, ?)",
+                params![
+                    publication.epoch,
+                    block.stream,
+                    block.day,
+                    name,
+                    serde_json::to_string(&block.summary)?
+                ],
+            )?;
+        }
         if self.blocks.is_none() {
             log::trim_requests(&tx, publication.applied)?;
         }
@@ -557,6 +605,10 @@ impl Backend for DuckDb {
             params![publication.epoch, publication.applied],
         )?;
         before_commit()?;
+        for block in publication.staged.iter_mut() {
+            // An ambiguous commit must leave every referenced file available.
+            block.file.disable_cleanup(true);
+        }
         tx.commit()?;
         Ok(())
     }

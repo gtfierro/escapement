@@ -22,11 +22,28 @@ pub(super) fn managed_block(name: &str) -> bool {
         .is_some_and(|id| id.len() == NAME_BYTES && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+pub(super) fn ensure_directory(directory: &std::path::Path) -> Result<()> {
+    if !directory.is_dir() {
+        fs::create_dir_all(directory)?;
+    }
+    File::open(directory.parent().expect("block directory has a parent"))?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn temporary_block(directory: &std::path::Path) -> Result<tempfile::NamedTempFile> {
+    Ok(tempfile::Builder::new()
+        .prefix("block-")
+        .rand_bytes(NAME_BYTES)
+        .suffix(".parquet")
+        .tempfile_in(directory)?)
+}
+
 pub(crate) struct SealPlan {
     pub snapshot: Snapshot,
     pub(super) directory: PathBuf,
     pub(super) epoch_keys: EpochIndex,
     pub(super) sealed: u64,
+    pub(super) staged_days: Vec<(String, i64)>,
 }
 
 pub(crate) struct PreparedSeal {
@@ -51,15 +68,10 @@ impl SealPlan {
                     .extend(slots.iter().copied().map(bucket));
             }
         }
-        if !self.directory.is_dir() {
-            fs::create_dir(&self.directory)?;
-            File::open(
-                self.directory
-                    .parent()
-                    .expect("block directory has a parent"),
-            )?
-            .sync_all()?;
+        for (stream, day) in &self.staged_days {
+            dirty.entry(stream).or_default().insert(*day);
         }
+        ensure_directory(&self.directory)?;
         let mut files = Vec::new();
         for (stream, days) in dirty {
             let partition = self
@@ -85,11 +97,7 @@ impl SealPlan {
                         Chunk::from_versions(rows)
                     })())
                 });
-                let mut file = tempfile::Builder::new()
-                    .prefix("block-")
-                    .rand_bytes(NAME_BYTES)
-                    .suffix(".parquet")
-                    .tempfile_in(&self.directory)?;
+                let mut file = temporary_block(&self.directory)?;
                 let mut summary = BlockSummary::default();
                 Chunk::write_groups(file.as_file_mut(), groups, |group| {
                     summary.record_group(group)

@@ -466,7 +466,7 @@ impl Engine {
 impl Engine {
     #[new]
     #[allow(clippy::too_many_arguments)] // Public keyword-only engine configuration.
-    #[pyo3(signature = (path, *, python=None, workers=4, python_pool_size=None, python_max_worker_jobs=10_000, python_max_worker_age=1800.0, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000, isolate_failures=true))]
+    #[pyo3(signature = (path, *, python=None, workers=4, python_pool_size=None, python_max_worker_jobs=10_000, python_max_worker_age=1800.0, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000, isolate_failures=true, stage_rebuilds=false))]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -479,6 +479,7 @@ impl Engine {
         max_pending_requests: usize,
         retry_window: usize,
         isolate_failures: bool,
+        stage_rebuilds: bool,
     ) -> PyResult<Self> {
         let python = match python {
             Some(python) => python,
@@ -486,6 +487,7 @@ impl Engine {
         };
         let limits = core::Limits {
             isolate_failures,
+            stage_rebuilds,
             workers,
             epoch_requests,
             max_pending_requests,

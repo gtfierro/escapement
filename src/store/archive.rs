@@ -312,7 +312,8 @@ impl SealedBlock {
 pub(super) struct Archive {
     pub sealed: u64,
     pub streams: imbl::OrdMap<String, imbl::OrdMap<i64, SealedBlock>>,
-    cache: Arc<BlockCache>,
+    pub(super) cache: Arc<BlockCache>,
+    pub staged: imbl::OrdMap<String, imbl::OrdMap<i64, u64>>,
 }
 
 impl Archive {
@@ -331,6 +332,34 @@ impl Archive {
         block
     }
 
+    pub fn add_staged(&mut self, stream: &str, day: i64, epoch: u64, block: SealedBlock) {
+        self.streams
+            .entry(stream.to_owned())
+            .or_default()
+            .insert(day, block);
+        self.staged
+            .entry(stream.to_owned())
+            .or_default()
+            .insert(day, epoch);
+    }
+
+    pub fn staged_through(&self, stream: &str, day: i64) -> u64 {
+        self.staged
+            .get(stream)
+            .and_then(|days| days.get(&day))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn clear_staged(&mut self, stream: &str, day: i64) {
+        if let Some(days) = self.staged.get_mut(stream) {
+            days.remove(&day);
+            if days.is_empty() {
+                self.staged.remove(stream);
+            }
+        }
+    }
+
     pub fn next_candidate(&self, from: u64) -> Option<u64> {
         self.streams
             .values()
@@ -340,6 +369,49 @@ impl Archive {
                 (last >= from).then_some(from.max(first))
             })
             .min()
+    }
+
+    pub fn next_staged_candidate(&self, from: u64) -> Option<u64> {
+        self.staged
+            .iter()
+            .flat_map(|(stream, days)| days.keys().map(move |day| &self.streams[stream][day]))
+            .filter_map(|block| {
+                let (first, last) = block.epochs();
+                (last >= from).then_some(from.max(first))
+            })
+            .min()
+    }
+
+    /// Keys whose version is covered by a staged file, in feed order.
+    pub fn staged_slots(&self, epoch: u64) -> impl Iterator<Item = Result<(&str, Slot)>> {
+        self.staged.iter().flat_map(move |(stream, coverage)| {
+            coverage
+                .iter()
+                .filter(move |(_, through)| epoch <= **through)
+                .flat_map(move |(day, _)| {
+                    let block = &self.streams[stream][day];
+                    block
+                        .summary
+                        .groups
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, summary)| {
+                            (summary.first_epoch..=summary.last_epoch).contains(&epoch)
+                        })
+                        .flat_map(move |(index, _)| match block.load_group(index) {
+                            Ok(rows) => rows
+                                .iter()
+                                .filter_map(|(slot, history)| {
+                                    history
+                                        .versions()
+                                        .any(|(version, _)| version.since == epoch)
+                                        .then_some(Ok((stream.as_str(), *slot)))
+                                })
+                                .collect(),
+                            Err(error) => vec![Err(error)],
+                        })
+                })
+        })
     }
 
     pub fn keys(

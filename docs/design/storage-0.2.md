@@ -7,8 +7,9 @@ applied frontier. Reads decode selected row groups into a
 shared 64 MiB cache. A correction keeps a per-key version history in a
 write overlay and loads only its row group. The processor seals in the
 background based on estimated unsealed bytes or age. Sealing streams one
-key-aligned row group at a time. Columnar open blocks and staged epoch
-publication remain design work.
+key-aligned row group at a time. Full activations of independent pointwise
+and fixed operators can opt into staging on DuckDB. Columnar open blocks
+and staged publication for other epoch shapes remain design work.
 0.2 can change the on-disk format and the Rust `Snapshot` API freely.
 
 ## What the engine is for
@@ -301,14 +302,20 @@ checkpoint rewrite all 470 MB, and fetching one by primary key took about
 
 ## Staged blocks
 
-An epoch that writes more than memory should hold does not put those
-versions in open blocks or in its record. It writes them straight to block
-files, stamped with its own epoch number, and its record names the files.
-Publication swaps their directory rows in the same transaction. If the epoch
-fails or the engine stops first, the files are named by nothing and are
-deleted on open.
+An eligible activation merges its sorted results into the previous
+histories one Parquet row group at a time. Each changed day file contains
+the complete history of that stream and day through the new epoch. A
+downstream operator in the epoch reads the replacement files through the
+usual snapshot reader.
 
-Three things use this:
+The publication transaction writes file references to `staged_blocks`
+alongside the epoch record. Recovery loads the latest staged file for a
+day and replays derived log versions after its coverage. The next seal
+folds the staged days into its complete cut and retires their files when
+readers release them. An interrupted attempt leaves unreferenced files
+that the next open removes.
+
+The staging design covers three workloads:
 
 - **Bulk import.** An import is an epoch whose source versions are staged.
   The target is at least 2M rows/s; encoding alone runs at about 38M rows/s
