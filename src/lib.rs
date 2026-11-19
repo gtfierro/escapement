@@ -1,4 +1,7 @@
 //! Atomic epochs over keyed time-series relations. See CORE.md for the contract.
+// Unused until partitions are built from chunks (storage 0.2, milestone 1).
+#[allow(dead_code)]
+mod chunk;
 mod engine;
 mod executor;
 mod model;
@@ -52,6 +55,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Arrow(#[from] duckdb::arrow::error::ArrowError),
+    #[error(transparent)]
+    Parquet(#[from] parquet::errors::ParquetError),
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> Error {

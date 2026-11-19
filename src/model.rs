@@ -527,7 +527,7 @@ impl Row {
     }
 }
 
-type Slot = (i64, i64);
+pub(crate) type Slot = (i64, i64);
 type Run = Arc<Vec<(Slot, Row)>>;
 
 /// Appends to a partition move from its overlay to a new run once they
