@@ -101,7 +101,7 @@ impl Backend for Postgres {
                 singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
                 epoch BIGINT NOT NULL, applied BIGINT NOT NULL, next_seq BIGINT NOT NULL,
                 retry_generation BIGINT NOT NULL);
-            INSERT INTO state SELECT 1, {SCHEMA_VERSION}, 0, 0, 1, 0
+            INSERT INTO state SELECT 1, {POSTGRES_SCHEMA_VERSION}, 0, 0, 1, 0
                 WHERE NOT EXISTS (SELECT 1 FROM state);
             CREATE TABLE IF NOT EXISTS retries_0 (seq BIGINT NOT NULL, source TEXT NOT NULL,
                 request_id TEXT NOT NULL, digest BYTEA NOT NULL);
@@ -116,7 +116,7 @@ impl Backend for Postgres {
             CREATE INDEX IF NOT EXISTS epochs_applied ON epochs (applied);
             CREATE TABLE IF NOT EXISTS activations (epoch BIGINT PRIMARY KEY, plan TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS operator_failures (epoch BIGINT PRIMARY KEY, failures TEXT NOT NULL);
-            UPDATE state SET schema_version={SCHEMA_VERSION} WHERE schema_version=8;
+            UPDATE state SET schema_version={POSTGRES_SCHEMA_VERSION} WHERE schema_version=8;
             CREATE TABLE IF NOT EXISTS executions (
                 epoch BIGINT NOT NULL, operator TEXT COLLATE "C" NOT NULL, version TEXT NOT NULL,
                 groups BIGINT NOT NULL, changed_rows BIGINT NOT NULL);
@@ -137,8 +137,10 @@ impl Backend for Postgres {
              FROM state WHERE singleton=1",
             &[],
         )?;
+        if row.try_get::<_, i32>(0)? != POSTGRES_SCHEMA_VERSION as i32 {
+            return Err(invalid("unsupported PostgreSQL database schema"));
+        }
         Ok(State {
-            schema_version: uint(row.try_get::<_, i32>(0)?.into())?,
             epoch: uint(row.try_get(1)?)?,
             applied: uint(row.try_get(2)?)?,
             next_seq: uint(row.try_get(3)?)?,
@@ -280,13 +282,19 @@ impl Backend for Postgres {
         Ok(())
     }
 
-    fn pending(&self, after: u64, rows: usize) -> Result<Vec<(u64, String)>> {
+    fn pending(&self, after: u64, rows: usize) -> Result<Vec<LoggedRequest>> {
         let rows = self.client.borrow_mut().query(
             "SELECT seq, payload FROM pending WHERE seq>$1 ORDER BY seq LIMIT $2",
             &[&int(after)?, &limit(rows)],
         )?;
         rows.iter()
-            .map(|r| Ok((uint(r.try_get(0)?)?, r.try_get(1)?)))
+            .map(|r| {
+                Ok(LoggedRequest {
+                    sequence: uint(r.try_get(0)?)?,
+                    request: serde_json::from_str(r.try_get(1)?)?,
+                    bytes: 0,
+                })
+            })
             .collect()
     }
 

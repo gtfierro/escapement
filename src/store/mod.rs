@@ -23,15 +23,15 @@ use seal::{PreparedSeal, SealPlan};
 // historical reads select the visible version from the same partitions.
 // Retry identities are bounded by rotating between two tables and emptying
 // the older one. The SQL lives in a backend: DuckDB, or PostgreSQL with the
-// `postgres` feature. Both hold the same tables and views.
+// `postgres` feature.
 // 7: plans carry per-operator inputs instead of shared bindings.
 // 8: readings are numbers or text, in the value and text columns.
 // 9: durable operator failures. Version 8 migrates on open; older engines must
 // not open this state and treat retained stale outputs as current.
-const SCHEMA_VERSION: u32 = 9;
-// A DuckDB store with a seal has durable versions in its Parquet directory.
-// Version 9 readers only replay the change table and must reject it.
-const SEALED_SCHEMA_VERSION: u32 = 10;
+#[cfg(feature = "postgres")]
+const POSTGRES_SCHEMA_VERSION: u32 = 9;
+// DuckDB replays source requests and derived versions after the last seal.
+const DUCKDB_SCHEMA_VERSION: u32 = 11;
 
 /// A stored reading from its value and text columns, exactly one of them set.
 fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
@@ -65,7 +65,6 @@ type RetryRow = (String, String, u64, Vec<u8>);
 
 /// The `state` row.
 struct State {
-    schema_version: u32,
     epoch: u64,
     applied: u64,
     next_seq: u64,
@@ -125,6 +124,13 @@ struct Admission<'a> {
     request_id: &'a str,
     hash: [u8; 16],
     payload: &'a str,
+    request: &'a Request,
+}
+
+pub(crate) struct LoggedRequest {
+    pub sequence: u64,
+    pub request: Request,
+    pub bytes: usize,
 }
 
 /// One epoch's writes, committed in one transaction.
@@ -132,6 +138,7 @@ struct Publication<'a> {
     epoch: u64,
     applied: u64,
     changes: &'a [Change],
+    kinds: &'a HashMap<String, &'static str>,
     /// Operators that evaluated at least one group.
     executions: Vec<&'a Execution>,
     /// The activated plan's JSON.
@@ -158,12 +165,12 @@ trait Backend: Send {
     /// identity and pending payload, in order, and advances `next_seq` past
     /// the last; all in one transaction. `admissions` is nonempty.
     fn admit(&mut self, admissions: &[Admission<'_>]) -> Result<()>;
-    /// Pending payloads after sequence `after`, in order.
-    fn pending(&self, after: u64, limit: usize) -> Result<Vec<(u64, String)>>;
+    /// Pending requests after sequence `after`, in order.
+    fn pending(&self, after: u64, limit: usize) -> Result<Vec<LoggedRequest>>;
     /// The last pending plan activation after sequence `after`.
     fn last_activation(&self, after: u64) -> Result<Option<u64>>;
-    /// Appends the changes and provenance, deletes applied payloads and
-    /// advances the state row; calls `before_commit` last.
+    /// Appends material results and provenance and advances the state row;
+    /// calls `before_commit` last.
     fn publish(
         &mut self,
         publication: &Publication<'_>,
@@ -333,6 +340,17 @@ fn add_epoch_key(keys: &mut EpochKeys, stream: &str, slot: Slot) {
     }
 }
 
+fn index_changes(keys: &mut EpochKeys, changes: &[Change]) -> usize {
+    let mut bytes = 0;
+    for key_changes in changes.chunk_by(|a, b| a.row.key == b.row.key) {
+        let last = key_changes.last().expect("key has a net change");
+        let key = &last.row.key;
+        add_epoch_key(keys, &key.stream, (key.time, key.sample));
+        bytes += version_bytes((last.weight > 0).then_some(&last.row.data));
+    }
+    bytes
+}
+
 /// A `postgres://` or `postgresql://` URL names a PostgreSQL database.
 fn postgres_url(path: &Path) -> Option<&str> {
     path.to_str()
@@ -393,10 +411,8 @@ impl Store {
             None => Box::new(duckdb::DuckDb::open(path)?),
         };
         let state = backend.state()?;
-        if state.schema_version != SCHEMA_VERSION
-            && (state.schema_version != SEALED_SCHEMA_VERSION || postgres_url(path).is_some())
-        {
-            return Err(invalid("unsupported database schema"));
+        if state.next_seq <= state.applied {
+            return Err(invalid("applied frontier exceeds accepted requests"));
         }
         let mut retries = [RetryIndex::new(), RetryIndex::new()];
         let mut retry_count = 0;
@@ -596,6 +612,7 @@ impl Store {
             request_id,
             hash: *hash,
             payload,
+            request,
         });
         (Ok(Receipt { sequence }), true)
     }
@@ -660,18 +677,18 @@ impl Store {
 
     /// The next `limit` pending requests; with `through_activation`, also
     /// any after them up to and including the last pending plan activation.
-    pub fn prefix(&self, limit: usize, through_activation: bool) -> Result<Vec<(u64, Request)>> {
+    pub fn prefix(&self, limit: usize, through_activation: bool) -> Result<Vec<LoggedRequest>> {
         let applied = self.snapshot.applied;
+        let queued = usize::try_from(self.next_seq - 1 - applied).unwrap_or(usize::MAX);
+        if queued == 0 {
+            return Ok(Vec::new());
+        }
         let mut limit = limit;
         if through_activation && let Some(last) = self.backend.last_activation(applied)? {
             // Sequences are dense, so the activation is this far into the backlog.
             limit = limit.max(usize::try_from(last - applied).unwrap_or(usize::MAX));
         }
-        self.backend
-            .pending(applied, limit)?
-            .into_iter()
-            .map(|(seq, payload)| Ok((seq, serde_json::from_str(&payload)?)))
-            .collect()
+        self.backend.pending(applied, limit.min(queued))
     }
 
     pub fn publish(
@@ -680,6 +697,7 @@ impl Store {
         changes: &[Change],
         executions: &[Execution],
         activated: bool,
+        request_bytes: usize,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         if snapshot.sealed_through != self.snapshot.sealed_through {
@@ -695,6 +713,7 @@ impl Store {
             epoch: snapshot.epoch,
             applied: snapshot.applied,
             changes,
+            kinds: &self.kinds,
             // Operators with nothing to evaluate add no history.
             executions: executions.iter().filter(|e| e.groups > 0).collect(),
             activated,
@@ -708,13 +727,7 @@ impl Store {
             before_commit.take().map_or(Ok(()), |hook| hook())
         })?;
         let mut keys = EpochKeys::new();
-        let mut bytes = 0;
-        for key_changes in changes.chunk_by(|a, b| a.row.key == b.row.key) {
-            let last = key_changes.last().expect("key has a net change");
-            let key = &last.row.key;
-            add_epoch_key(&mut keys, &key.stream, (key.time, key.sample));
-            bytes += version_bytes((last.weight > 0).then_some(&last.row.data));
-        }
+        let bytes = index_changes(&mut keys, changes).saturating_add(request_bytes);
         self.unsealed
             .add(snapshot.epoch, bytes, Some(Instant::now()));
         if !keys.is_empty() {

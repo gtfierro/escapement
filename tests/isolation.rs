@@ -113,32 +113,32 @@ fn failure_status_and_raw_data_roll_back_together_on_commit_error() {
 }
 
 #[test]
-fn version_eight_migrates_without_losing_history() {
+fn reopening_restores_failed_operators_and_their_retained_results() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy.duckdb");
-    let e = Engine::open(&path, Limits::default(), executor(false)).unwrap();
+    let path = directory.path().join("failures.duckdb");
+    let exec = executor(false);
+    let e = Engine::open(&path, Limits::default(), exec.clone()).unwrap();
     e.submit("admin", "plan", Request::Activate { plan: plan(false) })
         .unwrap();
     ingest(&e, "initial", vec![put(A, 1, 20.0)]);
     e.step().unwrap();
-    drop(e);
-    let db = duckdb::Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE state SET schema_version=8; DROP TABLE operator_failures")
-        .unwrap();
-    drop(db);
-    let e = Engine::open(&path, Limits::default(), executor(true)).unwrap();
-    assert!(e.status().unwrap().failures.is_empty());
-    assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
+    exec.broken.store(true, Ordering::SeqCst);
     ingest(&e, "failed", vec![put(A, 1, 40.0)]);
     e.step().unwrap();
     assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
-    assert!(!e.status().unwrap().failures.is_empty());
+    let failures = e.status().unwrap().failures;
+    assert!(!failures.is_empty());
     drop(e);
-    let db = duckdb::Connection::open(&path).unwrap();
-    let version: u32 = db
-        .query_row("SELECT schema_version FROM state", [], |r| r.get(0))
+    let e = Engine::open(&path, Limits::default(), executor(false)).unwrap();
+    assert_eq!(e.status().unwrap().failures, failures);
+    assert_eq!(value(&e.snapshot().unwrap(), R), Some(20.0));
+    let source = e
+        .snapshot()
+        .unwrap()
+        .get(&Key::new(A, BASE + MINUTE))
+        .unwrap()
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(source.data, Value::new(40.0));
 }
 
 fn executor(broken: bool) -> Arc<Repairable> {

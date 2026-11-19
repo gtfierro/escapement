@@ -18,7 +18,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug)]
 pub struct SealPolicy {
-    /// Estimated bytes of resident unsealed versions and changed keys.
+    /// Estimated bytes of unsealed versions, changed keys, and applied requests.
     pub max_bytes: usize,
     /// Maximum age of the oldest unsealed material publication.
     pub max_age: Duration,
@@ -475,6 +475,7 @@ impl Engine {
         let compute_started = Instant::now();
         let request_count = requests.len();
         let mut source_mutations = 0;
+        let mut request_bytes = 0usize;
         let mut candidate = old.clone();
         candidate.epoch = old
             .epoch
@@ -485,41 +486,18 @@ impl Engine {
         let mut delta = Delta::new();
         // Apply the exact accepted prefix in order. Multiple plan activations in
         // one epoch resolve to its final plan; intermediate states stay invisible.
-        for (sequence, request) in requests {
+        for store::LoggedRequest {
+            sequence,
+            request,
+            bytes,
+        } in requests
+        {
             candidate.applied = sequence;
+            request_bytes = request_bytes.saturating_add(bytes);
             match request {
                 Request::Mutations { mutations } => {
                     source_mutations += mutations.len();
-                    for mutation in mutations {
-                        match mutation {
-                            Mutation::Put { key, data } => {
-                                if candidate.row(&key)?.is_none_or(|row| row.data != data) {
-                                    // Writes that cancel within an epoch keep
-                                    // their last material revision.
-                                    let revision = old
-                                        .row(&key)?
-                                        .filter(|row| row.data == data)
-                                        .map_or(sequence, |row| row.revision);
-                                    scheduler::record(&mut delta, &key);
-                                    candidate.put(Reading {
-                                        key,
-                                        data,
-                                        revision,
-                                    })?;
-                                }
-                            }
-                            Mutation::Delete { key } => {
-                                if candidate.delete(&key)? {
-                                    scheduler::record(&mut delta, &key);
-                                }
-                            }
-                            Mutation::DeleteRange { stream, start, end } => {
-                                for key in candidate.delete_range(&stream, start, end)? {
-                                    scheduler::record(&mut delta, &key);
-                                }
-                            }
-                        }
-                    }
+                    scheduler::apply_source(&old, &mut candidate, &mut delta, sequence, mutations)?;
                 }
                 Request::Activate { plan } => {
                     candidate.set_plan(Arc::new(plan))?;
@@ -581,6 +559,7 @@ impl Engine {
             &changes,
             &evaluated.executions,
             activated,
+            request_bytes,
             before_commit,
         );
         if let Err(error) = publication {

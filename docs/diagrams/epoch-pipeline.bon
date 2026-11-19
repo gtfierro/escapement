@@ -230,13 +230,13 @@ table tx {
 }
 label tx_0_0 in one transaction
 style tx_0_0 use:head
-label tx_1_0 append 4 changes
+label tx_1_0 append mean = 15
 style tx_1_0 use:cell
-label tx_2_0 delete request #3
+label tx_2_0 record epoch 2
 style tx_2_0 use:cell
-label tx_3_0 record epoch 2
+label tx_3_0 set applied = 3
 style tx_3_0 use:cell
-label tx_4_0 set applied = 3
+label tx_4_0 keep request #3
 style tx_4_0 use:cell
 constraint tx_size {
   tx.width == stage_w

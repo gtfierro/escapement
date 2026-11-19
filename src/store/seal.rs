@@ -31,6 +31,7 @@ pub(crate) struct SealPlan {
 
 pub(crate) struct PreparedSeal {
     pub(super) epoch: u64,
+    pub(super) applied: u64,
     pub(super) directory: PathBuf,
     pub(super) files: Vec<(String, i64, tempfile::TempPath, BlockSummary)>,
 }
@@ -101,6 +102,7 @@ impl SealPlan {
         File::open(&self.directory)?.sync_all()?;
         Ok(PreparedSeal {
             epoch: self.snapshot.epoch,
+            applied: self.snapshot.applied,
             directory: self.directory,
             files,
         })

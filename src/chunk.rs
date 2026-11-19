@@ -20,7 +20,7 @@ use duckdb::arrow::{
 use parquet::{
     arrow::{
         ArrowWriter,
-        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
+        arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
         arrow_writer::ArrowWriterOptions,
     },
     basic::{Compression, Encoding, ZstdLevel},
@@ -30,7 +30,7 @@ use parquet::{
     },
     schema::types::ColumnPath,
 };
-use std::{fs::File, io::Write, ops::Range, sync::Arc};
+use std::{io::Write, ops::Range, sync::Arc};
 
 /// The zstd level chunks are written with.
 const ZSTD_LEVEL: i32 = 3;
@@ -408,23 +408,6 @@ impl Chunk {
         Self::decode_builder(builder, group)
     }
 
-    /// Reads a block one row group at a time with a shared footer.
-    pub(crate) fn file_groups(file: File) -> Result<impl Iterator<Item = Result<Self>>> {
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let metadata = ArrowReaderMetadata::load(&file, options)?;
-        let groups = metadata.metadata().num_row_groups();
-        if groups == 0 {
-            return Err(invalid("a block needs at least one row group"));
-        }
-        Ok((0..groups).map(move |group| {
-            let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                file.try_clone()?,
-                metadata.clone(),
-            );
-            Self::decode_builder(builder, Some(group))
-        }))
-    }
-
     fn decode_builder(
         mut builder: ParquetRecordBatchReaderBuilder<impl ChunkReader + 'static>,
         group: Option<usize>,
@@ -601,11 +584,6 @@ mod tests {
         assert_eq!(versions(block(Some(2))), sample()[4..5]);
         assert_eq!(versions(block(Some(3))), sample()[5..6]);
         assert_eq!(versions(block(None)), sample());
-        let streamed: Vec<_> = Chunk::file_groups(file.try_clone().unwrap())
-            .unwrap()
-            .flat_map(|group| versions(group.unwrap()))
-            .collect();
-        assert_eq!(streamed, sample());
         assert!(Chunk::decode_from(file, Some(4)).is_err());
     }
 

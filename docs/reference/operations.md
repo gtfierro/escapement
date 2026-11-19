@@ -140,9 +140,10 @@ to recover.
 
 | Table | Holds |
 | --- | --- |
-| `changes` | signed rows newer than the last seal, by `(epoch, ordinal)` |
+| `request_log`, `request_mutations` | DuckDB request headers and typed commands in request and mutation order |
+| `derived_versions` | DuckDB derived versions and tombstones newer than the last seal |
 | `block_directory`, `sealed` | DuckDB's immutable Parquet paths and the epoch they cover |
-| `pending` | accepted, unapplied request payloads; deleted when applied |
+| `pending`, `changes` | PostgreSQL unapplied requests and signed row changes |
 | `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
 | `state` | schema version, epoch, applied frontier, next sequence |
 | `operator_failures` | failure map changes by epoch, including recovery |
@@ -152,26 +153,28 @@ to recover.
 
 A reading as of epoch E: `since_epoch <= E AND (until_epoch IS NULL OR until_epoch > E)`.
 
-Publishing only appends, except for deleting applied `pending` rows. Retry
-identities rotate: when the current generation reaches `retry_window`, the other
-is dropped and becomes current, so an identity older than that is accepted
-again as a new request.
+DuckDB file stores retain applied requests and derived versions until the
+seal that covers them. PostgreSQL and in-memory DuckDB remove applied
+requests at publication. Retry identities rotate independently. When the
+current generation reaches `retry_window`, the other is dropped and becomes
+current. Once an identity rotates out, the engine accepts it again as a
+new request.
 
 Use `engine.query` and `engine.versions` for current and historical reads.
-Schema version 8 upgrades automatically to version 9, which
-records failed and blocked operators. Earlier engines reject version 9 so they
-cannot mistake retained stale results for current ones. Other schema versions
-are rejected.
+New DuckDB stores use schema version 11. Opening a DuckDB store from an
+earlier schema requires the engine version that created it. PostgreSQL
+uses schema version 9 and upgrades version 8 on open.
 
 `engine.seal()` on a file-backed DuckDB store returns the epoch sealed.
 It writes one fixed UTC-day block per changed stream and day, with
 Parquet row groups targeting 4,096 versions. Current reads load the
 relevant groups as needed.
-A running processor also starts a seal when unsealed data reaches an
-estimated 512 MiB or the oldest unsealed publication reaches six hours.
+A running processor also starts a seal when the estimated size of
+unsealed versions, changed keys, and applied requests reaches 512 MiB
+or the oldest unsealed publication with such data reaches six hours.
 Rust callers can tune these triggers with `Limits::seal_policy`. If a seal
 fails, the processor reports the error and retries while live publication
 continues.
-The first seal advances the schema to version 10. Keep the database and its
-adjacent `<database>.blocks` directory together when moving or backing up a
-sealed store. Take the copy while the engine is closed.
+Keep the database and its adjacent `<database>.blocks` directory together
+when moving or backing up a sealed store. Take the copy while the engine is
+closed.

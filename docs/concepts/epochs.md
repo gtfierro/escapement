@@ -13,8 +13,8 @@ All input arrives as a **request**. There are two kinds:
 | Mutations | up to 10,000 puts and deletes on source keys, or deletes of a time range | `engine.ingest(source, request_id, mutations)` |
 | Activation | a complete plan | `engine.activate(request_id, plan)` |
 
-Submitting a request validates it, writes it to the **inbox** (a database
-table), and returns a **receipt**: its position in the inbox.
+Submitting a request validates it, writes it to the **inbox**, and returns
+a **receipt** with its request sequence.
 
 A receipt means **accepted**: the request is durable and will be applied, even
 after a crash. It does not mean **applied**: readers cannot see it yet.
@@ -50,7 +50,7 @@ stages. [](#fig-epoch-pipeline) follows B's correction.
 
 ```{figure} ../_generated/diagrams/epoch-pipeline.svg
 :label: fig-epoch-pipeline
-:alt: Five stages left to right, each with the relation it produces. Take prefix reads pending request 3, put B at 2s equals 10. Apply shows candidate rows A 20, B 10 highlighted, and a stale mean 25, with changed keys B at 2s. Evaluate shows mean recomputed to 15 and changed keys B at 2s and mean at 0s. Diff shows four signed changes, minus and plus for B and for mean. Commit lists one DuckDB transaction: append 4 changes, delete request 3, record epoch 2, set applied to 3. A rule marks stages one to four as private and stage five as visible.
+:alt: Five stages left to right, each with the relation it produces. Take prefix reads pending request 3, put B at 2s equals 10. Apply shows candidate rows A 20, B 10 highlighted, and a stale mean 25, with changed keys B at 2s. Evaluate shows mean recomputed to 15 and changed keys B at 2s and mean at 0s. Diff shows four signed changes, minus and plus for B and for mean. Commit appends the mean of 15, records epoch 2, and sets applied to 3 in one DuckDB transaction. Request 3 stays in the log. A rule marks stages one to four as private and stage five as visible.
 
 The five stages, with the rows each produces. Stages 1–4 work on a private
 copy; readers still see epoch 1. Stage 5 is one transaction.
@@ -67,9 +67,10 @@ copy; readers still see epoch 1. Stage 5 is one transaction.
    ([incremental evaluation](incremental.md), [scheduling](plans.md#running-the-dag)).
 4. **Diff.** For each changed key, compare old and new rows. Emit `−old, +new`
    where they differ. A key that changed and changed back emits nothing.
-5. **Commit.** In one transaction: append the signed changes, record the epoch
-   and any plan, delete the applied requests, and advance the applied frontier.
-   Then swap in the new snapshot.
+5. **Commit.** DuckDB appends the new derived versions, records the epoch and
+   any plan, and advances the applied frontier in one transaction. Then the
+   engine swaps in the new snapshot. A file-backed store keeps the applied
+   source requests until their epoch is sealed.
 
 ## What readers see
 
@@ -146,7 +147,8 @@ inbox until it is repaired.
 
 Each report splits an epoch into `prepare` (read the prefix), `compute` (apply,
 evaluate, diff), and `publish` (the transaction). Compute grows with the changed
-keys and the groups they touch; publish with the signed changes written.
+keys and the groups they touch. In DuckDB, publish grows with the derived
+versions and provenance written.
 Rebindings and definition changes are the exception: they scan the affected
 history once.
 

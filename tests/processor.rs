@@ -68,6 +68,12 @@ fn background_seals_by_bytes_and_by_age() {
             status.seal.is_some_and(|seal| seal.sealed_through >= 2)
         });
         assert_eq!(seal.seal.unwrap().unsealed_bytes, 0);
+        let no_op = ingest(&engine, "no-op", vec![put(A, 1, 12.0)]);
+        processor.read_after(no_op, Duration::from_secs(5)).unwrap();
+        let seal = wait_for(&processor, |status| {
+            status.seal.is_some_and(|seal| seal.sealed_through >= 3)
+        });
+        assert_eq!(seal.seal.unwrap().unsealed_bytes, 0);
         assert_eq!(pinned.readings(A).unwrap()[0].data, Value::new(10.0));
         processor.stop(true).unwrap();
         assert_eq!(engine.versions(A, Range::default()).unwrap().len(), 3);

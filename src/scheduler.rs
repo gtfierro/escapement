@@ -98,6 +98,47 @@ pub(crate) fn record(delta: &mut Delta, key: &Key) {
         .insert((key.time, key.sample));
 }
 
+/// Apply source commands in request order. Recovery uses the same code to
+/// reproduce the source half of each published epoch.
+pub(crate) fn apply_source(
+    old: &Snapshot,
+    candidate: &mut Snapshot,
+    delta: &mut Delta,
+    sequence: u64,
+    mutations: Vec<Mutation>,
+) -> Result<()> {
+    for mutation in mutations {
+        match mutation {
+            Mutation::Put { key, data } => {
+                if candidate.row(&key)?.is_none_or(|row| row.data != data) {
+                    // Writes that cancel within an epoch keep their last material revision.
+                    let revision = old
+                        .row(&key)?
+                        .filter(|row| row.data == data)
+                        .map_or(sequence, |row| row.revision);
+                    record(delta, &key);
+                    candidate.put(Reading {
+                        key,
+                        data,
+                        revision,
+                    })?;
+                }
+            }
+            Mutation::Delete { key } => {
+                if candidate.delete(&key)? {
+                    record(delta, &key);
+                }
+            }
+            Mutation::DeleteRange { stream, start, end } => {
+                for key in candidate.delete_range(&stream, start, end)? {
+                    record(delta, &key);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The input rows one group's function receives, in evaluation order: every
 /// row in the group's span, and for each as-of input valid at the group's
 /// timestamp its latest rows within the role's maximum age.

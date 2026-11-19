@@ -139,6 +139,108 @@ fn replay_preserves_version_intervals_and_derives_the_original_feed() {
 }
 
 #[test]
+fn unified_log_replays_source_commands_and_derived_versions_without_execution() {
+    struct RecoveryOnly;
+    impl Executor for RecoveryOnly {
+        fn evaluate(&self, _: &Operator, _: &GroupInput) -> Result<Output> {
+            panic!("opening a store must not evaluate operators");
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("log.duckdb");
+    let engine = open(&path);
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    let first = ingest(&engine, "initial", vec![put(A, 1, 10.0), put(A, 2, 30.0)]);
+    engine.step().unwrap();
+    engine.seal().unwrap();
+    let erase = Mutation::DeleteRange {
+        stream: A.into(),
+        start: None,
+        end: Some(BASE + 3 * MINUTE),
+    };
+    ingest(
+        &engine,
+        "range-then-put",
+        vec![erase.clone(), put(A, 2, 30.0)],
+    );
+    engine.step().unwrap();
+    assert_eq!(
+        engine
+            .snapshot()
+            .unwrap()
+            .get(&Key::new(A, BASE + 2 * MINUTE))
+            .unwrap()
+            .unwrap()
+            .revision,
+        first.sequence,
+    );
+    let text_key = Key {
+        stream: A.into(),
+        time: BASE + 4 * MINUTE,
+        sample: -7,
+    };
+    ingest(
+        &engine,
+        "remove-last-number",
+        vec![
+            erase,
+            Mutation::Put {
+                key: text_key.clone(),
+                data: Value {
+                    value: Scalar::Text("offline".into()),
+                    quality: 32,
+                },
+            },
+        ],
+    );
+    let empty = ingest(&engine, "empty", vec![]);
+    engine.step().unwrap();
+    let pending = ingest(&engine, "pending", vec![put(B, 4, 15.0)]);
+    let feed = engine.changes(0, 0, usize::MAX).unwrap();
+    let epochs = engine.epochs(0, usize::MAX).unwrap();
+    let sources = engine.versions(A, Range::default()).unwrap();
+    let derived = engine.versions(R, Range::default()).unwrap();
+    drop(engine);
+
+    let db = duckdb::Connection::open(&path).unwrap();
+    for (sql, expected) in [
+        ("SELECT count(*) FROM request_log", 4),
+        ("SELECT count(*) FROM request_mutations", 5),
+        (
+            "SELECT count(*) FROM derived_versions WHERE stream LIKE 'urn:example:%'",
+            0,
+        ),
+        (
+            "SELECT count(*) FROM derived_versions WHERE revision IS NULL AND stream='urn:derived:R:mean'",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            db.query_row(sql, [], |row| row.get::<_, u64>(0)).unwrap(),
+            expected
+        );
+    }
+    drop(db);
+
+    let engine = Engine::open(&path, Limits::default(), Arc::new(RecoveryOnly)).unwrap();
+    assert_eq!(engine.status().unwrap().pending_requests, 1);
+    assert_eq!(engine.snapshot().unwrap().applied, empty.sequence);
+    assert_eq!(ingest(&engine, "pending", vec![put(B, 4, 15.0)]), pending);
+    assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+    assert_eq!(engine.epochs(0, usize::MAX).unwrap(), epochs);
+    assert_eq!(engine.versions(A, Range::default()).unwrap(), sources);
+    assert_eq!(engine.versions(R, Range::default()).unwrap(), derived);
+    engine.seal().unwrap();
+    drop(engine);
+    let engine = open(&path);
+    assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+    assert_eq!(engine.step().unwrap().unwrap().applied, pending.sequence);
+}
+
+#[test]
 fn seal_rewrites_a_corrected_day_without_losing_versions_or_pending_requests() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sealed.duckdb");
@@ -176,13 +278,15 @@ fn seal_rewrites_a_corrected_day_without_losing_versions_or_pending_requests() {
 
     let db = duckdb::Connection::open(&path).unwrap();
     let count: u64 = db
-        .query_row("SELECT count(*) FROM changes", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM derived_versions", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert_eq!(count, 0);
     let schema: u32 = db
         .query_row("SELECT schema_version FROM state", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 10);
+    assert_eq!(schema, 11);
     drop(db);
     let engine = open(&path);
     assert_eq!(engine.versions(A, Range::default()).unwrap(), history);
@@ -210,8 +314,6 @@ fn reopen_reads_sealed_days_on_demand_and_reports_missing_blocks() {
     drop(engine);
 
     let db = duckdb::Connection::open(&path).unwrap();
-    db.execute("UPDATE block_directory SET summary=NULL", [])
-        .unwrap();
     let first: String = db
         .query_row(
             "SELECT file FROM block_directory ORDER BY day LIMIT 1",
@@ -220,9 +322,6 @@ fn reopen_reads_sealed_days_on_demand_and_reports_missing_blocks() {
         )
         .unwrap();
     drop(db);
-    // Version 10 stores from before directory summaries must backfill them
-    // once. The subsequent open can leave even these old payloads alone.
-    drop(open(&path));
     std::fs::rename(
         directory.path().join("lazy.duckdb.blocks").join(first),
         directory.path().join("missing"),
@@ -443,8 +542,9 @@ fn seal_recovers_on_both_sides_of_the_directory_commit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("crash-seal.duckdb");
         let engine = open(&path);
-        ingest(&engine, "initial", vec![put(A, 1, 12.0)]);
+        let initial = ingest(&engine, "initial", vec![put(A, 1, 12.0)]);
         engine.step().unwrap();
+        let pending = ingest(&engine, "pending", vec![put(A, 1, 14.0)]);
         let feed = engine.changes(0, 0, usize::MAX).unwrap();
         drop(engine);
         let result = Command::new(std::env::current_exe().unwrap())
@@ -454,7 +554,12 @@ fn seal_recovers_on_both_sides_of_the_directory_commit() {
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(exit), "{phase}: {result:?}");
-        assert_eq!(open(&path).changes(0, 0, usize::MAX).unwrap(), feed);
+        let engine = open(&path);
+        assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+        assert_eq!(engine.status().unwrap().pending_requests, 1);
+        assert_eq!(ingest(&engine, "initial", vec![put(A, 1, 12.0)]), initial);
+        assert_eq!(ingest(&engine, "pending", vec![put(A, 1, 14.0)]), pending);
+        assert_eq!(engine.step().unwrap().unwrap().applied, pending.sequence);
         assert_eq!(
             std::fs::read_dir(directory.path().join("crash-seal.duckdb.blocks"))
                 .unwrap()
@@ -571,10 +676,10 @@ fn reopened_readings_match_published_snapshot_after_corrections_and_deletes() {
 }
 
 #[test]
-fn applied_payloads_do_not_grow_the_database_file() {
+fn seals_reclaim_applied_request_payloads() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data.duckdb");
-    // Identical values are no-ops, so only the request queue churns.
+    // Identical values are no-ops, so only the request log grows between seals.
     let mutations: Vec<_> = (0..100).map(|minute| put(A, minute, 20.0)).collect();
     // The file keeps freed blocks for reuse, so measure blocks holding data.
     let used_bytes = || -> u64 {
@@ -589,14 +694,26 @@ fn applied_payloads_do_not_grow_the_database_file() {
     let mut used = Vec::new();
     for round in 0..2 {
         let engine = open(&path);
-        for index in 0..1000 {
-            ingest(
-                &engine,
-                &format!("batch-{round}-{index}"),
-                mutations.clone(),
+        for batch in 0..10 {
+            let requests = (0..100)
+                .map(|index| {
+                    (
+                        format!("batch-{round}-{batch}-{index}"),
+                        Request::Mutations {
+                            mutations: mutations.clone(),
+                        },
+                    )
+                })
+                .collect();
+            assert!(
+                engine
+                    .submit_many("sensors", requests)
+                    .iter()
+                    .all(Result::is_ok)
             );
             engine.step().unwrap();
         }
+        engine.seal().unwrap();
         drop(engine);
         used.push(used_bytes());
     }

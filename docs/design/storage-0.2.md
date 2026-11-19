@@ -2,12 +2,13 @@
 
 Status for Linux and DuckDB, November 2026. The engine seals published
 cuts into UTC-day Parquet blocks. Recovery loads the directory and
-replays newer signed changes. Reads decode selected row groups into a
+replays typed source requests and derived versions through each epoch's
+applied frontier. Reads decode selected row groups into a
 shared 64 MiB cache. A correction keeps a per-key version history in a
 write overlay and loads only its row group. The processor seals in the
 background based on estimated unsealed bytes or age. Sealing streams one
-key-aligned row group at a time. Columnar open blocks, the unified log,
-and staged epoch publication remain design work.
+key-aligned row group at a time. Columnar open blocks and staged epoch
+publication remain design work.
 0.2 can change the on-disk format and the Rust `Snapshot` API freely.
 
 ## What the engine is for
@@ -86,16 +87,17 @@ other.
 
 ## The log
 
-The log is a table in the database, ordered by sequence number, with two
-kinds of entry:
+The log has two kinds of entry. DuckDB stores them in related tables
+so it can append mutations and versions in typed columns.
 
 - **A request**: a batch of mutations, or a plan activation, with its retry
-  identity. A request is accepted once it is in the log. Readings are stored
-  as typed columns, not as text.
+  identity. A request is accepted once its header and its ordered
+  mutations commit. Point writes, deletes, and range deletes have typed
+  columns in `request_mutations`.
 - **An epoch record**: the epoch number, the last request it applied, the
-  versions its operators wrote to derived streams, the plan it activated if
-  any, and its provenance. Appending this record is the publication. It is
-  one transaction.
+  final versions or tombstones its operators wrote to derived streams,
+  the plan it activated if any, and its provenance. Appending this record
+  is the publication. It is one transaction.
 
 Source readings are written once, as requests. Derived results are written
 once, as epoch records. Requests are logged as commands because applying them
@@ -181,13 +183,15 @@ are, and each directory row records the location.
 
 The current `seal()` operation captures the published epoch on entry,
 writes the dirty day blocks outside the writer lock, and atomically installs
-their directory entries before truncating the signed changes through that
-epoch. Later publications may continue during encoding.
+their directory entries. That transaction trims derived versions through
+the sealed epoch and source requests through that epoch's applied sequence.
+Later publications may continue during encoding.
 
 A running processor triggers the same operation at 512 MiB of estimated
-unsealed versions and changed keys, or six hours after the oldest
-unsealed publication. Recovered unsealed changes are eligible immediately.
-The byte threshold estimates when to start sealing. Concurrent writes,
+unsealed versions, changed keys, and applied requests, or six hours after
+the oldest unsealed publication with such data. Applied no-op requests
+count toward the trigger because recovery still needs their records.
+Recovered unsealed work is eligible immediately. Concurrent writes,
 cache entries, and pinned snapshots also use memory.
 
 ### Target seal lifecycle
@@ -214,8 +218,8 @@ running:
   whose file was replaced under it looks the block up again.
 - **A block is written once after it closes**, and a handful of times while
   it is open. How many is the dial below.
-- **The log is two tables**, one per generation, so a sealed one is dropped
-  whole.
+- **Log generations** would allow a seal to drop an entire generation.
+  The current seal deletes the covered prefixes from the log tables.
 
 ### The dial
 

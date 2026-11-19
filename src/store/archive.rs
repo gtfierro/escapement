@@ -25,7 +25,6 @@ pub(super) struct BlockSummary {
     pub live_rows: usize,
     pub first_epoch: u64,
     pub last_epoch: u64,
-    #[serde(default)]
     groups: Vec<GroupSummary>,
 }
 
@@ -74,12 +73,8 @@ impl BlockSummary {
         self.groups.push(group);
     }
 
-    pub fn has_groups(&self) -> bool {
-        !self.groups.is_empty()
-    }
-
     pub fn check(&self, day: i64, sealed: u64) -> Result<()> {
-        if !self.has_groups()
+        if self.groups.is_empty()
             || self.first_epoch == 0
             || self.last_epoch > sealed
             || self.first_epoch > self.last_epoch
@@ -384,20 +379,6 @@ impl Archive {
         }
         Ok(epochs)
     }
-}
-
-pub(super) fn summarize_file(path: &Path, day: i64, sealed: u64) -> Result<BlockSummary> {
-    let mut summary = BlockSummary::default();
-    for group in Chunk::file_groups(File::open(path)?)? {
-        let (group, rows) = group_rows(&group?, day, sealed)?;
-        let live = rows
-            .iter()
-            .filter(|(_, history)| history.row_at(u64::MAX).is_some())
-            .count();
-        summary.add_group(group, live);
-    }
-    summary.check(day, sealed)?;
-    Ok(summary)
 }
 
 fn group_rows(chunk: &Chunk, day: i64, sealed: u64) -> Result<(GroupSummary, BlockRows)> {

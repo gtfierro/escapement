@@ -54,23 +54,23 @@ a sealed day keep just the changed keys in an overlay. The next seal
 merges the overlay with the file one row group at a time.
 [Storage design](../design/storage-0.2.md)
 
-## On disk: one log
+## The durable log
 
-The database logs readings in the signed `changes` table ordered by
-`(epoch, ordinal)`. A file-backed DuckDB store can seal published versions
-to Parquet blocks using `engine.seal()`. On open, the engine loads the
-catalog and replays newer changes to build open version chains.
-A correction's retraction and insertion
-become one version. A plain retraction becomes a tombstone. Requests
-still in the inbox supply the next epoch's input.
+DuckDB logs typed source mutations when they are accepted. Each epoch
+records its applied request sequence and the final version or tombstone
+for each changed derived key. A file-backed store seals published versions
+to Parquet blocks. On open, the engine loads the catalog, reapplies source
+mutations through the recorded epoch boundaries, and restores the logged
+derived versions. Requests beyond the applied frontier supply the next
+epoch's input.
 
 An as-of read at epoch E takes the most recent version with `since ≤ E`.
 A tombstone means that the key is absent. The change feed finds changed
 keys in sealed row groups and the index of unsealed epochs. It compares
 each key's versions on either side of its publication epoch.
 
-The same tables work in DuckDB (a file path) or PostgreSQL (a `postgres://`
-URL). See [storage backends](../reference/operations.md#storage-backends).
+PostgreSQL stores pending requests and signed changes in the database.
+[Storage backends](../reference/operations.md#storage-backends)
 
 ## Reading history
 

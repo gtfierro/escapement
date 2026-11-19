@@ -5,9 +5,10 @@ use std::{
     path::PathBuf,
 };
 
-// DuckDB reclaims deleted rows only in tables without an index, so `pending`
-// and `changes` have none, and retry generations are emptied
+// DuckDB reclaims deleted rows only in tables without an index, so the log
+// tables have none, and retry generations are emptied
 // by dropping and recreating their table.
+mod log;
 
 fn retries(generation: u64) -> String {
     format!(
@@ -54,7 +55,7 @@ struct DirectoryEntry {
     stream: String,
     day: i64,
     file: String,
-    summary: Option<String>,
+    summary: String,
 }
 
 pub(super) struct DuckDb {
@@ -154,23 +155,7 @@ impl DuckDb {
                 return Err(invalid("invalid block file name"));
             }
             let path = directory.join(&entry.file);
-            let summary = entry
-                .summary
-                .as_deref()
-                .map(serde_json::from_str::<archive::BlockSummary>)
-                .transpose()?;
-            let summary = match summary {
-                Some(summary) if summary.has_groups() => summary,
-                _ => {
-                    // Earlier 0.2 checkpoints lacked row-group summaries.
-                    let summary = archive::summarize_file(&path, entry.day, sealed)?;
-                    self.db.execute(
-                        "UPDATE block_directory SET summary=? WHERE stream=? AND day=?",
-                        params![serde_json::to_string(&summary)?, entry.stream, entry.day],
-                    )?;
-                    summary
-                }
-            };
+            let summary: archive::BlockSummary = serde_json::from_str(&entry.summary)?;
             summary.check(entry.day, sealed)?;
             archive.add(&entry.stream, entry.day, path, summary);
         }
@@ -179,10 +164,15 @@ impl DuckDb {
 
     /// Feed rows in scan order, or with `ORDER BY` when `ordered`; None if
     /// the scan returned rows out of (epoch, ordinal) order.
-    fn replay_scan(&self, archive: Archive, ordered: bool) -> Result<Option<Replayed>> {
+    fn replay_scan(
+        &self,
+        archive: Archive,
+        published: u64,
+        ordered: bool,
+    ) -> Result<Option<Replayed>> {
         use ::duckdb::arrow::{
             array::{Array, AsArray},
-            datatypes::{Float64Type, Int8Type, Int64Type, UInt32Type, UInt64Type},
+            datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type},
         };
         let sealed = archive.sealed;
         let mut feed = Replay {
@@ -192,7 +182,7 @@ impl DuckDb {
         {
             let mut statement = self
                 .db
-                .prepare("SELECT stream, count(*) FROM changes GROUP BY stream")?;
+                .prepare("SELECT stream, count(*) FROM derived_versions GROUP BY stream")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let count: u64 = row.get(1)?;
@@ -205,8 +195,8 @@ impl DuckDb {
             ""
         };
         let sql = format!(
-            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, text, quality,
-                revision FROM changes{order}"
+            "SELECT epoch, ordinal, stream, event_time, sample, value, text, quality,
+                revision FROM derived_versions{order}"
         );
         // Streamed: a materialized result would hold all of history again.
         let mut statement = self.db.prepare(&sql)?;
@@ -217,28 +207,27 @@ impl DuckDb {
                 column(0).as_primitive::<UInt64Type>(),
                 column(1).as_primitive::<UInt64Type>(),
             );
-            let weight = column(2).as_primitive::<Int8Type>();
-            let stream = column(3)
+            let stream = column(2)
                 .as_string_opt::<i32>()
                 .ok_or_else(|| invalid("unexpected stream column type"))?;
             let (time, sample) = (
+                column(3).as_primitive::<Int64Type>(),
                 column(4).as_primitive::<Int64Type>(),
-                column(5).as_primitive::<Int64Type>(),
             );
-            let value = column(6).as_primitive::<Float64Type>();
-            let text = column(7)
+            let value = column(5).as_primitive::<Float64Type>();
+            let text = column(6)
                 .as_string_opt::<i32>()
                 .ok_or_else(|| invalid("unexpected text column type"))?;
-            let quality = column(8).as_primitive::<UInt32Type>();
-            let revision = column(9).as_primitive::<UInt64Type>();
+            let quality = column(7).as_primitive::<UInt32Type>();
+            let revision = column(8).as_primitive::<UInt64Type>();
             for i in 0..batch.num_rows() {
-                if epoch.value(i) <= sealed {
-                    return Err(invalid("log has changes at or before the sealed epoch"));
+                if epoch.value(i) <= sealed || epoch.value(i) > published {
+                    return Err(invalid("derived version outside the unsealed epoch range"));
                 }
                 if !feed.advance(epoch.value(i), ordinal.value(i)) {
                     return Ok(None);
                 }
-                let row = if weight.value(i) > 0 {
+                let row = if revision.is_valid(i) {
                     Some(model::Row {
                         data: Value {
                             value: scalar(
@@ -266,16 +255,23 @@ impl DuckDb {
 
 impl Backend for DuckDb {
     fn state(&mut self) -> Result<State> {
-        self.db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS state (
+        let tx = self.db.transaction()?;
+        tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS state (
             singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
             epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL, next_seq UBIGINT NOT NULL,
             retry_generation UBIGINT NOT NULL);
-            INSERT INTO state SELECT 1, {SCHEMA_VERSION}, 0, 0, 1, 0
+            INSERT INTO state SELECT 1, {DUCKDB_SCHEMA_VERSION}, 0, 0, 1, 0
                 WHERE NOT EXISTS (SELECT 1 FROM state);
             CREATE TABLE IF NOT EXISTS {retries_0};
             CREATE TABLE IF NOT EXISTS {retries_1};
-            -- Payloads are deleted once applied.
-            CREATE TABLE IF NOT EXISTS pending (seq UBIGINT NOT NULL, payload VARCHAR NOT NULL);
+            -- Requests are retained until the seal covering their publication.
+            CREATE TABLE IF NOT EXISTS request_log (
+                seq UBIGINT NOT NULL, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
+                mutation_count UBIGINT NOT NULL, activation VARCHAR, payload_bytes UBIGINT NOT NULL);
+            CREATE TABLE IF NOT EXISTS request_mutations (
+                seq UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, op TINYINT NOT NULL,
+                stream VARCHAR NOT NULL, event_time BIGINT, sample BIGINT, end_time BIGINT,
+                value DOUBLE, text VARCHAR, quality UINTEGER);
             CREATE TABLE IF NOT EXISTS stream_kinds (stream VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS plans (id VARCHAR PRIMARY KEY, digest VARCHAR NOT NULL);
             -- Provenance, by epoch: the applied frontier, every activated plan,
@@ -283,41 +279,45 @@ impl Backend for DuckDb {
             CREATE TABLE IF NOT EXISTS epochs (epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS activations (epoch UBIGINT NOT NULL, plan VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS operator_failures (epoch UBIGINT NOT NULL, failures VARCHAR NOT NULL);
-            UPDATE state SET schema_version={SCHEMA_VERSION} WHERE schema_version=8;
             CREATE TABLE IF NOT EXISTS executions (
                 epoch UBIGINT NOT NULL, operator VARCHAR NOT NULL, version VARCHAR NOT NULL,
                 groups UBIGINT NOT NULL, changed_rows UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS block_directory (
                 stream VARCHAR NOT NULL, day BIGINT NOT NULL, file VARCHAR NOT NULL,
-                summary VARCHAR, PRIMARY KEY (stream, day));
-            ALTER TABLE block_directory ADD COLUMN IF NOT EXISTS summary VARCHAR;
+                summary VARCHAR NOT NULL, PRIMARY KEY (stream, day));
             CREATE TABLE IF NOT EXISTS sealed (
                 singleton INTEGER PRIMARY KEY, epoch UBIGINT NOT NULL);
             INSERT INTO sealed SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM sealed);
             -- Append-only in (epoch, ordinal) order by the single writer, so no key
             -- index is needed: zone maps prune cursor reads on the sorted epochs.
-            CREATE TABLE IF NOT EXISTS changes (
-                epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, weight TINYINT NOT NULL,
+            CREATE TABLE IF NOT EXISTS derived_versions (
+                epoch UBIGINT NOT NULL, ordinal UBIGINT NOT NULL,
                 stream VARCHAR NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
-                -- A reading is a number or text: exactly one of value and text is set.
-                value DOUBLE, text VARCHAR, quality UINTEGER NOT NULL, revision UBIGINT NOT NULL);
-            DROP VIEW IF EXISTS readings; DROP VIEW IF EXISTS versions;",
+                -- A null revision is a tombstone.
+                value DOUBLE, text VARCHAR, quality UINTEGER, revision UBIGINT);",
             retries_0 = retries(0), retries_1 = retries(1)))?;
-        Ok(self.db.query_row(
+        let (schema_version, state) = tx.query_row(
             "SELECT schema_version, epoch, applied, next_seq, retry_generation
              FROM state WHERE singleton=1",
             [],
             |r| {
-                Ok(State {
-                    schema_version: r.get(0)?,
-                    epoch: r.get(1)?,
-                    applied: r.get(2)?,
-                    next_seq: r.get(3)?,
-                    retry_generation: r.get(4)?,
-                })
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    State {
+                        epoch: r.get(1)?,
+                        applied: r.get(2)?,
+                        next_seq: r.get(3)?,
+                        retry_generation: r.get(4)?,
+                    },
+                ))
             },
-        )?)
+        )?;
+        if schema_version != DUCKDB_SCHEMA_VERSION {
+            return Err(invalid("unsupported DuckDB database schema"));
+        }
+        tx.commit()?;
+        Ok(state)
     }
 
     fn retries(&self, table: u64) -> Result<Vec<RetryRow>> {
@@ -355,13 +355,13 @@ impl Backend for DuckDb {
     }
 
     fn replay(&self) -> Result<Replayed> {
-        let (schema, published, sealed): (u32, u64, u64) = self.db.query_row(
-            "SELECT state.schema_version, state.epoch, sealed.epoch
+        let (published, applied, sealed): (u64, u64, u64) = self.db.query_row(
+            "SELECT state.epoch, state.applied, sealed.epoch
              FROM state JOIN sealed USING (singleton) WHERE state.singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        if sealed > published || (schema == SEALED_SCHEMA_VERSION) != (sealed > 0) {
+        if sealed > published {
             return Err(invalid(
                 "invalid sealed epoch for database schema and published frontier",
             ));
@@ -371,12 +371,13 @@ impl Backend for DuckDb {
         let archive = self.read_archive(entries, sealed)?;
         // The single writer appends in (epoch, ordinal) order. Sort only if
         // a scan of the unsealed changes returns them out of order.
-        match self.replay_scan(archive.clone(), false)? {
-            Some(streams) => Ok(streams),
+        let replayed = match self.replay_scan(archive.clone(), published, false)? {
+            Some(replayed) => replayed,
             None => self
-                .replay_scan(archive, true)?
-                .ok_or_else(|| invalid("change feed has duplicate positions")),
-        }
+                .replay_scan(archive, published, true)?
+                .ok_or_else(|| invalid("derived versions have duplicate positions"))?,
+        };
+        self.replay_sources(replayed, published, applied)
     }
 
     fn sealed_epoch(&self) -> Result<u64> {
@@ -420,11 +421,8 @@ impl Backend for DuckDb {
             )?;
         }
         tx.execute("UPDATE sealed SET epoch=? WHERE singleton=1", [seal.epoch])?;
-        tx.execute("DELETE FROM changes WHERE epoch<=?", [seal.epoch])?;
-        tx.execute(
-            "UPDATE state SET schema_version=? WHERE singleton=1",
-            [SEALED_SCHEMA_VERSION],
-        )?;
+        tx.execute("DELETE FROM derived_versions WHERE epoch<=?", [seal.epoch])?;
+        log::trim_requests(&tx, seal.applied)?;
         before_commit()?;
         for (_, _, file, _) in &mut seal.files {
             // Keep the files even if COMMIT returns an ambiguous failure.
@@ -442,7 +440,6 @@ impl Backend for DuckDb {
 
     fn admit(&mut self, admissions: &[Admission<'_>]) -> Result<()> {
         let tx = self.db.transaction()?;
-        let mut pending = tx.prepare("INSERT INTO pending VALUES (?, ?)")?;
         for admission in admissions {
             ensure_immutable(&tx, &admission.immutables)?;
             if !admission.kinds.is_empty() {
@@ -473,9 +470,8 @@ impl Backend for DuckDb {
                     &admission.hash[..]
                 ],
             )?;
-            pending.execute(params![admission.sequence, admission.payload])?;
         }
-        drop(pending);
+        log::append_requests(&tx, admissions)?;
         let last = admissions.last().expect("admissions are nonempty");
         tx.execute(
             "UPDATE state SET next_seq=? WHERE singleton=1",
@@ -485,19 +481,13 @@ impl Backend for DuckDb {
         Ok(())
     }
 
-    fn pending(&self, after: u64, rows: usize) -> Result<Vec<(u64, String)>> {
-        let mut statement = self
-            .db
-            .prepare_cached("SELECT seq, payload FROM pending WHERE seq>? ORDER BY seq LIMIT ?")?;
-        let rows =
-            statement.query_map(params![after, limit(rows)], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<::duckdb::Result<_>>()?)
+    fn pending(&self, after: u64, rows: usize) -> Result<Vec<LoggedRequest>> {
+        self.read_requests(after, after.saturating_add(rows as u64))
     }
 
     fn last_activation(&self, after: u64) -> Result<Option<u64>> {
-        // Payloads are internally tagged JSON, so the tag comes first.
         let mut statement = self.db.prepare_cached(
-            "SELECT max(seq) FROM pending WHERE seq>? AND payload LIKE '{\"kind\":\"activate\"%'",
+            "SELECT max(seq) FROM request_log WHERE seq>? AND activation IS NOT NULL",
         )?;
         Ok(statement.query_row(params![after], |r| r.get(0))?)
     }
@@ -509,25 +499,31 @@ impl Backend for DuckDb {
     ) -> Result<()> {
         let tx = self.db.transaction()?;
         // Rows are written in bulk: a statement per row dominated epoch time.
-        let mut log = tx.appender("changes")?;
-        for change in publication.changes {
+        let mut log = tx.appender("derived_versions")?;
+        for key_changes in publication.changes.chunk_by(|a, b| a.row.key == b.row.key) {
+            let change = key_changes.last().expect("key has a net change");
             let row = &change.row;
+            if publication.kinds.get(&row.key.stream) == Some(&"source") {
+                continue;
+            }
+            let present = change.weight > 0;
             log.append_row(params![
                 change.epoch,
                 change.ordinal,
-                change.weight,
                 row.key.stream,
                 row.key.time,
                 row.key.sample,
-                row.data.value.number(),
-                row.data.value.text(),
-                row.data.quality,
-                row.revision
+                present.then(|| row.data.value.number()).flatten(),
+                present.then(|| row.data.value.text()).flatten(),
+                present.then_some(row.data.quality),
+                present.then_some(row.revision),
             ])?;
         }
         log.flush()?;
         drop(log);
-        tx.execute("DELETE FROM pending WHERE seq<=?", [publication.applied])?;
+        if self.blocks.is_none() {
+            log::trim_requests(&tx, publication.applied)?;
+        }
         tx.execute(
             "INSERT INTO epochs VALUES (?, ?)",
             params![publication.epoch, publication.applied],
