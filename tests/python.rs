@@ -12,7 +12,7 @@ use support::*;
 fn python() -> PathBuf {
     let path = std::env::var_os("ESCAPEMENT_PYTHON")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python"));
+        .unwrap_or_else(venv_python);
     assert!(
         path.is_file(),
         "run `uv sync` before Python tests, or set ESCAPEMENT_PYTHON"

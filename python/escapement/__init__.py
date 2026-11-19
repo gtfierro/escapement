@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 from ._native import (
     BusyError, CapacityError, ClosedError, Engine, EngineError, ExecutionError,
     Mutation, PendingError, Processor, Reading, Receipt, RetryConflictError, Snapshot, Version,
-    ValidationError, artifact_digest, build_info,
+    ValidationError, __version__, artifact_digest, build_info,
 )
 from .functions import (
     SCHEMA, emit, emit_windows, empty, previous_outputs, previous_rows, previous_value, same_period,
@@ -250,7 +250,7 @@ class Plan:
 
 
 __all__ = [
-    "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
+    "__version__", "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
     "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction", "Native",
     "SCHEMA", "emit", "emit_windows", "empty", "previous_outputs", "previous_rows", "previous_value",
     "same_period",

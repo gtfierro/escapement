@@ -1,4 +1,22 @@
-.PHONY: docs docs-diagrams docs-serve docs-clean slides slides-pdf
+.PHONY: test lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
+
+PYTHON_TESTS = python.test_bindings python.test_client python.test_benchmarks \
+	python.test_live_example python.test_provenance_graph
+
+# The CI test job: Rust (with an embedded PostgreSQL), Python bindings, demos.
+test:
+	uv sync --locked
+	cargo test --locked -- --include-ignored
+	uv run --locked python -m unittest $(PYTHON_TESTS)
+	cargo run --locked --example demo
+	uv run --locked python examples/demo.py
+
+# The CI lint job.
+lint:
+	python3 scripts/check_release.py
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+	cargo clippy --all-targets --no-default-features --locked -- -D warnings
 
 # Docs use their own locked environment; the engine extension is not rebuilt.
 docs:

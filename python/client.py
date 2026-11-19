@@ -1,10 +1,13 @@
 """Minimal synchronous Python client for the local JSON-lines command driver."""
 import json
+import os
 import subprocess
 
 
 class Client:
-    def __init__(self, database, binary="target/debug/escapement", python=None):
+    def __init__(self, database, binary=None, python=None):
+        # ESCAPEMENT_BIN names a different build, e.g. target/release/escapement.
+        binary = binary or os.environ.get("ESCAPEMENT_BIN", "target/debug/escapement")
         self.process = subprocess.Popen(
             [str(binary), str(database)] + ([str(python)] if python else []),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,

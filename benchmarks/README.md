@@ -124,7 +124,7 @@ backlog together. A slow producer can miss its target without filling the inbox.
 | `plan.json` | Operators with their inputs, including Python artifact digest |
 | `requests.csv` | Offered batch deadlines, call entry/return, acceptance/rejection, receipt sequence and completion |
 | `epochs.jsonl` | Committed epoch frontiers, counts, stage times, per-operator times and evaluated groups |
-| `backlog.csv` | Sampled accepted/applied frontiers, pending requests and admission counters |
+| `backlog.csv` | Sampled accepted/applied frontiers, pending requests, admission counters and the number of failed operators |
 | `summary.json` | Rates, p50/p95/p99/max latency, counts, drain time, CPU/RSS, disk size and correctness result |
 
 All request and completion timestamps use the **same Rust monotonic clock**.
@@ -156,8 +156,9 @@ interpolation over individual requests, not averages of epoch percentiles.
 Backlog is sampled and may miss brief peaks. CPU deltas exclude setup, warmup and
 verification; parent CPU includes both engine and harness. Parent peak RSS is a
 process-lifetime high-water mark, including setup/warmup. Child peak RSS is the
-largest child, not simultaneous aggregate worker memory. Disk size is measured
-after closing DuckDB and before temporary cleanup.
+largest child, not simultaneous aggregate worker memory. On Windows, which has
+no `getrusage`, only parent CPU is measured and the other three are null. Disk
+size is measured after closing DuckDB and before temporary cleanup.
 
 Timing collection uses a bounded runtime buffer. `report_capacity` defaults to
 4096; the harness drains it during pacing/admission/drain. Any overflow increments

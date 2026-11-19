@@ -153,10 +153,13 @@ def serve():
     idle_log = os.dup(sys.stderr.fileno())
     module = load_module(root)
 
-    def reply(kind, job_id=None):
-        _protocol.write((json.dumps({"protocol": 1, "type": kind, "id": job_id}) + "\n").encode())
+    def reply(kind, job_id=None, **extra):
+        message = {"protocol": 1, "type": kind, "id": job_id, **extra}
+        _protocol.write((json.dumps(message) + "\n").encode())
 
-    reply("ready")
+    # The PID identifies this interpreter even when the engine started a launcher
+    # (a Windows virtual environment's python.exe) rather than it.
+    reply("ready", pid=os.getpid())
     while True:
         frame = channel.readline(65537)
         if not frame:

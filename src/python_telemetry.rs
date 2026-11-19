@@ -198,8 +198,15 @@ impl Telemetry {
             worker.state = "idle";
         }
     }
+    /// Re-registers a starting worker under the interpreter's own PID.
+    pub fn rename(&mut self, from: u32, to: u32) {
+        if let Some(worker) = self.workers.remove(&from) {
+            self.workers.insert(to, worker);
+        }
+    }
     pub fn remove(&mut self, pid: u32) {
-        // Sample before reaping. The worker PID cannot be reused while registered.
+        // Sample before reaping. The worker PID cannot be reused while registered:
+        // memory is sampled only on Linux and macOS, where it is the unreaped child's.
         let _ = self.memory();
         self.workers.remove(&pid);
     }

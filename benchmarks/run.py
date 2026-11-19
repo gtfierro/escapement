@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import resource
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,11 @@ from escapement import CapacityError, Engine, build_info
 from .config import load
 from .dag import build, verify
 from .load import Generator
+
+try:
+    import resource
+except ImportError:  # Windows has no getrusage.
+    resource = None
 from .metrics import correlate, distribution, write_csv, write_json
 from .progress import Progress
 
@@ -41,7 +45,10 @@ class Collector:
         now = self.processor.clock_ns()
         if force or now >= self.next_sample_ns:
             status = self.processor.status()
-            self.samples.append({"clock_ns": now, **status["engine"]})
+            # Isolated failures are a per-operator map; the backlog keeps a count.
+            engine = dict(status["engine"])
+            failures = engine.pop("failures", {})
+            self.samples.append({"clock_ns": now, **engine, "failed_operators": len(failures)})
             self.next_sample_ns = now + self.interval_ns
             if status["error"]:
                 raise RuntimeError(status["error"])
@@ -78,6 +85,12 @@ class Collector:
 
 
 def usage():
+    """CPU seconds and peak memory of this process and its reaped children.
+    On Windows only this process's CPU time is known; the others are None."""
+    if resource is None:
+        times = os.times()
+        return {"parent_cpu_s": times.user + times.system, "children_cpu_s": None,
+                "parent_peak_rss_bytes": None, "child_peak_rss_bytes": None}
     parent = resource.getrusage(resource.RUSAGE_SELF)
     children = resource.getrusage(resource.RUSAGE_CHILDREN)
     rss_scale = 1 if sys.platform == "darwin" else 1024
@@ -276,7 +289,8 @@ def run(config, output, *, keep_database=False, progress=False):
         resources["children_cpu_s"] = closed_usage["children_cpu_s"]
     if start_usage:
         for name in ("parent_cpu_s", "children_cpu_s"):
-            resources[name] -= start_usage[name]
+            if resources[name] is not None:
+                resources[name] -= start_usage[name]
     summary = {
         "status": "ok" if valid else "failed", "error": error,
         "correctness_passed": correct,
@@ -308,7 +322,7 @@ def run(config, output, *, keep_database=False, progress=False):
     fields = ["batch", "rows", "scheduled_ns", "started_ns", "returned_ns", "sequence", "rejected", "completed_ns"]
     write_csv(output / "requests.csv", requests, fields)
     backlog = ["clock_ns", "epoch", "accepted", "applied", "pending_requests",
-               "admission_commits", "admitted_requests"]
+               "admission_commits", "admitted_requests", "failed_operators"]
     write_csv(output / "backlog.csv", samples, backlog)
     with (output / "epochs.jsonl").open("w") as handle:
         for item in reports:
