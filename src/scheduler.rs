@@ -585,7 +585,10 @@ fn evaluate_node(
         }
     }
     progress.update(&op.id, |status| status.groups_found = groups.len());
-    let mut staged = Snapshot::default();
+    let mut staged = Snapshot {
+        epoch: candidate.epoch,
+        ..Snapshot::default()
+    };
     for stream in op.outputs.values() {
         staged.streams.insert(
             stream.clone(),

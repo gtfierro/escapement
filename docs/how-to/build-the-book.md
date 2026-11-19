@@ -91,7 +91,6 @@ The existing illustrations have editable sources:
 | The five stages of one epoch | [epoch-pipeline.bon](../diagrams/epoch-pipeline.bon) | Epochs |
 | Requests, private work, and reader snapshots across a commit | [epoch.bon](../diagrams/epoch.bon) | Epochs |
 | Structural sharing between snapshots | [snapshots.bon](../diagrams/snapshots.bon) | Storage and history |
-| The change log and the views derived from it | [storage.bon](../diagrams/storage.bon) | Storage and history |
 | First-sensor update and correction sequence | [correction-sequence.bon](../diagrams/correction-sequence.bon) | First soft sensor |
 | Graph versions turned into input spans | [snapshots-to-spans.bon](../diagrams/snapshots-to-spans.bon) | Design and intended use |
 | A derived result feeding back through the integrator | [integrator-loop.bon](../diagrams/integrator-loop.bon) | Design and intended use |

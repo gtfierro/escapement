@@ -2,7 +2,7 @@
 
 The engine keeps its state in two forms:
 
-- **In memory:** the current snapshot, built for fast reads and cheap copies.
+- **In memory:** epoch-stamped versions of each key, shared by snapshots.
 - **On disk:** an append-only log of every change ever published.
 
 The log is the only durable copy. Everything else, including the in-memory
@@ -14,11 +14,10 @@ An epoch copies the published snapshot and writes into the copy (stage 2 of
 [an epoch](epochs.md#inside-one-epoch)). Readers may hold old snapshots for as
 long as they like. Both are only affordable if a copy is nearly free.
 
-A snapshot maps each stream to an ordered map from `(time, sample)` to its
-reading. Both the map of streams and each stream's map are persistent trees
-([`imbl::OrdMap`](https://docs.rs/imbl)): copying one takes constant time,
-however many streams or rows it holds, and writing a key copies only the path
-from the root to that key.
+A snapshot names an epoch and shares the stream and day-block directories.
+Within each block, `(time, sample)` identifies a chain of versions. The
+directories and each block's write overlay use persistent trees. Snapshot
+copies take constant time, and updates copy the tree paths they touch.
 
 ```{figure} ../_generated/diagrams/snapshots.svg
 :label: fig-snapshots
@@ -37,46 +36,35 @@ So:
 - **Range reads are ordered.** Reading one stream's time range walks its map,
   merged with the runs below it.
 
-Under the map, each stream also keeps sorted arrays of rows, its runs,
-shared by every snapshot and never modified. Opening the engine loads each
-stream as one run, and the map holds only writes since: new rows, corrections,
-and deletions that hide a run's rows. A tree built in time order fills its
-nodes only halfway, so the engine moves rows out of it as they accumulate:
+Each block also keeps sorted runs of key histories shared by snapshots.
+Opening the engine builds one run per block. New readings, corrections,
+and deletions go into an overlay that takes precedence over the base runs.
+The engine packs this overlay as it grows.
 
-- **Appends** after a stream's last run move to a new run once they number an
-  eighth of the stream's runs, between 256 and 16,384 rows. Each row is copied
+- **Appends** after a block's last run move to a new run once they number an
+  eighth of the block's runs, between 256 and 16,384 keys. Each entry is copied
   once, and older runs not at all.
 - **Corrections and deletes** inside the runs stay in the map until they
-  number a quarter of the stream. Then every row is copied into one run.
+  reach the block's folding threshold. Then the block's histories move into
+  one run. A deletion adds a tombstone to its key's history.
 
-A row costs about 66 bytes in a run and twice that in the map, so a running
-engine holds its history almost as compactly as a reopened one. Snapshots that
-hold the old runs keep them until they are dropped.
-
-All current rows must fit in memory. This is the main scaling limit today.
+The current storage path keeps all versions in memory. Sealing older
+versions to Parquet is part of the 0.2 storage design. [Storage design](../design/storage-0.2.md)
 
 ## On disk: one log
 
-The database stores readings only as signed changes, in one table, `changes`,
-ordered by `(epoch, ordinal)`. Two SQL views derive everything else
-([](#fig-storage)).
+The database logs readings in the signed `changes` table ordered by
+`(epoch, ordinal)`. A file-backed DuckDB store can seal published versions
+to Parquet blocks using `engine.seal()`. On open, the engine loads those
+blocks and replays newer changes to build version chains and an index of
+the keys each epoch changed. A correction's retraction and insertion
+become one version. A plain retraction becomes a tombstone. Requests
+still in the inbox supply the next epoch's input.
 
-```{figure} ../_generated/diagrams/storage.svg
-:label: fig-storage
-:alt: A changes table lists epoch 1 inserting A 20, B 30 and mean 25, and epoch 2 retracting B 30, inserting B 10, retracting mean 25 and inserting mean 15. A lead window derives the versions view, with since and until epochs per value. Filtering until is NULL gives the readings view A 20, B 10, mean 15. Filtering since at most 1 and until greater than 1 gives the state as of epoch 1: A 20, B 30, mean 25.
-
-The running example on disk. `versions` pairs each insert with the epoch of
-that key's next change, giving the interval `[since, until)` when the value was
-current. `readings` keeps the open intervals. A past epoch is a filter.
-```
-
-A reading **as of epoch E** is the version with `since ≤ E` and `until` empty
-or greater than E. There is no separate history table, and no "current" table
-that could drift from the log.
-
-On open, the engine scans `changes` once and keeps each key's last change. That
-rebuilds the snapshot. Requests still in the inbox are simply the next epoch's
-input. Recovery needs no checkpoint or replay log.
+An as-of read at epoch E takes the most recent version with `since ≤ E`.
+A tombstone means that the key is absent. The change feed walks the per-epoch
+index in key order and compares each listed key's versions on either side
+of that epoch.
 
 The same tables work in DuckDB (a file path) or PostgreSQL (a `postgres://`
 URL). See [storage backends](../reference/operations.md#storage-backends).

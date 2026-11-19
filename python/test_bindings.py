@@ -28,6 +28,21 @@ def plan(python=False):
 
 
 class BindingsTest(unittest.TestCase):
+    def test_seal_keeps_historical_queries_across_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sealed.duckdb"
+            stream = "urn:sensor:sealed"
+            with Engine(path) as engine:
+                engine.ingest("source", "initial", [Mutation.put(stream, 10, 20)])
+                engine.step()
+                self.assertEqual(engine.seal(), 1)
+                engine.ingest("source", "correction", [Mutation.put(stream, 10, 30)])
+                engine.step()
+            with Engine(path) as engine:
+                self.assertEqual([row.value for row in engine.query(stream, epoch=1)], [20])
+                self.assertEqual([row.value for row in engine.query(stream)], [30])
+                self.assertEqual(engine.seal(), 2)
+
     def test_historical_plans_survive_reopen(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "plans.duckdb"

@@ -1,6 +1,6 @@
 use super::*;
 use ::postgres::{
-    Client, NoTls, Row, Transaction,
+    Client, NoTls, Transaction,
     binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter},
     fallible_iterator::FallibleIterator,
     types::{ToSql, Type},
@@ -8,9 +8,8 @@ use ::postgres::{
 use std::cell::RefCell;
 
 // PostgreSQL has no unsigned integers, so epochs, sequences, revisions and
-// qualities are BIGINT, checked on the way in and out. Unlike DuckDB it needs
-// indexes to read the feed by cursor and history by key, and it reclaims
-// deleted `pending` rows by vacuum. Sorted text columns collate as "C", so
+// qualities are BIGINT, checked on the way in and out. It indexes the log for
+// ordered replay and reclaims deleted `pending` rows by vacuum. Text sorts as "C", so
 // rows come back in the byte order DuckDB uses, not the database locale's.
 
 /// Advisory lock class held by the owning engine, with the key derived from
@@ -25,22 +24,6 @@ fn int(value: u64) -> Result<i64> {
 
 fn uint<T: TryFrom<i64>>(value: i64) -> Result<T> {
     T::try_from(value).map_err(|_| invalid("PostgreSQL value out of range"))
-}
-
-/// Decodes stream, event_time, sample, value, text, quality, revision from `first`.
-fn reading_at(row: &Row, first: usize) -> Result<Reading> {
-    Ok(Reading {
-        key: Key {
-            stream: row.try_get(first)?,
-            time: row.try_get(first + 1)?,
-            sample: row.try_get(first + 2)?,
-        },
-        data: Value {
-            value: scalar(row.try_get(first + 3)?, row.try_get(first + 4)?)?,
-            quality: uint(row.try_get(first + 5)?)?,
-        },
-        revision: uint(row.try_get(first + 6)?)?,
-    })
 }
 
 /// Records each digest, rejecting a different earlier one.
@@ -140,26 +123,14 @@ impl Backend for Postgres {
             CREATE INDEX IF NOT EXISTS executions_epoch ON executions (epoch);
             CREATE TABLE IF NOT EXISTS definitions (id TEXT, version TEXT, digest TEXT NOT NULL,
                 PRIMARY KEY (id, version));
-            -- The primary key serves cursor reads; changes_key serves history by key.
+            -- The primary key orders replay.
             CREATE TABLE IF NOT EXISTS changes (
                 epoch BIGINT NOT NULL, ordinal BIGINT NOT NULL, weight SMALLINT NOT NULL,
                 stream TEXT COLLATE "C" NOT NULL, event_time BIGINT NOT NULL, sample BIGINT NOT NULL,
                 -- A reading is a number or text: exactly one of value and text is set.
                 value DOUBLE PRECISION, text TEXT, quality BIGINT NOT NULL, revision BIGINT NOT NULL,
                 PRIMARY KEY (epoch, ordinal));
-            CREATE INDEX IF NOT EXISTS changes_key ON changes (stream, event_time, sample, epoch, ordinal);
-            -- Each version of a reading is current from since_epoch until until_epoch
-            -- (exclusive; NULL while current): the key's next change ends it.
-            CREATE OR REPLACE VIEW versions AS
-            SELECT stream, event_time, sample, value, text, quality, revision, since_epoch,
-                until_epoch
-            FROM (SELECT changes.*, epoch AS since_epoch, lead(epoch) OVER (
-                    PARTITION BY stream, event_time, sample ORDER BY epoch, ordinal) AS until_epoch
-                  FROM changes) history
-            WHERE weight = 1;
-            CREATE OR REPLACE VIEW readings AS
-            SELECT stream, event_time, sample, value, text, quality, revision, since_epoch
-            FROM versions WHERE until_epoch IS NULL;"#
+            DROP VIEW IF EXISTS readings; DROP VIEW IF EXISTS versions;"#
         ))?;
         let row = client.query_one(
             "SELECT schema_version, epoch, applied, next_seq, retry_generation
@@ -218,7 +189,7 @@ impl Backend for Postgres {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
-    fn replay(&self) -> Result<Streams> {
+    fn replay(&self) -> Result<Replayed> {
         let mut client = self.client.borrow_mut();
         let mut feed = Replay::default();
         for row in client.query("SELECT stream, count(*) FROM changes GROUP BY stream", &[])? {
@@ -259,7 +230,7 @@ impl Backend for Postgres {
                 })
                 .transpose()?;
             let slot = (row.try_get(4)?, row.try_get(5)?);
-            feed.rows(row.try_get(3)?)?.push((slot, present));
+            feed.record(row.try_get(3)?, slot, epoch, present)?;
         }
         Ok(feed.finish())
     }
@@ -406,37 +377,6 @@ impl Backend for Postgres {
         Ok(())
     }
 
-    fn changes(&self, epoch: u64, ordinal: u64, rows: usize) -> Result<Vec<Change>> {
-        let rows = self.client.borrow_mut().query(
-            "SELECT epoch, ordinal, weight, stream, event_time, sample, value, text, quality,
-                revision FROM changes WHERE (epoch, ordinal) > ($1, $2)
-             ORDER BY epoch, ordinal LIMIT $3",
-            &[&int(epoch)?, &int(ordinal)?, &limit(rows)],
-        )?;
-        rows.iter()
-            .map(|row| {
-                Ok(Change {
-                    epoch: uint(row.try_get(0)?)?,
-                    ordinal: uint(row.try_get(1)?)?,
-                    weight: uint(row.try_get::<_, i16>(2)?.into())?,
-                    row: reading_at(row, 3)?,
-                })
-            })
-            .collect()
-    }
-
-    fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
-        let rows = self.client.borrow_mut().query(
-            "SELECT DISTINCT event_time FROM changes
-             WHERE epoch > $1 AND epoch <= $2 AND stream = $3 ORDER BY event_time",
-            &[&int(after)?, &int(through)?, &stream],
-        )?;
-        Ok(rows
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<std::result::Result<_, _>>()?)
-    }
-
     fn epochs(&self, after: u64, rows: usize) -> Result<Vec<(u64, u64)>> {
         let rows = self.client.borrow_mut().query(
             "SELECT epoch, applied FROM epochs WHERE epoch>$1 ORDER BY epoch LIMIT $2",
@@ -484,47 +424,6 @@ impl Backend for Postgres {
                         changed_rows: uint(row.try_get(4)?)?,
                     },
                 ))
-            })
-            .collect()
-    }
-
-    fn versions(&self, streams: &[&str], range: Range, at: Option<u64>) -> Result<Vec<Version>> {
-        // Conditions on stream and event_time, partition columns of the
-        // view's window, are pushed below it onto changes_key.
-        let mut sql = String::from(
-            "SELECT stream, event_time, sample, value, text, quality, revision, since_epoch,
-                until_epoch FROM versions WHERE stream = ANY($1)",
-        );
-        let at = at.map(int).transpose()?;
-        let mut params: Params<'_> = vec![&streams];
-        if let Some(start) = &range.start {
-            params.push(start);
-            sql += &format!(" AND event_time >= ${}", params.len());
-        }
-        if let Some(end) = &range.end {
-            params.push(end);
-            sql += &format!(" AND event_time < ${}", params.len());
-        }
-        if let Some(epoch) = &at {
-            params.push(epoch);
-            let n = params.len();
-            sql += &format!(
-                " AND since_epoch <= ${n} AND (until_epoch IS NULL OR until_epoch > ${n})"
-            );
-        }
-        let order = if range.descending { "DESC" } else { "ASC" };
-        sql += &format!(" ORDER BY stream, event_time {order}, sample {order}, since_epoch");
-        if range.limit < usize::MAX {
-            sql += &format!(" LIMIT {}", range.limit);
-        }
-        let rows = self.client.borrow_mut().query(&sql, &params)?;
-        rows.iter()
-            .map(|row| {
-                Ok(Version {
-                    reading: reading_at(row, 0)?,
-                    since_epoch: uint(row.try_get(7)?)?,
-                    until_epoch: row.try_get::<_, Option<i64>>(8)?.map(uint).transpose()?,
-                })
             })
             .collect()
     }

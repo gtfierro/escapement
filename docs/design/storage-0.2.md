@@ -1,10 +1,12 @@
 # Storage for 0.2: a log in front of blocks
 
-Status for Linux and DuckDB, November 2026. Current snapshots use
-day-aligned in-memory partitions and fallible reads. The Parquet codec
-supports versioned row groups. Durable history and changed-range reads
-use the DuckDB change feed. The block directory, log, and sealing below
-are design work.
+Status for Linux and DuckDB, November 2026. Snapshots use version chains
+in day-aligned in-memory partitions. As-of reads select versions directly,
+and change queries use those versions and a per-epoch key index. The
+DuckDB can seal an explicit published cut to a durable Parquet directory.
+Recovery loads the sealed versions into memory and then replays newer
+signed changes. Automatic sealing, lazy block reads, columnar open
+blocks, and the unified log remain design work.
 0.2 can change the on-disk format and the Rust `Snapshot` API freely.
 
 ## What the engine is for
@@ -173,6 +175,11 @@ versions. A `BlockStore` with `put`, `get` and `delete` hides where the bytes
 are, and each directory row records the location.
 
 ## Seals
+
+The current `seal()` operation captures the published epoch on entry,
+writes the dirty day blocks outside the writer lock, and atomically installs
+their directory entries before truncating the signed changes through that
+epoch. Later publications may continue during encoding.
 
 A seal starts when the open blocks reach their share of the memory budget,
 or the oldest unsealed log entry reaches a maximum age, and no seal is

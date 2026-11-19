@@ -52,6 +52,184 @@ fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
 }
 
 #[test]
+fn replay_preserves_version_intervals_and_derives_the_original_feed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("versions.duckdb");
+    let engine = open(&path);
+    let reading = |number| put(A, 1, number);
+    ingest(&engine, "initial", vec![reading(10.0)]);
+    engine.step().unwrap();
+    let pinned = engine.snapshot().unwrap();
+    ingest(&engine, "change-back-first", vec![reading(12.0)]);
+    ingest(&engine, "change-back-second", vec![reading(10.0)]);
+    assert_eq!(engine.step().unwrap().unwrap().changes, 0);
+    ingest(&engine, "corrected", vec![reading(20.0)]);
+    engine.step().unwrap();
+    ingest(&engine, "deleted", vec![delete(A, 1)]);
+    engine.step().unwrap();
+    ingest(&engine, "reinserted", vec![reading(30.0)]);
+    engine.step().unwrap();
+    assert_eq!(
+        pinned.readings(A).unwrap()[0].data.value.number(),
+        Some(10.0)
+    );
+
+    let expected = [(10.0, 1, Some(3)), (20.0, 3, Some(4)), (30.0, 5, None)];
+    let versions = |engine: &Engine| {
+        engine
+            .versions(A, Range::default())
+            .unwrap()
+            .into_iter()
+            .map(|v| {
+                (
+                    v.reading.data.value.number().unwrap(),
+                    v.since_epoch,
+                    v.until_epoch,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions(&engine), expected);
+    drop(engine);
+    let engine = open(&path);
+    assert_eq!(versions(&engine), expected);
+    for (epoch, value) in [None, Some(10.0), Some(10.0), Some(20.0), None, Some(30.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let rows = engine
+            .query(A, Range::default(), Some(epoch as u64))
+            .unwrap();
+        assert_eq!(rows.first().and_then(|r| r.data.value.number()), value);
+    }
+
+    let feed = engine.changes(0, 0, usize::MAX).unwrap();
+    let logical: Vec<_> = feed
+        .iter()
+        .map(|c| {
+            (
+                c.epoch,
+                c.ordinal,
+                c.weight,
+                c.row.data.value.number().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        logical,
+        [
+            (1, 0, 1, 10.0),
+            (3, 0, -1, 10.0),
+            (3, 1, 1, 20.0),
+            (4, 0, -1, 20.0),
+            (5, 0, 1, 30.0)
+        ]
+    );
+    assert_eq!(engine.changes(3, 0, 1).unwrap(), feed[2..3]);
+}
+
+#[test]
+fn seal_rewrites_a_corrected_day_without_losing_versions_or_pending_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sealed.duckdb");
+    let blocks = directory.path().join("sealed.duckdb.blocks");
+    let engine = open(&path);
+    ingest(
+        &engine,
+        "initial",
+        vec![put(A, 1, 10.0), put(A, 2, "sensor ready")],
+    );
+    engine.step().unwrap();
+    let pinned = engine.snapshot().unwrap();
+    assert_eq!(engine.seal().unwrap(), 1);
+    let original: Vec<_> = std::fs::read_dir(&blocks)
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect();
+    assert_eq!(original.len(), 1);
+    ingest(&engine, "correction", vec![put(A, 1, 20.0), delete(A, 2)]);
+    engine.step().unwrap();
+    let feed = engine.changes(0, 0, usize::MAX).unwrap();
+    let history = engine.versions(A, Range::default()).unwrap();
+    let pending = ingest(&engine, "later", vec![put(A, 3, 30.0)]);
+    assert_eq!(engine.seal().unwrap(), 2);
+    assert!(
+        pinned
+            .readings(A)
+            .unwrap()
+            .iter()
+            .any(|r| r.data.value.text() == Some("sensor ready"))
+    );
+    assert!(!blocks.join(&original[0]).exists());
+    assert_eq!(std::fs::read_dir(&blocks).unwrap().count(), 1);
+    drop(engine);
+
+    let db = duckdb::Connection::open(&path).unwrap();
+    let count: u64 = db
+        .query_row("SELECT count(*) FROM changes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    let schema: u32 = db
+        .query_row("SELECT schema_version FROM state", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(schema, 10);
+    drop(db);
+    let engine = open(&path);
+    assert_eq!(engine.versions(A, Range::default()).unwrap(), history);
+    assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+    assert_eq!(
+        engine.query(A, Range::default(), Some(1)).unwrap(),
+        pinned.readings(A).unwrap()
+    );
+    assert_eq!(engine.status().unwrap().pending_requests, 1);
+    assert_eq!(engine.step().unwrap().unwrap().applied, pending.sequence);
+    let mixed = engine.changes(0, 0, usize::MAX).unwrap();
+    drop(engine);
+    assert_eq!(open(&path).changes(0, 0, usize::MAX).unwrap(), mixed);
+}
+
+#[test]
+fn seal_crash_worker() {
+    let Ok(path) = std::env::var("ESCAPEMENT_TEST_SEAL_DATABASE") else {
+        return;
+    };
+    let engine = open(std::path::Path::new(&path));
+    if std::env::var("ESCAPEMENT_TEST_SEAL_PHASE").unwrap() == "before" {
+        engine.seal_at_commit(|| std::process::exit(75)).unwrap();
+    } else {
+        engine.seal().unwrap();
+        std::process::exit(76);
+    }
+}
+
+#[test]
+fn seal_recovers_on_both_sides_of_the_directory_commit() {
+    for (phase, exit, expected_files) in [("before", 75, 0), ("after", 76, 1)] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("crash-seal.duckdb");
+        let engine = open(&path);
+        ingest(&engine, "initial", vec![put(A, 1, 12.0)]);
+        engine.step().unwrap();
+        let feed = engine.changes(0, 0, usize::MAX).unwrap();
+        drop(engine);
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "seal_crash_worker"])
+            .env("ESCAPEMENT_TEST_SEAL_DATABASE", &path)
+            .env("ESCAPEMENT_TEST_SEAL_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(exit), "{phase}: {result:?}");
+        assert_eq!(open(&path).changes(0, 0, usize::MAX).unwrap(), feed);
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("crash-seal.duckdb.blocks"))
+                .unwrap()
+                .count(),
+            expected_files,
+        );
+    }
+}
+
+#[test]
 fn crash_worker() {
     let Ok(path) = std::env::var("ESCAPEMENT_TEST_DATABASE") else {
         return;

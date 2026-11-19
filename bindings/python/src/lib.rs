@@ -590,6 +590,11 @@ impl Engine {
         to_python(py, report)
     }
 
+    fn seal(&self, py: Python<'_>) -> PyResult<u64> {
+        let engine = self.engine()?;
+        py.detach(|| engine.seal()).map_err(error)
+    }
+
     fn python_worker_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         to_python(py, self.engine()?.python_worker_stats())
     }

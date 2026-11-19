@@ -139,9 +139,8 @@ to recover.
 
 | Table | Holds |
 | --- | --- |
-| `changes` | every signed row ever published, by `(epoch, ordinal)`: the only table of readings |
-| `versions` (view) | each value of each key with `since_epoch` and `until_epoch` (`NULL` while current) |
-| `readings` (view) | `versions` where `until_epoch IS NULL` |
+| `changes` | signed rows newer than the last seal, by `(epoch, ordinal)` |
+| `block_directory`, `sealed` | DuckDB's immutable Parquet paths and the epoch they cover |
 | `pending` | accepted, unapplied request payloads; deleted when applied |
 | `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
 | `state` | schema version, epoch, applied frontier, next sequence |
@@ -157,8 +156,13 @@ identities rotate: when the current generation reaches `retry_window`, the other
 is dropped and becomes current, so an identity older than that is accepted
 again as a new request.
 
-The views can be queried directly with DuckDB on a copy of the file, or while no
-engine owns it. Schema version 8 upgrades automatically to version 9, which
+Use `engine.query` and `engine.versions` for current and historical reads.
+Schema version 8 upgrades automatically to version 9, which
 records failed and blocked operators. Earlier engines reject version 9 so they
 cannot mistake retained stale results for current ones. Other schema versions
 are rejected.
+
+`engine.seal()` on a file-backed DuckDB store returns the epoch sealed.
+The first seal advances the schema to version 10. Keep the database and its
+adjacent `<database>.blocks` directory together when moving or backing up a
+sealed store. Take the copy while the engine is closed.

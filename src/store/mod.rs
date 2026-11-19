@@ -1,11 +1,11 @@
 use crate::{
-    model::{self, Partition, Streams},
+    model::{self, Partition, RowHistory, Slot, Streams},
     plan::{CompiledPlan, compile, digest},
     *,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::Path,
     sync::Arc,
     time::Instant,
@@ -14,10 +14,11 @@ use std::{
 mod duckdb;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod seal;
+use seal::{PreparedSeal, SealPlan};
 
-// Current readings are not stored separately: the `versions` and `readings`
-// views derive every version, and the current one, from the append-only
-// `changes` feed. Open replays `changes`; historical reads query `versions`.
+// Replay the durable changes into versioned day partitions. Live and
+// historical reads select the visible version from the same partitions.
 // Retry identities are bounded by rotating between two tables and emptying
 // the older one. The SQL lives in a backend: DuckDB, or PostgreSQL with the
 // `postgres` feature. Both hold the same tables and views.
@@ -26,6 +27,9 @@ mod postgres;
 // 9: durable operator failures. Version 8 migrates on open; older engines must
 // not open this state and treat retained stale outputs as current.
 const SCHEMA_VERSION: u32 = 9;
+// A DuckDB store with a seal has durable versions in its Parquet directory.
+// Version 9 readers only replay the change table and must reject it.
+const SEALED_SCHEMA_VERSION: u32 = 10;
 
 /// A stored reading from its value and text columns, exactly one of them set.
 fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
@@ -144,8 +148,8 @@ trait Backend: Send {
     /// JSON of the plan active after `epoch` was published.
     fn plan(&self, epoch: u64) -> Result<Option<String>>;
     fn failures(&self, epoch: u64) -> Result<Option<String>>;
-    /// Current rows, from the change feed.
-    fn replay(&self) -> Result<Streams>;
+    /// Material versions and per-epoch keys, recovered from the durable changes.
+    fn replay(&self) -> Result<Replayed>;
     /// Checks `immutables` against the recorded digests, then rolls back.
     fn check(&mut self, immutables: &[Immutable]) -> Result<()>;
     /// Records each admission's `immutables`, new stream kinds, retry
@@ -163,9 +167,6 @@ trait Backend: Send {
         publication: &Publication<'_>,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
-    fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>>;
-    /// Event times with a material change in (after, through], in ascending order.
-    fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>>;
     /// `epochs` rows after `after`: epoch and applied frontier.
     fn epochs(&self, after: u64, limit: usize) -> Result<Vec<(u64, u64)>>;
     /// The first published epoch whose applied frontier reaches `sequence`.
@@ -173,11 +174,30 @@ trait Backend: Send {
     fn activations(&self, first: u64, last: u64) -> Result<Vec<(u64, String)>>;
     /// By epoch, then operator.
     fn executions(&self, first: u64, last: u64) -> Result<Vec<(u64, Execution)>>;
-    /// See `Store::versions`; `streams` is nonempty.
-    fn versions(&self, streams: &[&str], range: Range, at: Option<u64>) -> Result<Vec<Version>>;
+    fn seal_directory(&self) -> Option<&Path> {
+        None
+    }
+    fn sealed_epoch(&self) -> Result<u64> {
+        Err(invalid("sealing requires a file-backed DuckDB store"))
+    }
+    fn install_seal(
+        &mut self,
+        _seal: &mut PreparedSeal,
+        _before_commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<String>> {
+        Err(invalid("sealing requires a file-backed DuckDB store"))
+    }
 }
 
-type Feed = Vec<((i64, i64), Option<model::Row>)>;
+type Feed = Vec<(Slot, u64, Option<model::Row>)>;
+/// Exactly the keys with a material version in an epoch, sorted in feed order.
+type EpochKeys = BTreeMap<String, Vec<Slot>>;
+type EpochIndex = imbl::OrdMap<u64, Arc<EpochKeys>>;
+
+struct Replayed {
+    streams: Streams,
+    keys: BTreeMap<u64, EpochKeys>,
+}
 
 /// Each stream's change feed rows, collected in feed order by a backend's replay.
 #[derive(Default)]
@@ -186,50 +206,74 @@ struct Replay {
     // twice its size while it grows.
     streams: HashMap<String, Feed>,
     last: Option<(u64, u64)>,
+    keys: BTreeMap<u64, EpochKeys>,
 }
 
 impl Replay {
     fn reserve(&mut self, stream: String, rows: usize) {
-        self.streams.insert(stream, Vec::with_capacity(rows));
+        self.streams.entry(stream).or_default().reserve(rows);
     }
 
     /// Whether (epoch, ordinal) follows the previous row's position.
     fn advance(&mut self, epoch: u64, ordinal: u64) -> bool {
-        if self.last.is_some_and(|last| last >= (epoch, ordinal)) {
+        if epoch == 0 || self.last.is_some_and(|last| last >= (epoch, ordinal)) {
             return false;
         }
         self.last = Some((epoch, ordinal));
         true
     }
 
-    fn rows(&mut self, stream: &str) -> Result<&mut Feed> {
-        self.streams
+    fn record(
+        &mut self,
+        stream: &str,
+        slot: Slot,
+        epoch: u64,
+        row: Option<model::Row>,
+    ) -> Result<()> {
+        let rows = self
+            .streams
             .get_mut(stream)
-            .ok_or_else(|| invalid("change feed changed while opening"))
+            .ok_or_else(|| invalid("change feed changed while opening"))?;
+        // A correction retracts and then inserts the same key in the same epoch.
+        if let Some((last_slot, last_epoch, last_row)) = rows.last_mut()
+            && *last_slot == slot
+            && *last_epoch == epoch
+        {
+            *last_row = row;
+        } else {
+            rows.push((slot, epoch, row));
+            add_epoch_key(self.keys.entry(epoch).or_default(), stream, slot);
+        }
+        Ok(())
     }
 
-    fn finish(self) -> Streams {
+    fn finish(self) -> Replayed {
         let mut partitions = Streams::new();
         for (stream, mut feed) in self.streams {
-            // Stable, so each slot's rows stay in feed order and the last is current.
-            feed.sort_by_key(|(slot, _)| *slot);
-            let mut base = Vec::with_capacity(feed.len());
+            feed.sort_unstable_by_key(|(slot, epoch, _)| (*slot, *epoch));
             let mut feed = feed.into_iter().peekable();
-            while let Some((slot, row)) = feed.next() {
-                if feed.peek().is_some_and(|(next, _)| *next == slot) {
-                    continue;
+            let histories = std::iter::from_fn(|| {
+                let (slot, epoch, row) = feed.next()?;
+                let mut history = RowHistory::new(epoch, row);
+                while let Some((_, epoch, row)) = feed.next_if(|(next, _, _)| *next == slot) {
+                    history.write(epoch, row);
                 }
-                if let Some(row) = row {
-                    base.push((slot, row));
-                }
-            }
-            // Streams whose every reading was deleted have no partition in memory.
-            if !base.is_empty() {
-                base.shrink_to_fit();
-                partitions.insert(stream, Partition::from_sorted(base));
-            }
+                Some((slot, history))
+            });
+            partitions.insert(stream, Partition::from_sorted(histories));
         }
-        partitions
+        Replayed {
+            streams: partitions,
+            keys: self.keys,
+        }
+    }
+}
+
+fn add_epoch_key(keys: &mut EpochKeys, stream: &str, slot: Slot) {
+    if let Some(stream_keys) = keys.get_mut(stream) {
+        stream_keys.push(slot);
+    } else {
+        keys.insert(stream.to_owned(), vec![slot]);
     }
 }
 
@@ -242,6 +286,7 @@ fn postgres_url(path: &Path) -> Option<&str> {
 pub(crate) struct Store {
     backend: Box<dyn Backend>,
     pub snapshot: Snapshot,
+    epoch_keys: EpochIndex,
     // Committed stream_kinds rows. Admission checks ownership here instead of
     // issuing a lookup per mutation; only this Store writes the table.
     kinds: HashMap<String, &'static str>,
@@ -290,7 +335,9 @@ impl Store {
             None => Box::new(duckdb::DuckDb::open(path)?),
         };
         let state = backend.state()?;
-        if state.schema_version != SCHEMA_VERSION {
+        if state.schema_version != SCHEMA_VERSION
+            && (state.schema_version != SEALED_SCHEMA_VERSION || postgres_url(path).is_some())
+        {
             return Err(invalid("unsupported database schema"));
         }
         let mut retries = [RetryIndex::new(), RetryIndex::new()];
@@ -317,7 +364,8 @@ impl Store {
         if let Some(plan) = backend.plan(state.epoch)? {
             snapshot.set_plan(Arc::new(serde_json::from_str(&plan)?))?;
         }
-        snapshot.streams = backend.replay()?;
+        let replayed = backend.replay()?;
+        snapshot.streams = replayed.streams;
         snapshot.failures = backend
             .failures(state.epoch)?
             .map(|json| serde_json::from_str(&json))
@@ -335,6 +383,11 @@ impl Store {
         Ok(Self {
             backend,
             snapshot,
+            epoch_keys: replayed
+                .keys
+                .into_iter()
+                .map(|(epoch, keys)| (epoch, Arc::new(keys)))
+                .collect(),
             kinds,
             next_seq: state.next_seq,
             retry_generation: state.retry_generation,
@@ -584,6 +637,14 @@ impl Store {
         self.backend.publish(&publication, &mut || {
             before_commit.take().map_or(Ok(()), |hook| hook())
         })?;
+        let mut keys = EpochKeys::new();
+        for key_changes in changes.chunk_by(|a, b| a.row.key == b.row.key) {
+            let key = &key_changes[0].row.key;
+            add_epoch_key(&mut keys, &key.stream, (key.time, key.sample));
+        }
+        if !keys.is_empty() {
+            self.epoch_keys.insert(snapshot.epoch, Arc::new(keys));
+        }
         self.snapshot = snapshot;
         while self
             .pending_admissions
@@ -609,20 +670,39 @@ impl Store {
         )
     }
 
-    pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
-        self.backend.changes(epoch, ordinal, limit)
+    pub fn pin_history(&self) -> HistoryRead {
+        HistoryRead {
+            snapshot: self.snapshot.clone(),
+            epoch_keys: self.epoch_keys.clone(),
+        }
     }
 
-    pub fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
-        if after > through || through > self.snapshot.epoch {
-            return Err(invalid(
-                "changed-range bounds must be ordered published epochs",
-            ));
+    pub fn plan_seal(&self) -> Result<Option<SealPlan>> {
+        let directory = self
+            .backend
+            .seal_directory()
+            .ok_or_else(|| invalid("sealing requires a file-backed DuckDB store"))?;
+        let sealed = self.backend.sealed_epoch()?;
+        if sealed == self.snapshot.epoch {
+            return Ok(None);
         }
-        if after == through {
-            return Ok(Vec::new());
-        }
-        self.backend.changed_times(stream, after, through)
+        Ok(Some(SealPlan {
+            snapshot: self.snapshot.clone(),
+            directory: directory.to_owned(),
+            epoch_keys: self.epoch_keys.clone(),
+            sealed,
+        }))
+    }
+
+    pub fn install_seal(
+        &mut self,
+        seal: &mut PreparedSeal,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let mut before_commit = Some(before_commit);
+        self.backend.install_seal(seal, &mut || {
+            before_commit.take().expect("one seal commit")()
+        })
     }
 
     /// The epoch that published each request sequence; None until one has.
@@ -695,43 +775,67 @@ impl Store {
             .transpose()?
             .unwrap_or_default())
     }
+}
 
-    /// Versions of `streams` with event time in [start, end), by key then
-    /// age. With `at`, only each key's version current after that epoch.
-    pub fn versions(
-        &self,
-        streams: &[&str],
-        range: Range,
-        at: Option<u64>,
-    ) -> Result<Vec<Version>> {
-        if streams.is_empty() {
-            return Ok(Vec::new());
+pub(crate) struct HistoryRead {
+    snapshot: Snapshot,
+    epoch_keys: EpochIndex,
+}
+
+impl HistoryRead {
+    pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
+        let mut changes = Vec::new();
+        if limit == 0 {
+            return Ok(changes);
         }
-        self.backend.versions(streams, range, at)
+        for (&at, keys) in self.epoch_keys.range(epoch..) {
+            let mut position = 0;
+            for (stream, slots) in keys.iter() {
+                for &slot in slots {
+                    let before = self.snapshot.row_at(stream, slot, at - 1)?;
+                    let after = self.snapshot.row_at(stream, slot, at)?;
+                    for (weight, row) in [(-1, before), (1, after)] {
+                        let Some(row) = row else { continue };
+                        if at > epoch || position > ordinal {
+                            changes.push(Change {
+                                epoch: at,
+                                ordinal: position,
+                                weight,
+                                row: row.into_reading(stream, slot),
+                            });
+                            if changes.len() == limit {
+                                return Ok(changes);
+                            }
+                        }
+                        position += 1;
+                    }
+                }
+            }
+        }
+        Ok(changes)
     }
 
-    /// Readings including those of `streams` with event time in [start, end]
-    /// as published by `epoch`. The latest epoch is in memory.
-    pub fn readings_as_of(
-        &self,
-        streams: &[&str],
-        start: i64,
-        end: i64,
-        epoch: u64,
-    ) -> Result<Snapshot> {
-        if epoch == self.snapshot.epoch {
-            return Ok(self.snapshot.clone());
+    pub fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
+        if after > through || through > self.snapshot.epoch {
+            return Err(invalid(
+                "changed-range bounds must be ordered published epochs",
+            ));
         }
-        let range = Range {
-            start: Some(start),
-            end: end.checked_add(1),
-            ..Range::default()
-        };
-        let mut snapshot = Snapshot::default();
-        for version in self.versions(streams, range, Some(epoch))? {
-            snapshot.put(version.reading)?;
+        if after == through {
+            return Ok(Vec::new());
         }
-        Ok(snapshot)
+        Ok(self
+            .epoch_keys
+            .range((
+                std::ops::Bound::Excluded(after),
+                std::ops::Bound::Included(through),
+            ))
+            .filter_map(|(_, keys)| keys.get(stream))
+            .flatten()
+            .map(|slot| slot.0)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
     }
 }
 

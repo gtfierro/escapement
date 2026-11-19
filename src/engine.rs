@@ -1,5 +1,4 @@
 use crate::{
-    model::readings_batch,
     scheduler::{self, Delta, EpochProgress, EvaluationContext},
     store::{self, Store, Submission},
     *,
@@ -75,6 +74,7 @@ pub struct Engine {
     admissions: Mutex<Admissions>,
     admitted: Condvar,
     epoch: Mutex<()>,
+    seal: Mutex<()>,
     execution_pool: rayon::ThreadPool,
     progress: EpochProgress,
     executor: Arc<dyn Executor>,
@@ -115,6 +115,7 @@ impl Engine {
             admissions: Mutex::default(),
             admitted: Condvar::new(),
             epoch: Mutex::new(()),
+            seal: Mutex::new(()),
             execution_pool,
             progress: EpochProgress::default(),
             executor,
@@ -369,6 +370,28 @@ impl Engine {
         self.step_at_commit(|| Ok(()))
     }
 
+    /// Checkpoints a published epoch to local Parquet blocks. Live epochs
+    /// and admissions can run while the files are written.
+    pub fn seal(&self) -> Result<u64> {
+        self.seal_at_commit(|| Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn seal_at_commit(&self, before_commit: impl FnOnce() -> Result<()>) -> Result<u64> {
+        let _seal = self.seal.try_lock().map_err(|_| Error::Busy)?;
+        let (epoch, plan) = {
+            let store = self.store()?;
+            (store.snapshot.epoch, store.plan_seal()?)
+        };
+        let Some(plan) = plan else {
+            return Ok(epoch);
+        };
+        let mut seal = plan.prepare()?;
+        let retired = self.store()?.install_seal(&mut seal, before_commit)?;
+        seal.remove_retired(retired);
+        Ok(epoch)
+    }
+
     /// A diagnostic seam for testing crash recovery at the transaction boundary.
     /// Called under the store lock after staged rows/frontier/outbox have been
     /// written, before COMMIT. Returning Err rolls back. Never reenter the engine.
@@ -469,7 +492,7 @@ impl Engine {
                 }
             }
         }
-        let evaluated = match scheduler::evaluate(
+        let mut evaluated = match scheduler::evaluate(
             &old,
             candidate,
             delta,
@@ -488,6 +511,7 @@ impl Engine {
             }
         };
         let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta)?;
+        evaluated.snapshot.publish_versions(&old, &changes)?;
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
             applied: evaluated.snapshot.applied,
@@ -533,8 +557,9 @@ impl Engine {
         if epoch > latest {
             return Err(invalid("epoch has not been published"));
         }
-        let as_of = |streams: &[&str], start, end| store.readings_as_of(streams, start, end, epoch);
-        let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key)? else {
+        let mut inputs = store.snapshot.clone();
+        inputs.epoch = epoch;
+        let Some(reading) = inputs.get(key)? else {
             return Ok(None);
         };
         let plan = store.plan_at(epoch)?;
@@ -566,34 +591,21 @@ impl Engine {
             return Err(invalid("reading is not on its operator's grid"));
         };
         let declared = &compiled.inputs[index];
-        let streams: Vec<&str> = declared.iter().map(|m| m.stream.as_str()).collect();
-        // A group reads its span, and as-of roles up to their maximum age before it.
-        let reads = |group: i64| {
-            let (start, end) = op.window.span(group);
-            let start = op
-                .as_of
-                .values()
-                .map(|as_of| group.saturating_sub(as_of.max_age_ns))
-                .fold(start, i64::min);
-            as_of(&streams, start, end)
-        };
-        let inputs = reads(group)?;
+        drop(store);
         let rows =
             scheduler::group_inputs(&inputs, declared, op, group, self.limits.max_input_rows)?;
         let mut previous = None;
-        if op.function.is_sequential() {
-            let ports: Vec<&str> = op.outputs.values().map(String::as_str).collect();
-            let earlier = as_of(&ports, i64::MIN, group.saturating_sub(1))?;
-            if let Some(at) = scheduler::previous_anchor(&earlier, op, group)? {
-                previous = Some(scheduler::previous_at(
-                    &earlier,
-                    &reads(at)?,
-                    declared,
-                    op,
-                    at,
-                    self.limits.max_input_rows,
-                )?);
-            }
+        if op.function.is_sequential()
+            && let Some(at) = scheduler::previous_anchor(&inputs, op, group)?
+        {
+            previous = Some(scheduler::previous_at(
+                &inputs,
+                &inputs,
+                declared,
+                op,
+                at,
+                self.limits.max_input_rows,
+            )?);
         }
         Ok(Some(Explanation {
             epoch,
@@ -613,14 +625,16 @@ impl Engine {
 
     /// Feed cursor is exclusive; (0,0) includes all published epochs (which start at 1).
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
-        self.store()?.changes(epoch, ordinal, limit)
+        let history = self.store()?.pin_history();
+        history.changes(epoch, ordinal, limit)
     }
 
     /// Half-open event time ranges with material changes to `stream` after
     /// `after` and through `through`. Ranges include deletions and any
     /// intervening changes that have since been reversed.
     pub fn changed_ranges(&self, stream: &str, after: u64, through: u64) -> Result<Vec<Range>> {
-        let times = self.store()?.changed_times(stream, after, through)?;
+        let history = self.store()?.pin_history();
+        let times = history.changed_times(stream, after, through)?;
         let mut ranges: Vec<Range> = Vec::new();
         for time in times {
             if let Some(last) = ranges.last_mut()
@@ -650,23 +664,16 @@ impl Engine {
         self.store()?.epochs_of(sequences)
     }
 
-    /// A stream's readings in `range` as published by `epoch` (default: the
-    /// latest, served from memory; earlier epochs are read from history).
+    /// A stream's readings in `range` as published by `epoch`, defaulting to
+    /// the latest publication.
     pub fn query(&self, stream: &str, range: Range, epoch: Option<u64>) -> Result<Vec<Reading>> {
-        let store = self.store()?;
-        match epoch {
-            None => store.snapshot.query(
-                stream,
-                range.start,
-                range.end,
-                range.limit,
-                range.descending,
-            ),
-            Some(epoch) => Ok(versions_as_of(&store, stream, range, epoch)?
-                .into_iter()
-                .map(|version| version.reading)
-                .collect()),
-        }
+        self.pin_read(epoch)?.query(
+            stream,
+            range.start,
+            range.end,
+            range.limit,
+            range.descending,
+        )
     }
 
     /// `query` as one Arrow batch; see `Snapshot::query_batch`.
@@ -676,23 +683,13 @@ impl Engine {
         range: Range,
         epoch: Option<u64>,
     ) -> Result<RecordBatch> {
-        let store = self.store()?;
-        match epoch {
-            None => store.snapshot.query_batch(
-                stream,
-                range.start,
-                range.end,
-                range.limit,
-                range.descending,
-            ),
-            Some(epoch) => {
-                let versions = versions_as_of(&store, stream, range, epoch)?;
-                readings_batch(versions.iter().map(|version| {
-                    let key = &version.reading.key;
-                    Ok(((key.time, key.sample), &version.reading.data))
-                }))
-            }
-        }
+        self.pin_read(epoch)?.query_batch(
+            stream,
+            range.start,
+            range.end,
+            range.limit,
+            range.descending,
+        )
     }
 
     /// Every version of a stream's readings in `range`: each value with the
@@ -700,17 +697,19 @@ impl Engine {
     /// Ordered by key, then oldest version first.
     pub fn versions(&self, stream: &str, range: Range) -> Result<Vec<Version>> {
         range.validate()?;
-        self.store()?.versions(&[stream], range, None)
+        Ok(self.snapshot()?.versions(stream, range).collect())
     }
-}
 
-/// The versions of `stream` in `range` current after the published `epoch`.
-fn versions_as_of(store: &Store, stream: &str, range: Range, epoch: u64) -> Result<Vec<Version>> {
-    range.validate()?;
-    if epoch > store.snapshot.epoch {
-        return Err(invalid("epoch has not been published"));
+    fn pin_read(&self, epoch: Option<u64>) -> Result<Snapshot> {
+        let mut snapshot = self.snapshot()?;
+        if let Some(epoch) = epoch {
+            if epoch > snapshot.epoch {
+                return Err(invalid("epoch has not been published"));
+            }
+            snapshot.epoch = epoch;
+        }
+        Ok(snapshot)
     }
-    store.versions(&[stream], range, Some(epoch))
 }
 
 /// Settles a committer's batch and gives up the role, also when it panics or
@@ -746,4 +745,54 @@ fn normalize_plan(plan: &mut Plan) -> Result<()> {
         op.inputs.dedup();
     }
     validate_plan(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installing_a_prepared_seal_keeps_newer_publications() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cut.duckdb");
+        let open = || Engine::open(&path, Limits::default(), Arc::new(NativeExecutor)).unwrap();
+        let engine = open();
+        let key = Key::new("sensor", 0);
+        let write = |id, number| {
+            engine
+                .submit(
+                    "sensor",
+                    id,
+                    Request::Mutations {
+                        mutations: vec![Mutation::Put {
+                            key: key.clone(),
+                            data: Value::new(number),
+                        }],
+                    },
+                )
+                .unwrap();
+            engine.step().unwrap();
+        };
+        write("first", 1.0);
+        let plan = engine.store().unwrap().plan_seal().unwrap().unwrap();
+        write("second", 2.0);
+        let mut seal = plan.prepare().unwrap();
+        write("third", 3.0);
+        let feed = engine.changes(0, 0, usize::MAX).unwrap();
+        let retired = engine
+            .store()
+            .unwrap()
+            .install_seal(&mut seal, || Ok(()))
+            .unwrap();
+        seal.remove_retired(retired);
+        drop(engine);
+
+        let engine = open();
+        assert_eq!(engine.changes(0, 0, usize::MAX).unwrap(), feed);
+        assert_eq!(
+            engine.snapshot().unwrap().get(&key).unwrap().unwrap().data,
+            Value::new(3.0)
+        );
+        assert_eq!(engine.seal().unwrap(), 3);
+    }
 }
