@@ -17,13 +17,13 @@ releases it one tick at a time. The engine does the same with accepted work:
 requests wait in a durable inbox and are released in discrete, all-or-nothing
 epochs, and published state only ever moves forward.
 
-**Read the [documentation book](docs/index.md).** Start with the
-[overview](docs/index.md), then the four concepts chapters
-([model](docs/concepts/model.md), [operators](docs/concepts/operators.md),
-[epochs](docs/concepts/epochs.md), [storage](docs/concepts/storage.md)) and the
-[API tour](docs/guide/using-the-engine.md). Run `make docs` to check and render
+**Read the [documentation book](https://github.com/gtfierro/escapement/blob/main/docs/index.md).** Start with the
+[overview](https://github.com/gtfierro/escapement/blob/main/docs/index.md), then the four concepts chapters
+([model](https://github.com/gtfierro/escapement/blob/main/docs/concepts/model.md), [operators](https://github.com/gtfierro/escapement/blob/main/docs/concepts/operators.md),
+[epochs](https://github.com/gtfierro/escapement/blob/main/docs/concepts/epochs.md), [storage](https://github.com/gtfierro/escapement/blob/main/docs/concepts/storage.md)) and the
+[API tour](https://github.com/gtfierro/escapement/blob/main/docs/guide/using-the-engine.md). Run `make docs` to check and render
 the Benitoite figures and build the book; see the
-[build instructions](docs/how-to/build-the-book.md).
+[build instructions](https://github.com/gtfierro/escapement/blob/main/docs/how-to/build-the-book.md).
 
 ## Quick start
 
@@ -45,7 +45,7 @@ with Engine("sensors.duckdb") as engine:
 ```
 
 Declaring operators and plans is covered in
-[Using the engine](docs/guide/using-the-engine.md).
+[Using the engine](https://github.com/gtfierro/escapement/blob/main/docs/guide/using-the-engine.md).
 
 ## Examples and tests
 
@@ -58,10 +58,10 @@ uv run --locked python -m examples.live      # live RDF-selected DAG; Ctrl-C to 
 uv run --locked python -m unittest python.test_bindings
 ```
 
-The [demos](examples/demo.rs) select temperature sensors from a Brick RDF
+The [demos](https://github.com/gtfierro/escapement/blob/main/examples/demo.rs) select temperature sensors from a Brick RDF
 fixture, run two room means in parallel, feed alarms and a building sum, then
 apply corrections, a graph change, late input, deletions, and a restart. The
-[live example](examples/live/README.md) separates a generator, an RDF-selected
+[live example](https://github.com/gtfierro/escapement/blob/main/examples/live/README.md) separates a generator, an RDF-selected
 DAG, Python/Polars functions, and a consumer. Use `--ticks 12 --interval 0.25`
 for a finite run.
 
@@ -77,9 +77,9 @@ ignored unless requested with `--include-ignored`, and need `uv sync`.
 Dependencies are pinned in `Cargo.lock` and `uv.lock`. CI runs the tests on
 Linux, macOS and Windows, checks that the library builds with Rust 1.89 (the
 minimum supported version), and tests the bindings on Python 3.11 and 3.14.
-[RELEASING.md](RELEASING.md) covers cutting a release.
+[RELEASING.md](https://github.com/gtfierro/escapement/blob/main/RELEASING.md) covers cutting a release.
 
-The [load experiments](benchmarks/README.md) provide seeded fanout, chain, burst,
+The [load experiments](https://github.com/gtfierro/escapement/blob/main/benchmarks/README.md) provide seeded fanout, chain, burst,
 backfill, and ingestion workloads, with sweeps and result checks:
 
 ```sh
@@ -90,10 +90,10 @@ uv run --locked python -m benchmarks.run --config benchmarks/workloads/fanout.to
 
 | Document | Purpose |
 | --- | --- |
-| [Semantic core](CORE.md) | The selected baseline: change algebra, epoch commit, provenance, and the conditions for parallel execution |
-| [Python API](docs/reference/api.md) | The calls, types, and exceptions of the basic loop; [operations](docs/reference/operations.md) covers the rest |
-| [Design and intended use](docs/design/intended-use.md) | Why the engine is shaped this way, and how to build processing semantics on it |
-| [Decisions and future work](docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows (now implemented), tiered history, completeness, and upgrades |
+| [Semantic core](https://github.com/gtfierro/escapement/blob/main/CORE.md) | The selected baseline: change algebra, epoch commit, provenance, and the conditions for parallel execution |
+| [Python API](https://github.com/gtfierro/escapement/blob/main/docs/reference/api.md) | The calls, types, and exceptions of the basic loop; [operations](https://github.com/gtfierro/escapement/blob/main/docs/reference/operations.md) covers the rest |
+| [Design and intended use](https://github.com/gtfierro/escapement/blob/main/docs/design/intended-use.md) | Why the engine is shaped this way, and how to build processing semantics on it |
+| [Decisions and future work](https://github.com/gtfierro/escapement/blob/main/docs/design/future-work.md) | Why an in-house engine, and contracts for rolling windows (now implemented), tiered history, completeness, and upgrades |
 
 ## Scope
 
@@ -102,10 +102,10 @@ process owns one database, and no throughput target is claimed. The core never
 runs metadata queries: callers turn metadata into each operator's input list
 (the examples use rdflib) and mirror the provenance feed into their own graph. Next steps
 include SQL operators, tiered history,
-and a network service; see [future work](docs/design/future-work.md).
+and a network service; see [future work](https://github.com/gtfierro/escapement/blob/main/docs/design/future-work.md).
 
 **Invariant.** For fixed source readings, input lists, and operator
 versions, applying corrections in any batching or order converges to a full
 recomputation of the same result, and retry and restart preserve it.
 
-Python functions use a bounded warm worker pool. See [running Python functions](docs/reference/functions.md#running-python-functions) for timing, queue, and RSS definitions.
+Python functions use a bounded warm worker pool. See [running Python functions](https://github.com/gtfierro/escapement/blob/main/docs/reference/functions.md#running-python-functions) for timing, queue, and RSS definitions.
