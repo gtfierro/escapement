@@ -6,9 +6,104 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use support::*;
+
+fn wait_for(
+    processor: &Processor,
+    satisfied: impl Fn(&ProcessorStatus) -> bool,
+) -> ProcessorStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = processor.status().unwrap();
+        assert!(status.error.is_none(), "{:?}", status.error);
+        if satisfied(&status) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "processor timed out, seal error: {:?}",
+            status.seal_error
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn background_seals_by_bytes_and_by_age() {
+    for policy in [
+        SealPolicy {
+            max_bytes: 1,
+            max_age: Duration::from_secs(3600),
+        },
+        SealPolicy {
+            max_bytes: usize::MAX,
+            max_age: Duration::from_millis(25),
+        },
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("automatic.duckdb");
+        let limits = Limits {
+            seal_policy: Some(policy),
+            ..Limits::default()
+        };
+        let engine = Arc::new(Engine::open(&path, limits, Arc::new(NativeExecutor)).unwrap());
+        let processor = Processor::start(engine.clone(), Duration::from_millis(5)).unwrap();
+        let first = ingest(&engine, "first", vec![put(A, 1, 10.0)]);
+        let pinned = processor.read_after(first, Duration::from_secs(5)).unwrap();
+        let seal = wait_for(&processor, |status| {
+            status.seal.is_some_and(|seal| seal.sealed_through >= 1)
+        });
+        assert_eq!(seal.seal.unwrap().unsealed_bytes, 0);
+        let correction = ingest(
+            &engine,
+            "correction",
+            vec![put(A, 1, 12.0), put(A, 1441, 30.0)],
+        );
+        processor
+            .read_after(correction, Duration::from_secs(5))
+            .unwrap();
+        let seal = wait_for(&processor, |status| {
+            status.seal.is_some_and(|seal| seal.sealed_through >= 2)
+        });
+        assert_eq!(seal.seal.unwrap().unsealed_bytes, 0);
+        assert_eq!(pinned.readings(A).unwrap()[0].data, Value::new(10.0));
+        processor.stop(true).unwrap();
+        assert_eq!(engine.versions(A, Range::default()).unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn background_seal_retries_while_publication_continues() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("blocked.duckdb");
+    let blocks = directory.path().join("blocked.duckdb.blocks");
+    std::fs::write(&blocks, "").unwrap();
+    let limits = Limits {
+        seal_policy: Some(SealPolicy {
+            max_bytes: 1,
+            max_age: Duration::from_secs(3600),
+        }),
+        ..Limits::default()
+    };
+    let engine = Arc::new(Engine::open(&path, limits, Arc::new(NativeExecutor)).unwrap());
+    let processor = Processor::start(engine.clone(), Duration::from_millis(5)).unwrap();
+    let first = ingest(&engine, "first", vec![put(A, 1, 10.0)]);
+    processor.read_after(first, Duration::from_secs(5)).unwrap();
+    let status = wait_for(&processor, |status| status.seal_error.is_some());
+    assert_eq!(status.seal.unwrap().sealed_through, 0);
+    let second = ingest(&engine, "second", vec![put(A, 2, 12.0)]);
+    processor
+        .read_after(second, Duration::from_secs(5))
+        .unwrap();
+    std::fs::remove_file(blocks).unwrap();
+    let status = wait_for(&processor, |status| {
+        status.seal_error.is_none() && status.seal.is_some_and(|seal| seal.sealed_through >= 2)
+    });
+    assert_eq!(status.seal.unwrap().unsealed_bytes, 0);
+    processor.stop(true).unwrap();
+}
 
 #[test]
 fn background_replays_pending_requests_and_drains_bounded_epochs() {

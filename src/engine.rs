@@ -4,6 +4,7 @@ use crate::{
     *,
 };
 use duckdb::arrow::record_batch::RecordBatch;
+use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::Path,
@@ -14,6 +15,29 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct SealPolicy {
+    /// Estimated bytes of resident unsealed versions and changed keys.
+    pub max_bytes: usize,
+    /// Maximum age of the oldest unsealed material publication.
+    pub max_age: Duration,
+}
+
+impl Default for SealPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: 512 * 1024 * 1024,
+            max_age: Duration::from_secs(6 * 60 * 60),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SealStatus {
+    pub sealed_through: u64,
+    pub unsealed_bytes: usize,
+}
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -35,6 +59,8 @@ pub struct Limits {
     pub max_input_rows: usize,
     pub max_output_rows: usize,
     pub max_groups_per_operator: usize,
+    /// Automatic sealing while a Processor drives a file-backed DuckDB store.
+    pub seal_policy: Option<SealPolicy>,
 }
 
 impl Default for Limits {
@@ -52,6 +78,7 @@ impl Default for Limits {
             max_input_rows: 1_000_000,
             max_output_rows: 1_000_000,
             max_groups_per_operator: 100_000,
+            seal_policy: Some(SealPolicy::default()),
         }
     }
 }
@@ -105,6 +132,12 @@ impl Engine {
         if limits.retry_window < limits.max_pending_requests {
             return Err(invalid("retry window must cover the pending-request limit"));
         }
+        if limits
+            .seal_policy
+            .is_some_and(|seal| seal.max_bytes == 0 || seal.max_age.is_zero())
+        {
+            return Err(invalid("automatic seal thresholds must be positive"));
+        }
         let execution_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(limits.workers)
             .thread_name(|index| format!("escapement-execution-{index}"))
@@ -128,6 +161,15 @@ impl Engine {
 
     fn store(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(|_| Error::Poisoned)
+    }
+
+    pub(crate) fn auto_seal_policy(&self) -> Result<Option<SealPolicy>> {
+        let supported = self.store()?.supports_sealing();
+        Ok(self.limits.seal_policy.filter(|_| supported))
+    }
+
+    pub(crate) fn seal_due(&self, policy: SealPolicy) -> Result<bool> {
+        Ok(self.store()?.seal_due(policy))
     }
 
     /// Retry identity is (source, request_id); conflict policy is last accepted write.
@@ -329,9 +371,13 @@ impl Engine {
 
     /// Durable admission/publication frontiers, read under the same store lock.
     pub fn status(&self) -> Result<EngineStatus> {
+        self.status_with_seal().map(|(engine, _)| engine)
+    }
+
+    pub(crate) fn status_with_seal(&self) -> Result<(EngineStatus, Option<SealStatus>)> {
         let store = self.store()?;
         let next = store.next_seq;
-        Ok(EngineStatus {
+        let status = EngineStatus {
             epoch: store.snapshot.epoch,
             accepted: next - 1,
             applied: store.snapshot.applied,
@@ -344,7 +390,8 @@ impl Engine {
             failures: store.snapshot.failures.clone(),
             admission_commits: store.admission_commits,
             admitted_requests: store.admitted_requests,
-        })
+        };
+        Ok((status, store.seal_status()))
     }
 
     pub(crate) fn retry_operators(&self) {
@@ -488,7 +535,7 @@ impl Engine {
                     delta
                         .entry(stream)
                         .or_default()
-                        .extend(rows.keys().copied());
+                        .extend(rows.keys().collect::<Result<Vec<_>>>()?);
                 }
             }
         }
@@ -697,7 +744,7 @@ impl Engine {
     /// Ordered by key, then oldest version first.
     pub fn versions(&self, stream: &str, range: Range) -> Result<Vec<Version>> {
         range.validate()?;
-        Ok(self.snapshot()?.versions(stream, range).collect())
+        self.snapshot()?.versions(stream, range).collect()
     }
 
     fn pin_read(&self, epoch: Option<u64>) -> Result<Snapshot> {

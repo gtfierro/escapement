@@ -13,6 +13,7 @@ struct Control {
     stop: bool,
     drain_through: Option<u64>,
     error: Option<String>,
+    seal_error: Option<String>,
     last_report: Option<EpochReport>,
     running: bool,
     stats: ProcessorStats,
@@ -61,6 +62,8 @@ pub struct ProcessorStatus {
     pub engine: EngineStatus,
     pub running: bool,
     pub error: Option<String>,
+    pub seal: Option<SealStatus>,
+    pub seal_error: Option<String>,
     pub last_report: Option<EpochReport>,
     pub stats: ProcessorStats,
     pub report_capacity: usize,
@@ -95,6 +98,7 @@ impl Processor {
         if interval.is_zero() {
             return Err(invalid("processing interval must be positive"));
         }
+        let seal_policy = engine.auto_seal_policy()?;
         if engine.driver_active.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
         }
@@ -111,18 +115,45 @@ impl Processor {
         let worker = thread::Builder::new()
             .name("escapement-processor".into())
             .spawn(move || {
-                // Even an unexpected panic must wake waiters and release ownership.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drive(&owned, &shared, interval, started, report_capacity);
-                }));
-                let (lock, wake) = &*shared;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if outcome.is_err() {
-                    state.error = Some("background processor panicked".into());
-                }
-                state.running = false;
+                thread::scope(|scope| {
+                    if let Some(policy) = seal_policy {
+                        let (engine, control) = (&owned, &shared);
+                        let sealer = thread::Builder::new()
+                            .name("escapement-seal".into())
+                            .spawn_scoped(scope, move || {
+                                let outcome =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drive_seals(engine, control, policy);
+                                    }));
+                                if outcome.is_err() {
+                                    control
+                                        .0
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .seal_error = Some("background seal panicked".into());
+                                }
+                            });
+                        if let Err(error) = sealer {
+                            shared
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .seal_error = Some(error.to_string());
+                        }
+                    }
+                    // Even an unexpected panic must wake waiters and release ownership.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drive(&owned, &shared, interval, started, report_capacity);
+                    }));
+                    let (lock, wake) = &*shared;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if outcome.is_err() {
+                        state.error = Some("background processor panicked".into());
+                    }
+                    state.running = false;
+                    wake.notify_all();
+                });
                 owned.driver_active.store(false, Ordering::Release);
-                wake.notify_all();
             });
         match worker {
             Ok(worker) => Ok(Self {
@@ -146,12 +177,14 @@ impl Processor {
     }
 
     pub fn status(&self) -> Result<ProcessorStatus> {
-        let engine = self.engine.status()?;
+        let (engine, seal) = self.engine.status_with_seal()?;
         let state = self.control.0.lock().map_err(|_| Error::Poisoned)?;
         Ok(ProcessorStatus {
             engine,
             running: state.running,
             error: state.error.clone(),
+            seal,
+            seal_error: state.seal_error.clone(),
             last_report: state.last_report.clone(),
             stats: state.stats.clone(),
             report_capacity: self.report_capacity,
@@ -242,6 +275,46 @@ impl Processor {
             }
         }
         Ok(())
+    }
+}
+
+fn drive_seals(engine: &Engine, shared: &(Mutex<Control>, Condvar), policy: SealPolicy) {
+    let (lock, wake) = shared;
+    loop {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop || !state.running {
+            return;
+        }
+        drop(state);
+        let result = engine.seal_due(policy).and_then(|due| {
+            if due {
+                engine.seal().map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(Some(_)) => state.seal_error = None,
+            Ok(None) | Err(Error::Busy) => {}
+            Err(error) => {
+                state.seal_error = Some(error.to_string());
+                drop(
+                    wake.wait_timeout_while(state, Duration::from_secs(1), |s| {
+                        s.running && !s.stop
+                    })
+                    .unwrap_or_else(|e| e.into_inner()),
+                );
+                continue;
+            }
+        }
+        if state.stop || !state.running {
+            return;
+        }
+        drop(
+            wake.wait_timeout(state, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 }
 

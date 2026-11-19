@@ -1,8 +1,7 @@
 use super::*;
-use crate::chunk::Chunk;
 use ::duckdb::{Connection, OptionalExt, Transaction, params, params_from_iter};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     path::PathBuf,
 };
 
@@ -49,6 +48,13 @@ fn ensure_immutable(tx: &Transaction<'_>, immutables: &[Immutable]) -> Result<()
         }
     }
     Ok(())
+}
+
+struct DirectoryEntry {
+    stream: String,
+    day: i64,
+    file: String,
+    summary: Option<String>,
 }
 
 pub(super) struct DuckDb {
@@ -102,23 +108,26 @@ impl DuckDb {
         })
     }
 
-    fn block_directory(&self) -> Result<Vec<(String, i64, String)>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT stream, day, file FROM block_directory ORDER BY stream, day")?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    fn block_directory(&self) -> Result<Vec<DirectoryEntry>> {
+        let mut statement = self.db.prepare(
+            "SELECT stream, day, file, summary FROM block_directory ORDER BY stream, day",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(DirectoryEntry {
+                stream: row.get(0)?,
+                day: row.get(1)?,
+                file: row.get(2)?,
+                summary: row.get(3)?,
+            })
+        })?;
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
-    fn remove_orphan_blocks(&self) -> Result<()> {
+    fn remove_orphan_blocks(&self, entries: &[DirectoryEntry]) -> Result<()> {
         let Some(directory) = self.blocks.as_ref().filter(|path| path.is_dir()) else {
             return Ok(());
         };
-        let live: BTreeSet<_> = self
-            .block_directory()?
-            .into_iter()
-            .map(|(_, _, file)| file)
-            .collect();
+        let live: BTreeSet<_> = entries.iter().map(|entry| entry.file.as_str()).collect();
         for entry in directory.read_dir()? {
             let entry = entry?;
             if let Some(name) = entry.file_name().to_str()
@@ -126,55 +135,60 @@ impl DuckDb {
                 && !live.contains(name)
                 && entry.file_type()?.is_file()
             {
-                fs::remove_file(entry.path())?;
+                archive::retire(&entry.path())?;
             }
         }
+        archive::prune_leases();
         Ok(())
     }
 
-    fn replay_blocks(&self, replay: &mut Replay, sealed: u64) -> Result<()> {
-        for (stream, day, file) in self.block_directory()? {
+    fn read_archive(&self, entries: Vec<DirectoryEntry>, sealed: u64) -> Result<Archive> {
+        let mut archive = Archive::default();
+        archive.sealed = sealed;
+        for entry in entries {
             let directory = self
                 .blocks
                 .as_ref()
                 .ok_or_else(|| invalid("missing block directory"))?;
-            if !seal::managed_block(&file) {
+            if !seal::managed_block(&entry.file) {
                 return Err(invalid("invalid block file name"));
             }
-            let path = directory.join(file);
-            let mut previous_group = None;
-            for group in Chunk::file_groups(File::open(&path)?)? {
-                let group = group?;
-                if previous_group.is_some_and(|previous| previous >= group.first_slot()) {
-                    return Err(invalid("block row groups overlap or are out of order"));
+            let path = directory.join(&entry.file);
+            let summary = entry
+                .summary
+                .as_deref()
+                .map(serde_json::from_str::<archive::BlockSummary>)
+                .transpose()?;
+            let summary = match summary {
+                Some(summary) if summary.has_groups() => summary,
+                _ => {
+                    // Earlier 0.2 checkpoints lacked row-group summaries.
+                    let summary = archive::summarize_file(&path, entry.day, sealed)?;
+                    self.db.execute(
+                        "UPDATE block_directory SET summary=? WHERE stream=? AND day=?",
+                        params![serde_json::to_string(&summary)?, entry.stream, entry.day],
+                    )?;
+                    summary
                 }
-                previous_group = Some(group.last_slot());
-                replay.reserve(stream.clone(), group.len());
-                for index in 0..group.len() {
-                    let version = group.version(index);
-                    if model::bucket(version.slot) != day
-                        || version.since == 0
-                        || version.since > sealed
-                    {
-                        return Err(invalid("block version outside its day or sealed epoch"));
-                    }
-                    replay.record(&stream, version.slot, version.since, version.row)?;
-                }
-            }
+            };
+            summary.check(entry.day, sealed)?;
+            archive.add(&entry.stream, entry.day, path, summary);
         }
-        Ok(())
+        Ok(archive)
     }
 
     /// Feed rows in scan order, or with `ORDER BY` when `ordered`; None if
     /// the scan returned rows out of (epoch, ordinal) order.
-    fn replay_scan(&self, ordered: bool) -> Result<Option<Replayed>> {
+    fn replay_scan(&self, archive: Archive, ordered: bool) -> Result<Option<Replayed>> {
         use ::duckdb::arrow::{
             array::{Array, AsArray},
             datatypes::{Float64Type, Int8Type, Int64Type, UInt32Type, UInt64Type},
         };
-        let mut feed = Replay::default();
-        let sealed = self.sealed_epoch()?;
-        self.replay_blocks(&mut feed, sealed)?;
+        let sealed = archive.sealed;
+        let mut feed = Replay {
+            archive,
+            ..Replay::default()
+        };
         {
             let mut statement = self
                 .db
@@ -246,7 +260,7 @@ impl DuckDb {
                 )?;
             }
         }
-        Ok(Some(feed.finish()))
+        Ok(Some(feed.finish()?))
     }
 }
 
@@ -276,7 +290,8 @@ impl Backend for DuckDb {
             CREATE TABLE IF NOT EXISTS definitions (id VARCHAR, version VARCHAR, digest VARCHAR NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS block_directory (
                 stream VARCHAR NOT NULL, day BIGINT NOT NULL, file VARCHAR NOT NULL,
-                PRIMARY KEY (stream, day));
+                summary VARCHAR, PRIMARY KEY (stream, day));
+            ALTER TABLE block_directory ADD COLUMN IF NOT EXISTS summary VARCHAR;
             CREATE TABLE IF NOT EXISTS sealed (
                 singleton INTEGER PRIMARY KEY, epoch UBIGINT NOT NULL);
             INSERT INTO sealed SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM sealed);
@@ -351,13 +366,15 @@ impl Backend for DuckDb {
                 "invalid sealed epoch for database schema and published frontier",
             ));
         }
-        self.remove_orphan_blocks()?;
+        let entries = self.block_directory()?;
+        self.remove_orphan_blocks(&entries)?;
+        let archive = self.read_archive(entries, sealed)?;
         // The single writer appends in (epoch, ordinal) order. Sort only if
         // a scan of the unsealed changes returns them out of order.
-        match self.replay_scan(false)? {
+        match self.replay_scan(archive.clone(), false)? {
             Some(streams) => Ok(streams),
             None => self
-                .replay_scan(true)?
+                .replay_scan(archive, true)?
                 .ok_or_else(|| invalid("change feed has duplicate positions")),
         }
     }
@@ -381,7 +398,7 @@ impl Backend for DuckDb {
     ) -> Result<Vec<String>> {
         let tx = self.db.transaction()?;
         let mut retired = Vec::new();
-        for (stream, day, file) in &seal.files {
+        for (stream, day, file, summary) in &seal.files {
             if let Some(old) = tx
                 .query_row(
                     "SELECT file FROM block_directory WHERE stream=? AND day=?",
@@ -397,9 +414,9 @@ impl Backend for DuckDb {
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| invalid("invalid block file name"))?;
             tx.execute(
-                "INSERT INTO block_directory VALUES (?, ?, ?)
-                 ON CONFLICT (stream, day) DO UPDATE SET file=excluded.file",
-                params![stream, day, name],
+                "INSERT INTO block_directory (stream, day, file, summary) VALUES (?, ?, ?, ?)
+                 ON CONFLICT (stream, day) DO UPDATE SET file=excluded.file, summary=excluded.summary",
+                params![stream, day, name, serde_json::to_string(summary)?],
             )?;
         }
         tx.execute("UPDATE sealed SET epoch=? WHERE singleton=1", [seal.epoch])?;
@@ -409,7 +426,7 @@ impl Backend for DuckDb {
             [SEALED_SCHEMA_VERSION],
         )?;
         before_commit()?;
-        for (_, _, file) in &mut seal.files {
+        for (_, _, file, _) in &mut seal.files {
             // Keep the files even if COMMIT returns an ambiguous failure.
             // The next open removes files outside the durable catalog.
             file.disable_cleanup(true);

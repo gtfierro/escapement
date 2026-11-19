@@ -150,6 +150,39 @@ impl Chunk {
         self.since.values().iter().copied().max().unwrap_or(0)
     }
 
+    pub(crate) fn min_since(&self) -> u64 {
+        self.since.values().iter().copied().min().unwrap_or(0)
+    }
+
+    pub(crate) fn row_group_ranges(
+        &self,
+        target_rows: usize,
+    ) -> impl Iterator<Item = Range<usize>> {
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            if start >= self.len() || target_rows == 0 {
+                return None;
+            }
+            let mut end = start.saturating_add(target_rows).min(self.len());
+            if end < self.len() && self.slot(end - 1) == self.slot(end) {
+                end += self.slot_run(end);
+            }
+            let range = start..end;
+            start = end;
+            Some(range)
+        })
+    }
+
+    pub(crate) fn group_bounds(&self, range: Range<usize>) -> (Slot, Slot, u64, u64) {
+        let epochs = &self.since.values()[range.clone()];
+        (
+            self.slot(range.start),
+            self.slot(range.end - 1),
+            *epochs.iter().min().expect("nonempty group"),
+            *epochs.iter().max().expect("nonempty group"),
+        )
+    }
+
     /// Bytes held by the decoded columns.
     pub(crate) fn decoded_bytes(&self) -> usize {
         self.time.get_buffer_memory_size()
@@ -260,6 +293,53 @@ impl Chunk {
         if target_rows == 0 {
             return Err(invalid("Parquet row group size must be positive"));
         }
+        let batch = self.batch(self.text.is_some())?;
+        let mut writer =
+            ArrowWriter::try_new_with_options(output, batch.schema(), Self::writer_options()?)?;
+        for range in self.row_group_ranges(target_rows) {
+            writer.write(&batch.slice(range.start, range.len()))?;
+            writer.flush()?;
+        }
+        writer.close()?;
+        Ok(())
+    }
+
+    /// Writes independently prepared, key-aligned groups one at a time.
+    pub(crate) fn write_groups(
+        output: impl Write + Send,
+        groups: impl IntoIterator<Item = Result<Self>>,
+        mut completed: impl FnMut(&Self),
+    ) -> Result<()> {
+        let mut groups = groups.into_iter();
+        let first = groups
+            .next()
+            .ok_or_else(|| invalid("a block needs at least one row group"))??;
+        // Text can first appear in any group, so the streaming schema always
+        // has a nullable text column.
+        let batch = first.batch(true)?;
+        let mut writer =
+            ArrowWriter::try_new_with_options(output, batch.schema(), Self::writer_options()?)?;
+        writer.write(&batch)?;
+        writer.flush()?;
+        completed(&first);
+        let mut previous = first.last_slot();
+        drop(batch);
+        drop(first);
+        for group in groups {
+            let group = group?;
+            if previous >= group.first_slot() {
+                return Err(invalid("block groups overlap or are out of order"));
+            }
+            writer.write(&group.batch(true)?)?;
+            writer.flush()?;
+            completed(&group);
+            previous = group.last_slot();
+        }
+        writer.close()?;
+        Ok(())
+    }
+
+    fn batch(&self, text_column: bool) -> Result<RecordBatch> {
         let mut fields = vec![
             Field::new("time", DataType::Int64, false),
             Field::new("sample", DataType::Int64, false),
@@ -272,16 +352,25 @@ impl Chunk {
             Arc::new(self.since.clone()),
             Arc::new(self.value.clone()),
         ];
-        if let Some(text) = &self.text {
+        if text_column {
             fields.push(Field::new("text", DataType::Utf8, true));
-            columns.push(Arc::new(text.clone()));
+            let text = self
+                .text
+                .clone()
+                .unwrap_or_else(|| StringArray::new_null(self.len()));
+            columns.push(Arc::new(text));
         }
         fields.push(Field::new("quality", DataType::UInt32, false));
         fields.push(Field::new("revision", DataType::UInt64, false));
         columns.push(Arc::new(self.quality.clone()));
         columns.push(Arc::new(self.revision.clone()));
-        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+        Ok(RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns,
+        )?)
+    }
 
+    fn writer_options() -> Result<ArrowWriterOptions> {
         let column = |name: &str| ColumnPath::from(name);
         let mut properties = WriterProperties::builder()
             .set_writer_version(WriterVersion::PARQUET_2_0)
@@ -299,22 +388,9 @@ impl Chunk {
             properties =
                 properties.set_column_encoding(column(name), Encoding::DELTA_BINARY_PACKED);
         }
-        let options = ArrowWriterOptions::new()
+        Ok(ArrowWriterOptions::new()
             .with_properties(properties.build())
-            .with_skip_arrow_metadata(true);
-        let mut writer = ArrowWriter::try_new_with_options(output, batch.schema(), options)?;
-        let mut start = 0;
-        while start < self.len() {
-            let mut end = start.saturating_add(target_rows).min(self.len());
-            if end < self.len() && self.slot(end - 1) == self.slot(end) {
-                end += self.slot_run(end);
-            }
-            writer.write(&batch.slice(start, end - start))?;
-            writer.flush()?;
-            start = end;
-        }
-        writer.close()?;
-        Ok(())
+            .with_skip_arrow_metadata(true))
     }
 
     /// Decodes a chunk written by `encode`, checking its schema and order.

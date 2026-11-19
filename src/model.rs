@@ -1,3 +1,4 @@
+use crate::store::archive::{BlockRows, SealedBlock};
 use crate::{
     Result, invalid,
     plan::{CompiledPlan, compile},
@@ -559,7 +560,7 @@ impl RowHistory {
         }
     }
 
-    fn row_at(&self, epoch: u64) -> Option<&Row> {
+    pub(crate) fn row_at(&self, epoch: u64) -> Option<&Row> {
         if epoch >= self.latest.since {
             return self.latest.row.as_ref();
         }
@@ -571,7 +572,42 @@ impl RowHistory {
         earlier[index].row.as_ref()
     }
 
-    fn versions(&self) -> impl Iterator<Item = (&RowVersion, Option<u64>)> {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.versions()
+            .map(|(version, _)| {
+                version
+                    .row
+                    .as_ref()
+                    .and_then(|row| row.data.value.text())
+                    .map_or(0, str::len)
+            })
+            .sum::<usize>()
+            .saturating_add(self.earlier.as_ref().map_or(0, |earlier| {
+                earlier
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RowVersion>() * 2)
+            }))
+    }
+
+    fn into_versions(self) -> impl Iterator<Item = (RowVersion, Option<u64>)> {
+        let mut index = 0;
+        std::iter::from_fn(move || {
+            let earlier = self.earlier.as_deref();
+            let prior = earlier.map_or(0, |earlier| earlier.len());
+            let at = |index| {
+                if index == prior {
+                    Some(&self.latest)
+                } else {
+                    earlier?.get(index)
+                }
+            };
+            let version = at(index)?.clone();
+            index += 1;
+            Some((version, at(index).map(|version| version.since)))
+        })
+    }
+
+    pub(crate) fn versions(&self) -> impl Iterator<Item = (&RowVersion, Option<u64>)> {
         let versions = || {
             self.earlier
                 .iter()
@@ -593,18 +629,354 @@ pub(crate) fn bucket(slot: Slot) -> i64 {
     slot.0.div_euclid(DAY_NS)
 }
 
-/// A stream's open blocks, aligned to UTC days and indexed by day number.
-/// Use day numbers so the bucket containing i64::MIN has no arithmetic
-/// overflow even though its aligned start is outside the timestamp domain.
+/// A stream's UTC-day blocks. Sealed blocks keep a descriptor until read.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Partition {
-    blocks: imbl::OrdMap<i64, OpenBlock>,
+    blocks: imbl::OrdMap<i64, Block>,
     len: usize,
+}
+
+#[derive(Clone, Debug)]
+enum Block {
+    Open(OpenBlock),
+    Sealed(SealedDay),
+}
+
+#[derive(Clone, Debug)]
+struct SealedDay {
+    base: SealedBlock,
+    // A changed key owns its complete history; its earlier versions share
+    // storage with the decoded row where possible.
+    overlay: imbl::OrdMap<Slot, RowHistory>,
+    len: usize,
+}
+
+impl SealedDay {
+    fn new(base: SealedBlock) -> Self {
+        Self {
+            len: base.len(),
+            base,
+            overlay: imbl::OrdMap::new(),
+        }
+    }
+
+    fn base_history(&self, slot: Slot) -> Result<Option<RowHistory>> {
+        let Some(group) = self.base.group_for(slot) else {
+            return Ok(None);
+        };
+        let rows = self.base.load_group(group)?;
+        Ok(rows
+            .binary_search_by_key(&slot, |(key, _)| *key)
+            .ok()
+            .map(|index| rows[index].1.clone()))
+    }
+
+    fn write(&mut self, slot: Slot, epoch: u64, row: Option<Row>) -> Result<bool> {
+        let present = row.is_some();
+        let history = match self.overlay.get(&slot) {
+            Some(history) => Some(history.clone()),
+            None => self.base_history(slot)?,
+        };
+        let existed = history
+            .as_ref()
+            .is_some_and(|history| history.latest.row.is_some());
+        if !present && !existed {
+            return Ok(false);
+        }
+        self.overlay.insert(
+            slot,
+            match history {
+                Some(mut history) => {
+                    history.write(epoch, row);
+                    history
+                }
+                None => RowHistory::new(epoch, row),
+            },
+        );
+        self.len = self.len + usize::from(present) - usize::from(existed);
+        Ok(present != existed)
+    }
+}
+
+type HistoryItem = Result<(Slot, RowHistory)>;
+type Histories<'a> = Box<dyn DoubleEndedIterator<Item = HistoryItem> + 'a>;
+type BlockRead<'a> = Box<dyn DoubleEndedIterator<Item = Result<(Slot, Row)>> + 'a>;
+
+impl Block {
+    fn len(&self) -> usize {
+        match self {
+            Self::Open(block) => block.len(),
+            Self::Sealed(block) => block.len,
+        }
+    }
+
+    fn changed_history(&self, slot: &Slot) -> Option<&RowHistory> {
+        match self {
+            Self::Open(block) => block.history(slot),
+            Self::Sealed(block) => block.overlay.get(slot),
+        }
+    }
+
+    fn insert(&mut self, slot: Slot, epoch: u64, row: Row) -> Result<bool> {
+        match self {
+            Self::Open(block) => Ok(block.insert(slot, epoch, row)),
+            Self::Sealed(block) => block.write(slot, epoch, Some(row)),
+        }
+    }
+
+    fn remove(&mut self, slot: Slot, epoch: u64) -> Result<bool> {
+        match self {
+            Self::Open(block) => Ok(block.remove(&slot, epoch)),
+            Self::Sealed(block) => block.write(slot, epoch, None),
+        }
+    }
+
+    fn row_at(&self, slot: &Slot, epoch: u64) -> Result<Option<Row>> {
+        match self {
+            Self::Open(block) => Ok(block
+                .history(slot)
+                .and_then(|history| history.row_at(epoch))
+                .cloned()),
+            Self::Sealed(block) => {
+                if let Some(history) = block.overlay.get(slot) {
+                    return Ok(history.row_at(epoch).cloned());
+                }
+                if epoch < block.base.epochs().0 {
+                    return Ok(None);
+                }
+                Ok(block
+                    .base_history(*slot)?
+                    .and_then(|history| history.row_at(epoch).cloned()))
+            }
+        }
+    }
+
+    fn histories(&self, bounds: (Bound<Slot>, Bound<Slot>)) -> Histories<'_> {
+        match self {
+            Self::Open(block) => Box::new(
+                block
+                    .histories(bounds)
+                    .map(|(slot, row)| Ok((*slot, row.clone()))),
+            ),
+            Self::Sealed(block) => {
+                let base = block
+                    .base
+                    .covering_groups(bounds)
+                    .flat_map(move |group| SealedRange {
+                        block: &block.base,
+                        group,
+                        bounds,
+                        range: None,
+                        exhausted: false,
+                    });
+                if block.overlay.is_empty() {
+                    return Box::new(base);
+                }
+                let overlay = block
+                    .overlay
+                    .range(bounds)
+                    .map(|(slot, row)| Ok((*slot, row.clone())));
+                Box::new(OverlayMerge {
+                    base: Ends::new(base),
+                    overlay: Ends::new(overlay),
+                    extent: block.base.extent(),
+                })
+            }
+        }
+    }
+
+    fn rows(&self, bounds: (Bound<Slot>, Bound<Slot>), epoch: u64) -> BlockRead<'_> {
+        match self {
+            Self::Open(block) => {
+                Box::new(block.histories(bounds).filter_map(move |(slot, history)| {
+                    Some(Ok((*slot, history.row_at(epoch)?.clone())))
+                }))
+            }
+            Self::Sealed(block) if block.overlay.is_empty() && epoch < block.base.epochs().0 => {
+                Box::new(std::iter::empty())
+            }
+            Self::Sealed(_) => {
+                Box::new(self.histories(bounds).filter_map(move |item| match item {
+                    Ok((slot, history)) => Some(Ok((slot, history.row_at(epoch)?.clone()))),
+                    Err(error) => Some(Err(error)),
+                }))
+            }
+        }
+    }
+
+    fn slots(
+        &self,
+        bounds: (Bound<Slot>, Bound<Slot>),
+        epoch: u64,
+    ) -> Box<dyn DoubleEndedIterator<Item = Result<Slot>> + '_> {
+        match self {
+            Self::Open(block) => Box::new(
+                block
+                    .histories(bounds)
+                    .filter_map(move |(slot, history)| history.row_at(epoch).map(|_| Ok(*slot))),
+            ),
+            Self::Sealed(_) => Box::new(
+                self.rows(bounds, epoch)
+                    .map(|row| row.map(|(slot, _)| slot)),
+            ),
+        }
+    }
+}
+
+/// Owns a decoded row group for as long as either end of the iterator is on it.
+struct SealedRange<'a> {
+    block: &'a SealedBlock,
+    group: usize,
+    bounds: (Bound<Slot>, Bound<Slot>),
+    range: Option<(Arc<BlockRows>, std::ops::Range<usize>)>,
+    exhausted: bool,
+}
+
+impl SealedRange<'_> {
+    fn take(&mut self, descending: bool) -> Option<Result<(Slot, RowHistory)>> {
+        if self.exhausted {
+            return None;
+        }
+        if self.range.is_none() {
+            let rows = match self.block.load_group(self.group) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    self.exhausted = true;
+                    return Some(Err(error));
+                }
+            };
+            let start = rows.partition_point(|(slot, _)| match self.bounds.0 {
+                Bound::Included(from) => *slot < from,
+                Bound::Excluded(from) => *slot <= from,
+                Bound::Unbounded => false,
+            });
+            let end = rows.partition_point(|(slot, _)| match self.bounds.1 {
+                Bound::Included(through) => *slot <= through,
+                Bound::Excluded(through) => *slot < through,
+                Bound::Unbounded => true,
+            });
+            self.range = Some((rows, start..end));
+        }
+        let (rows, indices) = self.range.as_mut().expect("loaded range");
+        let index = if descending {
+            indices.next_back()
+        } else {
+            indices.next()
+        };
+        index.map(|index| Ok(rows[index].clone()))
+    }
+}
+
+impl Iterator for SealedRange<'_> {
+    type Item = Result<(Slot, RowHistory)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.take(false)
+    }
+}
+
+impl DoubleEndedIterator for SealedRange<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.take(true)
+    }
+}
+
+struct Ends<I> {
+    source: I,
+    pending: [Option<HistoryItem>; 2],
+}
+
+impl<I: DoubleEndedIterator<Item = HistoryItem>> Ends<I> {
+    fn new(source: I) -> Self {
+        Self {
+            source,
+            pending: [None, None],
+        }
+    }
+
+    fn peek(&mut self, back: bool) -> Option<&HistoryItem> {
+        let side = usize::from(back);
+        if self.pending[side].is_none() {
+            let next = if back {
+                self.source.next_back()
+            } else {
+                self.source.next()
+            };
+            self.pending[side] = next.or_else(|| self.pending[1 - side].take());
+        }
+        self.pending[side].as_ref()
+    }
+
+    fn pop(&mut self, back: bool) -> Option<HistoryItem> {
+        self.pending[usize::from(back)].take()
+    }
+}
+
+/// Merge the disk histories and corrections in key order. An overlay entry
+/// replaces the whole history at that key, including a deleted row.
+struct OverlayMerge<B, O> {
+    base: Ends<B>,
+    overlay: Ends<O>,
+    extent: (Slot, Slot),
+}
+
+impl<B, O> OverlayMerge<B, O>
+where
+    B: DoubleEndedIterator<Item = HistoryItem>,
+    O: DoubleEndedIterator<Item = HistoryItem>,
+{
+    fn take(&mut self, back: bool) -> Option<HistoryItem> {
+        use std::cmp::Ordering;
+        if let Some(Ok((slot, _))) = self.overlay.peek(back)
+            && ((!back && *slot < self.extent.0) || (back && *slot > self.extent.1))
+        {
+            return self.overlay.pop(back);
+        }
+        match (self.base.peek(back), self.overlay.peek(back)) {
+            (Some(Err(_)), _) | (Some(Ok(_)), None) => self.base.pop(back),
+            (None, _) | (_, Some(Err(_))) => self.overlay.pop(back),
+            (Some(Ok((base, _))), Some(Ok((overlay, _)))) => {
+                let order = if back {
+                    overlay.cmp(base)
+                } else {
+                    base.cmp(overlay)
+                };
+                match order {
+                    Ordering::Less => self.base.pop(back),
+                    Ordering::Greater => self.overlay.pop(back),
+                    Ordering::Equal => {
+                        self.base.pop(back);
+                        self.overlay.pop(back)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<B, O> Iterator for OverlayMerge<B, O>
+where
+    B: DoubleEndedIterator<Item = HistoryItem>,
+    O: DoubleEndedIterator<Item = HistoryItem>,
+{
+    type Item = HistoryItem;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.take(false)
+    }
+}
+
+impl<B, O> DoubleEndedIterator for OverlayMerge<B, O>
+where
+    B: DoubleEndedIterator<Item = HistoryItem>,
+    O: DoubleEndedIterator<Item = HistoryItem>,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.take(true)
+    }
 }
 
 impl Partition {
     pub(crate) fn from_sorted(rows: impl IntoIterator<Item = (Slot, RowHistory)>) -> Self {
-        let mut blocks = imbl::OrdMap::new();
+        let mut partition = Self::default();
         let mut block = Vec::new();
         let mut day = None;
         for (slot, row) in rows {
@@ -612,93 +984,144 @@ impl Partition {
             if let Some(previous) = day
                 && previous != current
             {
-                blocks.insert(previous, OpenBlock::from_sorted(std::mem::take(&mut block)));
+                partition.replace(
+                    previous,
+                    Block::Open(OpenBlock::from_sorted(std::mem::take(&mut block))),
+                );
             }
             day = Some(current);
             block.push((slot, row));
         }
         if let Some(day) = day {
-            blocks.insert(day, OpenBlock::from_sorted(block));
+            partition.replace(day, Block::Open(OpenBlock::from_sorted(block)));
         }
-        let len = blocks.values().map(OpenBlock::len).sum();
-        Self { blocks, len }
+        partition
     }
 
-    pub(crate) fn get(&self, slot: &Slot, epoch: u64) -> Option<&Row> {
-        self.blocks
-            .get(&bucket(*slot))?
-            .history(slot)?
-            .row_at(epoch)
+    fn replace(&mut self, day: i64, block: Block) {
+        self.len += block.len();
+        if let Some(previous) = self.blocks.insert(day, block) {
+            self.len -= previous.len();
+        }
     }
 
-    pub(crate) fn insert(&mut self, slot: Slot, epoch: u64, row: Row) {
-        self.len += usize::from(
-            self.blocks
-                .entry(bucket(slot))
-                .or_default()
-                .insert(slot, epoch, row),
+    pub(crate) fn add_sealed(&mut self, day: i64, block: SealedBlock) {
+        self.replace(day, Block::Sealed(SealedDay::new(block)));
+    }
+
+    /// Install a sealed cut and retain only keys changed after that cut.
+    pub(crate) fn rebase_sealed(&mut self, day: i64, base: SealedBlock, newer: &BTreeSet<Slot>) {
+        let previous = self.blocks.get(&day).expect("sealed day still exists");
+        let overlay = newer
+            .iter()
+            .map(|slot| {
+                let history = previous
+                    .changed_history(slot)
+                    .expect("newer key has a material history");
+                (*slot, history.clone())
+            })
+            .collect();
+        self.replace(
+            day,
+            Block::Sealed(SealedDay {
+                base,
+                overlay,
+                len: previous.len(),
+            }),
         );
     }
 
-    pub(crate) fn remove(&mut self, slot: &Slot, epoch: u64) -> bool {
-        let day = bucket(*slot);
-        let Some(block) = self.blocks.get_mut(&day) else {
-            return false;
-        };
-        if !block.remove(slot, epoch) {
-            return false;
-        }
-        self.len -= 1;
-        true
+    pub(crate) fn get(&self, slot: &Slot, epoch: u64) -> Result<Option<Row>> {
+        self.blocks
+            .get(&bucket(*slot))
+            .map_or(Ok(None), |block| block.row_at(slot, epoch))
     }
 
-    fn histories(
+    pub(crate) fn insert(&mut self, slot: Slot, epoch: u64, row: Row) -> Result<()> {
+        let block = self
+            .blocks
+            .entry(bucket(slot))
+            .or_insert_with(|| Block::Open(OpenBlock::default()));
+        self.len += usize::from(block.insert(slot, epoch, row)?);
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, slot: &Slot, epoch: u64) -> Result<bool> {
+        let Some(block) = self.blocks.get_mut(&bucket(*slot)) else {
+            return Ok(false);
+        };
+        let removed = block.remove(*slot, epoch)?;
+        self.len -= usize::from(removed);
+        Ok(removed)
+    }
+
+    fn covering_blocks(
         &self,
         bounds: (Bound<Slot>, Bound<Slot>),
-    ) -> impl DoubleEndedIterator<Item = (&Slot, &RowHistory)> {
+    ) -> impl DoubleEndedIterator<Item = &Block> {
         let covering_day = |bound| match bound {
             Bound::Included(slot) | Bound::Excluded(slot) => Bound::Included(bucket(slot)),
             Bound::Unbounded => Bound::Unbounded,
         };
         self.blocks
             .range((covering_day(bounds.0), covering_day(bounds.1)))
-            .flat_map(move |(_, block)| block.histories(bounds))
+            .map(|(_, block)| block)
+            .filter(move |_| !matches!(bounds, (Bound::Included(from), Bound::Excluded(to)) if from >= to))
+    }
+
+    fn histories(
+        &self,
+        bounds: (Bound<Slot>, Bound<Slot>),
+    ) -> impl DoubleEndedIterator<Item = Result<(Slot, RowHistory)>> {
+        self.covering_blocks(bounds)
+            .flat_map(move |block| block.histories(bounds))
     }
 
     fn range(
         &self,
         bounds: (Bound<Slot>, Bound<Slot>),
         epoch: u64,
-    ) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
-        self.histories(bounds)
-            .filter_map(move |(slot, history)| Some((slot, history.row_at(epoch)?)))
+    ) -> impl DoubleEndedIterator<Item = Result<(Slot, Row)>> {
+        self.covering_blocks(bounds)
+            .flat_map(move |block| block.rows(bounds, epoch))
     }
 
-    fn iter(&self, epoch: u64) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
+    fn iter(&self, epoch: u64) -> impl DoubleEndedIterator<Item = Result<(Slot, Row)>> {
         self.range((Bound::Unbounded, Bound::Unbounded), epoch)
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &Slot> {
-        self.iter(u64::MAX).map(|(slot, _)| slot)
+    pub(crate) fn keys(&self) -> impl Iterator<Item = Result<Slot>> {
+        self.iter(u64::MAX).map(|row| row.map(|(slot, _)| slot))
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn block_versions(&self, day: i64) -> impl Iterator<Item = crate::chunk::Version> {
+    pub(crate) fn block_versions(
+        &self,
+        day: i64,
+    ) -> impl Iterator<Item = Result<crate::chunk::Version>> {
         self.blocks
             .get(&day)
             .into_iter()
             .flat_map(|block| block.histories((Bound::Unbounded, Bound::Unbounded)))
-            .flat_map(|(slot, history)| {
-                history
-                    .versions()
-                    .map(move |(version, _)| crate::chunk::Version {
-                        slot: *slot,
-                        since: version.since,
-                        row: version.row.clone(),
-                    })
+            .flat_map(|item| {
+                let (history, error) = match item {
+                    Ok(item) => (Some(item), None),
+                    Err(error) => (None, Some(Err(error))),
+                };
+                error
+                    .into_iter()
+                    .chain(history.into_iter().flat_map(|(slot, history)| {
+                        history.into_versions().map(move |(version, _)| {
+                            Ok(crate::chunk::Version {
+                                slot,
+                                since: version.since,
+                                row: version.row,
+                            })
+                        })
+                    }))
             })
     }
 }
@@ -742,16 +1165,21 @@ impl OpenBlock {
     /// `base` must be sorted by slot without duplicates.
     fn from_sorted(base: Vec<(Slot, RowHistory)>) -> Self {
         debug_assert!(base.windows(2).all(|w| w[0].0 < w[1].0));
+        let len = base
+            .iter()
+            .filter(|(_, history)| history.latest.row.is_some())
+            .count();
+        Self::from_shared(Arc::new(base), len)
+    }
+
+    fn from_shared(base: Arc<BlockRows>, len: usize) -> Self {
         Self {
-            len: base
-                .iter()
-                .filter(|(_, history)| history.latest.row.is_some())
-                .count(),
+            len,
             base_len: base.len(),
             runs: Arc::new(if base.is_empty() {
                 Vec::new()
             } else {
-                vec![Arc::new(base)]
+                vec![base]
             }),
             overlay: imbl::OrdMap::new(),
             appended: 0,
@@ -1028,6 +1456,7 @@ pub struct StreamStats {
 pub struct Snapshot {
     pub epoch: u64,
     pub applied: u64,
+    pub(crate) sealed_through: u64,
     /// Failed operators and consumers retaining their last successful outputs.
     pub failures: BTreeMap<String, OperatorFailure>,
     /// Shared: snapshots are cloned per task and per read.
@@ -1111,7 +1540,6 @@ impl Snapshot {
         end: Option<i64>,
     ) -> impl DoubleEndedIterator<Item = Result<(Slot, Row)>> {
         self.partition_range(stream, start, end)
-            .map(|(slot, row)| Ok((*slot, row.clone())))
     }
     /// Like `rows`, with only each row's slot.
     pub(crate) fn slots(
@@ -1120,33 +1548,38 @@ impl Snapshot {
         start: Option<i64>,
         end: Option<i64>,
     ) -> impl DoubleEndedIterator<Item = Result<Slot>> {
-        self.partition_range(stream, start, end)
-            .map(|(slot, _)| Ok(*slot))
+        let bounds = slot_bounds(start, end);
+        self.streams
+            .get(stream)
+            .into_iter()
+            .flat_map(move |rows| rows.covering_blocks(bounds))
+            .flat_map(move |block| block.slots(bounds, self.epoch))
     }
     fn partition_range(
         &self,
         stream: &str,
         start: Option<i64>,
         end: Option<i64>,
-    ) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
-        let lower = start.map_or(Bound::Unbounded, |t| Bound::Included((t, i64::MIN)));
-        let upper = end.map_or(Bound::Unbounded, |t| Bound::Excluded((t, i64::MIN)));
+    ) -> impl DoubleEndedIterator<Item = Result<(Slot, Row)>> {
+        let bounds = slot_bounds(start, end);
         self.streams
             .get(stream)
             .into_iter()
-            .flat_map(move |rows| rows.range((lower, upper), self.epoch))
+            .flat_map(move |rows| rows.range(bounds, self.epoch))
     }
-    /// A stream's reading count and earliest and latest event times, without
-    /// reading its rows. None for a stream with no readings.
+    /// A stream's reading count and earliest and latest event times.
     pub fn stats(&self, stream: &str) -> Result<Option<StreamStats>> {
         let Some(rows) = self.streams.get(stream).filter(|rows| rows.len() != 0) else {
             return Ok(None);
         };
         let mut iter = rows.iter(self.epoch);
-        let Some((&(first, _), _)) = iter.next() else {
+        let Some(((first, _), _)) = iter.next().transpose()? else {
             return Ok(None);
         };
-        let last = iter.next_back().map_or(first, |(slot, _)| slot.0);
+        let last = iter
+            .next_back()
+            .transpose()?
+            .map_or(first, |(slot, _)| slot.0);
         Ok(Some(StreamStats {
             count: rows.len(),
             first,
@@ -1170,11 +1603,9 @@ impl Snapshot {
         self.row_at(&key.stream, (key.time, key.sample), self.epoch)
     }
     pub(crate) fn row_at(&self, stream: &str, slot: Slot, epoch: u64) -> Result<Option<Row>> {
-        Ok(self
-            .streams
+        self.streams
             .get(stream)
-            .and_then(|rows| rows.get(&slot, epoch))
-            .cloned())
+            .map_or(Ok(None), |rows| rows.get(&slot, epoch))
     }
     pub(crate) fn put(&mut self, reading: Reading) -> Result<()> {
         let slot = (reading.key.time, reading.key.sample);
@@ -1190,14 +1621,12 @@ impl Snapshot {
                 .or_default()
                 .insert(slot, self.epoch, row),
         }
-        Ok(())
     }
     /// Whether `key` had a reading to delete.
     pub(crate) fn delete(&mut self, key: &Key) -> Result<bool> {
-        Ok(self
-            .streams
-            .get_mut(&key.stream)
-            .is_some_and(|rows| rows.remove(&(key.time, key.sample), self.epoch)))
+        self.streams.get_mut(&key.stream).map_or(Ok(false), |rows| {
+            rows.remove(&(key.time, key.sample), self.epoch)
+        })
     }
     /// Removes `stream`'s readings with event time in [start, end) and
     /// returns their keys.
@@ -1212,7 +1641,7 @@ impl Snapshot {
             .collect::<Result<Vec<Slot>>>()?;
         if let Some(rows) = self.streams.get_mut(stream) {
             for slot in &slots {
-                rows.remove(slot, self.epoch);
+                rows.remove(slot, self.epoch)?;
             }
         }
         Ok(slots
@@ -1230,6 +1659,7 @@ impl Snapshot {
     /// Only the final value of a key in an epoch belongs in its history.
     /// Build the published streams from the old ones and the net changes.
     pub(crate) fn publish_versions(&mut self, old: &Self, changes: &[Change]) -> Result<()> {
+        self.sealed_through = old.sealed_through;
         self.streams = old.streams.clone();
         for key_changes in changes.chunk_by(|a, b| a.row.key == b.row.key) {
             let last = key_changes.last().expect("one or more changes");
@@ -1242,18 +1672,17 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn versions(&self, stream: &str, range: Range) -> impl Iterator<Item = Version> {
-        let lower = range
-            .start
-            .map_or(Bound::Unbounded, |time| Bound::Included((time, i64::MIN)));
-        let upper = range
-            .end
-            .map_or(Bound::Unbounded, |time| Bound::Excluded((time, i64::MIN)));
+    pub(crate) fn versions(
+        &self,
+        stream: &str,
+        range: Range,
+    ) -> impl Iterator<Item = Result<Version>> {
+        let bounds = slot_bounds(range.start, range.end);
         let histories = || {
             self.streams
                 .get(stream)
                 .into_iter()
-                .flat_map(move |partition| partition.histories((lower, upper)))
+                .flat_map(move |partition| partition.histories(bounds))
         };
         let mut forward = histories();
         let mut backward = histories().rev();
@@ -1265,20 +1694,35 @@ impl Snapshot {
             }
         });
         histories
-            .flat_map(move |(slot, history)| {
-                history
-                    .versions()
-                    .filter_map(move |(version, until_epoch)| {
-                        let row = version.row.clone()?;
-                        Some(Version {
-                            reading: row.into_reading(stream, *slot),
-                            since_epoch: version.since,
-                            until_epoch,
-                        })
-                    })
+            .flat_map(move |item| {
+                let (history, error) = match item {
+                    Ok(item) => (Some(item), None),
+                    Err(error) => (None, Some(Err(error))),
+                };
+                error
+                    .into_iter()
+                    .chain(history.into_iter().flat_map(move |(slot, history)| {
+                        history
+                            .into_versions()
+                            .filter_map(move |(version, until_epoch)| {
+                                let row = version.row?;
+                                Some(Ok(Version {
+                                    reading: row.into_reading(stream, slot),
+                                    since_epoch: version.since,
+                                    until_epoch,
+                                }))
+                            })
+                    }))
             })
             .take(range.limit)
     }
+}
+
+fn slot_bounds(start: Option<i64>, end: Option<i64>) -> (Bound<Slot>, Bound<Slot>) {
+    (
+        start.map_or(Bound::Unbounded, |time| Bound::Included((time, i64::MIN))),
+        end.map_or(Bound::Unbounded, |time| Bound::Excluded((time, i64::MIN))),
+    )
 }
 
 /// A half-open event-time range [start, end) of one or more streams, with the
@@ -1628,6 +2072,35 @@ mod tests {
     const ALL: (Bound<Slot>, Bound<Slot>) = (Bound::Unbounded, Bound::Unbounded);
 
     #[test]
+    fn sealed_overlay_merge_can_resume_from_either_end() {
+        let histories = |times: &[i64], version| {
+            times
+                .iter()
+                .map(|&time| Ok(((time, 0), RowHistory::new(version, Some(row(version))))))
+                .collect::<Vec<HistoryItem>>()
+                .into_iter()
+        };
+        let mut merged = OverlayMerge {
+            base: Ends::new(histories(&[1, 3, 4, 6], 1)),
+            overlay: Ends::new(histories(&[0, 1, 2, 4, 5, 7], 2)),
+            extent: ((1, 0), (6, 0)),
+        };
+        let reading = |item: Option<HistoryItem>| {
+            let ((time, _), history) = item.unwrap().unwrap();
+            (time, history.latest.since)
+        };
+        assert_eq!(reading(merged.next()), (0, 2));
+        assert_eq!(reading(merged.next_back()), (7, 2));
+        assert_eq!(reading(merged.next()), (1, 2));
+        assert_eq!(reading(merged.next_back()), (6, 1));
+        assert_eq!(reading(merged.next_back()), (5, 2));
+        assert_eq!(reading(merged.next()), (2, 2));
+        assert_eq!(reading(merged.next_back()), (4, 2));
+        assert_eq!(reading(merged.next()), (3, 1));
+        assert!(merged.next_back().is_none());
+    }
+
+    #[test]
     fn partition_reads_across_days_and_keeps_pinned_blocks() {
         let slots = [i64::MIN, -DAY_NS, -1, 0, DAY_NS, i64::MAX].map(|time| (time, 0));
         let mut partition = Partition::from_sorted(
@@ -1637,20 +2110,21 @@ mod tests {
                 .map(|(i, slot)| (slot, RowHistory::new(1, Some(row(i as u64))))),
         );
         let pinned = partition.clone();
-        partition.remove(&(0, 0), 2);
-        partition.insert((-1, 0), 2, row(10));
-        partition.insert((DAY_NS, 1), 2, row(11));
+        partition.remove(&(0, 0), 2).unwrap();
+        partition.insert((-1, 0), 2, row(10)).unwrap();
+        partition.insert((DAY_NS, 1), 2, row(11)).unwrap();
         assert_eq!(partition.len(), slots.len());
-        assert_eq!(pinned.get(&(-1, 0), 1), Some(&row(2)));
-        assert_eq!(partition.get(&(-1, 0), 2), Some(&row(10)));
-        assert!(pinned.keys().copied().eq(slots));
+        assert_eq!(pinned.get(&(-1, 0), 1).unwrap(), Some(row(2)));
+        assert_eq!(partition.get(&(-1, 0), 2).unwrap(), Some(row(10)));
+        assert!(pinned.keys().map(Result::unwrap).eq(slots));
         let mut range = partition.range(
             (Bound::Included((-DAY_NS, 0)), Bound::Excluded((DAY_NS, 1))),
             2,
         );
-        assert_eq!(range.next().map(|(slot, _)| *slot), Some((-DAY_NS, 0)));
-        assert_eq!(range.next_back().map(|(slot, _)| *slot), Some((DAY_NS, 0)));
-        assert_eq!(range.next().map(|(slot, _)| *slot), Some((-1, 0)));
+        let slot = |row: Result<(Slot, Row)>| row.unwrap().0;
+        assert_eq!(range.next().map(slot), Some((-DAY_NS, 0)));
+        assert_eq!(range.next_back().map(slot), Some((DAY_NS, 0)));
+        assert_eq!(range.next().map(slot), Some((-1, 0)));
         assert!(range.next_back().is_none());
     }
 

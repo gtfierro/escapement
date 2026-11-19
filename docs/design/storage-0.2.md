@@ -1,12 +1,13 @@
 # Storage for 0.2: a log in front of blocks
 
-Status for Linux and DuckDB, November 2026. Snapshots use version chains
-in day-aligned in-memory partitions. As-of reads select versions directly,
-and change queries use those versions and a per-epoch key index. The
-DuckDB can seal an explicit published cut to a durable Parquet directory.
-Recovery loads the sealed versions into memory and then replays newer
-signed changes. Automatic sealing, lazy block reads, columnar open
-blocks, and the unified log remain design work.
+Status for Linux and DuckDB, November 2026. The engine seals published
+cuts into UTC-day Parquet blocks. Recovery loads the directory and
+replays newer signed changes. Reads decode selected row groups into a
+shared 64 MiB cache. A correction keeps a per-key version history in a
+write overlay and loads only its row group. The processor seals in the
+background based on estimated unsealed bytes or age. Sealing streams one
+key-aligned row group at a time. Columnar open blocks, the unified log,
+and staged epoch publication remain design work.
 0.2 can change the on-disk format and the Rust `Snapshot` API freely.
 
 ## What the engine is for
@@ -136,7 +137,9 @@ next attempt takes them again.
 
 ### Bucket width
 
-Width is per stream, from a ladder of three: **1 hour, 1 day, 30 days**, all
+The implementation currently fixes the width at one UTC day for all
+streams. The proposed rule selects a width per stream from **1 hour, 1 day,
+or 30 days**, all
 aligned to the Unix epoch, so every boundary of a wider bucket is also a
 boundary of the narrower ones. The aim is 50k to 500k rows per block:
 
@@ -163,10 +166,10 @@ byte-stream-split values, dictionary-encoded quality and text, and zstd
 level 3. Decoding checks the schema and the version order, so a corrupt file
 is an error, never wrong rows.
 
-A file is divided into **row groups of about 4,096 rows**, and a key's
-versions never straddle two. A read decodes only the row groups its range
-touches and only the columns it needs. The implemented encoding writes one
-row group per block; splitting it is part of milestone 4.
+A file is divided into **row groups of about 4,096 versions**, and a key's
+versions never straddle two. Point and range reads use the catalog's
+key ranges to select groups. The current reader decodes all columns in
+each selected group.
 
 Files live beside the database, at
 `blocks/<stream id>/<start>-<generation>.parquet`. They are ordinary Parquet,
@@ -180,6 +183,14 @@ The current `seal()` operation captures the published epoch on entry,
 writes the dirty day blocks outside the writer lock, and atomically installs
 their directory entries before truncating the signed changes through that
 epoch. Later publications may continue during encoding.
+
+A running processor triggers the same operation at 512 MiB of estimated
+unsealed versions and changed keys, or six hours after the oldest
+unsealed publication. Recovered unsealed changes are eligible immediately.
+The byte threshold estimates when to start sealing. Concurrent writes,
+cache entries, and pinned snapshots also use memory.
+
+### Target seal lifecycle
 
 A seal starts when the open blocks reach their share of the memory budget,
 or the oldest unsealed log entry reaches a maximum age, and no seal is

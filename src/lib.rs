@@ -12,7 +12,7 @@ mod python_telemetry;
 mod scheduler;
 mod store;
 
-pub use engine::{Engine, Limits};
+pub use engine::{Engine, Limits, SealPolicy, SealStatus};
 pub use executor::{Executor, NativeExecutor, PythonExecutor, SequenceRun};
 pub use model::*;
 pub use plan::digest as artifact_digest;

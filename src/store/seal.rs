@@ -1,4 +1,7 @@
-use super::EpochIndex;
+use super::{
+    EpochIndex,
+    archive::{self, BlockSummary},
+};
 use crate::{
     Result, Snapshot,
     chunk::{Chunk, ROW_GROUP_ROWS},
@@ -29,7 +32,7 @@ pub(crate) struct SealPlan {
 pub(crate) struct PreparedSeal {
     pub(super) epoch: u64,
     pub(super) directory: PathBuf,
-    pub(super) files: Vec<(String, i64, tempfile::TempPath)>,
+    pub(super) files: Vec<(String, i64, tempfile::TempPath, BlockSummary)>,
 }
 
 impl SealPlan {
@@ -64,15 +67,35 @@ impl SealPlan {
                 .get(stream)
                 .ok_or_else(|| invalid("missing changed stream"))?;
             for day in days {
-                let block = Chunk::from_versions(partition.block_versions(day))?;
+                let mut versions = partition.block_versions(day).peekable();
+                let groups = std::iter::from_fn(|| {
+                    let first = versions.next()?;
+                    Some((|| {
+                        let mut rows = Vec::with_capacity(ROW_GROUP_ROWS);
+                        rows.push(first?);
+                        while let Some(next) = versions.next_if(|next| {
+                            rows.len() < ROW_GROUP_ROWS
+                                || next.as_ref().is_ok_and(|next| {
+                                    next.slot == rows.last().expect("one row").slot
+                                })
+                        }) {
+                            rows.push(next?);
+                        }
+                        Chunk::from_versions(rows)
+                    })())
+                });
                 let mut file = tempfile::Builder::new()
                     .prefix("block-")
                     .rand_bytes(NAME_BYTES)
                     .suffix(".parquet")
                     .tempfile_in(&self.directory)?;
-                block.encode_to(file.as_file_mut(), ROW_GROUP_ROWS)?;
+                let mut summary = BlockSummary::default();
+                Chunk::write_groups(file.as_file_mut(), groups, |group| {
+                    summary.record_group(group)
+                })?;
+                summary.check(day, self.snapshot.epoch)?;
                 file.as_file().sync_all()?;
-                files.push((stream.to_owned(), day, file.into_temp_path()));
+                files.push((stream.to_owned(), day, file.into_temp_path(), summary));
             }
         }
         File::open(&self.directory)?.sync_all()?;
@@ -89,8 +112,9 @@ impl PreparedSeal {
         for file in files {
             if managed_block(&file) {
                 // Recovery also cleans orphan files if removal fails here.
-                let _ = fs::remove_file(self.directory.join(file));
+                let _ = archive::retire(&self.directory.join(file));
             }
         }
+        archive::prune_leases();
     }
 }

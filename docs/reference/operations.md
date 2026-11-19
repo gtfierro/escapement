@@ -78,6 +78,7 @@ A `Processor` adds:
 | --- | --- |
 | `engine` | the frontiers and per-operator `failures`, as `Engine.status()` |
 | `running`, `error` | whether it is stepping; the error that paused it |
+| `seal`, `seal_error` | DuckDB's sealed epoch, estimated unsealed bytes, and the most recent background seal error |
 | `last_report` | the last epoch report |
 | `stats` | cumulative counts since start: epochs, requests, mutations, changes, groups, failures, peak workers, stage times, and `operators` per operator ID |
 | `report_capacity`, `reports_buffered`, `uptime_ns` | the report buffer and lifetime |
@@ -163,6 +164,14 @@ cannot mistake retained stale results for current ones. Other schema versions
 are rejected.
 
 `engine.seal()` on a file-backed DuckDB store returns the epoch sealed.
+It writes one fixed UTC-day block per changed stream and day, with
+Parquet row groups targeting 4,096 versions. Current reads load the
+relevant groups as needed.
+A running processor also starts a seal when unsealed data reaches an
+estimated 512 MiB or the oldest unsealed publication reaches six hours.
+Rust callers can tune these triggers with `Limits::seal_policy`. If a seal
+fails, the processor reports the error and retries while live publication
+continues.
 The first seal advances the schema to version 10. Keep the database and its
 adjacent `<database>.blocks` directory together when moving or backing up a
 sealed store. Take the copy while the engine is closed.

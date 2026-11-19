@@ -36,8 +36,8 @@ So:
 - **Range reads are ordered.** Reading one stream's time range walks its map,
   merged with the runs below it.
 
-Each block also keeps sorted runs of key histories shared by snapshots.
-Opening the engine builds one run per block. New readings, corrections,
+Open blocks keep sorted runs of key histories shared by snapshots.
+New readings, corrections,
 and deletions go into an overlay that takes precedence over the base runs.
 The engine packs this overlay as it grows.
 
@@ -48,23 +48,26 @@ The engine packs this overlay as it grows.
   reach the block's folding threshold. Then the block's histories move into
   one run. A deletion adds a tombstone to its key's history.
 
-The current storage path keeps all versions in memory. Sealing older
-versions to Parquet is part of the 0.2 storage design. [Storage design](../design/storage-0.2.md)
+Sealed blocks use one UTC day per file. The engine reads their Parquet
+row groups on demand and caches decoded groups by byte size. Writes to
+a sealed day keep just the changed keys in an overlay. The next seal
+merges the overlay with the file one row group at a time.
+[Storage design](../design/storage-0.2.md)
 
 ## On disk: one log
 
 The database logs readings in the signed `changes` table ordered by
 `(epoch, ordinal)`. A file-backed DuckDB store can seal published versions
-to Parquet blocks using `engine.seal()`. On open, the engine loads those
-blocks and replays newer changes to build version chains and an index of
-the keys each epoch changed. A correction's retraction and insertion
+to Parquet blocks using `engine.seal()`. On open, the engine loads the
+catalog and replays newer changes to build open version chains.
+A correction's retraction and insertion
 become one version. A plain retraction becomes a tombstone. Requests
 still in the inbox supply the next epoch's input.
 
 An as-of read at epoch E takes the most recent version with `since ≤ E`.
-A tombstone means that the key is absent. The change feed walks the per-epoch
-index in key order and compares each listed key's versions on either side
-of that epoch.
+A tombstone means that the key is absent. The change feed finds changed
+keys in sealed row groups and the index of unsealed epochs. It compares
+each key's versions on either side of its publication epoch.
 
 The same tables work in DuckDB (a file path) or PostgreSQL (a `postgres://`
 URL). See [storage backends](../reference/operations.md#storage-backends).
@@ -75,7 +78,7 @@ Three calls, each over a half-open event-time range `start ≤ time < end`:
 
 | Call | Returns |
 | --- | --- |
-| `snapshot.query(stream, start=, end=)` | rows of one published epoch, from memory |
+| `snapshot.query(stream, start=, end=)` | rows of one published epoch |
 | `engine.query(stream, start=, end=, epoch=E)` | rows as epoch E published them |
 | `engine.versions(stream, start=, end=)` | every value each key has had, with `since_epoch` and `until_epoch` |
 

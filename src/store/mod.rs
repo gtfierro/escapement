@@ -11,10 +11,12 @@ use std::{
     time::Instant,
 };
 
+pub(crate) mod archive;
 mod duckdb;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod seal;
+use archive::Archive;
 use seal::{PreparedSeal, SealPlan};
 
 // Replay the durable changes into versioned day partitions. Live and
@@ -197,6 +199,8 @@ type EpochIndex = imbl::OrdMap<u64, Arc<EpochKeys>>;
 struct Replayed {
     streams: Streams,
     keys: BTreeMap<u64, EpochKeys>,
+    archive: Archive,
+    bytes: BTreeMap<u64, usize>,
 }
 
 /// Each stream's change feed rows, collected in feed order by a backend's replay.
@@ -207,6 +211,8 @@ struct Replay {
     streams: HashMap<String, Feed>,
     last: Option<(u64, u64)>,
     keys: BTreeMap<u64, EpochKeys>,
+    archive: Archive,
+    bytes: BTreeMap<u64, usize>,
 }
 
 impl Replay {
@@ -234,11 +240,14 @@ impl Replay {
             .streams
             .get_mut(stream)
             .ok_or_else(|| invalid("change feed changed while opening"))?;
+        let bytes = self.bytes.entry(epoch).or_default();
+        *bytes += version_bytes(row.as_ref().map(|row| &row.data));
         // A correction retracts and then inserts the same key in the same epoch.
         if let Some((last_slot, last_epoch, last_row)) = rows.last_mut()
             && *last_slot == slot
             && *last_epoch == epoch
         {
+            *bytes -= version_bytes(last_row.as_ref().map(|row| &row.data));
             *last_row = row;
         } else {
             rows.push((slot, epoch, row));
@@ -247,10 +256,27 @@ impl Replay {
         Ok(())
     }
 
-    fn finish(self) -> Replayed {
+    fn finish(self) -> Result<Replayed> {
         let mut partitions = Streams::new();
+        for (stream, days) in &self.archive.streams {
+            let mut partition = Partition::default();
+            for (&day, block) in days {
+                partition.add_sealed(day, block.clone());
+            }
+            partitions.insert(stream.clone(), partition);
+        }
         for (stream, mut feed) in self.streams {
             feed.sort_unstable_by_key(|(slot, epoch, _)| (*slot, *epoch));
+            if let Some(partition) = partitions.get_mut(&stream) {
+                for (slot, epoch, row) in feed {
+                    if let Some(row) = row {
+                        partition.insert(slot, epoch, row)?;
+                    } else {
+                        partition.remove(&slot, epoch)?;
+                    }
+                }
+                continue;
+            }
             let mut feed = feed.into_iter().peekable();
             let histories = std::iter::from_fn(|| {
                 let (slot, epoch, row) = feed.next()?;
@@ -262,9 +288,39 @@ impl Replay {
             });
             partitions.insert(stream, Partition::from_sorted(histories));
         }
-        Replayed {
+        Ok(Replayed {
             streams: partitions,
             keys: self.keys,
+            archive: self.archive,
+            bytes: self.bytes,
+        })
+    }
+}
+
+fn version_bytes(data: Option<&Value>) -> usize {
+    use std::mem::size_of;
+    // Allow for a version entry, its changed-key index and tree allocations.
+    2 * size_of::<(Slot, RowHistory)>()
+        + data.and_then(|data| data.value.text()).map_or(0, str::len)
+}
+
+#[derive(Default)]
+struct Unsealed {
+    total_bytes: usize,
+    epochs: VecDeque<(u64, usize, Option<Instant>)>,
+}
+
+impl Unsealed {
+    fn add(&mut self, epoch: u64, bytes: usize, published: Option<Instant>) {
+        if bytes != 0 {
+            self.total_bytes += bytes;
+            self.epochs.push_back((epoch, bytes, published));
+        }
+    }
+
+    fn remove_through(&mut self, epoch: u64) {
+        while self.epochs.front().is_some_and(|(at, _, _)| *at <= epoch) {
+            self.total_bytes -= self.epochs.pop_front().expect("front exists").1;
         }
     }
 }
@@ -287,6 +343,8 @@ pub(crate) struct Store {
     backend: Box<dyn Backend>,
     pub snapshot: Snapshot,
     epoch_keys: EpochIndex,
+    archive: Arc<Archive>,
+    unsealed: Unsealed,
     // Committed stream_kinds rows. Admission checks ownership here instead of
     // issuing a lookup per mutation; only this Store writes the table.
     kinds: HashMap<String, &'static str>,
@@ -366,6 +424,7 @@ impl Store {
         }
         let replayed = backend.replay()?;
         snapshot.streams = replayed.streams;
+        snapshot.sealed_through = replayed.archive.sealed;
         snapshot.failures = backend
             .failures(state.epoch)?
             .map(|json| serde_json::from_str(&json))
@@ -380,6 +439,10 @@ impl Store {
             };
             kinds.insert(stream, kind);
         }
+        let mut unsealed = Unsealed::default();
+        for (epoch, bytes) in replayed.bytes {
+            unsealed.add(epoch, bytes, None);
+        }
         Ok(Self {
             backend,
             snapshot,
@@ -388,6 +451,8 @@ impl Store {
                 .into_iter()
                 .map(|(epoch, keys)| (epoch, Arc::new(keys)))
                 .collect(),
+            archive: Arc::new(replayed.archive),
+            unsealed,
             kinds,
             next_seq: state.next_seq,
             retry_generation: state.retry_generation,
@@ -611,12 +676,17 @@ impl Store {
 
     pub fn publish(
         &mut self,
-        snapshot: Snapshot,
+        mut snapshot: Snapshot,
         changes: &[Change],
         executions: &[Execution],
         activated: bool,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if snapshot.sealed_through != self.snapshot.sealed_through {
+            // An epoch may have started before a concurrent seal swapped its
+            // base. Preserve that seal's storage changes in the new snapshot.
+            snapshot.publish_versions(&self.snapshot, changes)?;
+        }
         let activated = match &snapshot.plan {
             Some(plan) if activated => Some(serde_json::to_string(plan)?),
             _ => None,
@@ -638,10 +708,15 @@ impl Store {
             before_commit.take().map_or(Ok(()), |hook| hook())
         })?;
         let mut keys = EpochKeys::new();
+        let mut bytes = 0;
         for key_changes in changes.chunk_by(|a, b| a.row.key == b.row.key) {
-            let key = &key_changes[0].row.key;
+            let last = key_changes.last().expect("key has a net change");
+            let key = &last.row.key;
             add_epoch_key(&mut keys, &key.stream, (key.time, key.sample));
+            bytes += version_bytes((last.weight > 0).then_some(&last.row.data));
         }
+        self.unsealed
+            .add(snapshot.epoch, bytes, Some(Instant::now()));
         if !keys.is_empty() {
             self.epoch_keys.insert(snapshot.epoch, Arc::new(keys));
         }
@@ -674,6 +749,7 @@ impl Store {
         HistoryRead {
             snapshot: self.snapshot.clone(),
             epoch_keys: self.epoch_keys.clone(),
+            archive: self.archive.clone(),
         }
     }
 
@@ -694,15 +770,73 @@ impl Store {
         }))
     }
 
+    pub fn supports_sealing(&self) -> bool {
+        self.backend.seal_directory().is_some()
+    }
+
+    pub fn seal_status(&self) -> Option<SealStatus> {
+        self.supports_sealing().then_some(SealStatus {
+            sealed_through: self.snapshot.sealed_through,
+            unsealed_bytes: self.unsealed.total_bytes,
+        })
+    }
+
+    pub fn seal_due(&self, policy: SealPolicy) -> bool {
+        self.unsealed
+            .epochs
+            .front()
+            .is_some_and(|(_, _, published)| {
+                self.unsealed.total_bytes >= policy.max_bytes
+                    || published.is_none_or(|time| time.elapsed() >= policy.max_age)
+            })
+    }
+
     pub fn install_seal(
         &mut self,
         seal: &mut PreparedSeal,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<String>> {
         let mut before_commit = Some(before_commit);
-        self.backend.install_seal(seal, &mut || {
+        let retired = self.backend.install_seal(seal, &mut || {
             before_commit.take().expect("one seal commit")()
-        })
+        })?;
+        let mut newer_days = BTreeMap::<(&str, i64), BTreeSet<Slot>>::new();
+        let range = (
+            std::ops::Bound::Excluded(seal.epoch),
+            std::ops::Bound::Unbounded,
+        );
+        for (_, keys) in self.epoch_keys.range(range) {
+            for (stream, slots) in keys.iter() {
+                for &slot in slots {
+                    newer_days
+                        .entry((stream, model::bucket(slot)))
+                        .or_default()
+                        .insert(slot);
+                }
+            }
+        }
+        let archive = Arc::make_mut(&mut self.archive);
+        archive.sealed = seal.epoch;
+        self.snapshot.sealed_through = seal.epoch;
+        for (stream, day, file, summary) in &seal.files {
+            let block = archive.add(stream, *day, file.to_path_buf(), summary.clone());
+            let partition = self
+                .snapshot
+                .streams
+                .get_mut(stream)
+                .expect("sealed stream still exists");
+            match newer_days.remove(&(stream.as_str(), *day)) {
+                Some(keys) => partition.rebase_sealed(*day, block, &keys),
+                None => partition.add_sealed(*day, block),
+            }
+        }
+        self.epoch_keys = self
+            .epoch_keys
+            .range(range)
+            .map(|(epoch, keys)| (*epoch, keys.clone()))
+            .collect();
+        self.unsealed.remove_through(seal.epoch);
+        Ok(retired)
     }
 
     /// The epoch that published each request sequence; None until one has.
@@ -780,6 +914,7 @@ impl Store {
 pub(crate) struct HistoryRead {
     snapshot: Snapshot,
     epoch_keys: EpochIndex,
+    archive: Arc<Archive>,
 }
 
 impl HistoryRead {
@@ -788,31 +923,63 @@ impl HistoryRead {
         if limit == 0 {
             return Ok(changes);
         }
-        for (&at, keys) in self.epoch_keys.range(epoch..) {
-            let mut position = 0;
-            for (stream, slots) in keys.iter() {
-                for &slot in slots {
-                    let before = self.snapshot.row_at(stream, slot, at - 1)?;
-                    let after = self.snapshot.row_at(stream, slot, at)?;
-                    for (weight, row) in [(-1, before), (1, after)] {
-                        let Some(row) = row else { continue };
-                        if at > epoch || position > ordinal {
-                            changes.push(Change {
-                                epoch: at,
-                                ordinal: position,
-                                weight,
-                                row: row.into_reading(stream, slot),
-                            });
-                            if changes.len() == limit {
-                                return Ok(changes);
-                            }
-                        }
-                        position += 1;
-                    }
+        let mut first = epoch.max(1);
+        while first <= self.archive.sealed {
+            let Some(candidate) = self.archive.next_candidate(first) else {
+                break;
+            };
+            let through = candidate.saturating_add(63).min(self.archive.sealed);
+            for (at, keys) in self.archive.keys(candidate, through, None)? {
+                self.append_changes(&keys, at, (epoch, ordinal), limit, &mut changes)?;
+                if changes.len() == limit {
+                    return Ok(changes);
                 }
+            }
+            let Some(next) = through.checked_add(1) else {
+                break;
+            };
+            first = next;
+        }
+        for (&at, keys) in self.epoch_keys.range(epoch..) {
+            self.append_changes(keys, at, (epoch, ordinal), limit, &mut changes)?;
+            if changes.len() == limit {
+                break;
             }
         }
         Ok(changes)
+    }
+
+    fn append_changes(
+        &self,
+        keys: &EpochKeys,
+        epoch: u64,
+        cursor: (u64, u64),
+        limit: usize,
+        changes: &mut Vec<Change>,
+    ) -> Result<()> {
+        let mut ordinal = 0;
+        for (stream, slots) in keys {
+            for &slot in slots {
+                let before = self.snapshot.row_at(stream, slot, epoch - 1)?;
+                let after = self.snapshot.row_at(stream, slot, epoch)?;
+                for (weight, row) in [(-1, before), (1, after)] {
+                    let Some(row) = row else { continue };
+                    if (epoch, ordinal) > cursor {
+                        changes.push(Change {
+                            epoch,
+                            ordinal,
+                            weight,
+                            row: row.into_reading(stream, slot),
+                        });
+                        if changes.len() == limit {
+                            return Ok(());
+                        }
+                    }
+                    ordinal += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
@@ -824,7 +991,7 @@ impl HistoryRead {
         if after == through {
             return Ok(Vec::new());
         }
-        Ok(self
+        let mut times: BTreeSet<_> = self
             .epoch_keys
             .range((
                 std::ops::Bound::Excluded(after),
@@ -833,9 +1000,18 @@ impl HistoryRead {
             .filter_map(|(_, keys)| keys.get(stream))
             .flatten()
             .map(|slot| slot.0)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect())
+            .collect();
+        if after < self.archive.sealed {
+            for (_, mut keys) in
+                self.archive
+                    .keys(after + 1, through.min(self.archive.sealed), Some(stream))?
+            {
+                if let Some(slots) = keys.remove(stream) {
+                    times.extend(slots.into_iter().map(|slot| slot.0));
+                }
+            }
+        }
+        Ok(times.into_iter().collect())
     }
 }
 

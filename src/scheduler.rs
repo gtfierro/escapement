@@ -420,7 +420,7 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
     let mut cleared = BTreeMap::new();
     for stream in cleared_streams(old.plan.as_deref(), &plan) {
         if let Some(rows) = candidate.streams.remove(&stream) {
-            let keys: BTreeSet<_> = rows.keys().copied().collect();
+            let keys = rows.keys().collect::<Result<BTreeSet<_>>>()?;
             cleared.insert(stream.clone(), keys.len());
             delta.insert(stream, keys);
         }

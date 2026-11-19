@@ -36,6 +36,7 @@ fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
         ],
     );
     engine.step().unwrap();
+    engine.seal().unwrap();
     ingest(&engine, "later", vec![put_at(A, 20, 1.0)]);
     engine.step().unwrap();
     drop(engine);
@@ -46,6 +47,15 @@ fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
         .map(|range| (range.start, range.end))
         .collect();
     assert_eq!(bounds, [(Some(10), Some(12)), (Some(i64::MAX), None)]);
+    assert_eq!(
+        engine
+            .changed_ranges(A, 1, 3)
+            .unwrap()
+            .into_iter()
+            .map(|range| range.start)
+            .collect::<Vec<_>>(),
+        [Some(10), Some(20), Some(i64::MAX)],
+    );
     assert!(engine.changed_ranges(A, 2, 2).unwrap().is_empty());
     assert!(engine.changed_ranges(A, 2, 1).is_err());
     assert!(engine.changed_ranges(A, 2, 4).is_err());
@@ -186,6 +196,231 @@ fn seal_rewrites_a_corrected_day_without_losing_versions_or_pending_requests() {
     let mixed = engine.changes(0, 0, usize::MAX).unwrap();
     drop(engine);
     assert_eq!(open(&path).changes(0, 0, usize::MAX).unwrap(), mixed);
+}
+
+#[test]
+fn reopen_reads_sealed_days_on_demand_and_reports_missing_blocks() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lazy.duckdb");
+    let engine = open(&path);
+    ingest(&engine, "older", vec![put(A, 1, 10.0)]);
+    ingest(&engine, "newer", vec![put(A, 1441, 20.0)]);
+    engine.step().unwrap();
+    engine.seal().unwrap();
+    drop(engine);
+
+    let db = duckdb::Connection::open(&path).unwrap();
+    db.execute("UPDATE block_directory SET summary=NULL", [])
+        .unwrap();
+    let first: String = db
+        .query_row(
+            "SELECT file FROM block_directory ORDER BY day LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    // Version 10 stores from before directory summaries must backfill them
+    // once. The subsequent open can leave even these old payloads alone.
+    drop(open(&path));
+    std::fs::rename(
+        directory.path().join("lazy.duckdb.blocks").join(first),
+        directory.path().join("missing"),
+    )
+    .unwrap();
+    let engine = open(&path);
+    let read = engine
+        .query(
+            A,
+            Range {
+                descending: true,
+                limit: 1,
+                ..Range::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(read[0].data.value.number(), Some(20.0));
+    assert!(engine.query(A, Range::default(), None).is_err());
+    assert!(
+        engine
+            .query(A, Range::default(), Some(0))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn pinned_sealed_file_survives_resealing_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pinned.duckdb");
+    let blocks = directory.path().join("pinned.duckdb.blocks");
+    let engine = open(&path);
+    ingest(&engine, "initial", vec![put(A, 1, 10.0)]);
+    engine.step().unwrap();
+    engine.seal().unwrap();
+    let pinned = engine.snapshot().unwrap();
+    let old_file = std::fs::read_dir(&blocks)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    ingest(&engine, "correction", vec![put(A, 1, 20.0)]);
+    engine.step().unwrap();
+    engine.seal().unwrap();
+    drop(engine);
+    let engine = open(&path);
+    assert!(old_file.exists());
+    assert_eq!(
+        pinned.readings(A).unwrap()[0].data.value.number(),
+        Some(10.0)
+    );
+    assert_eq!(
+        engine.snapshot().unwrap().readings(A).unwrap()[0]
+            .data
+            .value
+            .number(),
+        Some(20.0)
+    );
+    drop(pinned);
+    assert!(!old_file.exists());
+}
+
+#[test]
+fn point_reads_and_writes_skip_unrelated_row_groups_in_the_same_day() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("groups.duckdb");
+    let engine = open(&path);
+    let latest = 4096;
+    let rows = (0..=latest)
+        .map(|time| Mutation::Put {
+            key: Key::new(A, time),
+            data: if time == latest {
+                Value::new("last group is text")
+            } else {
+                Value::new(time as f64)
+            },
+        })
+        .collect();
+    ingest(&engine, "one-day", rows);
+    engine.step().unwrap();
+    engine.seal().unwrap();
+    drop(engine);
+
+    let file = std::fs::read_dir(directory.path().join("groups.duckdb.blocks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let reader = SerializedFileReader::new(std::fs::File::open(&file).unwrap()).unwrap();
+    assert_eq!(reader.num_row_groups(), 2);
+    let (offset, len) = reader.metadata().row_group(0).column(0).byte_range();
+    drop(reader);
+    let mut output = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    output.seek(SeekFrom::Start(offset)).unwrap();
+    output.write_all(&vec![0xff; len as usize]).unwrap();
+    drop(output);
+
+    let engine = open(&path);
+    let snapshot = engine.snapshot().unwrap();
+    assert!(snapshot.get(&Key::new(A, 0)).is_err());
+    assert_eq!(
+        snapshot
+            .get(&Key::new(A, latest))
+            .unwrap()
+            .unwrap()
+            .data
+            .value
+            .text(),
+        Some("last group is text")
+    );
+    let tail = engine
+        .query(
+            A,
+            Range {
+                descending: true,
+                limit: 1,
+                ..Range::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(tail[0].key.time, latest);
+    ingest(
+        &engine,
+        "correct",
+        vec![Mutation::Put {
+            key: Key::new(A, latest),
+            data: Value::new(10000.0),
+        }],
+    );
+    engine.step().unwrap();
+    assert_eq!(
+        engine
+            .snapshot()
+            .unwrap()
+            .get(&Key::new(A, latest))
+            .unwrap()
+            .unwrap()
+            .data,
+        Value::new(10000.0)
+    );
+    drop(engine);
+    let engine = open(&path);
+    assert_eq!(
+        engine
+            .snapshot()
+            .unwrap()
+            .get(&Key::new(A, latest))
+            .unwrap()
+            .unwrap()
+            .data,
+        Value::new(10000.0)
+    );
+    assert!(engine.snapshot().unwrap().get(&Key::new(A, 0)).is_err());
+}
+
+#[test]
+fn a_failed_sealed_read_during_evaluation_keeps_the_epoch_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("read-failure.duckdb");
+    let engine = open(&path);
+    engine
+        .submit("admin", "plan", Request::Activate { plan: plan(false) })
+        .unwrap();
+    ingest(&engine, "initial", vec![put(A, 1, 10.0), put(B, 3, 30.0)]);
+    engine.step().unwrap();
+    engine.seal().unwrap();
+    drop(engine);
+
+    let db = duckdb::Connection::open(&path).unwrap();
+    let file: String = db
+        .query_row(
+            "SELECT file FROM block_directory WHERE stream=?",
+            [B],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    std::fs::rename(
+        directory
+            .path()
+            .join("read-failure.duckdb.blocks")
+            .join(file),
+        directory.path().join("missing"),
+    )
+    .unwrap();
+    let engine = open(&path);
+    ingest(&engine, "correction", vec![put(A, 1, 20.0)]);
+    assert!(matches!(engine.step(), Err(Error::Storage(_))));
+    let status = engine.status().unwrap();
+    assert_eq!(status.epoch, 1);
+    assert_eq!(status.pending_requests, 1);
 }
 
 #[test]

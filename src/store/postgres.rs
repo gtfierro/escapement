@@ -232,7 +232,7 @@ impl Backend for Postgres {
             let slot = (row.try_get(4)?, row.try_get(5)?);
             feed.record(row.try_get(3)?, slot, epoch, present)?;
         }
-        Ok(feed.finish())
+        feed.finish()
     }
 
     fn check(&mut self, immutables: &[Immutable]) -> Result<()> {

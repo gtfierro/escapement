@@ -324,8 +324,8 @@ impl Snapshot {
             .map_err(error)?
             .map(|r| r.data.value.into()))
     }
-    /// `{"count", "first_ns", "last_ns"}` for one stream without reading its
-    /// rows, or None when it has no readings.
+    /// `{"count", "first_ns", "last_ns"}` for one stream, or None when it
+    /// has no readings.
     fn stats<'py>(&self, py: Python<'py>, stream: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
         let Some(stats) = self.inner.stats(stream).map_err(error)? else {
             return Ok(None);
