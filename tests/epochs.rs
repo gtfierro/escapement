@@ -185,6 +185,7 @@ fn assert_outputs(engine: &Engine, expected: &BTreeMap<Key, f64>) {
     let snapshot = engine.snapshot().unwrap();
     let actual: BTreeMap<_, _> = snapshot
         .all_readings()
+        .map(Result::unwrap)
         .filter(|r| [R, S, RA, SA, TOTAL].contains(&r.key.stream.as_str()))
         .map(|r| (r.key.clone(), r.data.value.number().unwrap()))
         .collect();
@@ -274,6 +275,10 @@ fn randomized_incremental_matches_serial_and_full_recompute() {
             }
         }
     }
+    assert_eq!(
+        engines[0].changes(0, 0, usize::MAX).unwrap(),
+        engines[1].changes(0, 0, usize::MAX).unwrap(),
+    );
 }
 
 struct ObservedExecutor {
@@ -358,6 +363,59 @@ fn shared_sources_run_in_parallel_and_diamond_waits() {
 }
 
 #[test]
+fn independent_groups_publish_once_across_executor_batches() {
+    #[derive(Default)]
+    struct Batches(Mutex<Vec<usize>>);
+
+    impl Executor for Batches {
+        fn evaluate(&self, op: &Operator, input: &GroupInput) -> Result<Output> {
+            NativeExecutor.evaluate(op, input)
+        }
+
+        fn evaluate_groups(&self, op: &Operator, inputs: &[GroupInput]) -> Result<Vec<Output>> {
+            self.0.lock().unwrap().push(inputs.len());
+            inputs
+                .iter()
+                .map(|input| self.evaluate(op, input))
+                .collect()
+        }
+    }
+
+    let executor = Arc::new(Batches::default());
+    let engine = Engine::open(
+        ":memory:",
+        Limits {
+            workers: 2,
+            ..Limits::default()
+        },
+        executor.clone(),
+    )
+    .unwrap();
+    let mut plan = plan(false);
+    plan.operators.retain(|op| op.id == "R-mean");
+    plan.operators[0].window = Window::Pointwise;
+    engine
+        .submit("admin", "plan", Request::Activate { plan })
+        .unwrap();
+    let count = 5000;
+    ingest(
+        &engine,
+        "initial",
+        (1..=count).map(|i| put(A, i, 20.0)).collect(),
+    );
+    let report = engine.step().unwrap().unwrap();
+    let batches = executor.0.lock().unwrap();
+    assert!(batches.len() > 1);
+    assert_eq!(batches.iter().sum::<usize>(), count as usize);
+    assert_eq!(report.epoch, 1);
+    assert_eq!(report.executions[0].groups, count as usize);
+    assert_eq!(
+        engine.snapshot().unwrap().stats(R).unwrap().unwrap().count,
+        count as usize
+    );
+}
+
+#[test]
 fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
     struct Blocking {
         entered: Barrier,
@@ -390,6 +448,21 @@ fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
     thread::scope(|scope| {
         let worker = scope.spawn(|| engine.step().unwrap());
         blocker.entered.wait();
+        let status = engine.status().unwrap();
+        assert_eq!(status.epoch, 0);
+        assert!(status.oldest_pending_ms.is_some());
+        let active = status.active_epoch.unwrap();
+        assert_eq!(active.epoch, 1);
+        assert!(matches!(
+            active.operators["R-mean"].phase,
+            OperatorPhase::Running
+        ));
+        assert_eq!(active.operators["R-mean"].groups_found, 1);
+        assert_eq!(active.operators["R-mean"].groups_evaluated, 0);
+        assert!(matches!(
+            active.operators["R-alarm"].phase,
+            OperatorPhase::Waiting
+        ));
         assert_eq!(engine.snapshot().unwrap().epoch, 0);
         let next = ingest(&engine, "next", vec![put(A, 1, 40.0)]);
         assert!(matches!(engine.step(), Err(Error::Busy)));
@@ -399,6 +472,7 @@ fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
         ));
         blocker.release.wait();
         worker.join().unwrap();
+        assert!(engine.status().unwrap().active_epoch.is_none());
         assert_eq!(engine.snapshot().unwrap().applied, initial.sequence);
         assert_eq!(value(&engine.snapshot().unwrap(), R), Some(20.0));
         assert!(matches!(
@@ -409,6 +483,7 @@ fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
         blocker.entered.wait();
         blocker.release.wait();
         next_worker.join().unwrap();
+        assert!(engine.status().unwrap().oldest_pending_ms.is_none());
         assert_eq!(
             value(&engine.read_after(next, Duration::ZERO).unwrap(), R),
             Some(40.0)
@@ -450,7 +525,12 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
     let path = directory.path().join("data.duckdb");
     let engine = open(&path, 4);
     setup(&engine);
-    let before: Vec<_> = engine.snapshot().unwrap().all_readings().collect();
+    let before: Vec<_> = engine
+        .snapshot()
+        .unwrap()
+        .all_readings()
+        .map(Result::unwrap)
+        .collect();
     ingest(&engine, "up", vec![put(A, 1, 99.0)]);
     ingest(&engine, "down", vec![put(A, 1, 20.0)]);
     let report = engine.step().unwrap().unwrap();
@@ -466,6 +546,7 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
             .snapshot()
             .unwrap()
             .all_readings()
+            .map(Result::unwrap)
             .collect::<Vec<_>>(),
         before
     );
@@ -488,6 +569,7 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
             .snapshot()
             .unwrap()
             .all_readings()
+            .map(Result::unwrap)
             .collect::<Vec<_>>(),
         before
     );
@@ -497,6 +579,7 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
             .snapshot()
             .unwrap()
             .all_readings()
+            .map(Result::unwrap)
             .collect::<Vec<_>>(),
         before
     );
@@ -618,7 +701,7 @@ fn explain_recomputes_the_inputs_each_reading_was_computed_from() {
     let json = |rows: &[InputRow]| serde_json::to_value(rows).unwrap();
     let mut derived = 0;
     for snapshot in &snapshots {
-        for reading in snapshot.all_readings() {
+        for reading in snapshot.all_readings().map(Result::unwrap) {
             let explanation = engine
                 .explain(&reading.key, Some(snapshot.epoch))
                 .unwrap()
@@ -720,14 +803,14 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
             let at = engine.query(stream, all, Some(snapshot.epoch)).unwrap();
             assert_eq!(
                 at,
-                snapshot.readings(stream),
+                snapshot.readings(stream).unwrap(),
                 "{stream} at {}",
                 snapshot.epoch
             );
         }
     }
     let latest = engine.query(R, all, None).unwrap();
-    assert_eq!(latest, snapshots.last().unwrap().readings(R));
+    assert_eq!(latest, snapshots.last().unwrap().readings(R).unwrap());
     assert!(engine.query(R, all, Some(99)).is_err());
     // B's correction closes one version and opens the next in the same epoch;
     // A's deletion only closes one.

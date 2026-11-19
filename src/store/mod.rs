@@ -5,9 +5,10 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
     sync::Arc,
+    time::Instant,
 };
 
 mod duckdb;
@@ -163,6 +164,8 @@ trait Backend: Send {
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
     fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>>;
+    /// Event times with a material change in (after, through], in ascending order.
+    fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>>;
     /// `epochs` rows after `after`: epoch and applied frontier.
     fn epochs(&self, after: u64, limit: usize) -> Result<Vec<(u64, u64)>>;
     /// The first published epoch whose applied frontier reaches `sequence`.
@@ -251,6 +254,8 @@ pub(crate) struct Store {
     /// Since open: admission transactions committed, and requests they held.
     pub admission_commits: u64,
     pub admitted_requests: u64,
+    reopened_through: u64,
+    pending_admissions: VecDeque<(u64, Instant)>,
     /// A test seam: fails the next admission transaction instead of writing it.
     pub fail_next_admission: bool,
 }
@@ -337,6 +342,8 @@ impl Store {
             retry_count,
             admission_commits: 0,
             admitted_requests: 0,
+            reopened_through: state.next_seq - 1,
+            pending_admissions: VecDeque::new(),
             fail_next_admission: false,
         })
     }
@@ -496,6 +503,10 @@ impl Store {
             Ok(()) => {
                 self.admission_commits += 1;
                 self.admitted_requests += admissions.len() as u64;
+                self.pending_admissions.push_back((
+                    admissions.last().expect("nonempty admission").sequence,
+                    Instant::now(),
+                ));
                 for (index, result) in members {
                     results[index] = Some(result);
                 }
@@ -574,11 +585,44 @@ impl Store {
             before_commit.take().map_or(Ok(()), |hook| hook())
         })?;
         self.snapshot = snapshot;
+        while self
+            .pending_admissions
+            .front()
+            .is_some_and(|(last, _)| *last <= self.snapshot.applied)
+        {
+            self.pending_admissions.pop_front();
+        }
         Ok(())
+    }
+
+    pub fn oldest_pending_ms(&self) -> Option<u64> {
+        if self.snapshot.applied < self.reopened_through {
+            return None;
+        }
+        let (_, accepted) = self.pending_admissions.front()?;
+        Some(
+            accepted
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        )
     }
 
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         self.backend.changes(epoch, ordinal, limit)
+    }
+
+    pub fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
+        if after > through || through > self.snapshot.epoch {
+            return Err(invalid(
+                "changed-range bounds must be ordered published epochs",
+            ));
+        }
+        if after == through {
+            return Ok(Vec::new());
+        }
+        self.backend.changed_times(stream, after, through)
     }
 
     /// The epoch that published each request sequence; None until one has.
@@ -685,7 +729,7 @@ impl Store {
         };
         let mut snapshot = Snapshot::default();
         for version in self.versions(streams, range, Some(epoch))? {
-            snapshot.put(version.reading);
+            snapshot.put(version.reading)?;
         }
         Ok(snapshot)
     }

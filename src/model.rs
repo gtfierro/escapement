@@ -518,10 +518,10 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    pub(crate) fn reading(&self, stream: &str, (time, sample): (i64, i64)) -> Reading {
+    pub(crate) fn into_reading(self, stream: &str, (time, sample): (i64, i64)) -> Reading {
         Reading {
             key: Key::at(stream, (time, sample)),
-            data: self.data.clone(),
+            data: self.data,
             revision: self.revision,
         }
     }
@@ -530,19 +530,110 @@ impl Row {
 pub(crate) type Slot = (i64, i64);
 type Run = Arc<Vec<(Slot, Row)>>;
 
-/// Appends to a partition move from its overlay to a new run once they
+const DAY_NS: i64 = 86_400_000_000_000;
+
+fn bucket(slot: Slot) -> i64 {
+    slot.0.div_euclid(DAY_NS)
+}
+
+/// A stream's open blocks, aligned to UTC days and indexed by day number.
+/// Use day numbers so the bucket containing i64::MIN has no arithmetic
+/// overflow even though its aligned start is outside the timestamp domain.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Partition {
+    blocks: imbl::OrdMap<i64, OpenBlock>,
+    len: usize,
+}
+
+impl Partition {
+    pub(crate) fn from_sorted(rows: Vec<(Slot, Row)>) -> Self {
+        let len = rows.len();
+        let mut blocks = imbl::OrdMap::new();
+        let mut block = Vec::new();
+        let mut day = None;
+        for (slot, row) in rows {
+            let current = bucket(slot);
+            if let Some(previous) = day
+                && previous != current
+            {
+                blocks.insert(previous, OpenBlock::from_sorted(std::mem::take(&mut block)));
+            }
+            day = Some(current);
+            block.push((slot, row));
+        }
+        if let Some(day) = day {
+            blocks.insert(day, OpenBlock::from_sorted(block));
+        }
+        Self { blocks, len }
+    }
+
+    pub(crate) fn get(&self, slot: &Slot) -> Option<&Row> {
+        self.blocks.get(&bucket(*slot))?.get(slot)
+    }
+
+    pub(crate) fn insert(&mut self, slot: Slot, row: Row) {
+        self.len += usize::from(
+            self.blocks
+                .entry(bucket(slot))
+                .or_default()
+                .insert(slot, row),
+        );
+    }
+
+    pub(crate) fn remove(&mut self, slot: &Slot) -> bool {
+        let day = bucket(*slot);
+        let Some(block) = self.blocks.get_mut(&day) else {
+            return false;
+        };
+        if !block.remove(slot) {
+            return false;
+        }
+        self.len -= 1;
+        if block.len() == 0 {
+            self.blocks.remove(&day);
+        }
+        true
+    }
+
+    pub(crate) fn range(
+        &self,
+        bounds: (Bound<Slot>, Bound<Slot>),
+    ) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
+        let covering_day = |bound| match bound {
+            Bound::Included(slot) | Bound::Excluded(slot) => Bound::Included(bucket(slot)),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        self.blocks
+            .range((covering_day(bounds.0), covering_day(bounds.1)))
+            .flat_map(move |(_, block)| block.range(bounds))
+    }
+
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
+        self.range((Bound::Unbounded, Bound::Unbounded))
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &Slot> {
+        self.iter().map(|(slot, _)| slot)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Appends to a block move from its overlay to a new run once they
 /// number its base divided by this, within `RUN_MIN..=RUN_MAX`.
 const RUN_FRACTION: usize = 8;
 const RUN_MIN: usize = 256;
 const RUN_MAX: usize = 16_384;
-/// A partition's other overlay entries are folded into one run when they
+/// A block's other overlay entries are folded into one run when they
 /// number more than its base divided by this, and more than `FOLD_MIN`.
 const FOLD_FRACTION: usize = 4;
 const FOLD_MIN: usize = 4096;
 
-/// One stream's rows by (time, sample). The base is a sequence of sorted
+/// One day of a stream's rows by (time, sample). The base is a sequence of sorted
 /// runs, each after the one before it, shared by every snapshot and never
-/// modified; opening the engine loads one run per stream. Later writes go to
+/// modified; opening the engine loads one run per block. Later writes go to
 /// a persistent map over the base (None deletes a base row). Clones are O(1)
 /// and writes copy only the path to the changed key, so snapshots share
 /// history.
@@ -554,7 +645,7 @@ const FOLD_MIN: usize = 4096;
 /// the base stay in the map until they outgrow a quarter of the base, when
 /// every row is folded into one run.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Partition {
+struct OpenBlock {
     runs: Arc<Vec<Run>>,
     /// Rows in `runs`.
     base_len: usize,
@@ -565,7 +656,7 @@ pub(crate) struct Partition {
     len: usize,
 }
 
-impl Partition {
+impl OpenBlock {
     /// `base` must be sorted by slot without duplicates.
     pub(crate) fn from_sorted(base: Vec<(Slot, Row)>) -> Self {
         debug_assert!(base.windows(2).all(|w| w[0].0 < w[1].0));
@@ -602,14 +693,16 @@ impl Partition {
             None => self.base_get(slot),
         }
     }
-    pub(crate) fn insert(&mut self, slot: Slot, row: Row) {
-        if self.get(&slot).is_none() {
+    pub(crate) fn insert(&mut self, slot: Slot, row: Row) -> bool {
+        let added = self.get(&slot).is_none();
+        if added {
             self.len += 1;
         }
         if self.overlay.insert(slot, Some(row)).is_none() && self.after_base(&slot) {
             self.appended += 1;
         }
         self.pack_if_large();
+        added
     }
     pub(crate) fn remove(&mut self, slot: &Slot) -> bool {
         if self.get(slot).is_none() {
@@ -701,9 +794,6 @@ impl Partition {
     }
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
         self.range((Bound::Unbounded, Bound::Unbounded))
-    }
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &Slot> {
-        self.iter().map(|(slot, _)| slot)
     }
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -894,11 +984,11 @@ impl Snapshot {
     ) -> Result<Vec<Reading>> {
         Range::check(start, end)?;
         let range = self.range(stream, start, end);
-        Ok(if descending {
+        if descending {
             range.rev().take(limit).collect()
         } else {
             range.take(limit).collect()
-        })
+        }
     }
 
     /// `query` as one Arrow batch (see `readings_batch`), built from the
@@ -914,7 +1004,7 @@ impl Snapshot {
         Range::check(start, end)?;
         let rows = self
             .rows(stream, start, end)
-            .map(|(slot, row)| (*slot, &row.data));
+            .map(|row| row.map(|(slot, row)| (slot, row.data)));
         if descending {
             readings_batch(rows.rev().take(limit))
         } else {
@@ -923,14 +1013,15 @@ impl Snapshot {
     }
 
     /// Readings of one stream with event time in [start, end), in key order.
+    /// A read that fails yields an error, never a shorter series.
     pub fn range(
         &self,
         stream: &str,
         start: Option<i64>,
         end: Option<i64>,
-    ) -> impl DoubleEndedIterator<Item = Reading> {
+    ) -> impl DoubleEndedIterator<Item = Result<Reading>> {
         self.rows(stream, start, end)
-            .map(move |(slot, row)| row.reading(stream, *slot))
+            .map(move |row| row.map(|(slot, row)| row.into_reading(stream, slot)))
     }
     /// Like `range`, without materializing each row's key.
     pub(crate) fn rows(
@@ -938,7 +1029,26 @@ impl Snapshot {
         stream: &str,
         start: Option<i64>,
         end: Option<i64>,
-    ) -> impl DoubleEndedIterator<Item = (&(i64, i64), &Row)> {
+    ) -> impl DoubleEndedIterator<Item = Result<(Slot, Row)>> {
+        self.partition_range(stream, start, end)
+            .map(|(slot, row)| Ok((*slot, row.clone())))
+    }
+    /// Like `rows`, with only each row's slot.
+    pub(crate) fn slots(
+        &self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> impl DoubleEndedIterator<Item = Result<Slot>> {
+        self.partition_range(stream, start, end)
+            .map(|(slot, _)| Ok(*slot))
+    }
+    fn partition_range(
+        &self,
+        stream: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> impl DoubleEndedIterator<Item = (&Slot, &Row)> {
         let lower = start.map_or(Bound::Unbounded, |t| Bound::Included((t, i64::MIN)));
         let upper = end.map_or(Bound::Unbounded, |t| Bound::Excluded((t, i64::MIN)));
         self.streams
@@ -948,34 +1058,42 @@ impl Snapshot {
     }
     /// A stream's reading count and earliest and latest event times, without
     /// reading its rows. None for a stream with no readings.
-    pub fn stats(&self, stream: &str) -> Option<StreamStats> {
-        let rows = self.streams.get(stream).filter(|rows| rows.len() != 0)?;
+    pub fn stats(&self, stream: &str) -> Result<Option<StreamStats>> {
+        let Some(rows) = self.streams.get(stream).filter(|rows| rows.len() != 0) else {
+            return Ok(None);
+        };
         let mut iter = rows.iter();
-        let first = iter.next()?.0.0;
+        let Some((&(first, _), _)) = iter.next() else {
+            return Ok(None);
+        };
         let last = iter.next_back().map_or(first, |(slot, _)| slot.0);
-        Some(StreamStats {
+        Ok(Some(StreamStats {
             count: rows.len(),
             first,
             last,
-        })
+        }))
     }
-    pub fn readings(&self, stream: &str) -> Vec<Reading> {
+    pub fn readings(&self, stream: &str) -> Result<Vec<Reading>> {
         self.range(stream, None, None).collect()
     }
-    pub fn all_readings(&self) -> impl Iterator<Item = Reading> {
-        self.streams.iter().flat_map(|(stream, rows)| {
-            rows.iter()
-                .map(move |(slot, row)| row.reading(stream, *slot))
-        })
+    pub fn all_readings(&self) -> impl Iterator<Item = Result<Reading>> {
+        self.streams
+            .keys()
+            .flat_map(|stream| self.range(stream, None, None))
     }
-    pub fn get(&self, key: &Key) -> Option<Reading> {
-        self.row(key)
-            .map(|row| row.reading(&key.stream, (key.time, key.sample)))
+    pub fn get(&self, key: &Key) -> Result<Option<Reading>> {
+        Ok(self
+            .row(key)?
+            .map(|row| row.into_reading(&key.stream, (key.time, key.sample))))
     }
-    pub(crate) fn row(&self, key: &Key) -> Option<&Row> {
-        self.streams.get(&key.stream)?.get(&(key.time, key.sample))
+    pub(crate) fn row(&self, key: &Key) -> Result<Option<Row>> {
+        Ok(self
+            .streams
+            .get(&key.stream)
+            .and_then(|rows| rows.get(&(key.time, key.sample)))
+            .cloned())
     }
-    pub(crate) fn put(&mut self, reading: Reading) {
+    pub(crate) fn put(&mut self, reading: Reading) -> Result<()> {
         let slot = (reading.key.time, reading.key.sample);
         let row = Row {
             data: reading.data,
@@ -989,11 +1107,14 @@ impl Snapshot {
                 .or_default()
                 .insert(slot, row),
         }
+        Ok(())
     }
-    pub(crate) fn delete(&mut self, key: &Key) -> bool {
-        self.streams
+    /// Whether `key` had a reading to delete.
+    pub(crate) fn delete(&mut self, key: &Key) -> Result<bool> {
+        Ok(self
+            .streams
             .get_mut(&key.stream)
-            .is_some_and(|rows| rows.remove(&(key.time, key.sample)))
+            .is_some_and(|rows| rows.remove(&(key.time, key.sample))))
     }
     /// Removes `stream`'s readings with event time in [start, end) and
     /// returns their keys.
@@ -1002,20 +1123,19 @@ impl Snapshot {
         stream: &str,
         start: Option<i64>,
         end: Option<i64>,
-    ) -> Vec<Key> {
-        let slots: Vec<Slot> = self
-            .rows(stream, start, end)
-            .map(|(slot, _)| *slot)
-            .collect();
+    ) -> Result<Vec<Key>> {
+        let slots = self
+            .slots(stream, start, end)
+            .collect::<Result<Vec<Slot>>>()?;
         if let Some(rows) = self.streams.get_mut(stream) {
             for slot in &slots {
                 rows.remove(slot);
             }
         }
-        slots
+        Ok(slots
             .into_iter()
             .map(|slot| Key::at(stream, slot))
-            .collect()
+            .collect())
     }
     /// Activates `plan`, compiling its scheduling structures once.
     pub(crate) fn set_plan(&mut self, plan: Arc<Plan>) -> Result<()> {
@@ -1266,6 +1386,12 @@ pub struct EngineStatus {
     pub accepted: u64,
     pub applied: u64,
     pub pending_requests: u64,
+    /// Age of the oldest pending request accepted by this engine process.
+    /// Absent when the inbox is empty or its oldest request predates open.
+    #[serde(default)]
+    pub oldest_pending_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_epoch: Option<ActiveEpoch>,
     #[serde(default)]
     pub failures: BTreeMap<String, OperatorFailure>,
     /// Since the engine opened: admission transactions committed, and the
@@ -1276,19 +1402,47 @@ pub struct EngineStatus {
     pub admitted_requests: u64,
 }
 
+/// Process-local progress. Query results still reflect the last committed epoch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveEpoch {
+    pub epoch: u64,
+    pub elapsed_ms: u64,
+    pub operators: BTreeMap<String, OperatorProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorPhase {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OperatorProgress {
+    pub phase: OperatorPhase,
+    pub groups_found: usize,
+    pub groups_evaluated: usize,
+    pub last_group: Option<i64>,
+}
+
 /// One stream's readings as Arrow, in the order given: `event_time_ns` and
 /// `sample_key` (Int64), `value` (Float64) and `text` (Utf8), exactly one of
 /// which is set on each row, and `quality` (UInt32).
-pub(crate) fn readings_batch<'a>(
-    rows: impl Iterator<Item = ((i64, i64), &'a Value)>,
+pub(crate) fn readings_batch<V: std::borrow::Borrow<Value>>(
+    rows: impl Iterator<Item = Result<((i64, i64), V)>>,
 ) -> Result<RecordBatch> {
     let (mut times, mut samples, mut values, mut texts, mut qualities) =
         (vec![], vec![], vec![], vec![], vec![]);
-    for ((time, sample), data) in rows {
+    for row in rows {
+        let ((time, sample), data) = row?;
+        let data = data.borrow();
         times.push(time);
         samples.push(sample);
         values.push(data.value.number());
-        texts.push(data.value.text());
+        texts.push(data.value.text().map(str::to_owned));
         qualities.push(data.quality);
     }
     let schema = Schema::new(vec![
@@ -1326,12 +1480,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partition_reads_across_days_and_keeps_pinned_blocks() {
+        let slots = [i64::MIN, -DAY_NS, -1, 0, DAY_NS, i64::MAX].map(|time| (time, 0));
+        let mut partition = Partition::from_sorted(
+            slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| (slot, row(i as u64)))
+                .collect(),
+        );
+        let pinned = partition.clone();
+        partition.remove(&(0, 0));
+        partition.insert((-1, 0), row(10));
+        partition.insert((DAY_NS, 1), row(11));
+        assert_eq!(partition.len(), slots.len());
+        assert_eq!(pinned.get(&(-1, 0)), Some(&row(2)));
+        assert_eq!(partition.get(&(-1, 0)), Some(&row(10)));
+        assert!(pinned.keys().copied().eq(slots));
+        let mut range =
+            partition.range((Bound::Included((-DAY_NS, 0)), Bound::Excluded((DAY_NS, 1))));
+        assert_eq!(range.next().map(|(slot, _)| *slot), Some((-DAY_NS, 0)));
+        assert_eq!(range.next_back().map(|(slot, _)| *slot), Some((DAY_NS, 0)));
+        assert_eq!(range.next().map(|(slot, _)| *slot), Some((-1, 0)));
+        assert!(range.next_back().is_none());
+    }
+
     /// Appends, corrections and deletes past the packing threshold read the
     /// same as one ordered map, keep the overlay and the number of runs
     /// bounded, and leave clones taken before a pack reading their own rows.
     #[test]
-    fn partition_folds_its_overlay_into_the_base() {
-        let mut partition = Partition::default();
+    fn open_block_folds_its_overlay_into_the_base() {
+        let mut partition = OpenBlock::default();
         let mut expected = BTreeMap::new();
         let mut kept = Vec::new();
         let mut seed = 11u64;
@@ -1376,7 +1556,7 @@ mod tests {
             assert!(clone.iter().rev().eq(rows.iter().rev()));
         }
         // A delete marker over a base row also counts toward a fold.
-        let mut deletes = Partition::from_sorted((0..20_000).map(|t| ((t, 0), row(0))).collect());
+        let mut deletes = OpenBlock::from_sorted((0..20_000).map(|t| ((t, 0), row(0))).collect());
         for t in 0..10_000 {
             assert!(deletes.remove(&(t, 0)));
         }
@@ -1393,7 +1573,7 @@ mod tests {
     /// Overlay writes over a loaded base read the same as one ordered map,
     /// from either end and interleaved, over every bound.
     #[test]
-    fn partition_merges_base_and_overlay() {
+    fn open_block_merges_base_and_overlay() {
         // The base as one run, two, and four, one of a single row.
         for cuts in [&[][..], &[10], &[3, 4, 12]] {
             merges_base_and_overlay(cuts);
@@ -1407,7 +1587,7 @@ mod tests {
             .map(|t| ((t, 0), row(t as u64)))
             .collect();
         expected.extend(base.iter().cloned());
-        let mut partition = Partition::from_sorted(base.clone());
+        let mut partition = OpenBlock::from_sorted(base.clone());
         let bounds: Vec<usize> = [0]
             .into_iter()
             .chain(cuts.iter().copied())

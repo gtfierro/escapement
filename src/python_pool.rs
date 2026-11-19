@@ -41,6 +41,7 @@ pub struct PythonWorkerStats {
 pub(crate) struct Key {
     pub python: PathBuf,
     pub digest: String,
+    pub max_address_space: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +398,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(log);
         limit_threads(&mut command);
+        limit_address_space(&mut command, key.max_address_space)?;
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -524,6 +526,24 @@ impl Drop for Worker {
     }
 }
 
+pub(crate) fn limit_address_space(command: &mut Command, bytes: Option<u64>) -> Result<()> {
+    const KEY: &str = "ESCAPEMENT_WORKER_ADDRESS_SPACE";
+    match bytes {
+        Some(bytes) if bytes > 0 && cfg!(target_os = "linux") => {
+            command.env(KEY, bytes.to_string());
+        }
+        Some(_) => {
+            return Err(crate::invalid(
+                "worker address-space limit requires Linux and a positive byte count",
+            ));
+        }
+        None => {
+            command.env_remove(KEY);
+        }
+    }
+    Ok(())
+}
+
 /// Keeps a worker's numeric libraries to one thread, since the pool and the
 /// scheduler already run workers in parallel.
 pub(crate) fn limit_threads(command: &mut Command) {
@@ -576,6 +596,7 @@ mod tests {
             Key {
                 python: PathBuf::from("unused"),
                 digest: "unused".into(),
+                max_address_space: None,
             },
             b"",
             Settings {

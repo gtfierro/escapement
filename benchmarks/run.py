@@ -48,6 +48,9 @@ class Collector:
             # Isolated failures are a per-operator map; the backlog keeps a count.
             engine = dict(status["engine"])
             failures = engine.pop("failures", {})
+            active = engine.pop("active_epoch", None)
+            engine["active_epoch"] = active["epoch"] if active else None
+            engine["active_epoch_elapsed_ms"] = active["elapsed_ms"] if active else None
             self.samples.append({"clock_ns": now, **engine, "failed_operators": len(failures)})
             self.next_sample_ns = now + self.interval_ns
             if status["error"]:
@@ -322,7 +325,8 @@ def run(config, output, *, keep_database=False, progress=False):
     fields = ["batch", "rows", "scheduled_ns", "started_ns", "returned_ns", "sequence", "rejected", "completed_ns"]
     write_csv(output / "requests.csv", requests, fields)
     backlog = ["clock_ns", "epoch", "accepted", "applied", "pending_requests",
-               "admission_commits", "admitted_requests", "failed_operators"]
+               "admission_commits", "admitted_requests", "failed_operators",
+               "oldest_pending_ms", "active_epoch", "active_epoch_elapsed_ms"]
     write_csv(output / "backlog.csv", samples, backlog)
     with (output / "epochs.jsonl").open("w") as handle:
         for item in reports:

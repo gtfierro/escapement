@@ -1,6 +1,6 @@
 use crate::{
     model::readings_batch,
-    scheduler::{self, Delta},
+    scheduler::{self, Delta, EpochProgress, EvaluationContext},
     store::{self, Store, Submission},
     *,
 };
@@ -75,6 +75,8 @@ pub struct Engine {
     admissions: Mutex<Admissions>,
     admitted: Condvar,
     epoch: Mutex<()>,
+    execution_pool: rayon::ThreadPool,
+    progress: EpochProgress,
     executor: Arc<dyn Executor>,
     limits: Limits,
     pub(crate) driver_active: AtomicBool,
@@ -103,11 +105,18 @@ impl Engine {
         if limits.retry_window < limits.max_pending_requests {
             return Err(invalid("retry window must cover the pending-request limit"));
         }
+        let execution_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(limits.workers)
+            .thread_name(|index| format!("escapement-execution-{index}"))
+            .build()
+            .map_err(|error| Error::Execution(error.to_string()))?;
         Ok(Self {
             store: Mutex::new(Store::open(path.as_ref())?),
             admissions: Mutex::default(),
             admitted: Condvar::new(),
             epoch: Mutex::new(()),
+            execution_pool,
+            progress: EpochProgress::default(),
             executor,
             limits,
             driver_active: AtomicBool::new(false),
@@ -326,6 +335,11 @@ impl Engine {
             accepted: next - 1,
             applied: store.snapshot.applied,
             pending_requests: next - 1 - store.snapshot.applied,
+            oldest_pending_ms: store.oldest_pending_ms(),
+            active_epoch: self
+                .progress
+                .snapshot()
+                .filter(|epoch| epoch.epoch > store.snapshot.epoch),
             failures: store.snapshot.failures.clone(),
             admission_commits: store.admission_commits,
             admitted_requests: store.admitted_requests,
@@ -396,6 +410,7 @@ impl Engine {
             .epoch
             .checked_add(1)
             .ok_or_else(|| invalid("epoch overflow"))?;
+        let _progress = self.progress.begin(candidate.epoch, started);
         let mut activated = false;
         let mut delta = Delta::new();
         // Apply the exact accepted prefix in order. Multiple plan activations in
@@ -408,11 +423,11 @@ impl Engine {
                     for mutation in mutations {
                         match mutation {
                             Mutation::Put { key, data } => {
-                                if candidate.row(&key).is_none_or(|row| row.data != data) {
+                                if candidate.row(&key)?.is_none_or(|row| row.data != data) {
                                     // Writes that cancel within an epoch keep
                                     // their last material revision.
                                     let revision = old
-                                        .row(&key)
+                                        .row(&key)?
                                         .filter(|row| row.data == data)
                                         .map_or(sequence, |row| row.revision);
                                     scheduler::record(&mut delta, &key);
@@ -420,16 +435,16 @@ impl Engine {
                                         key,
                                         data,
                                         revision,
-                                    });
+                                    })?;
                                 }
                             }
                             Mutation::Delete { key } => {
-                                if candidate.delete(&key) {
+                                if candidate.delete(&key)? {
                                     scheduler::record(&mut delta, &key);
                                 }
                             }
                             Mutation::DeleteRange { stream, start, end } => {
-                                for key in candidate.delete_range(&stream, start, end) {
+                                for key in candidate.delete_range(&stream, start, end)? {
                                     scheduler::record(&mut delta, &key);
                                 }
                             }
@@ -458,8 +473,12 @@ impl Engine {
             &old,
             candidate,
             delta,
-            &self.executor,
-            &self.limits,
+            EvaluationContext {
+                executor: self.executor.as_ref(),
+                limits: &self.limits,
+                progress: &self.progress,
+            },
+            &self.execution_pool,
             retry,
         ) {
             Ok(evaluated) => evaluated,
@@ -468,7 +487,7 @@ impl Engine {
                 return Err(error);
             }
         };
-        let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta);
+        let changes = scheduler::changes(&old, &evaluated.snapshot, &evaluated.delta)?;
         let mut report = EpochReport {
             epoch: evaluated.snapshot.epoch,
             applied: evaluated.snapshot.applied,
@@ -515,7 +534,7 @@ impl Engine {
             return Err(invalid("epoch has not been published"));
         }
         let as_of = |streams: &[&str], start, end| store.readings_as_of(streams, start, end, epoch);
-        let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key) else {
+        let Some(reading) = as_of(&[&key.stream], key.time, key.time)?.get(key)? else {
             return Ok(None);
         };
         let plan = store.plan_at(epoch)?;
@@ -596,6 +615,28 @@ impl Engine {
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         self.store()?.changes(epoch, ordinal, limit)
     }
+
+    /// Half-open event time ranges with material changes to `stream` after
+    /// `after` and through `through`. Ranges include deletions and any
+    /// intervening changes that have since been reversed.
+    pub fn changed_ranges(&self, stream: &str, after: u64, through: u64) -> Result<Vec<Range>> {
+        let times = self.store()?.changed_times(stream, after, through)?;
+        let mut ranges: Vec<Range> = Vec::new();
+        for time in times {
+            if let Some(last) = ranges.last_mut()
+                && last.end == Some(time)
+            {
+                last.end = time.checked_add(1);
+            } else {
+                ranges.push(Range {
+                    start: Some(time),
+                    end: time.checked_add(1),
+                    ..Range::default()
+                });
+            }
+        }
+        Ok(ranges)
+    }
     /// Provenance of epochs published after `epoch`, oldest first. To mirror
     /// it elsewhere, store the last epoch written in the same transaction as
     /// the records; after a crash, resume from it and rewrite the same records.
@@ -648,7 +689,7 @@ impl Engine {
                 let versions = versions_as_of(&store, stream, range, epoch)?;
                 readings_batch(versions.iter().map(|version| {
                     let key = &version.reading.key;
-                    ((key.time, key.sample), &version.reading.data)
+                    Ok(((key.time, key.sample), &version.reading.data))
                 }))
             }
         }

@@ -442,6 +442,15 @@ impl Backend for DuckDb {
         Ok(rows.collect::<::duckdb::Result<_>>()?)
     }
 
+    fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT DISTINCT event_time FROM changes
+             WHERE epoch > ? AND epoch <= ? AND stream = ? ORDER BY event_time",
+        )?;
+        let times = statement.query_map(params![after, through, stream], |row| row.get(0))?;
+        Ok(times.collect::<::duckdb::Result<_>>()?)
+    }
+
     fn epochs(&self, after: u64, rows: usize) -> Result<Vec<(u64, u64)>> {
         let mut statement = self
             .db

@@ -64,8 +64,8 @@ fn sequential_recovery_rebuilds_state_and_discards_partial_attempts() {
     for minute in 1..=3 {
         let key = Key::new(R, BASE + minute * MINUTE);
         assert_eq!(
-            e.snapshot().unwrap().get(&key).unwrap().data,
-            good.get(&key).unwrap().data
+            e.snapshot().unwrap().get(&key).unwrap().unwrap().data,
+            good.get(&key).unwrap().unwrap().data
         );
     }
     ingest(&e, "missed", vec![put(A, 0, 1.0), delete(A, 2)]);
@@ -80,12 +80,18 @@ fn sequential_recovery_rebuilds_state_and_discards_partial_attempts() {
             snapshot
                 .get(&Key::new(R, BASE + minute * MINUTE))
                 .unwrap()
+                .unwrap()
                 .data
                 .value,
             expected
         );
     }
-    assert!(snapshot.get(&Key::new(R, BASE + 2 * MINUTE)).is_none());
+    assert!(
+        snapshot
+            .get(&Key::new(R, BASE + 2 * MINUTE))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

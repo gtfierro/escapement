@@ -425,6 +425,18 @@ impl Backend for Postgres {
             .collect()
     }
 
+    fn changed_times(&self, stream: &str, after: u64, through: u64) -> Result<Vec<i64>> {
+        let rows = self.client.borrow_mut().query(
+            "SELECT DISTINCT event_time FROM changes
+             WHERE epoch > $1 AND epoch <= $2 AND stream = $3 ORDER BY event_time",
+            &[&int(after)?, &int(through)?, &stream],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
     fn epochs(&self, after: u64, rows: usize) -> Result<Vec<(u64, u64)>> {
         let rows = self.client.borrow_mut().query(
             "SELECT epoch, applied FROM epochs WHERE epoch>$1 ORDER BY epoch LIMIT $2",

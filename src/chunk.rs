@@ -24,13 +24,17 @@ use parquet::{
         arrow_writer::ArrowWriterOptions,
     },
     basic::{Compression, Encoding, ZstdLevel},
-    file::properties::{EnabledStatistics, WriterProperties, WriterVersion},
+    file::{
+        properties::{EnabledStatistics, WriterProperties, WriterVersion},
+        reader::ChunkReader,
+    },
     schema::types::ColumnPath,
 };
-use std::{ops::Range, sync::Arc};
+use std::{io::Write, ops::Range, sync::Arc};
 
 /// The zstd level chunks are written with.
 const ZSTD_LEVEL: i32 = 3;
+const ROW_GROUP_ROWS: usize = 4096;
 
 /// One version of a key: current from epoch `since` until the key's next
 /// version. `row` is None for a deletion.
@@ -245,8 +249,17 @@ impl Chunk {
         }
     }
 
-    /// Encodes the chunk as one Parquet row group.
+    /// Encodes a block as Parquet, with every version of a key in one row group.
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let mut encoded = Vec::new();
+        self.encode_to(&mut encoded, ROW_GROUP_ROWS)?;
+        Ok(encoded)
+    }
+
+    pub(crate) fn encode_to(&self, output: impl Write + Send, target_rows: usize) -> Result<()> {
+        if target_rows == 0 {
+            return Err(invalid("Parquet row group size must be positive"));
+        }
         let mut fields = vec![
             Field::new("time", DataType::Int64, false),
             Field::new("sample", DataType::Int64, false),
@@ -273,9 +286,9 @@ impl Chunk {
         let mut properties = WriterProperties::builder()
             .set_writer_version(WriterVersion::PARQUET_2_0)
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL)?))
-            .set_max_row_group_row_count(Some(self.len()))
-            // The directory records each chunk's extent; nothing reads
-            // Parquet statistics or seeks within a chunk.
+            // Flush at key boundaries below, including when one key has
+            // more versions than the target row group size.
+            .set_max_row_group_row_count(None)
             .set_statistics_enabled(EnabledStatistics::None)
             .set_offset_index_disabled(true)
             .set_dictionary_enabled(false)
@@ -289,19 +302,47 @@ impl Chunk {
         let options = ArrowWriterOptions::new()
             .with_properties(properties.build())
             .with_skip_arrow_metadata(true);
-        let mut encoded = Vec::new();
-        let mut writer = ArrowWriter::try_new_with_options(&mut encoded, batch.schema(), options)?;
-        writer.write(&batch)?;
+        let mut writer = ArrowWriter::try_new_with_options(output, batch.schema(), options)?;
+        let mut start = 0;
+        while start < self.len() {
+            let mut end = start.saturating_add(target_rows).min(self.len());
+            if end < self.len() && self.slot(end - 1) == self.slot(end) {
+                end += self.slot_run(end);
+            }
+            writer.write(&batch.slice(start, end - start))?;
+            writer.flush()?;
+            start = end;
+        }
         writer.close()?;
-        Ok(encoded)
+        Ok(())
     }
 
     /// Decodes a chunk written by `encode`, checking its schema and order.
     pub(crate) fn decode(encoded: Bytes) -> Result<Self> {
+        Self::decode_from(encoded, None)
+    }
+
+    /// Reads a whole block or one row group from a file or an in-memory buffer.
+    pub(crate) fn decode_from(
+        input: impl ChunkReader + 'static,
+        group: Option<usize>,
+    ) -> Result<Self> {
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(encoded, options)?;
-        let rows = usize::try_from(builder.metadata().file_metadata().num_rows())
-            .map_err(|_| invalid("a chunk has a negative row count"))?;
+        let mut builder = ParquetRecordBatchReaderBuilder::try_new_with_options(input, options)?;
+        let rows = if let Some(group) = group {
+            let rows = builder
+                .metadata()
+                .row_groups()
+                .get(group)
+                .ok_or_else(|| invalid("no such Parquet row group"))?
+                .num_rows();
+            builder = builder.with_row_groups(vec![group]);
+            rows
+        } else {
+            builder.metadata().file_metadata().num_rows()
+        };
+        let rows =
+            usize::try_from(rows).map_err(|_| invalid("a chunk has a negative row count"))?;
         let schema = builder.schema().clone();
         let batches = builder
             .with_batch_size(rows.max(1))
@@ -445,6 +486,25 @@ mod tests {
     }
 
     #[test]
+    fn reading_one_row_group_includes_all_versions_of_each_key() {
+        let chunk = Chunk::from_versions(sample()).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        chunk.encode_to(&mut file, 1).unwrap();
+        let block = |group| Chunk::decode_from(file.try_clone().unwrap(), group).unwrap();
+        let versions = |chunk: Chunk| {
+            (0..chunk.len())
+                .map(|i| chunk.version(i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(versions(block(Some(0))), sample()[0..2]);
+        assert_eq!(versions(block(Some(1))), sample()[2..4]);
+        assert_eq!(versions(block(Some(2))), sample()[4..5]);
+        assert_eq!(versions(block(Some(3))), sample()[5..6]);
+        assert_eq!(versions(block(None)), sample());
+        assert!(Chunk::decode_from(file, Some(4)).is_err());
+    }
+
+    #[test]
     fn numbers_alone_have_no_text_column() {
         let chunk = Chunk::from_versions([version((1, 0), 1, number(1.0, 1))]).unwrap();
         assert!(chunk.text.is_none());
@@ -540,7 +600,11 @@ mod tests {
         use duckdb::arrow::{array::TimestampMicrosecondArray, compute::cast, datatypes::TimeUnit};
         use std::time::{Duration, Instant};
 
-        let path = std::env::var("ESCAPEMENT_BENICIA").expect("ESCAPEMENT_BENICIA names the file");
+        // `cargo test -- --include-ignored` runs this too; it measures nothing then.
+        let Ok(path) = std::env::var("ESCAPEMENT_BENICIA") else {
+            eprintln!("skipped: ESCAPEMENT_BENICIA is not set");
+            return;
+        };
         let file = std::fs::File::open(path).unwrap();
         let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         let schema = reader.schema().clone();
@@ -561,7 +625,7 @@ mod tests {
             .unwrap();
 
         let (mut streams, mut rows, mut encoded_bytes, mut decoded_bytes) = (0, 0, 0, 0);
-        let mut decode = Duration::ZERO;
+        let (mut encode, mut decode) = (Duration::ZERO, Duration::ZERO);
         for (field, values) in schema.fields().iter().zip(batch.columns()) {
             let Some(values) = values.as_any().downcast_ref::<Float64Array>() else {
                 continue;
@@ -578,7 +642,9 @@ mod tests {
                 .collect();
             let chunk =
                 Chunk::from_versions(versions).unwrap_or_else(|e| panic!("{}: {e}", field.name()));
+            let started = Instant::now();
             let encoded = Bytes::from(chunk.encode().unwrap());
+            encode += started.elapsed();
             let fastest = (0..5)
                 .map(|_| {
                     let start = Instant::now();
@@ -598,10 +664,10 @@ mod tests {
         let per_row = |bytes: usize| bytes as f64 / rows as f64;
         println!(
             "{streams} streams, {rows} rows: {:.2} B/row encoded, {:.1} B/row decoded, \
-             decode {:.1} ns/row ({:.2} ms per 256k rows)",
+             per 256k rows: encode {:.2} ms, decode {:.2} ms",
             per_row(encoded_bytes),
             per_row(decoded_bytes),
-            decode.as_nanos() as f64 / rows as f64,
+            encode.as_secs_f64() * 1e3 / rows as f64 * 262_144.0,
             decode.as_secs_f64() * 1e3 / rows as f64 * 262_144.0,
         );
     }

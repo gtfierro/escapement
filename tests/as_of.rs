@@ -191,6 +191,7 @@ fn outputs(engine: &Engine) -> BTreeMap<Key, f64> {
         .snapshot()
         .unwrap()
         .all_readings()
+        .map(Result::unwrap)
         .filter(|r| [SCALED, BUCKETED, RUNNING].contains(&r.key.stream.as_str()))
         .map(|r| (r.key.clone(), r.data.value.number().unwrap()))
         .collect()
@@ -235,6 +236,7 @@ fn put(stream: &str, time: i64, value: f64) -> Mutation {
 fn number(snapshot: &Snapshot, stream: &str, time: i64) -> Option<f64> {
     snapshot
         .get(&Key::new(stream, time))
+        .unwrap()
         .and_then(|r| r.data.value.number())
 }
 
@@ -364,7 +366,10 @@ fn an_as_of_change_repairs_the_groups_that_read_it() {
     ingest(&engine, "alone", vec![put(K1, BASE + 90 * MINUTE, 1.0)]);
     let report = engine.step().unwrap().unwrap();
     assert_eq!(groups(&report, "scaled"), 0);
-    assert_eq!(engine.snapshot().unwrap().readings(SCALED).len(), 32);
+    assert_eq!(
+        engine.snapshot().unwrap().readings(SCALED).unwrap().len(),
+        32
+    );
 
     // explain shows the as-of reading a result read, at its own time.
     let explained = engine
@@ -410,7 +415,10 @@ fn as_of_roles_are_validated_and_part_of_the_definition() {
         vec![put(X, BASE + 20 * MINUTE, 1.0), put(K1, BASE, 2.0)],
     );
     engine.step().unwrap();
-    assert_eq!(engine.snapshot().unwrap().readings(SCALED).len(), 0);
+    assert_eq!(
+        engine.snapshot().unwrap().readings(SCALED).unwrap().len(),
+        0
+    );
     let mut longer = plan("P2", 0, None);
     for op in &mut longer.operators {
         op.version = "2".into();

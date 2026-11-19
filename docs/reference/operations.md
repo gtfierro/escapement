@@ -49,6 +49,12 @@ new. See [following the engine](../concepts/storage.md#following-the-engine).
 `admission_commits`, the transactions that admitted requests, and
 `admitted_requests`, the requests they held.
 
+`active_epoch` reports the elapsed time and each operator's phase, group
+counts, and last evaluated group while an epoch is running.
+`oldest_pending_ms` measures the age of the oldest unpublished request.
+It is null when the inbox is empty or its oldest request predates this
+engine process.
+
 `failures` maps failed and blocked operator IDs to `error`, `blocked_by`, and
 `since_epoch`. These entries are durable and agree with the published snapshot.
 
@@ -101,10 +107,11 @@ the native build's `{version, debug_assertions, arch, os}`.
 | `max_output_rows` | 1,000,000 | output rows per operator per epoch | Rust `Limits` |
 | `max_groups_per_operator` | 100,000 | affected groups per operator per epoch | Rust `Limits` |
 
-The Python worker pool has its own
-[settings](functions.md#running-python-functions). Not limited: process memory,
-CPU, native function time, total epoch time, and disk use. History is never
-pruned.
+On Linux, Rust callers can set `PythonExecutor::max_worker_address_space`
+to cap a worker's virtual address space in bytes. The limit applies to
+pooled and fresh workers, including their Python and Arrow imports.
+See [Python worker settings](functions.md#running-python-functions) for
+the pool's other limits. The engine retains every published version.
 
 ## Storage backends
 

@@ -9,6 +9,49 @@ fn open(path: &std::path::Path) -> Engine {
 }
 
 #[test]
+fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ranges.duckdb");
+    let engine = open(&path);
+    let put_at = |stream, time, data| Mutation::Put {
+        key: Key::new(stream, time),
+        data: Value::new(data),
+    };
+    ingest(
+        &engine,
+        "initial",
+        vec![put_at(A, 10, 1.0), put_at(A, 11, 1.0)],
+    );
+    engine.step().unwrap();
+    ingest(
+        &engine,
+        "changes",
+        vec![
+            put_at(A, 10, 2.0),
+            Mutation::Delete {
+                key: Key::new(A, 11),
+            },
+            put_at(A, i64::MAX, 1.0),
+            put_at(B, 30, 1.0),
+        ],
+    );
+    engine.step().unwrap();
+    ingest(&engine, "later", vec![put_at(A, 20, 1.0)]);
+    engine.step().unwrap();
+    drop(engine);
+    let engine = open(&path);
+    let ranges = engine.changed_ranges(A, 1, 2).unwrap();
+    let bounds: Vec<_> = ranges
+        .iter()
+        .map(|range| (range.start, range.end))
+        .collect();
+    assert_eq!(bounds, [(Some(10), Some(12)), (Some(i64::MAX), None)]);
+    assert!(engine.changed_ranges(A, 2, 2).unwrap().is_empty());
+    assert!(engine.changed_ranges(A, 2, 1).is_err());
+    assert!(engine.changed_ranges(A, 2, 4).is_err());
+}
+
+#[test]
 fn crash_worker() {
     let Ok(path) = std::env::var("ESCAPEMENT_TEST_DATABASE") else {
         return;
@@ -102,12 +145,15 @@ fn reopened_readings_match_published_snapshot_after_corrections_and_deletes() {
     ingest(&engine, "delete", vec![delete(A, 1), delete(C, 2)]);
     engine.step().unwrap();
     let published = engine.snapshot().unwrap();
-    let expected: Vec<_> = streams.iter().map(|s| published.readings(s)).collect();
+    let expected: Vec<_> = streams
+        .iter()
+        .map(|s| published.readings(s).unwrap())
+        .collect();
     assert!(expected.iter().any(|rows| !rows.is_empty()));
     drop(engine);
     let reopened = open(&path).snapshot().unwrap();
     for (stream, rows) in streams.iter().zip(expected) {
-        assert_eq!(reopened.readings(stream), rows, "{stream}");
+        assert_eq!(reopened.readings(stream).unwrap(), rows, "{stream}");
     }
 }
 

@@ -281,10 +281,19 @@ fn buckets_use_floor_half_open_edges_and_checked_arithmetic() {
     ingest(&e, "edges", vec![put(A, 4, 20.0), put(A, 5, 40.0)]);
     e.step().unwrap();
     let snapshot = e.snapshot().unwrap();
-    assert_eq!(snapshot.get(&Key::new(R, BASE)).unwrap().data.value, 20.0);
+    assert_eq!(
+        snapshot
+            .get(&Key::new(R, BASE))
+            .unwrap()
+            .unwrap()
+            .data
+            .value,
+        20.0
+    );
     assert_eq!(
         snapshot
             .get(&Key::new(R, BASE + 5 * MINUTE))
+            .unwrap()
             .unwrap()
             .data
             .value,
@@ -319,6 +328,7 @@ fn plan_rebuild_clears_old_geometry_and_removed_outputs() {
         e.snapshot()
             .unwrap()
             .get(&Key::new(R, BASE + 5 * MINUTE))
+            .unwrap()
             .is_none()
     );
     // Change the DAG: building now reads raw C and R; S's producer is removed.
@@ -331,13 +341,14 @@ fn plan_rebuild_clears_old_geometry_and_removed_outputs() {
     e.submit("admin", "rewire", Request::Activate { plan: p })
         .unwrap();
     e.step().unwrap();
-    assert!(e.snapshot().unwrap().readings(S).is_empty());
-    assert!(e.snapshot().unwrap().readings(SA).is_empty());
+    assert!(e.snapshot().unwrap().readings(S).unwrap().is_empty());
+    assert!(e.snapshot().unwrap().readings(SA).unwrap().is_empty());
     assert_eq!(value(&e.snapshot().unwrap(), TOTAL), Some(30.0));
     assert_eq!(
         e.snapshot()
             .unwrap()
             .get(&Key::new(TOTAL, BASE + MINUTE))
+            .unwrap()
             .unwrap()
             .data
             .value,
@@ -355,7 +366,7 @@ fn operator_without_inputs_can_gain_them_at_next_plan_boundary() {
         .unwrap();
     ingest(&e, "before-selection", vec![put(A, 1, 42.0)]);
     e.step().unwrap();
-    assert!(e.snapshot().unwrap().readings(R).is_empty());
+    assert!(e.snapshot().unwrap().readings(R).unwrap().is_empty());
     p.id = "resolved".into();
     rebind(&mut p, &resolve_turtle(TURTLE, QUERY, BASE).unwrap());
     e.submit("admin", "resolved", Request::Activate { plan: p })
@@ -417,11 +428,11 @@ fn one_to_many_results_replace_complete_groups_across_ports() {
         .unwrap();
     ingest(&e, "put", vec![put(A, 1, 20.0)]);
     e.step().unwrap();
-    assert_eq!(e.snapshot().unwrap().readings(R).len(), 2);
+    assert_eq!(e.snapshot().unwrap().readings(R).unwrap().len(), 2);
     ingest(&e, "delete", vec![delete(A, 1)]);
     e.step().unwrap();
-    assert!(e.snapshot().unwrap().readings(R).is_empty());
-    assert!(e.snapshot().unwrap().readings(RA).is_empty());
+    assert!(e.snapshot().unwrap().readings(R).unwrap().is_empty());
+    assert!(e.snapshot().unwrap().readings(RA).unwrap().is_empty());
 }
 
 #[test]
@@ -618,7 +629,7 @@ fn stream_stats_follow_writes_deletes_and_reopening() {
     let directory = tempfile::tempdir().unwrap();
     {
         let e = engine(&directory, Limits::default());
-        assert_eq!(e.snapshot().unwrap().stats(A), None);
+        assert_eq!(e.snapshot().unwrap().stats(A).unwrap(), None);
         ingest(
             &e,
             "a",
@@ -630,7 +641,7 @@ fn stream_stats_follow_writes_deletes_and_reopening() {
             first: BASE + MINUTE,
             last: BASE + 7 * MINUTE,
         };
-        assert_eq!(e.snapshot().unwrap().stats(A), Some(expected));
+        assert_eq!(e.snapshot().unwrap().stats(A).unwrap(), Some(expected));
         // A correction changes no count; a delete at the edge moves it.
         ingest(&e, "b", vec![put(A, 3, 5.0), delete(A, 7)]);
         e.step().unwrap();
@@ -639,14 +650,14 @@ fn stream_stats_follow_writes_deletes_and_reopening() {
             first: BASE + MINUTE,
             last: BASE + 3 * MINUTE,
         };
-        assert_eq!(e.snapshot().unwrap().stats(A), Some(expected));
+        assert_eq!(e.snapshot().unwrap().stats(A).unwrap(), Some(expected));
     }
     // Reopened, the rows are a loaded base; writes go over it.
     let e = engine(&directory, Limits::default());
-    assert_eq!(e.snapshot().unwrap().stats(A).unwrap().count, 2);
+    assert_eq!(e.snapshot().unwrap().stats(A).unwrap().unwrap().count, 2);
     ingest(&e, "c", vec![delete(A, 1), delete(A, 3)]);
     e.step().unwrap();
-    assert_eq!(e.snapshot().unwrap().stats(A), None);
+    assert_eq!(e.snapshot().unwrap().stats(A).unwrap(), None);
 }
 
 #[test]
@@ -847,6 +858,7 @@ fn text_readings_are_kept_and_native_functions_read_only_numbers() {
     let text = |stream| {
         snapshot
             .get(&Key::new(stream, BASE))
+            .unwrap()
             .map(|r| r.data.value.clone())
     };
     assert_eq!(text(A), Some(Scalar::Text("Offline".into())));
@@ -1095,6 +1107,7 @@ fn minutes(e: &Engine, stream: &str) -> Vec<(i64, f64)> {
     e.snapshot()
         .unwrap()
         .readings(stream)
+        .unwrap()
         .iter()
         .map(|r| ((r.key.time - BASE) / MINUTE, r.data.value.number().unwrap()))
         .collect()
@@ -1150,13 +1163,14 @@ fn a_range_delete_removes_one_streams_half_open_span_in_request_order() {
     assert_eq!(minutes(&e, A), [(4, 4.0), (5, 5.0)]);
     ingest(&e, "e", vec![delete_range(A, None, None)]);
     e.step().unwrap();
-    assert_eq!(e.snapshot().unwrap().stats(A), None);
+    assert_eq!(e.snapshot().unwrap().stats(A).unwrap(), None);
     drop(e);
     assert_eq!(
         engine(&directory, Limits::default())
             .snapshot()
             .unwrap()
-            .stats(A),
+            .stats(A)
+            .unwrap(),
         None
     );
 }

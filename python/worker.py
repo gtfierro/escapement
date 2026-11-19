@@ -13,6 +13,12 @@ import json
 import pathlib
 import sys
 
+if address_space := os.environ.pop("ESCAPEMENT_WORKER_ADDRESS_SPACE", None):
+    import resource
+
+    limit = int(address_space)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
 # Keep the protocol on a private descriptor. Prints and native writes to fd 1
 # go to the bounded log, including during imports; subprocesses cannot inherit
 # the duplicated protocol descriptor through exec.

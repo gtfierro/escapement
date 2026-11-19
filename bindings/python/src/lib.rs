@@ -312,15 +312,22 @@ impl Snapshot {
         to_python(py, &self.inner.failures)
     }
     #[pyo3(signature = (stream, event_time_ns, *, sample_key=0))]
-    fn value(&self, stream: String, event_time_ns: i64, sample_key: i64) -> Option<Scalar> {
-        self.inner
+    fn value(
+        &self,
+        stream: String,
+        event_time_ns: i64,
+        sample_key: i64,
+    ) -> PyResult<Option<Scalar>> {
+        Ok(self
+            .inner
             .get(&key(stream, event_time_ns, sample_key))
-            .map(|r| r.data.value.clone().into())
+            .map_err(error)?
+            .map(|r| r.data.value.into()))
     }
     /// `{"count", "first_ns", "last_ns"}` for one stream without reading its
     /// rows, or None when it has no readings.
     fn stats<'py>(&self, py: Python<'py>, stream: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let Some(stats) = self.inner.stats(stream) else {
+        let Some(stats) = self.inner.stats(stream).map_err(error)? else {
             return Ok(None);
         };
         let result = PyDict::new(py);
@@ -330,16 +337,22 @@ impl Snapshot {
         Ok(Some(result))
     }
     #[pyo3(signature = (stream=None))]
-    fn readings(&self, py: Python<'_>, stream: Option<String>) -> Vec<Reading> {
-        py.detach(|| match stream {
-            Some(stream) => self
-                .inner
-                .readings(&stream)
-                .into_iter()
-                .map(Reading::from)
-                .collect(),
-            None => self.inner.all_readings().map(Reading::from).collect(),
+    fn readings(&self, py: Python<'_>, stream: Option<String>) -> PyResult<Vec<Reading>> {
+        py.detach(|| -> core::Result<Vec<Reading>> {
+            match stream {
+                Some(stream) => self
+                    .inner
+                    .range(&stream, None, None)
+                    .map(|r| r.map(Reading::from))
+                    .collect(),
+                None => self
+                    .inner
+                    .all_readings()
+                    .map(|r| r.map(Reading::from))
+                    .collect(),
+            }
         })
+        .map_err(error)
     }
 
     #[pyo3(signature = (stream, *, start=None, end=None, limit=10_000, descending=false))]

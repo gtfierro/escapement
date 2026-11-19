@@ -84,13 +84,14 @@ fn polars_pipeline_matches_native_on_corrections_and_graph_repair() {
             e.snapshot()
                 .unwrap()
                 .all_readings()
+                .map(Result::unwrap)
                 .map(|r| (r.key.clone(), r.data.clone()))
                 .collect::<Vec<_>>()
         };
         assert_eq!(values(&py), values(&native));
     }
-    assert!(py.snapshot().unwrap().readings(R).is_empty());
-    assert!(py.snapshot().unwrap().readings(RA).is_empty());
+    assert!(py.snapshot().unwrap().readings(R).unwrap().is_empty());
+    assert!(py.snapshot().unwrap().readings(RA).unwrap().is_empty());
 }
 
 fn custom_plan(directory: &tempfile::TempDir, code: &str) -> Plan {
@@ -106,6 +107,56 @@ fn custom_plan(directory: &tempfile::TempDir, code: &str) -> Plan {
         sequential: false,
     };
     p
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn worker_address_space_limit_applies_to_pooled_and_isolated_workers() {
+    let code = r#"import errno
+import mmap
+import resource
+from escapement import emit
+
+def run(frame, context):
+    limit, hard = resource.getrlimit(resource.RLIMIT_AS)
+    assert limit == hard == 2**31
+    try:
+        allocation = mmap.mmap(-1, limit)
+    except OSError as error:
+        assert error.errno == errno.ENOMEM
+    else:
+        allocation.close()
+        raise AssertionError("worker exceeded the configured limit")
+    return {"mean": emit(context, 1)}
+"#;
+    for pool_size in [0, 1] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut executor = PythonExecutor::new(python());
+        executor.max_worker_address_space = Some(1 << 31);
+        executor.pool_size = pool_size;
+        let engine = Engine::open(
+            directory.path().join("limits.duckdb"),
+            Limits {
+                isolate_failures: false,
+                ..Limits::default()
+            },
+            Arc::new(executor),
+        )
+        .unwrap();
+        engine
+            .submit(
+                "admin",
+                "plan",
+                Request::Activate {
+                    plan: custom_plan(&directory, code),
+                },
+            )
+            .unwrap();
+        ingest(&engine, "reading", vec![put(A, 1, 20.0)]);
+        engine.step().unwrap();
+        assert_eq!(value(&engine.snapshot().unwrap(), R), Some(1.0));
+    }
 }
 
 #[test]
@@ -145,7 +196,12 @@ def run(frame, context):
     e.step().unwrap();
     let snapshot = e.snapshot().unwrap();
     assert_eq!(
-        snapshot.get(&Key::new(R, BASE)).unwrap().data.value,
+        snapshot
+            .get(&Key::new(R, BASE))
+            .unwrap()
+            .unwrap()
+            .data
+            .value,
         Scalar::Text("fault: Bad".into())
     );
 }
@@ -211,7 +267,14 @@ fn malformed_python_results_never_publish_source_or_frontier() {
         ingest(&e, "reading", vec![put(A, 1, 20.0)]);
         assert!(e.step().is_err(), "accepted invalid result: {body}");
         assert_eq!(e.snapshot().unwrap().epoch, 0);
-        assert_eq!(e.snapshot().unwrap().all_readings().count(), 0);
+        assert_eq!(
+            e.snapshot()
+                .unwrap()
+                .all_readings()
+                .map(Result::unwrap)
+                .count(),
+            0
+        );
         assert!(e.changes(0, 0, 10).unwrap().is_empty());
         assert!(e.epochs(0, 10).unwrap().is_empty());
     }
@@ -464,7 +527,7 @@ fn pool_replication_is_bounded_under_wide_native_scheduling() {
     let snapshot = e.snapshot().unwrap();
     for index in 0..8 {
         assert_eq!(
-            snapshot.readings(&format!("urn:copy-{index}"))[0]
+            snapshot.readings(&format!("urn:copy-{index}")).unwrap()[0]
                 .data
                 .value,
             20.0
@@ -781,6 +844,7 @@ fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
                 e.snapshot()
                     .unwrap()
                     .all_readings()
+                    .map(Result::unwrap)
                     .map(|r| (r.key.clone(), r.data.clone()))
                     .collect::<Vec<_>>(),
             );
@@ -827,11 +891,18 @@ fn batch_rows_outside_affected_windows_fail_without_publishing_outputs() {
         .unwrap();
     assert!(error.contains("not at an affected window"), "{error}");
     assert_eq!(e.snapshot().unwrap().epoch, 1);
-    assert!(e.snapshot().unwrap().get(&Key::new(R, BASE)).is_none());
+    assert!(
+        e.snapshot()
+            .unwrap()
+            .get(&Key::new(R, BASE))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         e.snapshot()
             .unwrap()
             .get(&Key::new(A, BASE + MINUTE))
+            .unwrap()
             .unwrap()
             .data
             .value,
@@ -868,6 +939,7 @@ fn parameters_reach_both_modes_typed_and_a_new_value_rebuilds_history() {
             e.snapshot()
                 .unwrap()
                 .get(&Key::new(R, BASE + MINUTE))
+                .unwrap()
                 .and_then(|r| r.data.value.number())
         };
         assert_eq!(at(&e), Some(30.0));

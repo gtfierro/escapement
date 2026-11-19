@@ -226,6 +226,7 @@ fn outputs(engine: &Engine) -> BTreeMap<Key, f64> {
         .snapshot()
         .unwrap()
         .all_readings()
+        .map(Result::unwrap)
         .filter(|r| [TOTAL, BUCKETS, DAILY, VOLUME].contains(&r.key.stream.as_str()))
         .map(|r| (r.key.clone(), r.data.value.number().unwrap()))
         .collect()
@@ -461,7 +462,7 @@ fn period_integrals_add_up_to_the_whole() {
     engine.step().unwrap();
     let snapshot = engine.snapshot().unwrap();
     let mut last = BTreeMap::new();
-    for reading in snapshot.readings(VOLUME) {
+    for reading in snapshot.readings(VOLUME).unwrap() {
         last.insert(
             reading.key.time.div_euclid(20 * MINUTE),
             reading.data.value.number().unwrap(),
@@ -469,6 +470,7 @@ fn period_integrals_add_up_to_the_whole() {
     }
     let whole = snapshot
         .readings(WHOLE)
+        .unwrap()
         .last()
         .unwrap()
         .data

@@ -1,14 +1,95 @@
 use crate::*;
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, mpsc},
-    thread,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
 /// Keys changed in this epoch, by stream. A key may have changed and changed
 /// back; consumers compare old and new rows, so extra keys cost only work.
 pub(crate) type Delta = BTreeMap<String, BTreeSet<(i64, i64)>>;
+
+#[derive(Default)]
+pub(crate) struct EpochProgress {
+    active: Mutex<Option<(Instant, ActiveEpoch)>>,
+}
+
+impl EpochProgress {
+    pub fn begin(&self, epoch: u64, started: Instant) -> ProgressGuard<'_> {
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some((
+            started,
+            ActiveEpoch {
+                epoch,
+                elapsed_ms: 0,
+                operators: BTreeMap::new(),
+            },
+        ));
+        ProgressGuard(self)
+    }
+
+    pub fn snapshot(&self) -> Option<ActiveEpoch> {
+        let state = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let (started, progress) = state.as_ref()?;
+        let mut progress = progress.clone();
+        progress.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        Some(progress)
+    }
+
+    fn plan(&self, plan: &Plan) {
+        let operators = plan
+            .operators
+            .iter()
+            .map(|op| {
+                (
+                    op.id.clone(),
+                    OperatorProgress {
+                        phase: OperatorPhase::Waiting,
+                        groups_found: 0,
+                        groups_evaluated: 0,
+                        last_group: None,
+                    },
+                )
+            })
+            .collect();
+        if let Some((_, epoch)) = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            epoch.operators = operators;
+        }
+    }
+
+    fn update(&self, id: &str, update: impl FnOnce(&mut OperatorProgress)) {
+        if let Some((_, epoch)) = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            && let Some(op) = epoch.operators.get_mut(id)
+        {
+            update(op);
+        }
+    }
+
+    fn phase(&self, id: &str, phase: OperatorPhase) {
+        self.update(id, |op| op.phase = phase);
+    }
+}
+
+pub(crate) struct ProgressGuard<'a>(&'a EpochProgress);
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 pub(crate) fn record(delta: &mut Delta, key: &Key) {
     delta
@@ -27,20 +108,42 @@ pub(crate) fn group_inputs(
     group: i64,
     limit: usize,
 ) -> Result<Vec<InputRow>> {
+    let mut remaining = limit;
+    collect_group_inputs(snapshot, declared, op, group, || {
+        if remaining == 0 {
+            return Err(Error::Capacity(format!("operator {} input rows", op.id)));
+        }
+        remaining -= 1;
+        Ok(())
+    })
+}
+
+fn collect_group_inputs(
+    snapshot: &Snapshot,
+    declared: &[Input],
+    op: &Operator,
+    group: i64,
+    mut reserve_row: impl FnMut() -> Result<()>,
+) -> Result<Vec<InputRow>> {
     let (start, end) = op.window.span(group);
     let mut relation = BTreeMap::new();
-    let mut add = |m: &Input, rows: &mut dyn Iterator<Item = Reading>| {
+    let mut add = |m: &Input, rows: &mut dyn Iterator<Item = Result<Reading>>| -> Result<()> {
         for row in rows {
-            relation.insert(
-                (m.role.clone(), row.key.clone()),
-                InputRow {
-                    role: m.role.clone(),
-                    reading: row,
-                    context: m.context.clone(),
-                },
-            );
-            if relation.len() > limit {
-                return Err(Error::Capacity(format!("operator {} input rows", op.id)));
+            let row = row?;
+            let key = (m.role.clone(), row.key.clone());
+            let value = InputRow {
+                role: m.role.clone(),
+                reading: row,
+                context: m.context.clone(),
+            };
+            match relation.entry(key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    reserve_row()?;
+                    entry.insert(value);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.insert(value);
+                }
             }
         }
         Ok(())
@@ -69,9 +172,10 @@ pub(crate) fn group_inputs(
         };
         let earliest = group.saturating_sub(as_of.max_age_ns).max(m.valid_from);
         let latest = snapshot
-            .rows(&m.stream, Some(earliest), group.checked_add(1))
+            .slots(&m.stream, Some(earliest), group.checked_add(1))
             .next_back()
-            .map(|(&(time, _), _)| time);
+            .transpose()?
+            .map(|(time, _)| time);
         if let Some(time) = latest {
             add(
                 m,
@@ -107,18 +211,22 @@ pub(crate) fn inputs_in_group(op: &Operator, declared: &[Input], group: i64) -> 
 /// The group timestamps an as-of input's row at `time` may be read at:
 /// from `time` until the stream's next row in `snapshot`, within the role's
 /// maximum age and the input's validity. None if it is read at none.
-fn served(snapshot: &Snapshot, m: &Input, as_of: AsOf, time: i64) -> Option<(i64, i64)> {
+fn served(snapshot: &Snapshot, m: &Input, as_of: AsOf, time: i64) -> Result<Option<(i64, i64)>> {
     if time < m.valid_from {
-        return None;
+        return Ok(None);
     }
     let mut last = time.saturating_add(as_of.max_age_ns);
-    if let Some((&(next, _), _)) = snapshot.rows(&m.stream, time.checked_add(1), None).next() {
+    if let Some((next, _)) = snapshot
+        .slots(&m.stream, time.checked_add(1), None)
+        .next()
+        .transpose()?
+    {
         last = last.min(next - 1);
     }
     if let Some(to) = m.valid_to {
         last = last.min(to - 1);
     }
-    (time <= last).then_some((time, last))
+    Ok((time <= last).then_some((time, last)))
 }
 
 /// Groups with a timestamp in `[first, last]` and a row of a driving input
@@ -146,7 +254,8 @@ fn groups_between(
         ),
     };
     for m in declared.iter().filter(|m| driving(op, m)) {
-        for (&(time, _), _) in snapshot.rows(&m.stream, Some(from), to.checked_add(1)) {
+        for slot in snapshot.slots(&m.stream, Some(from), to.checked_add(1)) {
+            let (time, _) = slot?;
             if !m.contains(time) {
                 continue;
             }
@@ -237,7 +346,7 @@ fn affected_groups(
                 let Some(&as_of) = op.as_of.get(&m.role) else {
                     continue;
                 };
-                if let Some(range) = served(snapshot, m, as_of, time) {
+                if let Some(range) = served(snapshot, m, as_of, time)? {
                     groups_between(snapshot, declared, op, range, groups, limit)?;
                 }
             }
@@ -262,10 +371,11 @@ fn affected_groups(
     let mut observed = BTreeSet::new();
     for (stream, members) in &by_stream {
         let rebound = members.0 != members.1;
-        for (&(time, _), _) in old
-            .rows(stream, None, None)
-            .chain(candidate.rows(stream, None, None))
+        for slot in old
+            .slots(stream, None, None)
+            .chain(candidate.slots(stream, None, None))
         {
+            let (time, _) = slot?;
             if rebound {
                 as_of(members, time, &mut groups)?;
             }
@@ -283,8 +393,8 @@ fn affected_groups(
         }
     }
     for stream in op.outputs.values() {
-        for (&(time, _), _) in old.rows(stream, None, None) {
-            observed.extend(op.window.anchor(time)?);
+        for slot in old.slots(stream, None, None) {
+            observed.extend(op.window.anchor(slot?.0)?);
         }
     }
     for group in observed {
@@ -423,15 +533,26 @@ fn previous_inputs<'a>(old: &'a Snapshot, op: &Operator) -> &'a [Input] {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct EvaluationContext<'a> {
+    pub executor: &'a dyn Executor,
+    pub limits: &'a Limits,
+    pub progress: &'a EpochProgress,
+}
+
 fn evaluate_node(
     old: &Snapshot,
     candidate: &Snapshot,
     index: usize,
     inputs: &Delta,
-    executor: &dyn Executor,
-    limits: &Limits,
+    context: EvaluationContext<'_>,
     rebuild: bool,
 ) -> Result<TaskResult> {
+    let EvaluationContext {
+        executor,
+        limits,
+        progress,
+    } = context;
     let started = Instant::now();
     let plan = candidate.plan.as_ref().expect("active plan");
     let compiled = candidate.compiled.as_ref().expect("compiled plan");
@@ -455,14 +576,15 @@ fn evaluate_node(
     // existing output groups must be revisited even if no inputs remain there.
     if rebuild {
         for stream in op.outputs.values() {
-            for (&(time, _), _) in old.rows(stream, None, None) {
-                groups.extend(op.window.anchor(time)?);
+            for slot in old.slots(stream, None, None) {
+                groups.extend(op.window.anchor(slot?.0)?);
                 if groups.len() > limits.max_groups_per_operator {
                     return Err(Error::Capacity(format!("operator {} groups", op.id)));
                 }
             }
         }
     }
+    progress.update(&op.id, |status| status.groups_found = groups.len());
     let mut staged = Snapshot::default();
     for stream in op.outputs.values() {
         staged.streams.insert(
@@ -485,7 +607,7 @@ fn evaluate_node(
             changed
                 .entry(stream.clone())
                 .or_default()
-                .extend(old.rows(stream, None, None).map(|(key, _)| *key));
+                .extend(old.slots(stream, None, None).collect::<Result<Vec<_>>>()?);
         }
     }
     let mut work = Work {
@@ -497,37 +619,12 @@ fn evaluate_node(
         changed,
         input_rows: 0,
         output_rows: 0,
+        progress,
     };
     let evaluated = if op.function.is_sequential() {
         work.sequence(&plan.id, current, groups, executor)?
     } else {
-        let mut inputs = Vec::with_capacity(groups.len());
-        for &group in &groups {
-            let rows = group_inputs(candidate, current, op, group, limits.max_input_rows)?;
-            work.read(rows.len())?;
-            inputs.push(GroupInput {
-                epoch: candidate.epoch,
-                applied_through: candidate.applied,
-                plan_id: plan.id.clone(),
-                group,
-                rows,
-                inputs: inputs_in_group(op, current, group),
-                previous: None,
-            });
-        }
-        // All of the operator's groups go to the executor at once, so a Python
-        // function pays process startup and import once per epoch, not per group.
-        let outputs = executor.evaluate_groups(op, &inputs)?;
-        if outputs.len() != inputs.len() {
-            return Err(invalid(format!(
-                "{} returned the wrong number of groups",
-                op.id
-            )));
-        }
-        for (input, output) in inputs.iter().zip(outputs) {
-            work.write(input.group, output)?;
-        }
-        groups.len()
+        work.independent(&plan.id, current, groups, executor)?
     };
     let Work {
         staged,
@@ -535,7 +632,7 @@ fn evaluate_node(
         input_rows,
         ..
     } = work;
-    let changed_rows = changes(old, &staged, &changed).len();
+    let changed_rows = changes(old, &staged, &changed)?.len();
     Ok(TaskResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         input_rows,
@@ -561,9 +658,92 @@ struct Work<'a> {
     changed: Delta,
     input_rows: usize,
     output_rows: usize,
+    progress: &'a EpochProgress,
 }
 
 impl Work<'_> {
+    fn independent(
+        &mut self,
+        plan_id: &str,
+        declared: &[Input],
+        groups: BTreeSet<i64>,
+        executor: &dyn Executor,
+    ) -> Result<usize> {
+        let (op, candidate, limits) = (self.op, self.candidate, self.limits);
+        let total = groups.len();
+        let mut groups = groups.into_iter();
+        let mut inputs = Vec::new();
+        let mut batch_rows = 0;
+        let mut evaluated = 0;
+        let remaining = AtomicUsize::new(limits.max_input_rows);
+        let reserve_row = || {
+            // `try_update` is newer than the workspace's minimum Rust version.
+            #[allow(deprecated)]
+            remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rows| {
+                    rows.checked_sub(1)
+                })
+                .map(|_| ())
+                .map_err(|_| Error::Capacity(format!("operator {} input rows", op.id)))
+        };
+
+        loop {
+            let next: Vec<_> = groups.by_ref().take(limits.workers).collect();
+            if next.is_empty() {
+                break;
+            }
+            let prepared: Vec<Result<_>> = next
+                .into_par_iter()
+                .map(|group| {
+                    Ok(GroupInput {
+                        epoch: candidate.epoch,
+                        applied_through: candidate.applied,
+                        plan_id: plan_id.to_owned(),
+                        group,
+                        rows: collect_group_inputs(candidate, declared, op, group, reserve_row)?,
+                        inputs: inputs_in_group(op, declared, group),
+                        previous: None,
+                    })
+                })
+                .collect();
+            for input in prepared {
+                let input = input?;
+                if !inputs.is_empty()
+                    && (inputs.len() >= MAX_RUN || batch_rows + input.rows.len() > RUN_ROWS)
+                {
+                    evaluated += self.write_batch(&inputs, executor)?;
+                    inputs.clear();
+                    batch_rows = 0;
+                }
+                batch_rows += input.rows.len();
+                inputs.push(input);
+            }
+        }
+        if !inputs.is_empty() || total == 0 {
+            evaluated += self.write_batch(&inputs, executor)?;
+        }
+        self.input_rows = limits.max_input_rows - remaining.into_inner();
+        Ok(evaluated)
+    }
+
+    fn write_batch(&mut self, inputs: &[GroupInput], executor: &dyn Executor) -> Result<usize> {
+        let outputs = executor.evaluate_groups(self.op, inputs)?;
+        if outputs.len() != inputs.len() {
+            return Err(invalid(format!(
+                "{} returned the wrong number of groups",
+                self.op.id
+            )));
+        }
+        for (input, output) in inputs.iter().zip(outputs) {
+            self.write(input.group, output)?;
+        }
+        self.progress.update(&self.op.id, |status| {
+            status.groups_evaluated += inputs.len();
+            status.last_group = inputs.last().map(|input| input.group);
+        });
+        Ok(inputs.len())
+    }
+
     fn read(&mut self, rows: usize) -> Result<()> {
         self.input_rows += rows;
         if self.input_rows > self.limits.max_input_rows {
@@ -601,25 +781,25 @@ impl Work<'_> {
                     return Err(invalid("duplicate output key"));
                 }
             }
-            let previous: Vec<_> = self
+            let previous = self
                 .staged
                 .rows(stream, Some(group), group.checked_add(1))
-                .map(|(&(time, sample), row)| (Key::at(stream, (time, sample)), row.data.clone()))
-                .collect();
+                .map(|row| row.map(|(slot, row)| (Key::at(stream, slot), row.data)))
+                .collect::<Result<Vec<_>>>()?;
             for (key, data) in previous {
                 if replacement.get(&key) != Some(&data) {
-                    self.staged.delete(&key);
+                    self.staged.delete(&key)?;
                     record(&mut self.changed, &key);
                     wrote = true;
                 }
             }
             for (key, data) in replacement {
-                if self.staged.row(&key).is_none_or(|row| row.data != data) {
+                if self.staged.row(&key)?.is_none_or(|row| row.data != data) {
                     // A rebuilt but unchanged row keeps its material revision,
                     // matching the durable relation and avoiding fictitious lineage.
                     let revision = self
                         .old
-                        .row(&key)
+                        .row(&key)?
                         .filter(|row| row.data == data)
                         .map_or(self.candidate.epoch, |row| row.revision);
                     record(&mut self.changed, &key);
@@ -627,7 +807,7 @@ impl Work<'_> {
                         key,
                         data,
                         revision,
-                    });
+                    })?;
                     wrote = true;
                 }
             }
@@ -636,7 +816,7 @@ impl Work<'_> {
     }
 
     /// The rows staged on each output port at `group`.
-    fn stored(&self, group: i64) -> Output {
+    fn stored(&self, group: i64) -> Result<Output> {
         outputs_at(self.op, &self.staged, group)
     }
 
@@ -691,10 +871,10 @@ impl Work<'_> {
             let previous = previous_group(&self.staged, candidate, declared, op, start, limits)?;
             self.read(previous.as_ref().map_or(0, |p| p.rows.len()))?;
             inputs[0].previous = previous;
-            let stored: Vec<Output> = inputs
+            let stored = inputs
                 .iter()
                 .map(|input| self.stored(input.group))
-                .collect();
+                .collect::<Result<Vec<Output>>>()?;
             let direct: Vec<bool> = inputs.iter().map(|i| affected.contains(&i.group)).collect();
             let run = SequenceRun {
                 inputs: &inputs,
@@ -725,12 +905,17 @@ impl Work<'_> {
                 // The next group's state is this group if it has outputs, and
                 // otherwise the state this group received.
                 let carries = self
-                    .stored(input.group)
+                    .stored(input.group)?
                     .values()
                     .any(|rows| !rows.is_empty());
                 dirty = SequenceRun::dirty_after(dirty, direct, carries, wrote);
                 last = input.group;
             }
+            self.progress.update(&op.id, |status| {
+                status.groups_found = evaluated + affected.len();
+                status.groups_evaluated = evaluated;
+                status.last_group = Some(last);
+            });
             let following = if dirty {
                 next_group(candidate, declared, op, last)?
             } else {
@@ -774,7 +959,11 @@ fn next_group(
         if m.valid_to.is_some_and(|to| start >= to) {
             continue;
         }
-        if let Some((&(time, _), _)) = snapshot.rows(&m.stream, Some(start), m.valid_to).next() {
+        if let Some((time, _)) = snapshot
+            .slots(&m.stream, Some(start), m.valid_to)
+            .next()
+            .transpose()?
+        {
             first = Some(first.map_or(time, |t| t.min(time)));
         }
     }
@@ -814,12 +1003,16 @@ pub(crate) fn previous_anchor(
     op: &Operator,
     group: i64,
 ) -> Result<Option<i64>> {
-    let latest = op
-        .outputs
-        .values()
-        .filter_map(|stream| outputs.rows(stream, None, Some(group)).next_back())
-        .map(|(&(time, _), _)| time)
-        .max();
+    let mut latest = None;
+    for stream in op.outputs.values() {
+        if let Some((time, _)) = outputs
+            .slots(stream, None, Some(group))
+            .next_back()
+            .transpose()?
+        {
+            latest = latest.max(Some(time));
+        }
+    }
     Ok(latest
         .map(|time| op.window.anchor(time))
         .transpose()?
@@ -840,24 +1033,26 @@ pub(crate) fn previous_at(
     Ok(Previous {
         group: previous,
         rows,
-        outputs: outputs_at(op, outputs, previous),
+        outputs: outputs_at(op, outputs, previous)?,
     })
 }
 
 /// The rows of `snapshot` on each of `op`'s output ports at `group`.
-fn outputs_at(op: &Operator, snapshot: &Snapshot, group: i64) -> Output {
+fn outputs_at(op: &Operator, snapshot: &Snapshot, group: i64) -> Result<Output> {
     op.outputs
         .iter()
         .map(|(port, stream)| {
             let rows = snapshot
                 .rows(stream, Some(group), group.checked_add(1))
-                .map(|(&(time, sample), row)| OutputRow {
-                    time,
-                    sample,
-                    data: row.data.clone(),
+                .map(|row| {
+                    row.map(|((time, sample), row)| OutputRow {
+                        time,
+                        sample,
+                        data: row.data,
+                    })
                 })
-                .collect();
-            (port.clone(), rows)
+                .collect::<Result<_>>()?;
+            Ok((port.clone(), rows))
         })
         .collect()
 }
@@ -906,10 +1101,13 @@ pub(crate) fn evaluate(
     old: &Snapshot,
     mut candidate: Snapshot,
     mut delta: Delta,
-    executor: &Arc<dyn Executor>,
-    limits: &Limits,
+    context: EvaluationContext<'_>,
+    pool: &rayon::ThreadPool,
     retry: bool,
 ) -> Result<Evaluation> {
+    let EvaluationContext {
+        limits, progress, ..
+    } = context;
     let (Some(plan), Some(compiled)) = (candidate.plan.clone(), candidate.compiled.clone()) else {
         return Ok(Evaluation {
             snapshot: candidate,
@@ -920,6 +1118,7 @@ pub(crate) fn evaluate(
             operator_input_rows: BTreeMap::new(),
         });
     };
+    progress.plan(&plan);
     candidate
         .failures
         .retain(|id, _| compiled.index.contains_key(id));
@@ -934,7 +1133,9 @@ pub(crate) fn evaluate(
     let mut peak = 0;
     let mut operator_ms = BTreeMap::new();
     let mut operator_input_rows = BTreeMap::new();
-    thread::scope(|scope| -> Result<()> {
+    // Keep the coordinator on the calling thread while it waits for results.
+    // A one-worker pool must still be able to execute the first ready task.
+    pool.in_place_scope(|scope| -> Result<()> {
         let mut running = 0;
         let mut completed = 0;
         let mut failure = None;
@@ -974,6 +1175,14 @@ pub(crate) fn evaluate(
                     && inputs.is_empty()
                     && unchanged;
                 if limits.isolate_failures && (!blocked_by.is_empty() || dormant) {
+                    progress.phase(
+                        &op.id,
+                        if dormant && blocked_by.is_empty() {
+                            OperatorPhase::Failed
+                        } else {
+                            OperatorPhase::Blocked
+                        },
+                    );
                     let failure = if dormant && blocked_by.is_empty() {
                         stale.expect("failed operator").clone()
                     } else {
@@ -995,6 +1204,7 @@ pub(crate) fn evaluate(
                     && inputs.is_empty()
                     && previous_inputs(old, op) == compiled.inputs[index]
                 {
+                    progress.phase(&op.id, OperatorPhase::Done);
                     completed += 1;
                     operator_ms.insert(op.id.clone(), 0.0);
                     operator_input_rows.insert(op.id.clone(), 0);
@@ -1009,18 +1219,10 @@ pub(crate) fn evaluate(
                 }
                 let frozen = candidate.clone();
                 let sender = sender.clone();
-                let executor = executor.clone();
-                scope.spawn(move || {
+                progress.phase(&op.id, OperatorPhase::Running);
+                scope.spawn(move |_| {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        evaluate_node(
-                            old,
-                            &frozen,
-                            index,
-                            &inputs,
-                            executor.as_ref(),
-                            limits,
-                            rebuild,
-                        )
+                        evaluate_node(old, &frozen, index, &inputs, context, rebuild)
                     }))
                     .unwrap_or_else(|_| {
                         Err(Error::Execution(format!("operator {} panicked", op.id)))
@@ -1038,6 +1240,14 @@ pub(crate) fn evaluate(
                 .map_err(|_| Error::Execution("worker channel closed".into()))?;
             running -= 1;
             completed += 1;
+            progress.phase(
+                &plan.operators[index].id,
+                if result.is_ok() {
+                    OperatorPhase::Done
+                } else {
+                    OperatorPhase::Failed
+                },
+            );
             match result {
                 Ok(result) if failure.is_none() => {
                     candidate.failures.remove(&plan.operators[index].id);
@@ -1121,14 +1331,14 @@ fn retain_failed(
 
 /// Signed changes between `old` and `new` at the `delta` keys, in stream and
 /// key order: a key's retraction precedes its insertion.
-pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Vec<Change> {
+pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     for (stream, keys) in delta {
         for &(time, sample) in keys {
             let key = Key::at(stream, (time, sample));
-            let before = old.row(&key);
-            let after = new.row(&key);
-            if before.map(|r| &r.data) == after.map(|r| &r.data) {
+            let before = old.row(&key)?;
+            let after = new.row(&key)?;
+            if before.as_ref().map(|r| &r.data) == after.as_ref().map(|r| &r.data) {
                 continue;
             }
             for (weight, row) in [(-1, before), (1, after)] {
@@ -1137,11 +1347,11 @@ pub(crate) fn changes(old: &Snapshot, new: &Snapshot, delta: &Delta) -> Vec<Chan
                         epoch: new.epoch,
                         ordinal: changes.len() as u64,
                         weight,
-                        row: row.reading(stream, (time, sample)),
+                        row: row.into_reading(stream, (time, sample)),
                     });
                 }
             }
         }
     }
-    changes
+    Ok(changes)
 }

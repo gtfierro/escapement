@@ -218,6 +218,8 @@ pub struct PythonExecutor {
     pub timeout: Duration,
     /// Limit for each file a worker writes, including its log.
     pub max_output_bytes: u64,
+    /// Optional Linux virtual address-space ceiling for each Python process.
+    pub max_worker_address_space: Option<u64>,
     /// Global resident process bound; zero selects isolated fresh execution.
     pub pool_size: usize,
     pub max_worker_jobs: u64,
@@ -231,6 +233,7 @@ impl PythonExecutor {
             python: python.into(),
             timeout: Duration::from_secs(30),
             max_output_bytes: 16 * 1024 * 1024,
+            max_worker_address_space: None,
             pool_size: 4,
             max_worker_jobs: 10_000,
             max_worker_age: Duration::from_secs(1800),
@@ -565,6 +568,7 @@ impl PythonExecutor {
             .stdout(log.try_clone()?)
             .stderr(log);
         python_pool::limit_threads(&mut command);
+        python_pool::limit_address_space(&mut command, self.max_worker_address_space)?;
         let mut child = command.spawn()?;
         let started = Instant::now();
         let timeout = self.timeout.saturating_mul(groups as u32);
@@ -661,6 +665,7 @@ impl PythonExecutor {
                 python_pool::Key {
                     python: self.python.clone(),
                     digest: sha256.clone(),
+                    max_address_space: self.max_worker_address_space,
                 },
                 &code,
                 python_pool::Settings {

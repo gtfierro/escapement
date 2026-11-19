@@ -68,9 +68,10 @@ fn range(start: Option<i64>, end: Option<i64>, limit: usize) -> Range {
     }
 }
 fn snapshot(snapshot: Snapshot) -> Result<serde_json::Value> {
+    let readings = snapshot.all_readings().collect::<Result<Vec<_>>>()?;
     Ok(
         serde_json::json!({"epoch": snapshot.epoch, "applied": snapshot.applied,
-        "plan": snapshot.plan, "readings": snapshot.all_readings().collect::<Vec<_>>() }),
+        "plan": snapshot.plan, "readings": readings }),
     )
 }
 

@@ -42,6 +42,7 @@ sha2 = "0.10"
 thiserror = "2"
 tempfile = "3"
 imbl = "6"
+rayon = "1"
 postgres = { version = "0.19", optional = true }
 
 [features]

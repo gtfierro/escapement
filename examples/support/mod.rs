@@ -265,6 +265,7 @@ pub fn value(snapshot: &Snapshot, stream: &str) -> Option<f64> {
     // Every derived result in this fixture is anchored at bucket start, sample 0.
     snapshot
         .get(&Key::new(stream, BASE))
+        .unwrap()
         .and_then(|r| r.data.value.number())
 }
 
