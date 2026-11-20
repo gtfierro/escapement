@@ -80,6 +80,7 @@ A `Processor` adds:
 | `running`, `error` | whether it is stepping; the error that paused it |
 | `seal`, `seal_error` | DuckDB's sealed epoch, estimated unsealed bytes, and the most recent background seal error |
 | `refresh`, `refresh_error` | active cached generation and input epoch, and the most recent background refresh error |
+| `refresh_timing` | latest refresh started by this processor, with start, manifest-ready, and admission timestamps on the same monotonic clock as epoch reports |
 | `last_report` | the last epoch report |
 | `stats` | cumulative counts since start: epochs, requests, mutations, changes, groups, failures, peak workers, stage times, and `operators` per operator ID |
 | `report_capacity`, `reports_buffered`, `uptime_ns` | the report buffer and lifetime |
@@ -97,6 +98,7 @@ the native build's `{version, debug_assertions, arch, os}`.
 | Limit | Default | Bounds | Set with |
 | --- | --- | --- | --- |
 | `workers` | 4 | operators running at once | `Engine(...)` |
+| `profile_operator` | `None` | collect phase timings for one independent operator in ordinary epoch reports | `Engine(...)` or Rust `Limits` |
 | `isolate_failures` | `True` | retain failed operators' outputs and block only downstream consumers | `Engine(...)` |
 | `stage_rebuilds` | `False` | use Parquet staging for eligible DuckDB activations | `Engine(...)` or Rust `Limits` |
 | `epoch_requests` | 128 | requests per epoch | `Engine(...)` |

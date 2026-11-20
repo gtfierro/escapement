@@ -23,6 +23,67 @@ removed after the engine closes, including ordinary failures and Ctrl-C. Use
 `--keep-database` to retain `state.duckdb` inside the result folder. Results are
 always retained. Force-killing a process can leave temporary files behind.
 
+## Cached refresh under live load
+
+Install a release build of the Python bindings and run on Linux.
+
+```sh
+uv run --locked python -m benchmarks.mixed_load --output benchmarks/results/mixed-load
+```
+
+Every case starts from a copy of the same sealed DuckDB database and offers
+100 readings every 100 ms across 1,000 live streams, each with a native
+pointwise operator. The baseline runs live writes alone. The compute case
+edits a training row's quality flag, so the Python trainer reads and refits
+its entire history and produces the same scalar. The publication case edits
+the training value, so the same refit changes the model and invalidates
+the as-of input of every historical scoring window. These are synthetic
+workloads with identical live mutations and an independent final-value
+check. The suite rotates case order and starts a fresh process for each run.
+
+The defaults use 18 seconds of offered load per run, 200,000 training rows,
+160 gradient passes, 40,000 scoring windows, and three repetitions of each
+case. Use `--help` for size overrides. Each case stores live receipt timings,
+epoch reports, queue samples and process-tree RSS samples. The suite summary
+pools individual write latencies and compares writes overlapping each refresh
+phase with writes in the same elapsed-time interval of its baseline.
+
+Write latency starts when the ingest call begins. The receipt-based
+measurement starts when the call returns, and scheduled latency also
+includes any slip in the load generator. Publication time is sampled when
+the processor returns from a committed epoch. The background interval
+includes computation and Parquet staging. The scorer timing is the
+synchronous operator's work in the applying epoch.
+
+RSS is sampled every 20 ms where the monitor can run. It sums the engine
+process and its descendants, including shared pages counted in multiple
+processes. The timed runs start with cold Python workers. This experiment
+measures a short run and one cached operator. The design's longer soak
+and multi-refresh byte-budget checks have separate acceptance criteria.
+
+Use `--profile-scorer` to repeat the changed-model case with detailed scorer
+timings. Compare worker counts with the same dataset and live schedule.
+
+```sh
+uv run --locked python -m benchmarks.mixed_load --profile-scorer --seconds 9 \
+  --workers 4 --output benchmarks/results/scorer-four-workers
+uv run --locked python -m benchmarks.mixed_load --profile-scorer --seconds 9 \
+  --workers 1 --output benchmarks/results/scorer-one-worker
+```
+
+The profile records window discovery, native input preparation, the Python
+executor call, and output application including the scorer's local diff.
+The executor breakdown covers request encoding, pool wait, cold start,
+the Python function, the worker's remaining request/reply time, and native
+result decoding. The worker's remaining time includes IPC and validation.
+Pool counters isolate the scorer in this workload because it is the only
+foreground Python operator. The trainer has a separate pool.
+
+Add `--warm-scorer` to prime the foreground worker by changing and restoring
+one feature before the timed run. The publication profile checks the number
+of foreground worker starts during measurement. Use separate cold and warm
+comparisons and alternate the order of the builds within each pair.
+
 ## Watch performance while generating data
 
 Add `--progress` for a live terminal line about once a second. For example, this

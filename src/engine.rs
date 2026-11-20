@@ -4,6 +4,7 @@ use crate::{
     *,
 };
 mod cached;
+pub(crate) use cached::RefreshEvent;
 use duckdb::arrow::record_batch::RecordBatch;
 use serde::Serialize;
 use std::{
@@ -63,6 +64,8 @@ pub struct Limits {
     /// Stage full activations of independent pointwise or fixed operators
     /// on file-backed DuckDB stores.
     pub stage_rebuilds: bool,
+    /// Record wall-clock phases of one independent operator's epoch work.
+    pub profile_operator: Option<String>,
     /// Automatic sealing while a Processor drives a file-backed DuckDB store.
     pub seal_policy: Option<SealPolicy>,
 }
@@ -83,6 +86,7 @@ impl Default for Limits {
             max_output_rows: 1_000_000,
             max_groups_per_operator: 100_000,
             stage_rebuilds: false,
+            profile_operator: None,
             seal_policy: Some(SealPolicy::default()),
         }
     }
@@ -602,6 +606,7 @@ impl Engine {
             requests: request_count,
             source_mutations,
             operator_ms: std::mem::take(&mut evaluated.operator_ms),
+            operator_timings: std::mem::take(&mut evaluated.operator_timings),
             operator_input_rows: std::mem::take(&mut evaluated.operator_input_rows),
             executions: evaluated.executions.clone(),
             timings: EpochTimings {

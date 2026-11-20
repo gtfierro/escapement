@@ -77,6 +77,10 @@ pub struct PythonJobTiming {
     pub cold_start_ms: f64,
     /// From lease grant through native output decoding; excludes pool waiting.
     pub execution_ms: f64,
+    /// Request/reply wall time with an acquired worker, including worker I/O.
+    pub worker_roundtrip_ms: f64,
+    /// Wall time inside requested Python functions, excluding worker I/O.
+    pub function_ms: Option<f64>,
     /// Native preparation + leased execution, excluding waiting and cold start.
     pub service_ms: f64,
     pub total_ms: f64,
@@ -107,6 +111,8 @@ pub struct PythonPoolTelemetry {
     pub cold_service: TimingSummary,
     pub warm_service: TimingSummary,
     pub execution: TimingSummary,
+    pub worker_roundtrip: TimingSummary,
+    pub function: TimingSummary,
     pub total: TimingSummary,
     pub histogram_bounds_ms: Vec<f64>,
     /// Sum of registered root workers only, None when coverage is incomplete.
@@ -140,6 +146,8 @@ pub(crate) struct Telemetry {
     cold_service: Histogram,
     warm_service: Histogram,
     execution: Histogram,
+    worker_roundtrip: Histogram,
+    function: Histogram,
     total: Histogram,
     rss_peak: u64,
 }
@@ -191,6 +199,10 @@ impl Telemetry {
             self.warm_service.add(timing.service_ms);
         }
         self.execution.add(timing.execution_ms);
+        self.worker_roundtrip.add(timing.worker_roundtrip_ms);
+        if let Some(ms) = timing.function_ms {
+            self.function.add(ms);
+        }
         self.total.add(timing.total_ms);
         if let Some(worker) = self.workers.get_mut(&pid) {
             worker.jobs += 1;
@@ -237,6 +249,8 @@ impl Telemetry {
             cold_service: self.cold_service.snapshot(),
             warm_service: self.warm_service.snapshot(),
             execution: self.execution.snapshot(),
+            worker_roundtrip: self.worker_roundtrip.snapshot(),
+            function: self.function.snapshot(),
             total: self.total.snapshot(),
             histogram_bounds_ms: HISTOGRAM_BOUNDS_MS.to_vec(),
             rss_bytes: complete.then_some(bytes),

@@ -1930,10 +1930,20 @@ pub struct EpochReport {
     pub timings: EpochTimings,
     /// Per-operator work, including input selection/diff; excludes dependency wait.
     pub operator_ms: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub operator_timings: BTreeMap<String, OperatorTimings>,
     /// Input rows each operator handed its function, summed over its groups.
     pub operator_input_rows: BTreeMap<String, usize>,
     /// Every operator of the active plan, including those with nothing to do.
     pub executions: Vec<Execution>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct OperatorTimings {
+    pub window_discovery_ms: f64,
+    pub input_preparation_ms: f64,
+    pub executor_ms: f64,
+    pub output_application_ms: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -17,7 +17,9 @@ pub use executor::{Executor, NativeExecutor, PythonExecutor, SequenceRun};
 pub use model::*;
 pub use plan::digest as artifact_digest;
 pub use plan::validate_plan;
-pub use processor::{CompletedEpoch, OperatorStats, Processor, ProcessorStats, ProcessorStatus};
+pub use processor::{
+    CompletedEpoch, OperatorStats, Processor, ProcessorStats, ProcessorStatus, RefreshTiming,
+};
 pub use python_pool::PythonWorkerStats;
 pub use python_telemetry::{
     PythonJobTiming, PythonPoolTelemetry, PythonWorkerDetail, TimingSummary,

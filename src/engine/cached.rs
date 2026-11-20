@@ -8,6 +8,11 @@ pub(super) struct Schedule {
     clean_through: Option<(u64, u64)>,
 }
 
+pub(crate) enum RefreshEvent {
+    Started(CachedRun),
+    Ready,
+}
+
 impl Engine {
     pub(crate) fn supports_refresh(&self) -> Result<bool> {
         Ok(self.store()?.supports_sealing())
@@ -27,7 +32,7 @@ impl Engine {
     pub(crate) fn advance_refresh(
         &self,
         executor: Option<&dyn Executor>,
-        started_run: impl FnOnce(CachedRun),
+        mut progress: impl FnMut(RefreshEvent),
     ) -> Result<Option<Receipt>> {
         let Ok(mut schedule) = self.refresh_schedule.try_lock() else {
             return Ok(None);
@@ -88,7 +93,7 @@ impl Engine {
                 input_epoch: snapshot.epoch,
             };
             schedule.last_started = Some((run.generation, Instant::now()));
-            started_run(run.clone());
+            progress(RefreshEvent::Started(run.clone()));
             let dedicated = executor.is_some();
             let executor = executor.unwrap_or(self.executor.as_ref());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -96,7 +101,10 @@ impl Engine {
             }))
             .unwrap_or_else(|_| Err(Error::Execution("cached refresh panicked".into())));
             match result {
-                Ok(id) => id,
+                Ok(id) => {
+                    progress(RefreshEvent::Ready);
+                    id
+                }
                 Err(error) => {
                     // A shared executor may still be maintaining live epochs.
                     if dedicated {

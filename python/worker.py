@@ -12,6 +12,7 @@ import importlib.util
 import json
 import pathlib
 import sys
+from time import perf_counter_ns
 
 if address_space := os.environ.pop("ESCAPEMENT_WORKER_ADDRESS_SPACE", None):
     import resource
@@ -129,6 +130,15 @@ def main(module=None):
     if module is None:
         module = load_module(directory)
     function = getattr(module, sys.argv[2])
+    function_ns = 0
+
+    def invoke(frame, context):
+        nonlocal function_ns
+        started = perf_counter_ns()
+        result = function(frame, context)
+        function_ns += perf_counter_ns() - started
+        return result
+
     ports = None
     # One process evaluates every affected group of an operator for an epoch.
     for index in range(int(sys.argv[3])):
@@ -137,10 +147,10 @@ def main(module=None):
             frame = pl.from_arrow(reader.read_all())
         ports = sorted(context["operator"]["outputs"])
         if "sequence" in context:
-            outputs, evaluated = sequence(function, frame, context, ports)
+            outputs, evaluated = sequence(invoke, frame, context, ports)
             (directory / f"evaluated-{index}.json").write_text(json.dumps(evaluated))
         else:
-            result = function(frame, context)
+            result = invoke(frame, context)
             outputs = checked(result, ports)
         by_port = {}
         for port, output in outputs:
@@ -150,6 +160,7 @@ def main(module=None):
                 table = pl.concat(frames).with_columns(pl.lit(port).alias("port"))
                 writer.write_table(table.select(SCHEMA.names).to_arrow().cast(SCHEMA, safe=True))
     (directory / "ports.json").write_text(json.dumps(ports))
+    return function_ns
 
 
 def serve():
@@ -177,6 +188,7 @@ def serve():
             raise ValueError("worker protocol mismatch")
         directory = pathlib.Path(request["directory"])
         success = False
+        function_ns = None
         with (directory / "worker.log").open("w") as log:
             sys.stdout.flush()
             sys.stderr.flush()
@@ -184,7 +196,7 @@ def serve():
             os.dup2(log.fileno(), 2)
             try:
                 sys.argv = [__file__, str(directory), request["entrypoint"], str(request["groups"])]
-                main(module)
+                function_ns = main(module)
                 success = True
             except BaseException:
                 traceback.print_exc()
@@ -193,7 +205,7 @@ def serve():
                 sys.stderr.flush()
                 os.dup2(idle_log, 1)
                 os.dup2(idle_log, 2)
-        reply("finished" if success else "failed", request["id"])
+        reply("finished" if success else "failed", request["id"], function_ns=function_ns)
         if not success:
             return  # Mutable process state is uncertain after a failed function.
 

@@ -124,14 +124,15 @@ listed below fails the epoch.
 
 By default the function is called once per affected group. With
 `PythonFunction.from_file(path, entrypoint, batch=True)` it is called once per
-operator per epoch, with every affected group:
+batch of affected groups. Each group's result must be independent of which
+other groups share its batch.
 
 - `frame` has an extra `window_ns` column. A row read by several overlapping
   rolling groups appears once per group.
 - `context["windows"]` lists each group's context (the per-group keys above),
   including groups with no rows. `operator`, `parameters`, and the diagnostic
   keys sit at the top level.
-- The result covers all groups. Each row must be at one of the affected groups'
+- The result covers the groups in this batch. Each row must be at one of those groups'
   timestamps. A group with no rows in the result is retracted.
 
 Batching saves a call and an Arrow file per group, which matters for pointwise

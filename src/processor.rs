@@ -1,4 +1,5 @@
 //! Optional background driving; the Engine still owns all durable semantics.
+use crate::engine::RefreshEvent;
 use crate::*;
 use serde::Serialize;
 use std::{
@@ -16,6 +17,7 @@ struct Control {
     seal_error: Option<String>,
     refresh: Option<CachedRun>,
     refresh_error: Option<String>,
+    refresh_timing: Option<RefreshTiming>,
     last_report: Option<EpochReport>,
     running: bool,
     stats: ProcessorStats,
@@ -59,6 +61,16 @@ pub struct CompletedEpoch {
     pub report: EpochReport,
 }
 
+/// Latest refresh computed by this processor, on the clock used for epochs.
+#[derive(Clone, Serialize)]
+pub struct RefreshTiming {
+    pub run: CachedRun,
+    pub started_ns: u64,
+    pub ready_ns: Option<u64>,
+    pub admitted_ns: Option<u64>,
+    pub sequence: Option<u64>,
+}
+
 #[derive(Serialize)]
 pub struct ProcessorStatus {
     pub engine: EngineStatus,
@@ -68,6 +80,7 @@ pub struct ProcessorStatus {
     pub seal_error: Option<String>,
     pub refresh: Option<CachedRun>,
     pub refresh_error: Option<String>,
+    pub refresh_timing: Option<RefreshTiming>,
     pub last_report: Option<EpochReport>,
     pub stats: ProcessorStats,
     pub report_capacity: usize,
@@ -128,7 +141,7 @@ impl Processor {
                             .spawn_scoped(scope, move || {
                                 let result =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        drive_refreshes(engine, control);
+                                        drive_refreshes(engine, control, started);
                                     }));
                                 if result.is_err() {
                                     let mut state =
@@ -217,6 +230,7 @@ impl Processor {
             seal_error: state.seal_error.clone(),
             refresh: state.refresh.clone(),
             refresh_error: state.refresh_error.clone(),
+            refresh_timing: state.refresh_timing.clone(),
             last_report: state.last_report.clone(),
             stats: state.stats.clone(),
             report_capacity: self.report_capacity,
@@ -310,7 +324,7 @@ impl Processor {
     }
 }
 
-fn drive_refreshes(engine: &Engine, shared: &(Mutex<Control>, Condvar)) {
+fn drive_refreshes(engine: &Engine, shared: &(Mutex<Control>, Condvar), started: Instant) {
     let executor = engine.background_executor();
     let (lock, wake) = shared;
     loop {
@@ -320,16 +334,40 @@ fn drive_refreshes(engine: &Engine, shared: &(Mutex<Control>, Condvar)) {
         }
         if state.error.is_none() {
             drop(state);
-            let result = engine.advance_refresh(executor.as_deref(), |run| {
-                lock.lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .refresh = Some(run);
+            let result = engine.advance_refresh(executor.as_deref(), |event| {
+                let now = elapsed_ns(started);
+                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                match event {
+                    RefreshEvent::Started(run) => {
+                        state.refresh = Some(run.clone());
+                        state.refresh_timing = Some(RefreshTiming {
+                            run,
+                            started_ns: now,
+                            ready_ns: None,
+                            admitted_ns: None,
+                            sequence: None,
+                        });
+                    }
+                    RefreshEvent::Ready => {
+                        if let Some(timing) = &mut state.refresh_timing {
+                            timing.ready_ns = Some(now);
+                        }
+                    }
+                }
             });
+            let now = elapsed_ns(started);
             state = lock.lock().unwrap_or_else(|error| error.into_inner());
             state.refresh = None;
             match result {
-                Ok(Some(_)) => {
+                Ok(Some(receipt)) => {
                     state.refresh_error = None;
+                    if let Some(timing) = &mut state.refresh_timing
+                        && timing.ready_ns.is_some()
+                        && timing.sequence.is_none()
+                    {
+                        timing.admitted_ns = Some(now);
+                        timing.sequence = Some(receipt.sequence);
+                    }
                     wake.notify_all();
                 }
                 Ok(None) => {}

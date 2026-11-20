@@ -578,6 +578,7 @@ struct TaskResult {
     execution: Execution,
     elapsed_ms: f64,
     input_rows: usize,
+    timings: Option<OperatorTimings>,
 }
 
 /// The inputs `op` read under the previous plan if its definition is
@@ -646,6 +647,12 @@ fn evaluate_node(
             }
         }
     }
+    let timings = (limits.profile_operator.as_deref() == Some(op.id.as_str())
+        && !op.function.is_sequential())
+    .then(|| OperatorTimings {
+        window_discovery_ms: started.elapsed().as_secs_f64() * 1000.0,
+        ..OperatorTimings::default()
+    });
     progress.update(&op.id, |status| status.groups_found = groups.len());
     let mut staged = Snapshot {
         epoch: candidate.epoch,
@@ -685,6 +692,7 @@ fn evaluate_node(
         input_rows: 0,
         output_rows: 0,
         progress,
+        timings,
     };
     let evaluated = if op.function.is_sequential() {
         work.sequence(&plan.id, current, groups, executor)?
@@ -695,12 +703,18 @@ fn evaluate_node(
         staged,
         changed,
         input_rows,
+        mut timings,
         ..
     } = work;
+    let diff = timings.as_ref().map(|_| Instant::now());
     let changed_rows = changes(old, &staged, &changed)?.len();
+    if let (Some(timings), Some(diff)) = (&mut timings, diff) {
+        timings.output_application_ms += diff.elapsed().as_secs_f64() * 1000.0;
+    }
     Ok(TaskResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         input_rows,
+        timings,
         streams: staged,
         changed,
         execution: Execution {
@@ -724,6 +738,7 @@ struct Work<'a> {
     input_rows: usize,
     output_rows: usize,
     progress: &'a EpochProgress,
+    timings: Option<OperatorTimings>,
 }
 
 impl Work<'_> {
@@ -757,6 +772,7 @@ impl Work<'_> {
             if next.is_empty() {
                 break;
             }
+            let preparation = self.timings.as_ref().map(|_| Instant::now());
             let prepared: Vec<Result<_>> = next
                 .into_par_iter()
                 .map(|group| {
@@ -771,6 +787,9 @@ impl Work<'_> {
                     })
                 })
                 .collect();
+            if let (Some(timings), Some(preparation)) = (&mut self.timings, preparation) {
+                timings.input_preparation_ms += preparation.elapsed().as_secs_f64() * 1000.0;
+            }
             for input in prepared {
                 let input = input?;
                 if !inputs.is_empty()
@@ -792,15 +811,23 @@ impl Work<'_> {
     }
 
     fn write_batch(&mut self, inputs: &[GroupInput], executor: &dyn Executor) -> Result<usize> {
+        let execution = self.timings.as_ref().map(|_| Instant::now());
         let outputs = executor.evaluate_groups(self.op, inputs)?;
+        if let (Some(timings), Some(execution)) = (&mut self.timings, execution) {
+            timings.executor_ms += execution.elapsed().as_secs_f64() * 1000.0;
+        }
         if outputs.len() != inputs.len() {
             return Err(invalid(format!(
                 "{} returned the wrong number of groups",
                 self.op.id
             )));
         }
+        let application = self.timings.as_ref().map(|_| Instant::now());
         for (input, output) in inputs.iter().zip(outputs) {
             self.write(input.group, output)?;
+        }
+        if let (Some(timings), Some(application)) = (&mut self.timings, application) {
+            timings.output_application_ms += application.elapsed().as_secs_f64() * 1000.0;
         }
         self.progress.update(&self.op.id, |status| {
             status.groups_evaluated += inputs.len();
@@ -1146,6 +1173,7 @@ pub(crate) struct Evaluation {
     pub executions: Vec<Execution>,
     pub peak_workers: usize,
     pub operator_ms: BTreeMap<String, f64>,
+    pub operator_timings: BTreeMap<String, OperatorTimings>,
     pub operator_input_rows: BTreeMap<String, usize>,
     pub staged: Vec<crate::store::stage::StagedBlock>,
 }
@@ -1181,6 +1209,7 @@ pub(crate) fn evaluate(
             executions: Vec::new(),
             peak_workers: 0,
             operator_ms: BTreeMap::new(),
+            operator_timings: BTreeMap::new(),
             operator_input_rows: BTreeMap::new(),
             staged: Vec::new(),
         });
@@ -1199,6 +1228,7 @@ pub(crate) fn evaluate(
     let mut executions = Vec::new();
     let mut peak = 0;
     let mut operator_ms = BTreeMap::new();
+    let mut operator_timings = BTreeMap::new();
     let mut operator_input_rows = BTreeMap::new();
     // Keep the coordinator on the calling thread while it waits for results.
     // A one-worker pool must still be able to execute the first ready task.
@@ -1326,6 +1356,9 @@ pub(crate) fn evaluate(
                 Ok(result) if failure.is_none() => {
                     candidate.failures.remove(&plan.operators[index].id);
                     operator_ms.insert(plan.operators[index].id.clone(), result.elapsed_ms);
+                    if let Some(timings) = result.timings {
+                        operator_timings.insert(plan.operators[index].id.clone(), timings);
+                    }
                     operator_input_rows.insert(plan.operators[index].id.clone(), result.input_rows);
                     for (stream, rows) in result.streams.streams {
                         candidate.streams.insert(stream, rows);
@@ -1371,6 +1404,7 @@ pub(crate) fn evaluate(
         executions,
         peak_workers: peak,
         operator_ms,
+        operator_timings,
         operator_input_rows,
         staged: Vec::new(),
     })

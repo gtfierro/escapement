@@ -210,6 +210,7 @@ pub(crate) fn evaluate(
         executions,
         peak_workers,
         operator_ms,
+        operator_timings: BTreeMap::new(),
         operator_input_rows,
         staged,
     })

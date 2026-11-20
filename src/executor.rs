@@ -316,25 +316,24 @@ fn input_batch(rows: &[&InputRow], windows: Option<Vec<i64>>) -> Result<RecordBa
 fn window_context(input: &GroupInput, window: &Window) -> Result<serde_json::Value> {
     let (first, last) = window.span(input.group);
     let end = last.saturating_add(1);
-    let mut context = serde_json::to_value(input)?;
-    let object = context.as_object_mut().expect("group object");
-    object.remove("rows");
-    let group = object.remove("group").expect("group field");
-    object.insert("window_ns".into(), group);
-    object.insert("window_start_ns".into(), first.into());
-    object.insert("window_end_ns".into(), end.into());
-    let inputs = object["inputs"].as_array_mut().expect("inputs array");
-    for (json, declared) in inputs.iter_mut().zip(&input.inputs) {
-        let json = json.as_object_mut().expect("input object");
-        json.insert(
-            "span_start_ns".into(),
-            first.max(declared.valid_from).into(),
-        );
-        let span_end = declared.valid_to.map_or(end, |to| end.min(to));
-        json.insert("span_end_ns".into(), span_end.into());
+    let mut inputs = Vec::with_capacity(input.inputs.len());
+    for declared in &input.inputs {
+        let mut json = serde_json::to_value(declared)?;
+        json["span_start_ns"] = first.max(declared.valid_from).into();
+        json["span_end_ns"] = declared.valid_to.map_or(end, |to| end.min(to)).into();
+        inputs.push(json);
     }
+    let mut context = serde_json::json!({
+        "epoch": input.epoch,
+        "applied_through": input.applied_through,
+        "plan_id": input.plan_id,
+        "window_ns": input.group,
+        "window_start_ns": first,
+        "window_end_ns": end,
+    });
+    context["inputs"] = inputs.into();
     if let Some(previous) = &input.previous {
-        object.insert("previous".into(), previous_context(previous));
+        context["previous"] = previous_context(previous);
     }
     Ok(context)
 }
@@ -442,14 +441,14 @@ fn batch_job(
         .iter()
         .map(|input| window_context(input, &op.window))
         .collect::<Result<Vec<_>>>()?;
-    let context = serde_json::json!({
+    let mut context = serde_json::json!({
         "epoch": inputs[0].epoch,
         "applied_through": inputs[0].applied_through,
         "plan_id": inputs[0].plan_id,
         "operator": operator,
         "parameters": op.parameters,
-        "windows": windows,
     });
+    context["windows"] = serde_json::Value::Array(windows);
     Ok((input_batch(&rows, Some(windows_ns))?, context))
 }
 
@@ -784,4 +783,68 @@ fn read_output(reader: FileReader<File>, ports: &[String]) -> Result<Output> {
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn window_context_preserves_silent_inputs_and_previous_state() {
+        let mut group: GroupInput = serde_json::from_value(json!({
+            "epoch": 8, "applied_through": 12, "plan_id": "test", "group": 10,
+            "rows": [],
+            "inputs": [{"stream": "a", "role": "x", "valid_from": 11, "valid_to": 14,
+                        "context": {"unit": "K"}}],
+        }))
+        .unwrap();
+        let window = Window::Fixed {
+            width_ns: 5,
+            origin_ns: 0,
+        };
+        let expected = json!({
+            "epoch": 8, "applied_through": 12, "plan_id": "test", "window_ns": 10,
+            "window_start_ns": 10, "window_end_ns": 15,
+            "inputs": [{"stream": "a", "role": "x", "valid_from": 11, "valid_to": 14,
+                        "context": {"unit": "K"}, "span_start_ns": 11, "span_end_ns": 14}],
+        });
+        assert_eq!(window_context(&group, &window).unwrap(), expected);
+
+        group.previous = Some(
+            serde_json::from_value(json!({
+                "group": 5,
+                "rows": [{"role": "x", "context": {}, "reading": {
+                    "key": {"stream": "a", "time": 7}, "data": {"value": "fault"}, "revision": 1
+                }}],
+                "outputs": {"out": [{"time": 5, "sample": 1, "data": {"value": 3.0}}]}
+            }))
+            .unwrap(),
+        );
+        let mut expected = expected;
+        expected["previous"] = json!({
+            "window_ns": 5, "rows": [{"role": "x", "stream": "a", "event_time_ns": 7,
+                "sample_key": 0, "text": "fault", "value": null, "quality": 0}],
+            "outputs": {"out": [{"event_time_ns": 5, "sample_key": 1, "text": null,
+                                 "value": 3.0, "quality": 0}]},
+        });
+        assert_eq!(window_context(&group, &window).unwrap(), expected);
+    }
+
+    #[test]
+    fn pointwise_context_saturates_the_end_of_an_open_input() {
+        let group: GroupInput = serde_json::from_value(json!({
+            "epoch": 1, "applied_through": 2, "plan_id": "test", "group": i64::MAX,
+            "rows": [{"role": "x", "context": {}, "reading": {
+                "key": {"stream": "a", "time": i64::MAX}, "data": {"value": 1.0}, "revision": 1
+            }}],
+            "inputs": [{"stream": "a", "role": "x"}],
+        }))
+        .unwrap();
+        let context = window_context(&group, &Window::Pointwise).unwrap();
+        assert!(context.get("rows").is_none());
+        assert_eq!(context["window_end_ns"], i64::MAX);
+        assert_eq!(context["inputs"][0]["span_end_ns"], i64::MAX);
+        assert_eq!(context["inputs"][0]["valid_to"], serde_json::Value::Null);
+    }
 }

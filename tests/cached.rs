@@ -150,6 +150,14 @@ fn live_writes_advance_during_refresh_and_downstream_publishes_with_it() {
         Value::new(10.0)
     );
     processor.stop(true).unwrap();
+    let timing = processor.status().unwrap().refresh_timing.unwrap();
+    assert_eq!(timing.run.input_epoch, pinned_epoch);
+    assert!(timing.started_ns <= timing.ready_ns.unwrap());
+    assert!(timing.ready_ns.unwrap() <= timing.admitted_ns.unwrap());
+    assert_eq!(
+        engine.epochs_of(&[timing.sequence.unwrap()]).unwrap(),
+        [Some(after.epoch)]
+    );
 }
 
 #[test]

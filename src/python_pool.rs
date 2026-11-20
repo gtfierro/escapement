@@ -300,12 +300,14 @@ impl Lease<'_> {
             return Err(crate::invalid("worker control frame too large"));
         }
         frame.push(b'\n');
+        let started = Instant::now();
         worker
             .stdin
             .as_mut()
             .expect("worker stdin")
             .write_all(&frame)?;
         let response = worker.response(directory, self.settings.max_output_bytes, deadline)?;
+        self.job.worker_roundtrip_ms = started.elapsed().as_secs_f64() * 1000.0;
         if response.protocol != PROTOCOL || response.id != Some(worker.jobs) {
             return Err(Error::Execution(
                 "worker reply identity/protocol mismatch".into(),
@@ -314,6 +316,7 @@ impl Lease<'_> {
         if response.kind != "finished" {
             return Err(worker.log_error(directory, "Python function failed"));
         }
+        self.job.function_ms = response.function_ns.map(|ns| ns as f64 / 1_000_000.0);
         Ok(())
     }
 
@@ -355,6 +358,7 @@ struct Response {
     /// The interpreter's own process ID, sent with "ready".
     #[serde(default)]
     pid: Option<u32>,
+    function_ns: Option<u64>,
 }
 
 struct Worker {

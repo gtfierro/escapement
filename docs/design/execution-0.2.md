@@ -309,3 +309,31 @@ as the run-wide p99. Verify refresh completion under sustained ingest,
 budget enforcement, and at most one unapplied refresh request across a
 burst of ready manifests. Use these runs to choose initial worker counts,
 byte allowances, and `batch_rows`.
+
+### Initial mixed-load result
+
+Three 18-second repetitions per case on Linux and DuckDB used a release
+build, 1,000 live readings/s, 200,000 training rows, and 40,000 historical
+scoring windows. The p99 time from ingest call to publication was 56 ms
+at baseline, 58 ms during a run with a background refit that reproduced
+the model, and 646 ms in the run with a changed model. Writes overlapping
+the changed model's applying epoch took up to 793 ms. The median applying
+epoch took 770 ms, of which 678 ms was synchronous scorer work and 37 ms
+was commit time. Peak sampled process-tree RSS was 221 MiB in the baseline,
+936 MiB with a background refit, and 1,113 MiB with a changed model.
+[Benchmark and reproduction instructions](../../benchmarks/README.md#cached-refresh-under-live-load)
+
+### Scorer profile
+
+Three further repetitions per worker count profiled the same 40,000-window
+publication during nine seconds of live load per run. At four native
+workers, the median scorer took 959 ms. The median executor call took
+684 ms, including 297 ms of native request preparation, 200 ms of worker
+I/O and validation, 101 ms of cold startup, and 17 ms inside the scoring
+function. Window discovery took 11 ms, input preparation 126 ms, and output
+application and the scorer's diff 108 ms.
+
+The median applying epoch was 1,077 ms with four workers and 777 ms with
+one. These runs used cold workers and grouped repetitions by worker count.
+The native request preparation path builds full window context as JSON,
+then discards the row fields that travel in Arrow.
