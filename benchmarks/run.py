@@ -48,6 +48,7 @@ class Collector:
             # Isolated failures are a per-operator map; the backlog keeps a count.
             engine = dict(status["engine"])
             failures = engine.pop("failures", {})
+            engine.pop("cached", None)
             active = engine.pop("active_epoch", None)
             engine["active_epoch"] = active["epoch"] if active else None
             engine["active_epoch_elapsed_ms"] = active["elapsed_ms"] if active else None

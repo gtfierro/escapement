@@ -9,9 +9,10 @@ pub(super) fn append_requests(tx: &Transaction<'_>, admissions: &[Admission<'_>]
     let mut requests = tx.appender("request_log")?;
     let mut mutations = tx.appender("request_mutations")?;
     for admission in admissions {
-        let (commands, activation) = match admission.request {
-            Request::Mutations { mutations } => (&mutations[..], None),
-            Request::Activate { .. } => (&[][..], Some(admission.payload)),
+        let (commands, activation, refresh) = match admission.request {
+            Request::Mutations { mutations } => (&mutations[..], None, None),
+            Request::Activate { .. } => (&[][..], Some(admission.payload), None),
+            Request::ApplyRefresh { id } => (&[][..], None, Some(id.as_str())),
         };
         requests.append_row(params![
             admission.sequence,
@@ -19,6 +20,7 @@ pub(super) fn append_requests(tx: &Transaction<'_>, admissions: &[Admission<'_>]
             admission.request_id,
             commands.len() as u64,
             activation,
+            refresh,
             (admission.payload.len() + admission.source.len() + admission.request_id.len()) as u64,
         ])?;
         for (ordinal, command) in commands.iter().enumerate() {
@@ -102,7 +104,7 @@ impl DuckDb {
             return Ok(Vec::new());
         }
         let mut statement = self.db.prepare_cached(
-            "SELECT seq, mutation_count, activation, payload_bytes FROM request_log
+            "SELECT seq, mutation_count, activation, refresh, payload_bytes FROM request_log
              WHERE seq>? AND seq<=? ORDER BY seq",
         )?;
         let rows = statement.query_map(params![after, through], |row| {
@@ -110,7 +112,8 @@ impl DuckDb {
                 row.get::<_, u64>(0)?,
                 row.get::<_, u64>(1)?,
                 row.get::<_, Option<String>>(2)?,
-                row.get::<_, usize>(3)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, usize>(4)?,
             ))
         })?;
         let headers = rows.collect::<::duckdb::Result<Vec<_>>>()?;
@@ -123,11 +126,16 @@ impl DuckDb {
         )?;
         let mut rows = statement.query(params![after, through])?;
         let mut result = Vec::with_capacity(headers.len());
-        for (sequence, count, activation, bytes) in headers {
+        for (sequence, count, activation, refresh, bytes) in headers {
             if sequence != after + result.len() as u64 + 1 {
                 return Err(invalid("gap in request log"));
             }
-            let request = if let Some(activation) = activation {
+            let request = if let Some(id) = refresh {
+                if count != 0 || activation.is_some() || !cached::managed_run(&id) {
+                    return Err(invalid("invalid logged cached refresh"));
+                }
+                Request::ApplyRefresh { id }
+            } else if let Some(activation) = activation {
                 match serde_json::from_str(&activation)? {
                     request @ Request::Activate { .. } if count == 0 => request,
                     _ => return Err(invalid("invalid logged activation")),

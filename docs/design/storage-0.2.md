@@ -325,8 +325,10 @@ The staging design covers three workloads:
   writes. See [execution for 0.2](execution-0.2.md).
 - **A cached refresh.** Its private manifest keeps window replacements live
   across restarts. The applying epoch reads the completed manifest and
-  stamps changed rows with its publication epoch. It publishes these
-  versions and their synchronous consequences together.
+  stamps changed rows with its publication epoch. It publishes those
+  versions, their synchronous consequences, and the refresh metadata
+  together. The first implementation applies replacements through the
+  regular derived-version log.
   Files can be reclaimed once neither a run nor the published store
   references them.
 

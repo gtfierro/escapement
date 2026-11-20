@@ -41,11 +41,26 @@ pub(crate) fn same_definition(a: &Operator, b: &Operator) -> bool {
         && a.function == b.function
         && a.parameters == b.parameters
         && a.as_of == b.as_of
+        && a.cached == b.cached
 }
 
 pub(crate) fn compile(plan: &Plan) -> Result<CompiledPlan> {
     if plan.id.is_empty() {
         return Err(invalid("plan ID must be nonempty"));
+    }
+    let mut cached = plan
+        .operators
+        .iter()
+        .filter(|operator| operator.cached.is_some());
+    if let Some(operator) = cached.next()
+        && (cached.next().is_some()
+            || operator.cached.is_some_and(|cached| cached.every_ms == 0)
+            || operator.function.is_sequential()
+            || !matches!(operator.window, Window::Pointwise | Window::Fixed { .. }))
+    {
+        return Err(invalid(
+            "one cached independent pointwise or fixed operator with a positive interval is supported per plan",
+        ));
     }
     let mut ids = BTreeSet::new();
     let mut owners = BTreeMap::new();

@@ -5,7 +5,8 @@ uses Rayon for operators and independent window preparation. It batches
 execution and exposes active-epoch progress. The Python executor supports
 a per-process Linux address-space ceiling. Full plan rebuilds can opt
 into staged publication for independent pointwise and fixed windows.
-Cached refresh and background admission are still design work. See the
+One cached operator per plan can run full refreshes on a background
+worker and publish through the request log. See the
 [storage design](storage-0.2.md) for the log, blocks, versions, and snapshots.
 
 ## Two problems
@@ -139,8 +140,17 @@ epochs. It runs on its own loop, and **its consumers read its last published
 output as if it were a source stream.**
 
 ```
-Operator { ..., cached: Some(Cached { every }) }
+Operator { ..., cached: Some(Cached { every_ms }) }
 ```
+
+The first implementation covers one independent pointwise or fixed
+operator per file-backed DuckDB plan. Each due run computes a full
+replacement at a pinned input epoch and makes its completed Parquet
+manifest durable. The engine admits one refresh request at a time.
+Reopening reuses a completed run and discards incomplete work. The
+applying epoch holds the request pending if synchronous evaluation fails.
+Incremental refresh, batch checkpoints, and shared byte reservations are
+future milestones.
 
 Each refresh publishes once. While it runs, readers and synchronous
 consumers see the last complete output. A new operator has no rows until
@@ -151,7 +161,7 @@ until the complete replacement is ready.
 
 1. When the operator is new, its plan changes, or its inputs change, it
    becomes due for a refresh. At most one run per operator is outstanding.
-   Run starts are spaced by at least `every`. Changes accumulate while a
+   Run starts are spaced by at least `every_ms` milliseconds. Changes accumulate while a
    run is waiting, computing, or awaiting publication.
 2. The run pins input epoch E and the operator generation active at E. The
    generation identifies its definition and effective input bindings. For
@@ -241,7 +251,7 @@ failures are retried on a later run.
 
 A trainer reads a 30-day rolling window and writes model parameters. A
 scorer reads the latest parameters through an as-of input and scores each
-reading. The trainer is `cached` with `every` set to a day. The scorer uses
+reading. The trainer is `cached` with `every_ms` set to 86,400,000. The scorer uses
 the last published parameters while training runs.
 
 When a new model is published, the engine recomputes every scored window

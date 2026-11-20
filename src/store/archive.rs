@@ -1,6 +1,6 @@
 use super::{EpochKeys, add_epoch_key};
 use crate::{
-    Error, Result,
+    Error, Input, Result,
     chunk::Chunk,
     invalid,
     model::{RowHistory, Slot, bucket},
@@ -317,6 +317,37 @@ pub(super) struct Archive {
 }
 
 impl Archive {
+    pub fn input_changed(&self, input: &Input, after: u64) -> Result<bool> {
+        for block in self
+            .streams
+            .get(&input.stream)
+            .into_iter()
+            .flat_map(|days| days.values())
+        {
+            for (index, group) in block.summary.groups.iter().enumerate() {
+                if group.last_epoch <= after
+                    || group.last.0 < input.valid_from
+                    || input.valid_to.is_some_and(|end| end <= group.first.0)
+                {
+                    continue;
+                }
+                if group.first_epoch > after
+                    && input.contains(group.first.0)
+                    && input.contains(group.last.0)
+                {
+                    return Ok(true);
+                }
+                if block.load_group(index)?.iter().any(|(slot, history)| {
+                    input.contains(slot.0)
+                        && history.versions().any(|(version, _)| version.since > after)
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn add(
         &mut self,
         stream: &str,

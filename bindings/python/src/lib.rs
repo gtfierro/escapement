@@ -311,6 +311,10 @@ impl Snapshot {
     fn failures(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         to_python(py, &self.inner.failures)
     }
+    #[getter]
+    fn cached(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, &self.inner.cached)
+    }
     #[pyo3(signature = (stream, event_time_ns, *, sample_key=0))]
     fn value(
         &self,
@@ -590,6 +594,13 @@ impl Engine {
         let engine = self.engine()?;
         let report = py.detach(|| engine.step()).map_err(error)?;
         to_python(py, report)
+    }
+
+    fn refresh_once(&self, py: Python<'_>) -> PyResult<Option<Receipt>> {
+        let engine = self.engine()?;
+        py.detach(|| engine.refresh_once())
+            .map(|receipt| receipt.map(Receipt::from))
+            .map_err(error)
     }
 
     fn seal(&self, py: Python<'_>) -> PyResult<u64> {

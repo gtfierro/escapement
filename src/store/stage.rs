@@ -18,6 +18,13 @@ pub(crate) struct Staging {
 }
 
 impl Staging {
+    pub(crate) fn blocks_directory(&self) -> &std::path::Path {
+        &self.directory
+    }
+
+    pub(crate) fn remove_refresh(&self, id: &str) -> Result<()> {
+        super::cached::remove(&self.directory, id)
+    }
     pub(crate) fn prepare(&self) -> Result<()> {
         seal::ensure_directory(&self.directory)
     }

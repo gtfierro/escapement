@@ -198,6 +198,13 @@ class Native:
 
 
 @dataclass(frozen=True)
+class Cached:
+    """Refresh on demand with at least this many milliseconds between starts."""
+
+    every_ms: int
+
+
+@dataclass(frozen=True)
 class Operator:
     """A deterministic function with its inputs, window and owned outputs.
 
@@ -220,6 +227,7 @@ class Operator:
     version: str = "1"
     parameters: Mapping[str, Any] = field(default_factory=dict)
     as_of: Mapping[str, int] = field(default_factory=dict)
+    cached: Cached | None = None
 
     def to_dict(self) -> dict[str, Any]:
         function = (self.function.to_dict() if isinstance(self.function, (PythonFunction, Native))
@@ -232,6 +240,8 @@ class Operator:
             operator["parameters"] = dict(self.parameters)
         if self.as_of:
             operator["as_of"] = {role: {"max_age_ns": age} for role, age in self.as_of.items()}
+        if self.cached is not None:
+            operator["cached"] = {"every_ms": self.cached.every_ms}
         return operator
 
 
@@ -251,7 +261,7 @@ class Plan:
 
 __all__ = [
     "__version__", "Engine", "Processor", "Mutation", "Receipt", "Reading", "Snapshot", "Version", "Plan", "Operator",
-    "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction", "Native",
+    "Input", "FixedBucket", "Rolling", "Pointwise", "PythonFunction", "Native", "Cached",
     "SCHEMA", "emit", "emit_windows", "empty", "previous_outputs", "previous_rows", "previous_value",
     "same_period",
     "artifact_digest", "build_info", "EngineError", "ValidationError",

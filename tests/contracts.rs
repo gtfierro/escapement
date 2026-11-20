@@ -475,6 +475,7 @@ fn roles_name_input_sets_and_a_stream_may_take_two_roles() {
         id: "roles".into(),
         version: "1".into(),
         parameters: BTreeMap::new(),
+        cached: None,
         as_of: BTreeMap::new(),
         inputs: vec![
             // Two streams sharing a role: both arrive under "x".
@@ -593,6 +594,7 @@ fn native_max_min_and_count_cover_a_window_and_retract_when_it_empties() {
         id: id.into(),
         version: "1".into(),
         parameters: BTreeMap::new(),
+        cached: None,
         as_of: BTreeMap::new(),
         inputs: vec![Input::new(A, "x"), Input::new(B, "x")],
         outputs: BTreeMap::from([("out".into(), format!("urn:derived:{id}"))]),
@@ -805,6 +807,7 @@ fn text_readings_are_kept_and_native_functions_read_only_numbers() {
         id: id.into(),
         version: "1".into(),
         parameters: BTreeMap::new(),
+        cached: None,
         as_of: BTreeMap::new(),
         inputs: vec![Input::new(A, "x"), Input::new(B, "x")],
         outputs: BTreeMap::from([("out".into(), format!("urn:derived:{id}"))]),

@@ -8,7 +8,8 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 pub(crate) fn eligible(old: &Snapshot, plan: &Plan) -> bool {
     !plan.operators.is_empty()
         && plan.operators.iter().all(|op| {
-            !op.function.is_sequential()
+            op.cached.is_none()
+                && !op.function.is_sequential()
                 && matches!(op.window, Window::Pointwise | Window::Fixed { .. })
                 && !old
                     .plan
@@ -16,6 +17,30 @@ pub(crate) fn eligible(old: &Snapshot, plan: &Plan) -> bool {
                     .flat_map(|plan| &plan.operators)
                     .any(|prior| prior.id == op.id && crate::plan::same_definition(prior, op))
         })
+}
+
+pub(crate) fn refresh(
+    snapshot: &Snapshot,
+    index: usize,
+    executor: &dyn Executor,
+    limits: &Limits,
+    staging: &Staging,
+) -> Result<Vec<StagedBlock>> {
+    let plan = snapshot.plan.as_ref().expect("cached plan");
+    let compiled = snapshot.compiled.as_ref().expect("compiled cached plan");
+    evaluate_node(
+        &Snapshot::default(),
+        snapshot,
+        &plan.operators[index],
+        &compiled.inputs[index],
+        EvaluationContext {
+            executor,
+            limits,
+            progress: &EpochProgress::default(),
+        },
+        staging,
+    )
+    .map(|result| result.files)
 }
 
 type GroupStream<'a> = Box<dyn Iterator<Item = Result<i64>> + 'a>;

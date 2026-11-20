@@ -77,6 +77,7 @@ fn operator(
         id: id.into(),
         version: "1".into(),
         parameters: BTreeMap::new(),
+        cached: None,
         as_of: BTreeMap::new(),
         inputs,
         outputs: BTreeMap::from([("out".into(), output.into())]),

@@ -24,6 +24,10 @@ pub trait Executor: Send + Sync {
     fn python_worker_stats(&self) -> Option<PythonWorkerStats> {
         None
     }
+    /// Dedicated executor for background refresh, when this executor owns workers.
+    fn background(&self) -> Option<Box<dyn Executor>> {
+        None
+    }
 
     fn evaluate(&self, operator: &Operator, input: &GroupInput) -> Result<Output>;
     /// Evaluates one operator's groups for an epoch; outputs follow `inputs`.
@@ -481,6 +485,16 @@ fn split_windows(output: Output, inputs: &[GroupInput]) -> Result<Vec<Output>> {
 }
 
 impl Executor for PythonExecutor {
+    fn background(&self) -> Option<Box<dyn Executor>> {
+        let mut executor = Self::new(self.python.clone());
+        executor.timeout = self.timeout;
+        executor.max_output_bytes = self.max_output_bytes;
+        executor.max_worker_address_space = self.max_worker_address_space;
+        executor.pool_size = self.pool_size.min(1);
+        executor.max_worker_jobs = self.max_worker_jobs;
+        executor.max_worker_age = self.max_worker_age;
+        Some(Box::new(executor))
+    }
     fn reset(&self) {
         self.pool.reset();
     }

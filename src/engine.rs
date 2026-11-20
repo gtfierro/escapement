@@ -3,6 +3,7 @@ use crate::{
     store::{self, Store, Submission},
     *,
 };
+mod cached;
 use duckdb::arrow::record_batch::RecordBatch;
 use serde::Serialize;
 use std::{
@@ -106,6 +107,7 @@ pub struct Engine {
     admitted: Condvar,
     epoch: Mutex<()>,
     seal: Mutex<()>,
+    refresh_schedule: Mutex<cached::Schedule>,
     execution_pool: rayon::ThreadPool,
     progress: EpochProgress,
     executor: Arc<dyn Executor>,
@@ -153,6 +155,7 @@ impl Engine {
             admitted: Condvar::new(),
             epoch: Mutex::new(()),
             seal: Mutex::new(()),
+            refresh_schedule: Mutex::default(),
             execution_pool,
             progress: EpochProgress::default(),
             executor,
@@ -232,6 +235,9 @@ impl Engine {
         if source.is_empty() || request_id.is_empty() {
             return Err(invalid("request identity must be nonempty"));
         }
+        if source == cached::REFRESH_SOURCE {
+            return Err(invalid("request source is reserved for cached refresh"));
+        }
         match &mut request {
             Request::Mutations { mutations } => {
                 if mutations.len() > self.limits.max_mutations {
@@ -262,6 +268,7 @@ impl Engine {
                 }
             }
             Request::Activate { plan } => normalize_plan(plan)?,
+            Request::ApplyRefresh { .. } => return Err(invalid("refresh requests are internal")),
         }
         let payload = serde_json::to_string(&request)?;
         let hash = store::request_digest(payload.as_bytes());
@@ -392,6 +399,7 @@ impl Engine {
                 .snapshot()
                 .filter(|epoch| epoch.epoch > store.snapshot.epoch),
             failures: store.snapshot.failures.clone(),
+            cached: store.snapshot.cached.clone(),
             admission_commits: store.admission_commits,
             admitted_requests: store.admitted_requests,
         };
@@ -469,10 +477,7 @@ impl Engine {
             (
                 store.snapshot.clone(),
                 store.prefix(self.limits.epoch_requests, failed)?,
-                self.limits
-                    .stage_rebuilds
-                    .then(|| store.staging())
-                    .flatten(),
+                store.staging(),
             )
         };
         let retry = self.retry_operators.swap(false, Ordering::SeqCst);
@@ -491,6 +496,7 @@ impl Engine {
             .ok_or_else(|| invalid("epoch overflow"))?;
         let _progress = self.progress.begin(candidate.epoch, started);
         let mut activated = false;
+        let mut refresh = None;
         let mut delta = Delta::new();
         // Apply the exact accepted prefix in order. Multiple plan activations in
         // one epoch resolve to its final plan; intermediate states stay invisible.
@@ -511,16 +517,22 @@ impl Engine {
                     candidate.set_plan(Arc::new(plan))?;
                     activated = true;
                 }
+                Request::ApplyRefresh { id } => refresh = Some(id),
             }
         }
-        let staging = staging.filter(|_| {
-            activated
+        if activated {
+            store::cached::activate(&old, &mut candidate);
+        }
+        let rebuild = staging.as_ref().filter(|_| {
+            self.limits.stage_rebuilds
+                && activated
+                && refresh.is_none()
                 && candidate
                     .plan
                     .as_ref()
                     .is_some_and(|plan| scheduler::rebuild::eligible(&old, plan))
         });
-        if staging.is_none()
+        if rebuild.is_none()
             && activated
             && let Some(plan) = &candidate.plan
         {
@@ -535,13 +547,33 @@ impl Engine {
                 }
             }
         }
+        let refreshed = if let Some(id) = &refresh {
+            let staging = staging
+                .as_ref()
+                .ok_or_else(|| invalid("cached refresh needs file-backed DuckDB"))?;
+            store::cached::apply(staging, id, &mut candidate, &mut delta)?
+        } else {
+            false
+        };
+        // A refresh and its synchronous consequences must publish together.
+        // On failure the same ready manifest remains in the accepted prefix.
+        let atomic_limits;
+        let limits = if refreshed && self.limits.isolate_failures {
+            atomic_limits = Limits {
+                isolate_failures: false,
+                ..self.limits.clone()
+            };
+            &atomic_limits
+        } else {
+            &self.limits
+        };
         let context = EvaluationContext {
             executor: self.executor.as_ref(),
-            limits: &self.limits,
+            limits,
             progress: &self.progress,
         };
-        let result = if let Some(staging) = staging {
-            scheduler::rebuild::evaluate(&old, candidate, delta, context, &staging)
+        let result = if let Some(staging) = rebuild {
+            scheduler::rebuild::evaluate(&old, candidate, delta, context, staging)
         } else {
             scheduler::evaluate(&old, candidate, delta, context, &self.execution_pool, retry)
         };
@@ -586,6 +618,12 @@ impl Engine {
             self.executor.reset();
             return Err(error);
         }
+        if let Some(id) = refresh {
+            // An interruption here leaves a run that recovery can reclaim.
+            let _ = staging
+                .expect("applied refresh has staging")
+                .remove_refresh(&id);
+        }
         report.timings.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
         report.timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(Some(report))
@@ -612,7 +650,7 @@ impl Engine {
         let owner = plan
             .as_ref()
             .and_then(|(_, compiled)| compiled.owners.get(&key.stream).copied());
-        let (Some((plan, compiled)), Some(index)) = (plan, owner) else {
+        let (Some((mut plan, mut compiled)), Some(mut index)) = (plan, owner) else {
             return Ok(Some(Explanation {
                 epoch,
                 stale_since_epoch: None,
@@ -633,6 +671,26 @@ impl Engine {
             }
             return Ok(explanation);
         }
+        if op.cached.is_some() {
+            // The version's revision identifies the refresh that originally
+            // materialized it, including across a later equal-value refresh.
+            let metadata = store.cached_at(reading.revision)?;
+            let input_epoch = metadata
+                .get(&op.id)
+                .and_then(|state| state.published.as_ref())
+                .ok_or_else(|| invalid("cached version has no refresh publication"))?
+                .input_epoch;
+            let (input_plan, input_compiled) = store
+                .plan_at(input_epoch)?
+                .ok_or_else(|| invalid("cached refresh has no input plan"))?;
+            index = *input_compiled
+                .index
+                .get(&op.id)
+                .ok_or_else(|| invalid("cached refresh has no input operator"))?;
+            inputs.epoch = input_epoch;
+            (plan, compiled) = (input_plan, input_compiled);
+        }
+        let op = &plan.operators[index];
         let Some(group) = op.window.anchor(key.time)? else {
             return Err(invalid("reading is not on its operator's grid"));
         };
@@ -889,6 +947,7 @@ mod tests {
                                 function: Function::Sum { port: "out".into() },
                                 window: Window::Pointwise,
                                 parameters: BTreeMap::new(),
+                                cached: None,
                                 as_of: BTreeMap::new(),
                             }],
                         },

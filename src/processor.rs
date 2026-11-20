@@ -14,6 +14,8 @@ struct Control {
     drain_through: Option<u64>,
     error: Option<String>,
     seal_error: Option<String>,
+    refresh: Option<CachedRun>,
+    refresh_error: Option<String>,
     last_report: Option<EpochReport>,
     running: bool,
     stats: ProcessorStats,
@@ -64,6 +66,8 @@ pub struct ProcessorStatus {
     pub error: Option<String>,
     pub seal: Option<SealStatus>,
     pub seal_error: Option<String>,
+    pub refresh: Option<CachedRun>,
+    pub refresh_error: Option<String>,
     pub last_report: Option<EpochReport>,
     pub stats: ProcessorStats,
     pub report_capacity: usize,
@@ -99,6 +103,7 @@ impl Processor {
             return Err(invalid("processing interval must be positive"));
         }
         let seal_policy = engine.auto_seal_policy()?;
+        let refresh = engine.supports_refresh()?;
         if engine.driver_active.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
         }
@@ -116,6 +121,31 @@ impl Processor {
             .name("escapement-processor".into())
             .spawn(move || {
                 thread::scope(|scope| {
+                    if refresh {
+                        let (engine, control) = (&owned, &shared);
+                        let worker = thread::Builder::new()
+                            .name("escapement-refresh".into())
+                            .spawn_scoped(scope, move || {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drive_refreshes(engine, control);
+                                    }));
+                                if result.is_err() {
+                                    let mut state =
+                                        control.0.lock().unwrap_or_else(|error| error.into_inner());
+                                    state.refresh = None;
+                                    state.refresh_error =
+                                        Some("background refresh panicked".into());
+                                }
+                            });
+                        if let Err(error) = worker {
+                            control
+                                .0
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .refresh_error = Some(error.to_string());
+                        }
+                    }
                     if let Some(policy) = seal_policy {
                         let (engine, control) = (&owned, &shared);
                         let sealer = thread::Builder::new()
@@ -185,6 +215,8 @@ impl Processor {
             error: state.error.clone(),
             seal,
             seal_error: state.seal_error.clone(),
+            refresh: state.refresh.clone(),
+            refresh_error: state.refresh_error.clone(),
             last_report: state.last_report.clone(),
             stats: state.stats.clone(),
             report_capacity: self.report_capacity,
@@ -275,6 +307,39 @@ impl Processor {
             }
         }
         Ok(())
+    }
+}
+
+fn drive_refreshes(engine: &Engine, shared: &(Mutex<Control>, Condvar)) {
+    let executor = engine.background_executor();
+    let (lock, wake) = shared;
+    loop {
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stop || !state.running {
+            return;
+        }
+        if state.error.is_none() {
+            drop(state);
+            let result = engine.advance_refresh(executor.as_deref(), |run| {
+                lock.lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .refresh = Some(run);
+            });
+            state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.refresh = None;
+            match result {
+                Ok(Some(_)) => {
+                    state.refresh_error = None;
+                    wake.notify_all();
+                }
+                Ok(None) => {}
+                Err(error) => state.refresh_error = Some(error.to_string()),
+            }
+        }
+        drop(
+            wake.wait_timeout(state, Duration::from_millis(100))
+                .unwrap_or_else(|error| error.into_inner()),
+        );
     }
 }
 

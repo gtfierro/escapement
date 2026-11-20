@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) mod archive;
+pub(crate) mod cached;
 mod duckdb;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -33,7 +34,7 @@ use stage::{StagedBlock, Staging};
 #[cfg(feature = "postgres")]
 const POSTGRES_SCHEMA_VERSION: u32 = 9;
 // DuckDB replays source requests and derived versions after the last seal.
-const DUCKDB_SCHEMA_VERSION: u32 = 12;
+const DUCKDB_SCHEMA_VERSION: u32 = 13;
 
 /// A stored reading from its value and text columns, exactly one of them set.
 fn scalar(value: Option<f64>, text: Option<String>) -> Result<Scalar> {
@@ -148,6 +149,7 @@ struct Publication<'a> {
     activated: Option<String>,
     /// A changed failure map, including an empty map on recovery.
     failures: Option<String>,
+    cached: Option<String>,
 }
 
 /// The SQL behind a Store. Readers take `&self`; the Store is the single
@@ -160,6 +162,12 @@ trait Backend: Send {
     /// JSON of the plan active after `epoch` was published.
     fn plan(&self, epoch: u64) -> Result<Option<String>>;
     fn failures(&self, epoch: u64) -> Result<Option<String>>;
+    fn cached(&self, _epoch: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn pending_refresh(&self, _applied: u64) -> Result<Option<(u64, String)>> {
+        Ok(None)
+    }
     /// Material versions and per-epoch keys, recovered from the durable changes.
     fn replay(&self) -> Result<Replayed>;
     /// Checks `immutables` against the recorded digests, then rolls back.
@@ -371,6 +379,7 @@ pub(crate) struct Store {
     kinds: HashMap<String, &'static str>,
     /// The next request sequence; requests through `next_seq - 1` are accepted.
     pub next_seq: u64,
+    pub(crate) pending_refresh: Option<(u64, String)>,
     retry_generation: u64,
     /// Generation `g` is `retries[g % 2]`, mirroring table `retries_{g % 2}`.
     retries: [RetryIndex; 2],
@@ -449,6 +458,19 @@ impl Store {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
+        snapshot.cached = backend
+            .cached(state.epoch)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
+        let pending_refresh = backend.pending_refresh(state.applied)?;
+        if let Some(directory) = backend.seal_directory() {
+            cached::recover(
+                directory,
+                &snapshot,
+                pending_refresh.as_ref().map(|(_, id)| id.as_str()),
+            )?;
+        }
         let mut kinds = HashMap::new();
         for (stream, kind) in backend.kinds()? {
             let kind = match kind.as_str() {
@@ -474,6 +496,7 @@ impl Store {
             unsealed,
             kinds,
             next_seq: state.next_seq,
+            pending_refresh,
             retry_generation: state.retry_generation,
             retries,
             retry_count,
@@ -487,9 +510,17 @@ impl Store {
 
     /// The checks `submit` makes before accepting `plan`, rolled back.
     pub fn check_activation(&mut self, plan: &Plan) -> Result<()> {
+        self.check_cached_plan(plan)?;
         let immutables = immutables(plan)?;
         reserve_outputs(&self.kinds, &mut HashMap::new(), plan)?;
         self.backend.check(&immutables)
+    }
+
+    fn check_cached_plan(&self, plan: &Plan) -> Result<()> {
+        if !self.supports_sealing() && plan.operators.iter().any(|op| op.cached.is_some()) {
+            return Err(invalid("cached operators require file-backed DuckDB"));
+        }
+        Ok(())
     }
 
     /// Admits `batch` in order, with the results submitting each alone would
@@ -501,8 +532,8 @@ impl Store {
         let mut results: Vec<Option<Result<Receipt>>> = batch.iter().map(|_| None).collect();
         let mut run = Run::default();
         for (index, submission) in batch.iter().enumerate() {
-            let activation = matches!(submission.request, Request::Activate { .. });
-            if activation {
+            let control = !matches!(submission.request, Request::Mutations { .. });
+            if control {
                 // Validated against what has committed, not a run that may not.
                 self.commit(&mut run, &mut results);
             }
@@ -512,7 +543,7 @@ impl Store {
             } else {
                 results[index] = Some(result);
             }
-            if activation {
+            if control {
                 self.commit(&mut run, &mut results);
             }
         }
@@ -575,8 +606,18 @@ impl Store {
                     Vec::new()
                 }
                 Request::Activate { plan } => {
+                    self.check_cached_plan(plan)?;
                     reserve_outputs(&self.kinds, &mut reserved, plan)?;
                     immutables(plan)?
+                }
+                Request::ApplyRefresh { id } => {
+                    if self.pending_refresh.is_some() {
+                        return Err(Error::Capacity("pending refresh publications".into()));
+                    }
+                    if !self.supports_sealing() || !cached::managed_run(id) {
+                        return Err(invalid("invalid cached refresh identity"));
+                    }
+                    Vec::new()
                 }
             };
             Ok((sequence, next, reserved, immutables))
@@ -639,6 +680,11 @@ impl Store {
         };
         let error = match written {
             Ok(()) => {
+                for admission in &admissions {
+                    if let Request::ApplyRefresh { id } = admission.request {
+                        self.pending_refresh = Some((admission.sequence, id.clone()));
+                    }
+                }
                 self.admission_commits += 1;
                 self.admitted_requests += admissions.len() as u64;
                 self.pending_admissions.push_back((
@@ -732,6 +778,9 @@ impl Store {
             failures: (snapshot.failures != self.snapshot.failures)
                 .then(|| serde_json::to_string(&snapshot.failures))
                 .transpose()?,
+            cached: (snapshot.cached != self.snapshot.cached)
+                .then(|| serde_json::to_string(&snapshot.cached))
+                .transpose()?,
         };
         // Used by recovery tests at the actual transaction boundary, after writes.
         let mut before_commit = Some(before_commit);
@@ -752,6 +801,13 @@ impl Store {
             }
         }
         self.snapshot = snapshot;
+        if self
+            .pending_refresh
+            .as_ref()
+            .is_some_and(|(sequence, _)| *sequence <= self.snapshot.applied)
+        {
+            self.pending_refresh = None;
+        }
         while self
             .pending_admissions
             .front()
@@ -957,6 +1013,18 @@ impl Store {
             .transpose()?
             .unwrap_or_default())
     }
+
+    pub fn cached_at(&self, epoch: u64) -> Result<BTreeMap<String, CachedState>> {
+        if epoch == self.snapshot.epoch {
+            return Ok(self.snapshot.cached.clone());
+        }
+        Ok(self
+            .backend
+            .cached(epoch)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default())
+    }
 }
 
 pub(crate) struct HistoryRead {
@@ -966,6 +1034,21 @@ pub(crate) struct HistoryRead {
 }
 
 impl HistoryRead {
+    pub fn input_changed(&self, input: &Input, after: u64) -> Result<bool> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self
+            .epoch_keys
+            .range((Excluded(after), Unbounded))
+            .any(|(_, keys)| {
+                keys.get(&input.stream)
+                    .is_some_and(|slots| slots.iter().any(|slot| input.contains(slot.0)))
+            })
+        {
+            return Ok(true);
+        }
+        self.archive.input_changed(input, after)
+    }
+
     pub fn changes(&self, epoch: u64, ordinal: u64, limit: usize) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
         if limit == 0 {

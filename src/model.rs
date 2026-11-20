@@ -481,6 +481,14 @@ pub struct Operator {
     /// Part of the definition; omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub as_of: BTreeMap<String, AsOf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached: Option<Cached>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cached {
+    /// Minimum time between runs of this generation, in milliseconds.
+    pub every_ms: u64,
 }
 
 /// How an as-of role is read: each of its inputs contributes its latest
@@ -501,8 +509,16 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
-    Mutations { mutations: Vec<Mutation> },
-    Activate { plan: Plan },
+    Mutations {
+        mutations: Vec<Mutation>,
+    },
+    Activate {
+        plan: Plan,
+    },
+    #[doc(hidden)]
+    ApplyRefresh {
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1459,11 +1475,33 @@ pub struct Snapshot {
     pub(crate) sealed_through: u64,
     /// Failed operators and consumers retaining their last successful outputs.
     pub failures: BTreeMap<String, OperatorFailure>,
+    pub cached: BTreeMap<String, CachedState>,
     /// Shared: snapshots are cloned per task and per read.
     pub plan: Option<Arc<Plan>>,
     /// Scheduling structures derived once from `plan` when it is activated.
     pub(crate) compiled: Option<Arc<CompiledPlan>>,
     pub(crate) streams: Streams,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedState {
+    /// Epoch in which the effective operator definition and bindings activated.
+    pub generation: u64,
+    pub published: Option<CachedPublication>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPublication {
+    pub generation: u64,
+    pub input_epoch: u64,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedRun {
+    pub operator: String,
+    pub generation: u64,
+    pub input_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1974,6 +2012,8 @@ pub struct EngineStatus {
     pub active_epoch: Option<ActiveEpoch>,
     #[serde(default)]
     pub failures: BTreeMap<String, OperatorFailure>,
+    #[serde(default)]
+    pub cached: BTreeMap<String, CachedState>,
     /// Since the engine opened: admission transactions committed, and the
     /// requests they admitted. Concurrent submissions share a transaction.
     #[serde(default)]

@@ -288,7 +288,8 @@ impl Backend for DuckDb {
             -- Requests are retained until the seal covering their publication.
             CREATE TABLE IF NOT EXISTS request_log (
                 seq UBIGINT NOT NULL, source VARCHAR NOT NULL, request_id VARCHAR NOT NULL,
-                mutation_count UBIGINT NOT NULL, activation VARCHAR, payload_bytes UBIGINT NOT NULL);
+                mutation_count UBIGINT NOT NULL, activation VARCHAR, refresh VARCHAR,
+                payload_bytes UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS request_mutations (
                 seq UBIGINT NOT NULL, ordinal UBIGINT NOT NULL, op TINYINT NOT NULL,
                 stream VARCHAR NOT NULL, event_time BIGINT, sample BIGINT, end_time BIGINT,
@@ -300,6 +301,7 @@ impl Backend for DuckDb {
             CREATE TABLE IF NOT EXISTS epochs (epoch UBIGINT NOT NULL, applied UBIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS activations (epoch UBIGINT NOT NULL, plan VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS operator_failures (epoch UBIGINT NOT NULL, failures VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS cached_states (epoch UBIGINT NOT NULL, state VARCHAR NOT NULL);
             CREATE TABLE IF NOT EXISTS executions (
                 epoch UBIGINT NOT NULL, operator VARCHAR NOT NULL, version VARCHAR NOT NULL,
                 groups UBIGINT NOT NULL, changed_rows UBIGINT NOT NULL);
@@ -377,6 +379,33 @@ impl Backend for DuckDb {
             )?
             .query_row([epoch], |r| r.get(0))
             .optional()?)
+    }
+
+    fn cached(&self, epoch: u64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT state FROM cached_states WHERE epoch<=? ORDER BY epoch DESC LIMIT 1",
+                [epoch],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn pending_refresh(&self, applied: u64) -> Result<Option<(u64, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT seq, refresh FROM request_log WHERE seq>? AND refresh IS NOT NULL ORDER BY seq LIMIT 2",
+        )?;
+        let mut rows = statement.query([applied])?;
+        let pending = if let Some(row) = rows.next()? {
+            Some((row.get(0)?, row.get(1)?))
+        } else {
+            None
+        };
+        if rows.next()?.is_some() {
+            return Err(invalid("more than one cached refresh is pending"));
+        }
+        Ok(pending)
     }
 
     fn replay(&self) -> Result<Replayed> {
@@ -580,6 +609,12 @@ impl Backend for DuckDb {
             tx.execute(
                 "INSERT INTO operator_failures VALUES (?, ?)",
                 params![publication.epoch, failures],
+            )?;
+        }
+        if let Some(cached) = &publication.cached {
+            tx.execute(
+                "INSERT INTO cached_states VALUES (?, ?)",
+                params![publication.epoch, cached],
             )?;
         }
         if let Some(plan) = &publication.activated {

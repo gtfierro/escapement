@@ -79,6 +79,7 @@ A `Processor` adds:
 | `engine` | the frontiers and per-operator `failures`, as `Engine.status()` |
 | `running`, `error` | whether it is stepping; the error that paused it |
 | `seal`, `seal_error` | DuckDB's sealed epoch, estimated unsealed bytes, and the most recent background seal error |
+| `refresh`, `refresh_error` | active cached generation and input epoch, and the most recent background refresh error |
 | `last_report` | the last epoch report |
 | `stats` | cumulative counts since start: epochs, requests, mutations, changes, groups, failures, peak workers, stage times, and `operators` per operator ID |
 | `report_capacity`, `reports_buffered`, `uptime_ns` | the report buffer and lifetime |
@@ -149,6 +150,7 @@ to recover.
 | `retries_0`, `retries_1` | retry identities with payload digests, in two rotating generations |
 | `state` | schema version, epoch, applied frontier, next sequence |
 | `operator_failures` | failure map changes by epoch, including recovery |
+| `cached_states` | effective cached generations and their published input and output epochs |
 | `stream_kinds` | which streams are sources and which derived; reserved forever |
 | `plans`, `definitions` | digests that keep plan IDs and operator versions immutable |
 | `epochs`, `activations`, `executions` | provenance; back the `epochs` feed |
@@ -163,7 +165,7 @@ current. Once an identity rotates out, the engine accepts it again as a
 new request.
 
 Use `engine.query` and `engine.versions` for current and historical reads.
-New DuckDB stores use schema version 12. Opening a DuckDB store from an
+New DuckDB stores use schema version 13. Opening a DuckDB store from an
 earlier schema requires the engine version that created it. PostgreSQL
 uses schema version 9 and upgrades version 8 on open.
 
@@ -178,8 +180,8 @@ Rust callers can tune these triggers with `Limits::seal_policy`. If a seal
 fails, the processor reports the error and retries while live publication
 continues.
 Keep the database and its adjacent `<database>.blocks` directory together
-when moving or backing up a sealed store. Take the copy while the engine is
-closed.
+when moving or backing up a store that uses sealing, staged rebuilds, or
+cached refresh. Take the copy while the engine is closed.
 
 ## Large plan rebuilds
 
@@ -194,3 +196,25 @@ It holds the applied frontier until that commit.
 For staged rebuilds, the group and input-row limits size batches, and
 each window must fit the input- and output-row limits. Other epochs
 use the regular evaluator and its per-operator limits.
+
+## Cached refresh
+
+Set an operator's `cached` field to `Cached { every_ms }` in Rust or
+`Cached(every_ms=...)` in Python. File-backed DuckDB supports one cached
+operator per plan with independent pointwise or fixed windows. The
+processor uses one refresh thread and a separate Python worker pool.
+`every_ms` spaces starts of each generation while the engine is running.
+`engine.refresh_once()` computes and admits one due run for manual
+driving. The next `step()` publishes its request.
+
+A new generation or a material change in one of its inputs makes a full
+refresh due. Each run uses a pinned input epoch. The previous publication
+serves while it computes, and readers can inspect generation and input
+epoch in `snapshot.cached` or `engine.status()["cached"]`. The foreground
+epoch publishes the refresh and its synchronous results together. It
+retries the same manifest if synchronous evaluation fails.
+
+The first implementation uses the existing row limits for batches and
+caps a full cached replacement at `max_output_rows`. An admitted refresh
+uses one pending request slot. A completed manifest survives reopen even
+if its request has yet to be admitted.

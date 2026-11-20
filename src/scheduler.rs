@@ -338,6 +338,23 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
             cleared.extend(op.outputs.values().cloned());
         }
     }
+    // The previous cached publication continues serving on retained ports
+    // while a replacement generation evaluates.
+    for op in new.operators.iter().filter(|op| op.cached.is_some()) {
+        if let Some(prior) = old
+            .into_iter()
+            .flat_map(|plan| &plan.operators)
+            .find(|prior| prior.id == op.id && prior.cached.is_some())
+        {
+            for stream in op
+                .outputs
+                .values()
+                .filter(|stream| prior.outputs.values().any(|old| old == *stream))
+            {
+                cleared.remove(stream);
+            }
+        }
+    }
     cleared
 }
 
@@ -507,8 +524,11 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
             .chain(op.outputs.values().map(String::as_str))
             .filter_map(|s| Some((s.to_owned(), delta.get(s)?.clone())))
             .collect();
-        let mut groups =
-            affected_groups(old, &candidate, op, inputs, current, &streams, usize::MAX)?;
+        let mut groups = if op.cached.is_some() {
+            BTreeSet::new()
+        } else {
+            affected_groups(old, &candidate, op, inputs, current, &streams, usize::MAX)?
+        };
         if let Some(&first) = groups.first()
             && op.function.is_sequential()
         {
@@ -1190,6 +1210,13 @@ pub(crate) fn evaluate(
             while failure.is_none() && running < limits.workers && !ready.is_empty() {
                 let index = ready.pop_front().expect("ready task");
                 let op = &plan.operators[index];
+                if op.cached.is_some() {
+                    candidate.failures.remove(&op.id);
+                    progress.phase(&op.id, OperatorPhase::Done);
+                    completed += 1;
+                    release(&compiled.children[index], &mut pending, &mut ready);
+                    continue;
+                }
                 // Changes to the streams this operator reads now or read under
                 // the previous plan, and to its own (possibly cleared) outputs.
                 let previous = old
