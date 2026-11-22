@@ -100,7 +100,7 @@ the native build's `{version, debug_assertions, arch, os}`.
 | `workers` | 4 | operators running at once | `Engine(...)` |
 | `profile_operator` | `None` | collect phase timings for one independent operator in ordinary epoch reports | `Engine(...)` or Rust `Limits` |
 | `isolate_failures` | `True` | retain failed operators' outputs and block only downstream consumers | `Engine(...)` |
-| `stage_rebuilds` | `False` | use Parquet staging for eligible DuckDB activations | `Engine(...)` or Rust `Limits` |
+| `stage_rebuilds` | `True` | use Parquet staging for eligible operators in file-backed DuckDB | `Engine(...)` or Rust `Limits` |
 | `epoch_requests` | 128 | requests per epoch | `Engine(...)` |
 | `max_pending_requests` | 10,000 | accepted, unapplied requests | `Engine(...)` |
 | `retry_window` | 100,000 | retry identities remembered; must cover `max_pending_requests` | `Engine(...)` |
@@ -187,17 +187,22 @@ cached refresh. Take the copy while the engine is closed.
 
 ## Large plan rebuilds
 
-Set `Limits::stage_rebuilds` in Rust or pass `stage_rebuilds=True` to
-the Python `Engine` for file-backed DuckDB. The staging path applies
-when every operator in an activated plan is new or redefined, uses a
-pointwise or fixed window, and evaluates windows independently.
-The staging path processes operators one at a time in dependency order.
-The activation publishes its output and synchronous consumers in one epoch.
-It holds the applied frontier until that commit.
+File-backed DuckDB stages eligible rebuilds by default. On activation,
+each new or redefined operator with independent pointwise or fixed windows
+can write private Parquet blocks. The normal scheduler installs those
+blocks into the candidate before running consumers. An input-only change
+to an existing definition uses incremental evaluation.
 
-For staged rebuilds, the group and input-row limits size batches, and
-each window must fit the input- and output-row limits. Other epochs
-use the regular evaluator and its per-operator limits.
+The epoch publishes the staged blocks and synchronous changes in one
+DuckDB transaction. Ordinary failure isolation still applies. Committed
+epoch reports include `staged_blocks`, the count of files published by
+that epoch. `processor.status()["stats"]["staged_activations"]` counts
+epochs with staged blocks since the processor started. Use
+`stage_rebuilds=False` to compare with ordinary evaluation.
+
+For staged operators, the group and input-row limits size batches, and
+each window must fit the input- and output-row limits. Incremental
+consumers use the regular per-operator limits.
 
 ## Cached refresh
 

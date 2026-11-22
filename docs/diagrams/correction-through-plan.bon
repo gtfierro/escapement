@@ -1,0 +1,74 @@
+// One producer and one consumer share a candidate and a publication.
+canvas page 552 493
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param node_width: Length = 342
+rectangle background fill:paper stroke:none
+rectangle candidate_frame fill:paper stroke:line stroke-width:1.15
+style_set action fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8 color:ink
+style_set heading fill:none stroke:none color:ink font-size:20 font-weight:bold
+style_set data fill:state_fill stroke:line stroke-width:1.2 color:ink font-size:20
+style_set disk fill:ink stroke:ink color:paper font-size:20 font-weight:bold
+style_set edge_note color:ink font-size:18
+
+define Operator(name: Text, result: Text) {
+  rectangle box use:action
+  text heading in box name color:ink font-size:20 font-weight:bold anchor:top padding:10
+  text output in box result color:ink font-size:19 anchor:bottom padding:10
+  box.width == node_width
+  box.height == 66
+}
+
+rectangle correction use:data
+label correction Request 3 · replace B at 2 s with 10
+rectangle candidate_title use:heading
+label candidate_title Epoch 2 · candidate in memory
+mean: Operator("Room mean operator", "Mean changes from 25 to 15")
+alarm: Operator("Alarm operator", "15 is below 24 · remove the alarm")
+rectangle durable use:disk
+label durable DuckDB file
+rectangle published use:data fill:paper
+label published Epoch 2 publishes B = 10\nRoom mean = 15 · alarm removed
+style published line-height:27
+
+column operators {
+  items mean.box alarm.box
+  gap 51
+}
+column candidate {
+  items candidate_title operators
+  gap 10
+}
+column database {
+  items durable published
+  gap 0
+}
+column composition {
+  items correction candidate_frame database
+  gap 32
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  pack(candidate_frame, candidate, padding: 12)
+  same_width(correction, candidate_title, durable, published, operators)
+  correction.height == 44
+  candidate_title.height == 24
+  durable.height == 34
+  published.height == 59
+}
+
+edge apply correction.south -> candidate_frame.north
+edge dependency mean.box.south -> alarm.box.north
+label dependency Mean at 0 s = 15
+label_side dependency right
+style dependency use:edge_note
+edge commit candidate_frame.south -> durable.north
+label commit One commit
+label_side commit right
+style commit use:edge_note

@@ -59,6 +59,7 @@ oxigraph = { version = "=0.5.11", default-features = false }
 # ESCAPEMENT_TEST_POSTGRES does not name one. Binaries download once into
 # ~/.theseus; rustls avoids a system OpenSSL on every platform.
 postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
+rusqlite = { version = "0.42", default-features = false, features = ["bundled", "fallible_uint"] }
 
 [profile.dev]
 debug = 1

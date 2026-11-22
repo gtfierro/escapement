@@ -313,12 +313,16 @@ fn input_batch(rows: &[&InputRow], windows: Option<Vec<i64>>) -> Result<RecordBa
 /// `window_ns`, its extent as `window_start_ns`/`window_end_ns`, and each
 /// input's span within it as `span_start_ns`/`span_end_ns`, all half-open. A
 /// span that ends inside the window gives a partial window.
-fn window_context(input: &GroupInput, window: &Window) -> Result<serde_json::Value> {
+fn window_context<'a>(
+    input: &'a GroupInput,
+    window: &Window,
+    mut declaration: impl FnMut(&'a Input) -> Result<serde_json::Value>,
+) -> Result<serde_json::Value> {
     let (first, last) = window.span(input.group);
     let end = last.saturating_add(1);
     let mut inputs = Vec::with_capacity(input.inputs.len());
     for declared in &input.inputs {
-        let mut json = serde_json::to_value(declared)?;
+        let mut json = declaration(declared)?;
         json["span_start_ns"] = first.max(declared.valid_from).into();
         json["span_end_ns"] = declared.valid_to.map_or(end, |to| end.min(to)).into();
         inputs.push(json);
@@ -419,7 +423,7 @@ fn window_job(
     operator: &serde_json::Value,
 ) -> Result<(RecordBatch, serde_json::Value)> {
     let rows: Vec<_> = input.rows.iter().collect();
-    let mut context = window_context(input, &op.window)?;
+    let mut context = window_context(input, &op.window, |decl| Ok(serde_json::to_value(decl)?))?;
     context["operator"] = operator.clone();
     context["parameters"] = serde_json::to_value(&op.parameters)?;
     Ok((input_batch(&rows, None)?, context))
@@ -437,11 +441,22 @@ fn batch_job(
         .iter()
         .flat_map(|input| std::iter::repeat_n(input.group, input.rows.len()))
         .collect();
+    let mut declarations = Vec::new();
+    let mut indices = BTreeMap::new();
     let windows = inputs
         .iter()
-        .map(|input| window_context(input, &op.window))
+        .map(|input| {
+            window_context(input, &op.window, |decl| {
+                let index = indices.entry(decl).or_insert_with(|| {
+                    declarations.push(decl);
+                    declarations.len() - 1
+                });
+                Ok(serde_json::json!({"declaration": *index}))
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut context = serde_json::json!({
+        "declarations": declarations,
         "epoch": inputs[0].epoch,
         "applied_through": inputs[0].applied_through,
         "plan_id": inputs[0].plan_id,
@@ -809,7 +824,10 @@ mod context_tests {
             "inputs": [{"stream": "a", "role": "x", "valid_from": 11, "valid_to": 14,
                         "context": {"unit": "K"}, "span_start_ns": 11, "span_end_ns": 14}],
         });
-        assert_eq!(window_context(&group, &window).unwrap(), expected);
+        assert_eq!(
+            window_context(&group, &window, |decl| Ok(serde_json::to_value(decl)?)).unwrap(),
+            expected
+        );
 
         group.previous = Some(
             serde_json::from_value(json!({
@@ -828,7 +846,10 @@ mod context_tests {
             "outputs": {"out": [{"event_time_ns": 5, "sample_key": 1, "text": null,
                                  "value": 3.0, "quality": 0}]},
         });
-        assert_eq!(window_context(&group, &window).unwrap(), expected);
+        assert_eq!(
+            window_context(&group, &window, |decl| Ok(serde_json::to_value(decl)?)).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -841,7 +862,10 @@ mod context_tests {
             "inputs": [{"stream": "a", "role": "x"}],
         }))
         .unwrap();
-        let context = window_context(&group, &Window::Pointwise).unwrap();
+        let context = window_context(&group, &Window::Pointwise, |decl| {
+            Ok(serde_json::to_value(decl)?)
+        })
+        .unwrap();
         assert!(context.get("rows").is_none());
         assert_eq!(context["window_end_ns"], i64::MAX);
         assert_eq!(context["inputs"][0]["span_end_ns"], i64::MAX);

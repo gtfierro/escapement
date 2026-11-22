@@ -45,6 +45,10 @@ pub(crate) struct StagedBlock {
 }
 
 impl StagedBlock {
+    pub(crate) fn output(&self) -> (&str, &SealedBlock) {
+        (&self.stream, &self.block)
+    }
+
     pub(crate) fn install(&self, snapshot: &mut Snapshot) {
         snapshot
             .streams

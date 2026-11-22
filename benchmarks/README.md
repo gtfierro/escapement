@@ -84,6 +84,48 @@ one feature before the timed run. The publication profile checks the number
 of foreground worker starts during measurement. Use separate cold and warm
 comparisons and alternate the order of the builds within each pair.
 
+## Run the 24-hour storage soak in the foreground
+
+Run from the repository root on Linux with the release build you want to test.
+The command creates a fresh file-backed DuckDB store, runs one native
+pointwise threshold per stream, and offers 100 readings every 100 ms. Each
+of the 1,000 streams receives one reading per second.
+
+```sh
+uv run --locked python -m benchmarks.soak \
+  --output benchmarks/results/storage-soak
+```
+
+Progress prints every five seconds. It shows published rows and their recent
+rate, the pending queue and oldest write, publication p99, resident memory,
+seal progress, and read syscalls on the foreground engine threads. Use
+`--seconds 60 --progress-seconds 1` for a short smoke run. Ctrl-C stops
+submitting, drains accepted writes, and saves a partial summary.
+
+Use a new output directory on a volume with space for a day's history. The
+database and its blocks are retained there alongside `progress.csv`,
+`summary.json`, and the build identity in `environment.json`. Request timing
+uses bounded buffers and fixed-size latency histograms. The p99 displayed
+is the upper edge of its 1 ms bucket. The summary includes latency from
+both the ingest call and the scheduled deadline, so producer slip stays
+visible. A completed run exits nonzero if ingest-to-publication p99 reaches
+500 ms. The final check probes source and derived values at the beginning,
+middle, and end of the run.
+
+Use the RSS series across seal cycles to assess memory growth. The Linux
+`/proc` counters cover the epoch driver and its execution pool, with the
+seal thread measured separately. The read syscall count includes
+cache-served reads and other read syscalls on those threads. Physical
+read bytes alone cannot detect reads served by the page cache. If the
+foreground count increases, inspect a short syscall trace to identify the
+file descriptors and paths. The counters do not cover memory-mapped reads
+or auxiliary database threads.
+
+Run this workload in Escapement to measure its storage and publication
+behavior directly. Then use the same candidate in Acquirium's integration
+tests for request normalization, semantic query and plan deployment,
+receipt visibility, Arrow reads, and restart.
+
 ## Watch performance while generating data
 
 Add `--progress` for a live terminal line about once a second. For example, this

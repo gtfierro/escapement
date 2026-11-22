@@ -302,7 +302,7 @@ checkpoint rewrite all 470 MB, and fetching one by primary key took about
 
 ## Staged blocks
 
-An eligible activation merges its sorted results into the previous
+An eligible operator rebuild merges its sorted results into the previous
 histories one Parquet row group at a time. Each changed day file contains
 the complete history of that stream and day through the new epoch. A
 downstream operator in the epoch reads the replacement files through the

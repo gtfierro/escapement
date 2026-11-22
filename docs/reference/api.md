@@ -4,7 +4,7 @@ The calls for the basic loop: open an engine, submit requests, run epochs, and
 read results. Inspecting and tuning a running engine (history, change feeds,
 status, limits, storage) is in [operations](operations.md); writing functions
 is in the [function contract](functions.md). For a guided tour, see
-[using the engine](../guide/using-the-engine.md).
+[the room mean example](../tutorials/first-soft-sensor.md).
 
 Times are integer UTC nanoseconds. Event-time ranges are half-open,
 `start ≤ time < end`.

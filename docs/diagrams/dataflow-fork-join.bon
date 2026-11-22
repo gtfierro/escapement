@@ -1,0 +1,88 @@
+// Dataflow edges carry stream rows. The site mean must wait for both inputs.
+canvas page 600 460
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param blue: Color = #e5eff9
+param green: Color = #e8f2ef
+rectangle background fill:paper stroke:none
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:19 line-height:23
+style_set durable use:cell fill:ink stroke:ink color:paper font-weight:bold
+style_set data use:cell fill:green
+style_set action use:cell fill:blue stroke:ink stroke-width:1.4 corner-radius:8
+style_set heading fill:none stroke:none color:ink font-weight:bold font-size:20
+style_set arrow_note color:ink font-size:17
+
+rectangle room_a use:data
+label room_a Room A inputs\nA = 20 · B = 10
+rectangle room_b use:data
+label room_b Room B inputs\nC = 18 · D = 22
+rectangle mean_a use:action
+label mean_a Room A mean\nRecompute → 15
+rectangle mean_b use:action
+label mean_b Room B mean\nKeep existing 20
+rectangle alarm use:action
+label alarm Room A alarm\n15 ≤ 24 · remove alarm
+rectangle building use:action
+label building Building mean\n(15 + 20) / 2 = 17.5
+rectangle commit use:durable
+label commit One epoch 2 commit
+rectangle rows use:cell
+label rows Mean A 15 · alarm removed · building mean 17.5
+rectangle candidate_frame fill:none stroke:line stroke-width:1.2
+rectangle candidate_title use:heading
+label candidate_title Scheduler evaluates the candidate
+
+row source {
+  items room_a room_b
+  gap 57
+}
+row means {
+  items mean_a mean_b
+  gap 57
+}
+row consumers {
+  items alarm building
+  gap 57
+}
+column candidate {
+  items candidate_title source means consumers
+  gap 37
+}
+column result {
+  items commit rows
+  gap 0
+}
+column composition {
+  items candidate_frame result
+  gap 29
+}
+constraint layout {
+  center(background, composition)
+  center(composition, page)
+  background.width == page.width
+  background.height == page.height
+  pack(candidate_frame, candidate, padding: 10)
+  same_size(room_a, room_b, mean_a, mean_b, alarm, building)
+  room_a.width == 236
+  room_a.height == 53
+  same_width(candidate_title, commit, rows, means)
+  candidate_title.height == 24
+  commit.height == 30
+  rows.height == 35
+}
+edge apply_a room_a.south -> mean_a.north
+edge apply_b room_b.south -> mean_b.north
+edge to_alarm mean_a.south(0.3) -> alarm.north(0.3)
+label to_alarm 15
+style to_alarm use:arrow_note
+label_side to_alarm left
+edge to_building mean_a.south(0.79) -> building.north(0.21)
+label to_building 15
+style to_building use:arrow_note
+label_side to_building above
+edge retained mean_b.south(0.72) -> building.north(0.72)
+label retained 20
+style retained use:arrow_note
+label_side retained right
+edge publish candidate_frame.south -> commit.north

@@ -1924,6 +1924,8 @@ pub struct EpochReport {
     pub epoch: u64,
     pub applied: u64,
     pub changes: usize,
+    /// Parquet blocks committed by staged operators in this epoch.
+    pub staged_blocks: usize,
     pub peak_workers: usize,
     pub requests: usize,
     pub source_mutations: usize,
@@ -1966,8 +1968,8 @@ pub struct PlanPreview {
     pub operators: Vec<OperatorPreview>,
     /// Operators of the active plan that the plan drops.
     pub removed: Vec<RemovedOperator>,
-    /// Whether every operator's direct work fits `max_groups_per_operator`
-    /// and `max_input_rows`. Downstream work may still exceed them.
+    /// Whether the estimated direct work fits the group and input-row limits
+    /// for its evaluation path. Downstream work may still exceed them.
     pub within_limits: bool,
 }
 

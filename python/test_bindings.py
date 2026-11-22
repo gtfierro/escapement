@@ -8,7 +8,7 @@ import time
 import unittest
 
 from escapement import (
-    CapacityError, ClosedError, Engine, FixedBucket, Mutation, Native, Operator, PendingError,
+    Cached, CapacityError, ClosedError, Engine, FixedBucket, Mutation, Native, Operator, PendingError,
     Input, Plan, Pointwise, PythonFunction, Receipt, RetryConflictError, Rolling, ValidationError,
     artifact_digest,
 )
@@ -28,6 +28,87 @@ def plan(python=False):
 
 
 class BindingsTest(unittest.TestCase):
+    def test_cached_model_cutover_uses_measurement_time_after_reopen(self):
+        minute = 60_000_000_000
+        noon = 12 * 60 * minute
+        train, weights, feature, score = ("urn:cutover:" + s for s in
+                                          ("training", "weights", "feature", "score"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "model.py"
+            artifact.write_text("""from pathlib import Path
+import time
+from escapement import emit
+
+def fit(frame, ctx):
+    if ctx["window_ns"] == ctx["parameters"]["cutover"]:
+        # Test barrier: let the foreground publish a reading during the refit.
+        gate = Path(ctx["parameters"]["gate"])
+        (gate / "entered").touch()
+        deadline = time.monotonic() + 10
+        while not (gate / "release").exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError("refit was never released")
+            time.sleep(0.01)
+    return {"out": emit(ctx, frame["value"].mean())}
+
+def predict(frame, ctx):
+    rows = dict(zip(frame["role"], frame["value"]))
+    value = rows["x"] * rows["model"] if "x" in rows and "model" in rows else None
+    return {"out": emit(ctx, value)}
+""")
+            # Each training cohort is keyed by the model's effective time.
+            plan = Plan("cutover", [
+                Operator("trainer", [Input(train, "training")], {"out": weights},
+                         Pointwise(), PythonFunction.from_file(artifact, "fit"),
+                         parameters={"gate": str(root), "cutover": noon}, cached=Cached(1)),
+                Operator("scorer", [Input(feature, "x"), Input(weights, "model")],
+                         {"out": score}, Pointwise(), PythonFunction.from_file(artifact, "predict"),
+                         as_of={"model": 24 * 60 * minute}),
+            ])
+            database = root / "model.duckdb"
+            with Engine(database) as engine:
+                engine.activate("deploy", plan)
+                engine.ingest("train", "v1", [Mutation.put(train, noon - 60 * minute, 2)])
+                engine.step()
+                self.assertIsNotNone(engine.refresh_once())
+                engine.step()
+                engine.ingest("train", "v2", [Mutation.put(train, noon, 3)])
+                engine.step()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    refit = pool.submit(engine.refresh_once)
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not (root / "entered").exists():
+                            self.assertFalse(refit.done(), "refit ended before reaching barrier")
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        engine.ingest("sensor", "live", [Mutation.put(feature, noon - minute, 5),
+                                                         Mutation.put(feature, noon, 5)])
+                        engine.step()
+                        pinned = engine.snapshot()
+                        self.assertEqual(pinned.value(score, noon), 10)
+                    finally:
+                        (root / "release").touch()
+                    self.assertIsNotNone(refit.result(timeout=10))
+                self.assertIsNone(engine.snapshot().value(weights, noon))
+                engine.step()
+                current = engine.snapshot()
+                self.assertEqual(current.value(weights, noon), 3)
+                self.assertEqual(current.value(score, noon - minute), 10)
+                self.assertEqual(current.value(score, noon), 15)
+                self.assertIsNone(pinned.value(weights, noon))
+                self.assertEqual(pinned.value(score, noon), 10)
+
+            with Engine(database) as engine:
+                engine.ingest("sensor", "late", [Mutation.put(feature, noon - minute, 7),
+                                                 Mutation.put(feature, noon + minute, 7)])
+                engine.step()
+                current = engine.snapshot()
+                self.assertEqual(current.value(score, noon - minute), 14)
+                self.assertEqual(current.value(score, noon + minute), 21)
+
     def test_seal_keeps_historical_queries_across_reopen(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sealed.duckdb"

@@ -470,7 +470,7 @@ impl Engine {
 impl Engine {
     #[new]
     #[allow(clippy::too_many_arguments)] // Public keyword-only engine configuration.
-    #[pyo3(signature = (path, *, python=None, workers=4, python_pool_size=None, python_max_worker_jobs=10_000, python_max_worker_age=1800.0, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000, isolate_failures=true, stage_rebuilds=false, profile_operator=None))]
+    #[pyo3(signature = (path, *, python=None, workers=4, python_pool_size=None, python_max_worker_jobs=10_000, python_max_worker_age=1800.0, epoch_requests=128, max_pending_requests=10_000, retry_window=100_000, isolate_failures=true, stage_rebuilds=true, profile_operator=None))]
     fn new(
         py: Python<'_>,
         path: PathBuf,

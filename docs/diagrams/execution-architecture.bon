@@ -1,0 +1,124 @@
+// This figure follows one write through the embedded engine. Both store calls
+// use the same DuckDB file. Arrows across that boundary carry reads or writes.
+canvas page 604 760
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param frame_fill: Color = #f7f9fb
+param engine_width: Length = 262
+param storage_width: Length = 180
+param outside_gap: Length = 31
+rectangle background fill:paper stroke:none
+rectangle bounds fill:none stroke:none
+rectangle engine_frame fill:frame_fill stroke:line stroke-width:1.25
+rectangle file_frame fill:paper stroke:line stroke-width:1.25
+style_set action fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8
+style_set title color:ink font-size:20 font-weight:bold
+style_set body color:ink font-size:18
+style_set outside use:title fill:paper stroke:line stroke-width:1.25 corner-radius:8
+style_set data fill:state_fill stroke:line stroke-width:1.25 color:ink font-size:18 line-height:24
+style_set disk fill:ink stroke:ink color:paper font-size:19 font-weight:bold
+style_set edge_note color:ink font-size:16
+
+define Component(name: Text, purpose: Text) {
+  rectangle box use:action
+  text heading in box name use:title anchor:top padding:6
+  text detail in box purpose use:body anchor:bottom padding:6
+  box.width == engine_width
+  box.height == 53
+}
+
+define Records(name: Text, detail: Text) {
+  rectangle header use:disk
+  label header name
+  rectangle body fill:paper stroke:line stroke-width:1 use:body line-height:23
+  label body detail
+  column box {
+    items header body
+    gap 0
+  }
+  same_width(header, body)
+  header.width == storage_width
+  header.height == 30
+  body.height == 51
+}
+
+rectangle gateway use:outside
+label gateway Gateway
+rectangle dashboard use:outside
+label dashboard Dashboard
+rectangle engine_title use:title fill:none stroke:none
+label engine_title Escapement in the host process
+rectangle file_title use:title fill:none stroke:none
+label file_title DuckDB file
+
+admission: Component("Store · admission", "Accept request 3")
+driver: Component("Epoch driver", "Choose batch and snapshot")
+scheduler: Component("Scheduler", "Order affected operators")
+executor: Component("Executor", "Run operator functions")
+rectangle candidate use:data
+label candidate Candidate in memory\nB = 10 · room mean = 15
+publication: Component("Store · publication", "Commit epoch 2")
+rectangle snapshot use:data
+label snapshot Published snapshot · epoch 2\nB = 10 · room mean = 15
+inbox: Records("Inbox", "Request 3\nB at 2 s → 10")
+published: Records("Epoch records", "Applied through 3\nDerived mean = 15")
+
+column evaluate {
+  items driver.box scheduler.box executor.box candidate publication.box snapshot
+  gap 19
+}
+column engine {
+  items engine_title admission.box evaluate
+  gap 23
+}
+column path {
+  items gateway engine_frame dashboard
+  gap outside_gap
+}
+constraint layout {
+  pack(engine_frame, engine, padding: 13)
+  pack(file_frame, file_title, inbox.box, published.box, padding: 11)
+  pack(bounds, path, file_frame)
+  center(bounds, page)
+  center(background, bounds)
+  background.width == page.width
+  background.height == page.height
+  engine_title.width == 314
+  engine_title.height == 27
+  same_width(candidate, snapshot, driver.box)
+  same_height(candidate, snapshot)
+  candidate.height == 55
+  same_size(gateway, dashboard)
+  gateway.width == 160
+  gateway.height == 38
+  file_title.width == storage_width
+  file_title.height == 27
+  file_title.top == engine_title.top
+  file_frame.left == engine_frame.right + 28
+  align(center.x, file_title, inbox.box, published.box)
+  inbox.box.center.y == admission.box.center.y
+  published.box.center.y == publication.box.center.y
+}
+edge submit gateway.south -> engine_frame.north(0.5)
+label submit ingest()
+label_side submit right
+style submit use:edge_note
+edge append admission.box.east -> inbox.body.west(?)
+edge take inbox.body.south -> driver.box.east
+edge schedule driver.box.south -> scheduler.box.north
+edge call scheduler.box.south -> executor.box.north
+edge update executor.box.south -> candidate.north
+edge finish candidate.south -> publication.box.north
+edge persist publication.box.east -> published.body.west(?)
+edge install publication.box.south -> snapshot.north
+edge read engine_frame.south(0.5) -> dashboard.north
+label read snapshot()
+label_side read right
+style read use:edge_note
+constraint write_ports {
+  append.end.y == admission.box.center.y
+  persist.end.y == publication.box.center.y
+}

@@ -1,0 +1,79 @@
+// Restart at epoch 3 with a seal through epoch 2.
+canvas page 600 439
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param blue: Color = #e5eff9
+param green: Color = #e8f2ef
+param archive_width: Length = 229
+param log_width: Length = 270
+param lane_gap: Length = 27
+rectangle background fill:paper stroke:none
+rectangle database_frame fill:paper stroke:line stroke-width:1.2
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:19 line-height:24
+style_set durable use:cell fill:ink stroke:ink color:paper font-weight:bold
+style_set action use:cell fill:blue stroke:ink stroke-width:1.4 corner-radius:8
+style_set data use:cell fill:green
+style_set heading fill:none stroke:none color:ink font-size:20 font-weight:bold
+
+define Records(name: Text, details: Text, width: Length) {
+  rectangle header use:durable
+  label header name
+  rectangle body use:cell
+  label body details
+  column box {
+    items header body
+    gap 0
+  }
+  same_width(header, body)
+  header.width == width
+  header.height == 32
+  body.height == 56
+}
+
+rectangle title use:heading
+label title DuckDB file
+rectangle frontiers use:cell
+label frontiers Published 3 · applied 4 · sealed 2
+catalog: Records("block_directory", "Stream/day → file", archive_width)
+tail: Records("Unsealed log rows", "Request 4 · B = 14\nEpoch 3 · room mean = 17", log_width)
+archive: Records("Parquet blocks", "Published versions\nthrough epoch 2", archive_width)
+rectangle replay use:action
+label replay Restore epoch 3 versions
+rectangle snapshot use:data
+label snapshot Reopened snapshot · epoch 3\nB = 14 · room mean = 17
+
+row metadata {
+  items catalog.box tail.box
+  gap lane_gap
+}
+column database {
+  items title frontiers metadata
+  gap 10
+}
+row loading {
+  items archive.box replay
+  gap lane_gap
+}
+column composition {
+  items database_frame loading snapshot
+  gap 42
+}
+constraint layout {
+  pack(database_frame, database, padding: 11)
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  same_width(title, frontiers, metadata)
+  title.height == 25
+  frontiers.height == 36
+  replay.width == log_width
+  replay.height == 54
+  snapshot.width == 358
+  snapshot.height == 62
+}
+edge open catalog.body.south -> archive.header.north
+edge restore tail.body.south -> replay.north
+edge sealed archive.body.south -> snapshot.north(0.22)
+edge unsealed replay.south -> snapshot.north(0.78)

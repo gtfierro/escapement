@@ -1,3 +1,7 @@
+use crate::store::{
+    archive::SealedBlock,
+    stage::{StagedBlock, Staging},
+};
 use crate::*;
 use rayon::prelude::*;
 use std::{
@@ -358,6 +362,75 @@ pub(crate) fn cleared_streams(old: Option<&Plan>, new: &Plan) -> BTreeSet<String
     cleared
 }
 
+pub(crate) struct ActivationStaging<'a> {
+    storage: &'a Staging,
+    operators: BTreeSet<usize>,
+}
+
+pub(crate) fn prepare_activation<'a>(
+    old: &Snapshot,
+    candidate: &mut Snapshot,
+    delta: &mut Delta,
+    storage: Option<&'a Staging>,
+) -> Result<Option<ActivationStaging<'a>>> {
+    let plan = candidate.plan.as_deref().expect("activated plan");
+    let compiled = candidate.compiled.as_ref().expect("compiled activation");
+    let staging = storage.and_then(|storage| {
+        let operators: BTreeSet<_> = plan
+            .operators
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| rebuild::eligible(old, op).then_some(index))
+            .collect();
+        (!operators.is_empty()).then_some(ActivationStaging { storage, operators })
+    });
+    for stream in cleared_streams(old.plan.as_deref(), plan) {
+        let staged = staging.as_ref().is_some_and(|staging| {
+            compiled
+                .owners
+                .get(&stream)
+                .is_some_and(|index| staging.operators.contains(index))
+        });
+        // A staged writer merges the old histories itself. It records
+        // retractions in its files and can leave unchanged days alone.
+        if !staged && let Some(rows) = candidate.streams.remove(&stream) {
+            delta.insert(stream, rows.keys().collect::<Result<_>>()?);
+        }
+    }
+    if let Some(staging) = &staging {
+        staging.storage.prepare()?;
+    }
+    Ok(staging)
+}
+
+#[derive(Default)]
+struct TaskInputs {
+    rows: Delta,
+    blocks: BTreeMap<String, Vec<SealedBlock>>,
+}
+
+impl TaskInputs {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.blocks.is_empty()
+    }
+
+    fn slots(&self, stream: &str, epoch: u64) -> impl Iterator<Item = Result<(i64, i64)>> + '_ {
+        self.rows
+            .get(stream)
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(Ok)
+            .chain(
+                self.blocks
+                    .get(stream)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(move |block| block.changed_slots(epoch)),
+            )
+    }
+}
+
 /// The groups an operator must re-evaluate. Data changes affect every group
 /// whose span holds a changed input key: one for pointwise and fixed windows,
 /// each overlapping one for rolling windows. Changed inputs also affect every
@@ -379,7 +452,7 @@ fn affected_groups(
     op: &Operator,
     previous: &[Input],
     current: &[Input],
-    inputs: &Delta,
+    inputs: &TaskInputs,
     limit: usize,
 ) -> Result<BTreeSet<i64>> {
     let full = || Error::Capacity(format!("operator {} groups", op.id));
@@ -414,7 +487,8 @@ fn affected_groups(
     };
     let mut groups = BTreeSet::new();
     for (stream, members) in &by_stream {
-        for &(time, _) in inputs.get(*stream).into_iter().flatten() {
+        for slot in inputs.slots(stream, candidate.epoch) {
+            let (time, _) = slot?;
             if valid(members, time) {
                 groups.extend(op.window.groups(time)?);
                 if groups.len() > limit {
@@ -470,7 +544,12 @@ fn affected_groups(
 /// The work activating `plan` on `old` starts, without running functions:
 /// each operator's affected groups as `evaluate` would find them with no
 /// source changes, and which operators read a changed result.
-pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<PlanPreview> {
+pub(crate) fn preview(
+    old: &Snapshot,
+    plan: Plan,
+    limits: &Limits,
+    can_stage: bool,
+) -> Result<PlanPreview> {
     let mut candidate = old.clone();
     candidate.set_plan(Arc::new(plan))?;
     let plan = candidate.plan.clone().expect("plan");
@@ -520,10 +599,13 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
             .chain(before.map(|(_, inputs)| *inputs).into_iter().flatten())
             .map(|m| m.stream.as_str());
         let downstream = read.clone().any(|stream| changing.contains(stream));
-        let streams: Delta = read
-            .chain(op.outputs.values().map(String::as_str))
-            .filter_map(|s| Some((s.to_owned(), delta.get(s)?.clone())))
-            .collect();
+        let streams = TaskInputs {
+            rows: read
+                .chain(op.outputs.values().map(String::as_str))
+                .filter_map(|s| Some((s.to_owned(), delta.get(s)?.clone())))
+                .collect(),
+            ..TaskInputs::default()
+        };
         let mut groups = if op.cached.is_some() {
             BTreeSet::new()
         } else {
@@ -537,11 +619,18 @@ pub(crate) fn preview(old: &Snapshot, plan: Plan, limits: &Limits) -> Result<Pla
         // Read from the published rows: an operator downstream of a cleared
         // one reads its results again once they are recomputed.
         let mut input_rows = 0;
+        let mut largest_group = 0;
         for &group in &groups {
-            input_rows += group_inputs(old, current, op, group, usize::MAX)?.len();
+            let rows = group_inputs(old, current, op, group, usize::MAX)?.len();
+            input_rows += rows;
+            largest_group = largest_group.max(rows);
         }
-        within_limits &=
-            groups.len() <= limits.max_groups_per_operator && input_rows <= limits.max_input_rows;
+        within_limits &= if can_stage && rebuild::eligible(old, op) {
+            (groups.is_empty() || limits.max_groups_per_operator > 0)
+                && largest_group <= limits.max_input_rows
+        } else {
+            groups.len() <= limits.max_groups_per_operator && input_rows <= limits.max_input_rows
+        };
         if !groups.is_empty() || downstream {
             changing.extend(op.outputs.values().map(String::as_str));
         }
@@ -579,6 +668,7 @@ struct TaskResult {
     elapsed_ms: f64,
     input_rows: usize,
     timings: Option<OperatorTimings>,
+    staged: Vec<StagedBlock>,
 }
 
 /// The inputs `op` read under the previous plan if its definition is
@@ -607,7 +697,7 @@ fn evaluate_node(
     old: &Snapshot,
     candidate: &Snapshot,
     index: usize,
-    inputs: &Delta,
+    inputs: &TaskInputs,
     context: EvaluationContext<'_>,
     rebuild: bool,
 ) -> Result<TaskResult> {
@@ -672,7 +762,7 @@ fn evaluate_node(
     let mut changed: Delta = op
         .outputs
         .values()
-        .filter_map(|stream| Some((stream.clone(), inputs.get(stream)?.clone())))
+        .filter_map(|stream| Some((stream.clone(), inputs.rows.get(stream)?.clone())))
         .collect();
     if rebuild {
         for stream in op.outputs.values() {
@@ -717,6 +807,7 @@ fn evaluate_node(
         timings,
         streams: staged,
         changed,
+        staged: Vec::new(),
         execution: Execution {
             operator: op.id.clone(),
             version: op.version.clone(),
@@ -1198,6 +1289,7 @@ pub(crate) fn evaluate(
     context: EvaluationContext<'_>,
     pool: &rayon::ThreadPool,
     retry: bool,
+    activation: Option<ActivationStaging<'_>>,
 ) -> Result<Evaluation> {
     let EvaluationContext {
         limits, progress, ..
@@ -1230,6 +1322,8 @@ pub(crate) fn evaluate(
     let mut operator_ms = BTreeMap::new();
     let mut operator_timings = BTreeMap::new();
     let mut operator_input_rows = BTreeMap::new();
+    let mut staged = Vec::new();
+    let mut staged_outputs = BTreeMap::<String, Vec<SealedBlock>>::new();
     // Keep the coordinator on the calling thread while it waits for results.
     // A one-worker pool must still be able to execute the first ready task.
     pool.in_place_scope(|scope| -> Result<()> {
@@ -1258,9 +1352,21 @@ pub(crate) fn evaluate(
                     .chain(previous.into_iter().flatten())
                     .map(|m| &m.stream)
                     .chain(op.outputs.values());
-                let inputs: Delta = streams
-                    .filter_map(|s| Some((s.clone(), delta.get(s)?.clone())))
-                    .collect();
+                let storage = activation
+                    .as_ref()
+                    .filter(|activation| activation.operators.contains(&index))
+                    .map(|activation| activation.storage);
+                let mut inputs = TaskInputs::default();
+                if storage.is_none() {
+                    for stream in streams {
+                        if let Some(keys) = delta.get(stream) {
+                            inputs.rows.insert(stream.clone(), keys.clone());
+                        }
+                        if let Some(blocks) = staged_outputs.get(stream) {
+                            inputs.blocks.insert(stream.clone(), blocks.clone());
+                        }
+                    }
+                }
                 let blocked_by: BTreeSet<String> = compiled.inputs[index]
                     .iter()
                     .filter_map(|input| compiled.owners.get(&input.stream))
@@ -1304,7 +1410,8 @@ pub(crate) fn evaluate(
                 let rebuild = stale.is_some();
                 // With no changed input and the same inputs as before, the
                 // operator has no groups to evaluate; skip its task.
-                if !rebuild
+                if storage.is_none()
+                    && !rebuild
                     && inputs.is_empty()
                     && previous_inputs(old, op) == compiled.inputs[index]
                 {
@@ -1326,7 +1433,11 @@ pub(crate) fn evaluate(
                 progress.phase(&op.id, OperatorPhase::Running);
                 scope.spawn(move |_| {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        evaluate_node(old, &frozen, index, &inputs, context, rebuild)
+                        if let Some(storage) = storage {
+                            rebuild::task(old, &frozen, index, context, storage)
+                        } else {
+                            evaluate_node(old, &frozen, index, &inputs, context, rebuild)
+                        }
                     }))
                     .unwrap_or_else(|_| {
                         Err(Error::Execution(format!("operator {} panicked", op.id)))
@@ -1366,6 +1477,18 @@ pub(crate) fn evaluate(
                     for (stream, keys) in result.changed {
                         delta.entry(stream).or_default().extend(keys);
                     }
+                    // Dependents read private blocks from the candidate.
+                    // Their change discovery reads keys lazily from the same
+                    // blocks, without adding those versions to the row log.
+                    for file in result.staged {
+                        file.install(&mut candidate);
+                        let (stream, block) = file.output();
+                        staged_outputs
+                            .entry(stream.to_owned())
+                            .or_default()
+                            .push(block.clone());
+                        staged.push(file);
+                    }
                     executions.push(result.execution);
                     release(&compiled.children[index], &mut pending, &mut ready);
                 }
@@ -1397,6 +1520,9 @@ pub(crate) fn evaluate(
         }
         Ok(())
     })?;
+    if !staged.is_empty() {
+        activation.expect("staged outputs").storage.sync()?;
+    }
     executions.sort_by(|a, b| a.operator.cmp(&b.operator));
     Ok(Evaluation {
         snapshot: candidate,
@@ -1406,7 +1532,7 @@ pub(crate) fn evaluate(
         operator_ms,
         operator_timings,
         operator_input_rows,
-        staged: Vec::new(),
+        staged,
     })
 }
 

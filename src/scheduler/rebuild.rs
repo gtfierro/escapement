@@ -1,22 +1,25 @@
 //! Streaming discovery and output for a full activation of independent windows.
 use super::*;
-use crate::store::stage::{StagedBlock, Staging, StreamWriter};
+use crate::store::stage::StreamWriter;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// A full rebuild can stream groups in event-time order. Ordinary incremental
 /// and sequential operators continue to use the affected-group scheduler.
-pub(crate) fn eligible(old: &Snapshot, plan: &Plan) -> bool {
-    !plan.operators.is_empty()
-        && plan.operators.iter().all(|op| {
-            op.cached.is_none()
-                && !op.function.is_sequential()
-                && matches!(op.window, Window::Pointwise | Window::Fixed { .. })
-                && !old
-                    .plan
-                    .iter()
-                    .flat_map(|plan| &plan.operators)
-                    .any(|prior| prior.id == op.id && crate::plan::same_definition(prior, op))
-        })
+pub(super) fn eligible(old: &Snapshot, op: &Operator) -> bool {
+    op.cached.is_none()
+        && !op.function.is_sequential()
+        && matches!(op.window, Window::Pointwise | Window::Fixed { .. })
+        && !old
+            .plan
+            .as_ref()
+            .zip(old.compiled.as_ref())
+            .and_then(|(plan, compiled)| {
+                compiled
+                    .index
+                    .get(&op.id)
+                    .map(|&index| &plan.operators[index])
+            })
+            .is_some_and(|prior| crate::plan::same_definition(prior, op))
 }
 
 pub(crate) fn refresh(
@@ -93,126 +96,38 @@ fn groups<'a>(
     }))
 }
 
-pub(crate) fn evaluate(
+pub(super) fn task(
     old: &Snapshot,
-    mut candidate: Snapshot,
-    delta: Delta,
+    candidate: &Snapshot,
+    index: usize,
     context: EvaluationContext<'_>,
     staging: &Staging,
-) -> Result<Evaluation> {
-    staging.prepare()?;
-    let plan = candidate.plan.clone().expect("active plan");
-    let compiled = candidate.compiled.clone().expect("compiled plan");
-    let progress = context.progress;
-    progress.plan(&plan);
-    candidate
-        .failures
-        .retain(|id, _| compiled.index.contains_key(id));
-    let mut staged = Vec::new();
-    // Remove old outputs before evaluation so a new plan reading a formerly
-    // derived input sees the deletion even when it has no producer now.
-    for stream in cleared_streams(old.plan.as_deref(), &plan) {
-        if !compiled.owners.contains_key(&stream) {
-            let files =
-                StreamWriter::new(staging, &stream, candidate.epoch, old.streams.get(&stream))
-                    .finish()?;
-            for file in files {
-                file.install(&mut candidate);
-                staged.push(file);
-            }
-        }
-    }
-    let mut pending = compiled.indegree.clone();
-    let mut ready: VecDeque<_> = (0..pending.len()).filter(|&i| pending[i] == 0).collect();
-    let mut executions = Vec::new();
-    let mut operator_ms = BTreeMap::new();
-    let mut operator_input_rows = BTreeMap::new();
-    let mut peak_workers = 0;
-    while let Some(index) = ready.pop_front() {
-        let op = &plan.operators[index];
-        let blocked_by: BTreeSet<_> = compiled.inputs[index]
-            .iter()
-            .filter_map(|input| compiled.owners.get(&input.stream))
-            .filter_map(|&parent| candidate.failures.get(&plan.operators[parent].id))
-            .flat_map(|failure| failure.blocked_by.iter().cloned())
-            .collect();
-        let since_epoch = old
-            .failures
-            .get(&op.id)
-            .map_or(candidate.epoch, |f| f.since_epoch);
-        if context.limits.isolate_failures && !blocked_by.is_empty() {
-            progress.phase(&op.id, OperatorPhase::Blocked);
-            retain_failed(
-                old,
-                &mut candidate,
-                op,
-                OperatorFailure {
-                    error: None,
-                    blocked_by,
-                    since_epoch,
-                },
-            );
-        } else {
-            progress.phase(&op.id, OperatorPhase::Running);
-            let started = Instant::now();
-            peak_workers = 1;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                evaluate_node(
-                    old,
-                    &candidate,
-                    op,
-                    &compiled.inputs[index],
-                    context,
-                    staging,
-                )
-            }))
-            .unwrap_or_else(|_| Err(Error::Execution(format!("operator {} panicked", op.id))));
-            match result {
-                Ok(result) => {
-                    progress.phase(&op.id, OperatorPhase::Done);
-                    candidate.failures.remove(&op.id);
-                    operator_ms.insert(op.id.clone(), started.elapsed().as_secs_f64() * 1000.0);
-                    operator_input_rows.insert(op.id.clone(), result.input_rows);
-                    executions.push(Execution {
-                        operator: op.id.clone(),
-                        version: op.version.clone(),
-                        groups: result.groups,
-                        changed_rows: result.files.iter().map(|file| file.changes).sum(),
-                    });
-                    for file in result.files {
-                        file.install(&mut candidate);
-                        staged.push(file);
-                    }
-                }
-                Err(error) if context.limits.isolate_failures && isolatable(&error) => {
-                    progress.phase(&op.id, OperatorPhase::Failed);
-                    retain_failed(
-                        old,
-                        &mut candidate,
-                        op,
-                        OperatorFailure {
-                            error: Some(error.to_string()),
-                            blocked_by: BTreeSet::from([op.id.clone()]),
-                            since_epoch,
-                        },
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        release(&compiled.children[index], &mut pending, &mut ready);
-    }
-    staging.sync()?;
-    executions.sort_by(|a, b| a.operator.cmp(&b.operator));
-    Ok(Evaluation {
-        snapshot: candidate,
-        delta,
-        executions,
-        peak_workers,
-        operator_ms,
-        operator_timings: BTreeMap::new(),
-        operator_input_rows,
-        staged,
+) -> Result<TaskResult> {
+    let started = Instant::now();
+    let plan = candidate.plan.as_ref().expect("active plan");
+    let compiled = candidate.compiled.as_ref().expect("compiled plan");
+    let op = &plan.operators[index];
+    let result = evaluate_node(
+        old,
+        candidate,
+        op,
+        &compiled.inputs[index],
+        context,
+        staging,
+    )?;
+    Ok(TaskResult {
+        streams: Snapshot::default(),
+        changed: Delta::new(),
+        execution: Execution {
+            operator: op.id.clone(),
+            version: op.version.clone(),
+            groups: result.groups,
+            changed_rows: result.files.iter().map(|file| file.changes).sum(),
+        },
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        input_rows: result.input_rows,
+        timings: None,
+        staged: result.files,
     })
 }
 

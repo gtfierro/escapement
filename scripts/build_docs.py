@@ -1,4 +1,4 @@
-"""Check/render Benitoite diagrams, then build the Jupyter Book from the repo root."""
+"""Check and render Benitoite figures, then build the Jupyter Book."""
 import argparse
 import os
 from pathlib import Path

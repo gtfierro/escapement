@@ -238,6 +238,56 @@ def run(frame, context):
     assert_eq!(value(&e.snapshot().unwrap(), R), Some(0.4));
 }
 
+#[test]
+#[ignore = "requires uv sync; cargo test --test python -- --ignored"]
+fn batch_windows_keep_silent_declarations_and_their_own_spans() {
+    let directory = tempfile::tempdir().unwrap();
+    let code = r#"from escapement import emit_windows
+import polars as pl
+
+def run(frame, ctx):
+    assert "declarations" not in ctx
+    assert frame["stream"].unique().to_list() == ["urn:example:B"]
+    windows, coverage = [], []
+    for w in ctx["windows"]:
+        a = next(i for i in w["inputs"] if i["stream"] == "urn:example:A")
+        assert a["context"] == {"unit": "K"}
+        windows.append(w["window_ns"])
+        coverage.append((a["span_end_ns"] - a["span_start_ns"]) /
+                        (w["window_end_ns"] - w["window_start_ns"]))
+    return {"mean": emit_windows(pl.DataFrame({"window_ns": windows, "value": coverage}))}
+"#;
+    let mut plan = custom_plan(&directory, code);
+    let op = &mut plan.operators[0];
+    let Function::Python { batch, .. } = &mut op.function else {
+        unreachable!()
+    };
+    *batch = true;
+    let silent = op
+        .inputs
+        .iter_mut()
+        .find(|input| input.stream == A)
+        .unwrap();
+    silent.valid_from = BASE + MINUTE;
+    silent.valid_to = Some(BASE + 6 * MINUTE);
+    silent.context.insert("unit".into(), "K".into());
+    let engine = Engine::open(
+        directory.path().join("batch.duckdb"),
+        Limits::default(),
+        Arc::new(PythonExecutor::new(python())),
+    )
+    .unwrap();
+    engine
+        .submit("admin", "plan", Request::Activate { plan })
+        .unwrap();
+    ingest(&engine, "readings", vec![put(B, 2, 10.0), put(B, 5, 20.0)]);
+    engine.step().unwrap();
+    let rows = engine.snapshot().unwrap().readings(R).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].data.value, 0.8);
+    assert_eq!(rows[1].data.value, 0.2);
+}
+
 const PRELUDE: &str = "import polars as pl\nSCHEMA = {'event_time_ns':pl.Int64,'sample_key':pl.Int64,'value':pl.Float64,'quality':pl.UInt32}\n";
 
 #[test]

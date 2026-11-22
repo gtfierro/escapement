@@ -1,0 +1,133 @@
+// A request header owns zero or more typed mutation rows.
+canvas page 600 432
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param blue: Color = #e5eff9
+param pale: Color = #f0f4f8
+rectangle background fill:paper stroke:none
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:19 line-height:23
+style_set header use:cell fill:pale font-weight:bold
+style_set changed use:cell fill:blue font-weight:bold
+style_set durable use:cell fill:ink stroke:ink color:paper font-weight:bold
+style_set heading fill:none stroke:none color:ink font-weight:bold font-size:20
+
+define Cell(target: Box, content: Text) {
+  label target content
+  style target use:cell
+}
+
+rectangle file_title use:heading
+label file_title DuckDB file · after request 3
+rectangle headers_title use:durable
+label headers_title request_log
+rectangle mutations_title use:durable
+label mutations_title request_mutations
+table headers {
+  columns 0.65 1.05 1.55 1.2 1.18
+  row headers_seq headers_source headers_id headers_count headers_activation
+  row headers_plan_seq headers_plan_source headers_plan_id headers_plan_count headers_plan_activation
+  row headers_initial_seq headers_initial_source headers_initial_id headers_initial_count headers_initial_activation
+  row headers_correction_seq headers_correction_source headers_correction_id headers_correction_count headers_correction_activation
+}
+constraint headers_size {
+  headers.width == 552
+  headers.height == 4 * 34
+}
+use Cell(headers_seq, "Seq.")
+style headers_seq use:header
+use Cell(headers_source, "Source")
+style headers_source use:header
+use Cell(headers_id, "Request ID")
+style headers_id use:header
+use Cell(headers_count, "Mutations")
+style headers_count use:header
+use Cell(headers_activation, "Activation")
+style headers_activation use:header
+use Cell(headers_plan_seq, "1")
+use Cell(headers_plan_source, "admin")
+use Cell(headers_plan_id, "deploy-room")
+use Cell(headers_plan_count, "0")
+use Cell(headers_plan_activation, "room")
+use Cell(headers_initial_seq, "2")
+use Cell(headers_initial_source, "gateway")
+use Cell(headers_initial_id, "initial")
+use Cell(headers_initial_count, "2")
+use Cell(headers_initial_activation, "—")
+use Cell(headers_correction_seq, "3")
+style headers_correction_seq use:changed
+use Cell(headers_correction_source, "gateway")
+use Cell(headers_correction_id, "correction")
+use Cell(headers_correction_count, "1")
+use Cell(headers_correction_activation, "—")
+table mutations {
+  columns 0.67 0.99 0.8 0.9 0.83 0.9 0.86
+  row mutations_seq mutations_ordinal mutations_op mutations_stream mutations_time mutations_sample mutations_value
+  row mutations_a_seq mutations_a_ordinal mutations_a_op mutations_a_stream mutations_a_time mutations_a_sample mutations_a_value
+  row mutations_b_seq mutations_b_ordinal mutations_b_op mutations_b_stream mutations_b_time mutations_b_sample mutations_b_value
+  row mutations_correction_seq mutations_correction_ordinal mutations_correction_op mutations_correction_stream mutations_correction_time mutations_correction_sample mutations_correction_value
+}
+constraint mutations_size {
+  mutations.width == 552
+  mutations.height == 4 * 34
+}
+use Cell(mutations_seq, "Seq.")
+style mutations_seq use:header
+use Cell(mutations_ordinal, "Ordinal")
+style mutations_ordinal use:header
+use Cell(mutations_op, "Op")
+style mutations_op use:header
+use Cell(mutations_stream, "Stream")
+style mutations_stream use:header
+use Cell(mutations_time, "Time")
+style mutations_time use:header
+use Cell(mutations_sample, "Sample")
+style mutations_sample use:header
+use Cell(mutations_value, "Value")
+style mutations_value use:header
+use Cell(mutations_a_seq, "2")
+use Cell(mutations_a_ordinal, "0")
+use Cell(mutations_a_op, "Put")
+use Cell(mutations_a_stream, "A")
+use Cell(mutations_a_time, "1 s")
+use Cell(mutations_a_sample, "0")
+use Cell(mutations_a_value, "20")
+use Cell(mutations_b_seq, "2")
+use Cell(mutations_b_ordinal, "1")
+use Cell(mutations_b_op, "Put")
+use Cell(mutations_b_stream, "B")
+use Cell(mutations_b_time, "2 s")
+use Cell(mutations_b_sample, "0")
+use Cell(mutations_b_value, "30")
+use Cell(mutations_correction_seq, "3")
+style mutations_correction_seq use:changed
+use Cell(mutations_correction_ordinal, "0")
+use Cell(mutations_correction_op, "Put")
+use Cell(mutations_correction_stream, "B")
+use Cell(mutations_correction_time, "2 s")
+use Cell(mutations_correction_sample, "0")
+use Cell(mutations_correction_value, "10")
+style mutations_correction_value use:changed
+
+column log {
+  items headers_title headers
+  gap 0
+}
+column rows {
+  items mutations_title mutations
+  gap 0
+}
+column composition {
+  items file_title log rows
+  gap 16
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  same_width(file_title, headers_title, mutations_title, headers)
+  same_height(headers_title, mutations_title)
+  file_title.height == 25
+  headers_title.height == 32
+}

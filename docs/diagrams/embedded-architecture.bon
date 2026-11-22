@@ -1,0 +1,91 @@
+// Component ownership and the process boundary. The execution and storage
+// figures trace the concrete requests through these components.
+canvas page 600 426
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param blue: Color = #e5eff9
+param frame_fill: Color = #f7f9fb
+param lane_width: Length = 237
+param lane_gap: Length = 31
+rectangle background fill:paper stroke:none
+rectangle host_frame fill:frame_fill stroke:line stroke-width:1.25
+rectangle engine_frame fill:paper stroke:line stroke-width:1.2
+style_set action fill:blue stroke:ink stroke-width:1.35 corner-radius:8 color:ink font-size:19 line-height:24
+style_set heading fill:none stroke:none color:ink font-size:20 font-weight:bold
+style_set disk fill:ink stroke:ink color:paper font-size:20 font-weight:bold
+style_set data fill:paper stroke:line stroke-width:1.2 color:ink font-size:19 line-height:24
+style_set edge_note color:ink font-size:17
+
+rectangle host_title use:heading
+label host_title Host application process
+rectangle application use:action
+label application Acquirium or another host
+rectangle engine_title use:heading
+label engine_title Escapement engine
+rectangle store use:action
+label store Store\nAdmit · commit · seal
+rectangle execution use:action
+label execution Epoch driver\nScheduler · executor
+rectangle files_title use:disk
+label files_title Durable files
+rectangle files use:data
+label files DuckDB database\nParquet blocks
+rectangle worker use:action
+label worker Python worker process\nCustom functions
+
+row engine_parts {
+  items store execution
+  gap lane_gap
+}
+column engine {
+  items engine_title engine_parts
+  gap 10
+}
+column host_application {
+  items host_title application
+  gap 7
+}
+column runtime {
+  items host_application engine_frame
+  gap 42
+}
+column storage {
+  items files_title files
+  gap 0
+}
+row external {
+  items storage worker
+  gap lane_gap
+}
+column composition {
+  items host_frame external
+  gap 42
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  pack(host_frame, runtime, padding: 12)
+  pack(engine_frame, engine, padding: 10)
+  same_width(host_title, application)
+  host_title.width == 412
+  host_title.height == 25
+  application.height == 42
+  engine_title.width == engine_parts.width
+  engine_title.height == 26
+  same_width(store, execution, files_title, files, worker)
+  store.width == lane_width
+  same_height(store, execution)
+  store.height == 62
+  files_title.height == 32
+  files.height == 54
+  worker.height == storage.height
+}
+edge call application.south -> engine_frame.north
+label call Rust / Python API
+style call use:edge_note
+label_side call right
+edge persist store.south -> files_title.north
+edge execute execution.south -> worker.north

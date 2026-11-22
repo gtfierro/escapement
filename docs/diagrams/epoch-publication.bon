@@ -1,0 +1,64 @@
+// Each dashboard snapshot stays fixed at the epoch it opened.
+canvas page 552 409
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param snapshot_width: Length = 238
+rectangle background fill:paper stroke:none
+style_set data fill:state_fill stroke:line stroke-width:1.2 color:ink font-size:20 line-height:27
+style_set disk fill:ink stroke:ink color:paper font-size:20 font-weight:bold
+style_set action fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8 color:ink font-size:20
+
+define Snapshot(title: Text, values: Text) {
+  rectangle box use:data
+  text heading in box title font-size:20 font-weight:bold anchor:top padding:11
+  text rows in box values font-size:20 anchor:bottom padding:11
+  box.width == snapshot_width
+  box.height == 74
+}
+
+rectangle candidate use:data
+label candidate Candidate · epoch 2\nB = 10 · room mean = 15
+rectangle commit use:action
+label commit Publish in one commit
+rectangle durable use:disk
+label durable DuckDB file
+rectangle persisted use:data fill:paper
+label persisted Epoch 2 applies through request 3\nNew room mean at 0 s = 15
+held: Snapshot("Reader keeps epoch 1", "B = 30 · room mean = 25")
+fresh: Snapshot("Reader opens epoch 2", "B = 10 · room mean = 15")
+
+column database {
+  items durable persisted
+  gap 0
+}
+row readers {
+  items held.box fresh.box
+  gap 28
+}
+column composition {
+  items candidate commit database readers
+  gap 26
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  candidate.width == 338
+  candidate.height == 64
+  commit.width == 272
+  commit.height == 42
+  same_width(durable, persisted)
+  durable.width == readers.width
+  durable.height == 34
+  persisted.height == 72
+}
+edge publish candidate.south -> commit.north
+edge store commit.south -> durable.north
+edge open persisted.south(?) -> fresh.box.north
+constraint reader_port {
+  open.start.x == fresh.box.center.x
+}

@@ -30,7 +30,7 @@ through an `Executor` and stages their writes into a candidate `Snapshot`.
 | `python/escapement/__init__.py` | Typed data-only declarations and native API exports |
 | `python/worker.py` | Load pinned function bytes and translate Arrow group input/output |
 | `python/client.py` | Client for the local command driver |
-| `examples/first_soft_sensor.py` | First book lesson: native graph-selected mean, correction and reopen |
+| `examples/first_soft_sensor.py` | First book lesson: a native room mean and a correction |
 | `examples/demo.py`, `examples/demo.rs` | Eight-step correctness scenario with real Python functions |
 | `examples/live/` | Separate generator, RDF-selected DAG, functions, consumer and runner |
 | `examples/rdf_selection.py` | rdflib/SPARQL resolution of metadata into per-room operator inputs |

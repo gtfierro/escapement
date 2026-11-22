@@ -63,6 +63,97 @@ fn feed(engine: &Engine) -> Vec<Change> {
 }
 
 #[test]
+fn redefined_operator_stages_and_publishes_with_unchanged_consumer() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mixed.duckdb");
+    let open = || Engine::open(&path, Limits::default(), Arc::new(NativeExecutor)).unwrap();
+    let engine = open();
+    let ordinary = Engine::open(":memory:", Limits::default(), Arc::new(NativeExecutor)).unwrap();
+    let mut rebound = rebuild(1);
+    rebound.id = "rebound".into();
+    rebound.operators[0]
+        .inputs
+        .retain(|input| input.stream == A);
+    let mut redefined = rebound.clone();
+    redefined.id = "redefined".into();
+    redefined.operators[0].version = "2".into();
+    redefined.operators[0].window = Window::Fixed {
+        width_ns: 2 * SECOND,
+        origin_ns: 0,
+    };
+    for e in [&engine, &ordinary] {
+        activate(e, 1);
+        e.step().unwrap();
+        ingest(e, "seed", vec![raw(BASE, 20.0), raw(BASE + SECOND, 10.0)]);
+        e.step().unwrap();
+        e.submit(
+            "admin",
+            "rebind",
+            Request::Activate {
+                plan: rebound.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(e.step().unwrap().unwrap().staged_blocks, 0);
+        e.submit(
+            "admin",
+            "redefine",
+            Request::Activate {
+                plan: redefined.clone(),
+            },
+        )
+        .unwrap();
+    }
+
+    let pinned = engine.snapshot().unwrap();
+    let rows = pinned.readings(TOTAL).unwrap();
+    assert_eq!(rows.len(), 2);
+    let before = feed(&engine);
+    assert!(
+        engine
+            .step_at_commit(|| Err(Error::Execution("abort commit".into())))
+            .is_err()
+    );
+    assert_eq!(engine.snapshot().unwrap().epoch, pinned.epoch);
+    assert_eq!(feed(&engine), before);
+
+    let report = engine.step().unwrap().unwrap();
+    ordinary.step().unwrap();
+    assert_eq!(report.staged_blocks, 1);
+    assert!(
+        report
+            .executions
+            .iter()
+            .any(|execution| { execution.operator == "building" && execution.changed_rows > 0 })
+    );
+    assert_eq!(pinned.readings(TOTAL).unwrap(), rows);
+    let current = engine.snapshot().unwrap().readings(TOTAL).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].data, Value::new(15.0));
+    assert_eq!(current[0].revision, report.epoch);
+    assert_eq!(feed(&engine), feed(&ordinary));
+    drop(engine);
+
+    let db = duckdb::Connection::open(&path).unwrap();
+    let stream: String = db
+        .query_row(
+            "SELECT stream FROM staged_blocks WHERE epoch=?",
+            [report.epoch],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stream, R);
+    drop(db);
+    let reopened = open();
+    assert_eq!(
+        reopened.snapshot().unwrap().readings(TOTAL).unwrap(),
+        current
+    );
+    assert_eq!(feed(&reopened), feed(&ordinary));
+    assert!(reopened.step().unwrap().is_none());
+}
+
+#[test]
 fn staged_rebuild_matches_memory_and_reopens_across_seals() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("staged.duckdb");

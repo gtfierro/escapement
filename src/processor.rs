@@ -28,6 +28,8 @@ struct Control {
 #[derive(Clone, Default, Serialize)]
 pub struct ProcessorStats {
     pub completed_epochs: u64,
+    /// Successful epochs that published staged activation blocks.
+    pub staged_activations: u64,
     pub failed_attempts: u64,
     pub requests: u64,
     pub source_mutations: u64,
@@ -462,6 +464,7 @@ fn drive(
             Ok(Some(report)) => {
                 let stats = &mut state.stats;
                 stats.completed_epochs += 1;
+                stats.staged_activations += u64::from(report.staged_blocks != 0);
                 stats.requests += report.requests as u64;
                 stats.source_mutations += report.source_mutations as u64;
                 stats.changes += report.changes as u64;

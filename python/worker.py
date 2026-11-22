@@ -143,6 +143,21 @@ def main(module=None):
     # One process evaluates every affected group of an operator for an epoch.
     for index in range(int(sys.argv[3])):
         context = json.loads((directory / f"context-{index}.json").read_text())
+        if "declarations" in context:
+            declarations = context.pop("declarations")
+            windows = context.get("sequence", context)["windows"]
+            for window in windows:
+                for i, span in enumerate(window["inputs"]):
+                    decl = declarations[span["declaration"]]
+                    window["inputs"][i] = {
+                        "context": decl["context"].copy(),
+                        "role": decl["role"],
+                        "span_end_ns": span["span_end_ns"],
+                        "span_start_ns": span["span_start_ns"],
+                        "stream": decl["stream"],
+                        "valid_from": decl["valid_from"],
+                        "valid_to": decl["valid_to"],
+                    }
         with ipc.open_file(directory / f"input-{index}.arrow") as reader:
             frame = pl.from_arrow(reader.read_all())
         ports = sorted(context["operator"]["outputs"])

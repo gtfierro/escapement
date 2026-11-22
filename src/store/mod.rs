@@ -17,6 +17,8 @@ mod duckdb;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod seal;
+#[cfg(test)]
+mod sqlite_experiment;
 pub(crate) mod stage;
 use archive::Archive;
 use seal::{PreparedSeal, SealPlan};

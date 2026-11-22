@@ -1,156 +1,109 @@
-# Epochs
+# Execution model
 
-The previous chapters described what one epoch computes. This one describes
-the epoch itself: how requests get into it, how its results become visible
-all at once, and what happens when it fails.
+A **gateway** collects thermometer readings and sends them to Escapement.
+A **dashboard** reads the results and displays the room temperature.
+Escapement already has the room's [plan](model.md), which says to take one
+mean for each ten-second bucket.
 
-## Requests and receipts
+The dashboard starts with a mean of **25** for the bucket starting at 0 s.
+It reads a **snapshot**, a view of the rows from one numbered publication,
+or **epoch**. Request 3 corrects thermometer B at 2 s from 30 to 10.
+Epoch 2 applies the correction and publishes a mean of **15**.
 
-All input arrives as a **request**. There are two kinds:
+## How the components work together
 
-| Request | Carries | Python |
-| --- | --- | --- |
-| Mutations | up to 10,000 puts and deletes on source keys, or deletes of a time range | `engine.ingest(source, request_id, mutations)` |
-| Activation | a complete plan | `engine.activate(request_id, plan)` |
+Escapement runs inside the host application. Its **store** reads and
+writes the DuckDB file. One correction passes through three stages.
 
-Submitting a request validates it, writes it to the **inbox**, and returns
-a **receipt** with its request sequence.
+1. **Admit.** The store appends the request to the **inbox**, the ordered
+   log in DuckDB. The gateway gets a receipt after that write commits.
+2. **Evaluate.** The **epoch driver** takes a batch from the inbox and starts
+   from the last snapshot. The **scheduler** uses the plan to find affected
+   windows and order their operators. The **executor** runs their functions.
+   The work updates a **candidate** in memory.
+3. **Publish.** The store commits the derived changes and records how far the
+   batch got in the inbox. Escapement then makes the new snapshot available.
 
-A receipt means **accepted**: the request is durable and will be applied, even
-after a crash. It does not mean **applied**: readers cannot see it yet.
+```{figure} ../_generated/diagrams/execution-architecture.svg
+:label: fig-execution-architecture
+:alt: In the host process, Escapement's store admits the gateway's correction to the DuckDB inbox. The epoch driver takes the request, the scheduler selects work, and the executor computes the new mean. A second store transaction records epoch 2 and the new mean in the same file. After commit, the dashboard can read the new snapshot.
 
-Making a request durable costs a database commit, which takes milliseconds
-however small the request. Requests submitted together share one: concurrent
-`ingest` calls are written in one transaction, and `engine.ingest_many(source,
-requests)` submits several requests at once. Each request still gets the
-receipt, or the error, it would get alone. An activation is always written in
-a transaction of its own.
+The same store handles admission and publication. The scheduler and executor work on the candidate between those transactions.
+```
 
-## Retries are safe
+[Architecture and data flow](architecture.md) shows the records and state
+each component handles.
 
-Each request has a **retry identity**, `(source, request_id)`. Resending the
-same payload under it returns the original receipt and stores nothing new.
-A gateway can resend a batch until it gets a receipt, without risk of applying
-it twice. Reusing an identity for a different payload is an error.
+## Accept the correction
 
-## Two frontiers
+The inbox already holds the plan (request 1) and the first two readings
+(request 2). The gateway submits B's correction as request 3.
 
-The engine tracks two positions in the inbox:
+Escapement gives the gateway **receipt 3** once request 3 is durable. The
+dashboard still reads 25.
 
-- **accepted**: the last receipt issued, and
-- **applied**: the last receipt included in a published epoch.
+```{figure} ../_generated/diagrams/inbox-admission.svg
+:label: fig-inbox-admission
+:alt: The gateway sends a correction. The DuckDB inbox shows request 1 with the room plan, request 2 with the first readings, and the new request 3 correcting B to 10. Escapement returns receipt 3.
 
-Requests between them are **pending**. `max_pending_requests` caps how many
-there may be; beyond it, submission fails and the writer must back off.
+Request 3 is stored and ready to process.
+```
 
 ## Inside one epoch
 
-`step()` turns the oldest pending requests into one publication, in five
-stages. [](#fig-epoch-pipeline) follows B's correction.
+Call `step()` to process a batch, or use `start()` to let the driver check
+for work in the background. For epoch 2, the batch contains request 3.
 
-```{figure} ../_generated/diagrams/epoch-pipeline.svg
-:label: fig-epoch-pipeline
-:alt: Five stages left to right, each with the relation it produces. Take prefix reads pending request 3, put B at 2s equals 10. Apply shows candidate rows A 20, B 10 highlighted, and a stale mean 25, with changed keys B at 2s. Evaluate shows mean recomputed to 15 and changed keys B at 2s and mean at 0s. Diff shows four signed changes, minus and plus for B and for mean. Commit appends the mean of 15, records epoch 2, and sets applied to 3 in one DuckDB transaction. Request 3 stays in the log. A rule marks stages one to four as private and stage five as visible.
+The candidate starts with epoch 1's rows. Applying request 3 changes B to
+10. The scheduler selects the ten-second window containing B. The
+executor runs the room mean function on A = 20 and B = 10. The result,
+15, becomes the candidate's room mean.
 
-The five stages, with the rows each produces. Stages 1–4 work on a private
-copy; readers still see epoch 1. Stage 5 is one transaction.
+```{figure} ../_generated/diagrams/epoch-evaluation.svg
+:label: fig-epoch-evaluation
+:alt: The epoch 1 snapshot and request 3 feed the candidate for epoch 2. Escapement applies the request, reads 20 and 10, and computes a candidate mean of 15.
+
+The candidate holds the corrected reading and its new mean. Readers can still open epoch 1.
 ```
 
-1. **Take a prefix.** Read up to `epoch_requests` (default 128) pending
-   requests in inbox order. Always a contiguous prefix, so "applied through
-   #3" fully describes the epoch's input.
-2. **Apply.** Copy the published snapshot (cheap; see
-   [storage](storage.md#in-memory-snapshots-share-structure)) and apply each
-   request in order. Within the prefix, the last write to a key wins and the
-   last plan wins. Record every changed key.
-3. **Evaluate.** Run the plan's DAG over the copy
-   ([incremental evaluation](incremental.md), [scheduling](plans.md#running-the-dag)).
-4. **Diff.** For each changed key, compare old and new rows. Emit `−old, +new`
-   where they differ. A key that changed and changed back emits nothing.
-5. **Commit.** DuckDB appends the new derived versions, records the epoch and
-   any plan, and advances the applied frontier in one transaction. Then the
-   engine swaps in the new snapshot. A file-backed store keeps the applied
-   source requests until their epoch is sealed.
+## What gets committed
+
+**Publication** is when the candidate becomes readable. In one DuckDB
+transaction, Escapement records the new mean and marks epoch 2 as having
+**applied through** request 3. The source correction is already stored in
+the inbox. The applied sequence tells Escapement which stored requests
+are part of the published result.
+
+```{figure} ../_generated/diagrams/epoch-publication.svg
+:label: fig-epoch-publication
+:alt: The epoch 2 candidate goes through a DuckDB commit that records the new mean and applies through request 3. The held epoch 1 snapshot still has B equal to 30 and mean 25. A new snapshot has B equal to 10 and mean 15.
+
+A new snapshot sees the corrected reading and its mean together.
+```
 
 ## What readers see
 
-Readers never see stages 1–4. [](#fig-epoch-timeline) shows why, with one lane
-per kind of state.
+The dashboard can keep reading its epoch 1 snapshot or take a fresh
+snapshot from epoch 2. `read_after(receipt)` waits for a snapshot that
+includes the specified request. To consume replacements in order, use
+the [change feed](storage.md#following-the-engine).
 
-```{figure} ../_generated/diagrams/epoch.svg
-:label: fig-epoch-timeline
-:alt: A timeline with lanes for durable requests, private workspace, what new reads see, and request frontiers. While request 3 is accepted and computing, the private lane holds B 10 and mean 15 but readers still see epoch 1 with B 30 and mean 25. Across the commit rule, readers see epoch 2 and the applied frontier moves from 2 to 3.
-
-Visibility across a commit. Accepting request #3 moves the accepted frontier
-at once. The private copy changes while readers still see epoch 1. Only the
-commit changes what readers see, together with the applied frontier.
-```
-
-A **snapshot** is one published epoch, frozen: every stream's rows, the active
-plan, and the applied frontier. Every read through one snapshot comes from the
-same epoch, however many publish afterwards. Reading the mean and its alarm
-from one snapshot can never pair a new mean with an old alarm.
-
-To read your own write, wait on its receipt:
-
-```python
-receipt = engine.ingest("gateway", "fix-1", [Mutation.put("urn:sensor:b", 2 * SECOND, 10.0)])
-snapshot = engine.read_after(receipt, timeout=5.0)
-assert snapshot.value("urn:room:r:mean", 0) == 15.0
-```
-
-`read_after` waits for some epoch whose applied frontier covers the receipt. It
-never runs computation itself; something else must drive epochs.
-
-## Who drives epochs
-
-Epochs run only when something calls `step()`.
-
-| Driver | Use for |
-| --- | --- |
-| `engine.step()` | tests, batch jobs, replays. Returns a report, or `None` if nothing is pending. |
-| `engine.start()` → `Processor` | services. A background thread steps whenever work is pending. |
-
-One epoch runs at a time, and one driver may own an engine. Ingestion and reads
-continue while an epoch computes, so a slow function delays publication but not
-acceptance.
+The driver fixes the batch before evaluation. If request 4 arrives during
+epoch 2, the store can admit it while the scheduler and executor work.
+Epoch 2 still applies through request 3. The driver can take request 4 in
+the next epoch.
 
 ## Failure and recovery
 
-There is one commit point, so recovery has only two cases: the epoch committed,
-or it did not.
+If the process exits before publication, the candidate is discarded and the
+requests stay pending. After a successful commit, reopening restores the
+published state and resumes after the applied sequence.
 
-| What happens | Effect | What to do |
-| --- | --- | --- |
-| A function raises, times out, or returns bad rows | its outputs and downstream outputs are retained and marked failed or blocked; independent branches publish | fix the cause, then `processor.retry()`, change its input, or activate corrected code |
-| A database commit fails | nothing is published; requests remain pending | repair storage, then retry |
-| A request is invalid | rejected at submission; no receipt | fix and resubmit |
-| Crash before commit | the private copy is lost; state and inbox are intact | reopen; the same prefix runs again |
-| Crash after commit | the epoch is durable | reopen; nothing to redo |
-| A gateway resends | same retry identity, same receipt | nothing |
+Under the default failure policy, a function error keeps the last successful
+outputs of that operator and its downstream branch. The snapshot records the
+failure. The epoch can still publish source changes and healthy results. A
+storage commit failure leaves the requests pending. See
+[status and reports](../reference/operations.md#status-and-reports).
 
-Replaying an unfinished epoch gives the same result, because functions are pure
-and their inputs come from committed rows. No worker holds state that would
-need saving.
-
-The trade-off is freshness: raw readings and healthy results advance while
-failed branches keep older values. The snapshot's `failures` map records that
-difference. A blocked consumer never runs on stale inputs. Recovery rebuilds
-the affected branch from current inputs, including changes and deletions made
-while it was blocked, and clears its failure status on success.
-
-The older all-or-nothing evaluation policy is available with
-`isolate_failures=False`; under that policy a function error holds the whole
-inbox until it is repaired.
-
-## What an epoch costs
-
-Each report splits an epoch into `prepare` (read the prefix), `compute` (apply,
-evaluate, diff), and `publish` (the transaction). Compute grows with the changed
-keys and the groups they touch. In DuckDB, publish grows with the derived
-versions and provenance written.
-Rebindings and definition changes are the exception: they scan the affected
-history once.
-
-Next: [storage and history](storage.md) covers what the commit writes and how to
-read it back.
+Next, see how [operators feed one another](plans.md) or how
+[DuckDB stores the inbox](inbox.md).

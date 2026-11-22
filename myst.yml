@@ -3,32 +3,30 @@ project:
   id: escapement
   title: Escapement
   description: A small engine for keeping derived sensor streams correct as data and metadata change.
-  # Number figures across the whole book, as in a paper, so cross-chapter
-  # references are unambiguous.
   numbering:
     figure:
       continue: true
   toc:
     - file: docs/index.md
-    - title: Concepts
+    - file: docs/concepts/model.md
+    - file: docs/concepts/epochs.md
+    - file: docs/tutorials/first-soft-sensor.md
+    - title: System design
       children:
-        - file: docs/concepts/model.md
+        - file: docs/concepts/architecture.md
+        - file: docs/concepts/inbox.md
+        - file: docs/concepts/plans.md
+        - file: docs/concepts/incremental.md
+        - file: docs/concepts/storage.md
+    - title: Operators and windows
+      children:
         - file: docs/concepts/operators.md
         - file: docs/concepts/windows.md
-        - file: docs/concepts/incremental.md
         - file: docs/concepts/sequential.md
-        - file: docs/concepts/plans.md
-        - file: docs/concepts/epochs.md
-        - file: docs/concepts/storage.md
-    - title: Guide
+    - title: Guides
       children:
         - file: docs/guide/using-the-engine.md
-    - title: Tutorials
-      children:
-        - file: docs/tutorials/first-soft-sensor.md
         - file: docs/tutorials/live-dataflow.md
-    - title: How-to guides
-      children:
         - file: benchmarks/README.md
           title: Run load experiments
         - file: docs/how-to/build-the-book.md
@@ -38,13 +36,6 @@ project:
         - file: docs/reference/operations.md
         - file: docs/reference/functions.md
         - file: docs/reference/rust-and-cli.md
-    - title: Design
-      children:
-        - file: CORE.md
-          title: The semantic core
-        - file: docs/design/intended-use.md
-        - file: docs/design/future-work.md
-        - file: docs/design/repository-map.md
   exclude:
     - .agents/**
     - .venv/**

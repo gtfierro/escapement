@@ -1,0 +1,94 @@
+// Read each column immediately after the event at its top.
+canvas page 600 300
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param blue: Color = #e5eff9
+param green: Color = #e8f2ef
+param pale: Color = #f0f4f8
+rectangle background fill:paper stroke:none
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:19 line-height:23
+style_set header use:cell fill:pale font-weight:bold
+style_set changed use:cell fill:blue font-weight:bold
+style_set data use:cell fill:green
+style_set heading fill:none stroke:none color:ink font-weight:bold font-size:20
+
+define Cell(target: Box, content: Text) {
+  label target content
+  style target use:cell
+}
+
+rectangle time_label use:heading
+label time_label Execution order
+table timeline {
+  columns 1.45 1 1 1 1.1
+  row timeline_field timeline_start timeline_admit timeline_overlap timeline_commit
+  row timeline_accepted timeline_accepted_start timeline_accepted_admit timeline_accepted_overlap timeline_accepted_commit
+  row timeline_evaluation timeline_evaluation_start timeline_evaluation_admit timeline_evaluation_overlap timeline_evaluation_commit
+  row timeline_applied timeline_applied_start timeline_applied_admit timeline_applied_overlap timeline_applied_commit
+  row timeline_snapshot timeline_snapshot_start timeline_snapshot_admit timeline_snapshot_overlap timeline_snapshot_commit
+  row timeline_mean timeline_mean_start timeline_mean_admit timeline_mean_overlap timeline_mean_commit
+}
+constraint timeline_size {
+  timeline.width == 552
+  timeline.height == 6 * 34
+}
+use Cell(timeline_field, "Event")
+style timeline_field use:header
+use Cell(timeline_start, "Start")
+style timeline_start use:header
+use Cell(timeline_admit, "Receipt 3")
+style timeline_admit use:header
+use Cell(timeline_overlap, "Receipt 4")
+style timeline_overlap use:header
+use Cell(timeline_commit, "Publish E2")
+style timeline_commit use:header
+use Cell(timeline_accepted, "Accepted")
+style timeline_accepted use:header
+use Cell(timeline_accepted_start, "2")
+use Cell(timeline_accepted_admit, "3")
+style timeline_accepted_admit use:changed
+use Cell(timeline_accepted_overlap, "4")
+style timeline_accepted_overlap use:changed
+use Cell(timeline_accepted_commit, "4")
+use Cell(timeline_evaluation, "Evaluating")
+style timeline_evaluation use:header
+use Cell(timeline_evaluation_start, "—")
+use Cell(timeline_evaluation_admit, "—")
+use Cell(timeline_evaluation_overlap, "Request 3")
+style timeline_evaluation_overlap use:data
+use Cell(timeline_evaluation_commit, "—")
+use Cell(timeline_applied, "Applied")
+style timeline_applied use:header
+use Cell(timeline_applied_start, "2")
+use Cell(timeline_applied_admit, "2")
+use Cell(timeline_applied_overlap, "2")
+use Cell(timeline_applied_commit, "3")
+style timeline_applied_commit use:changed
+use Cell(timeline_snapshot, "Latest epoch")
+style timeline_snapshot use:header
+use Cell(timeline_snapshot_start, "1")
+use Cell(timeline_snapshot_admit, "1")
+use Cell(timeline_snapshot_overlap, "1")
+use Cell(timeline_snapshot_commit, "2")
+style timeline_snapshot_commit use:changed
+use Cell(timeline_mean, "Room mean")
+style timeline_mean use:header
+use Cell(timeline_mean_start, "25")
+use Cell(timeline_mean_admit, "25")
+use Cell(timeline_mean_overlap, "25")
+use Cell(timeline_mean_commit, "15")
+style timeline_mean_commit use:data
+
+column composition {
+  items time_label timeline
+  gap 17
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  time_label.width == timeline.width
+  time_label.height == 26
+}

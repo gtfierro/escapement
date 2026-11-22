@@ -1,0 +1,89 @@
+// Native and Python functions receive the same logical group. The host
+// uses a process boundary for Python and validates the returned files.
+canvas page 604 468
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param blue: Color = #e5eff9
+param green: Color = #e8f2ef
+param frame: Color = #f7f9fb
+rectangle background fill:paper stroke:none
+rectangle bounds fill:none stroke:none
+rectangle host_frame fill:frame stroke:line stroke-width:1.2
+rectangle process_frame fill:frame stroke:line stroke-width:1.2
+style_set heading fill:none stroke:none color:ink font-weight:bold font-size:20
+style_set data fill:green stroke:line stroke-width:1.2 color:ink font-size:19 line-height:24
+style_set action fill:blue stroke:ink stroke-width:1.4 corner-radius:8 color:ink font-size:18 line-height:24
+
+rectangle host_title use:heading
+label host_title Host process
+rectangle worker_title use:heading
+label worker_title Python process
+rectangle group use:data
+label group Group from the scheduler\nRows + bounds + declared inputs
+rectangle native use:action
+label native Native function\nUse grouped rows
+rectangle encode use:action
+label encode Rust executor\nWrite Arrow + context
+rectangle worker use:action
+label worker Python worker\nRead files\nRun function\nWrite outputs
+rectangle decode use:action
+label decode Rust executor\nValidate outputs
+rectangle output use:data
+label output Output rows return to scheduler
+
+row dispatch {
+  items native encode
+  gap 20
+}
+column inputs {
+  items host_title group
+  gap 10
+}
+column flow {
+  items inputs dispatch decode output
+  gap 29
+  align right decode
+}
+column worker_process {
+  items worker_title worker
+  gap 9
+}
+constraint layout {
+  pack(host_frame, flow, padding: 11)
+  pack(process_frame, worker_process, padding: 9)
+  pack(bounds, host_frame, process_frame)
+  center(bounds, page)
+  center(background, bounds)
+  background.width == page.width
+  background.height == page.height
+  process_frame.left == host_frame.right + 34
+  worker.center.y == (encode.center.y + decode.center.y) * 0.5
+  same_width(host_title, group, output, dispatch, flow)
+  host_title.height == 24
+  group.height == 57
+  output.height == 40
+  same_height(native, encode, decode)
+  native.width == 162
+  native.height == 61
+  same_width(encode, decode)
+  encode.width == 175
+  same_width(worker_title, worker)
+  worker.width == 145
+  worker_title.height == 24
+  worker.height == 123
+}
+edge native_dispatch group.south(?) -> native.north
+edge python_dispatch group.south(?) -> encode.north
+edge job encode.east -> worker.west(?)
+edge result worker.west(?) -> decode.east
+edge decode_result decode.south -> output.north(?)
+edge native_result native.south -> output.north(?)
+constraint ports {
+  native_dispatch.start.x == native.center.x
+  python_dispatch.start.x == encode.center.x
+  job.end.y == encode.center.y
+  result.start.y == decode.center.y
+  native_result.end.x == native.center.x
+  decode_result.end.x == decode.center.x
+}

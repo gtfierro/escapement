@@ -61,7 +61,7 @@ pub struct Limits {
     pub max_input_rows: usize,
     pub max_output_rows: usize,
     pub max_groups_per_operator: usize,
-    /// Stage full activations of independent pointwise or fixed operators
+    /// Stage new or redefined independent pointwise or fixed operators
     /// on file-backed DuckDB stores.
     pub stage_rebuilds: bool,
     /// Record wall-clock phases of one independent operator's epoch work.
@@ -85,7 +85,7 @@ impl Default for Limits {
             max_input_rows: 1_000_000,
             max_output_rows: 1_000_000,
             max_groups_per_operator: 100_000,
-            stage_rebuilds: false,
+            stage_rebuilds: true,
             profile_operator: None,
             seal_policy: Some(SealPolicy::default()),
         }
@@ -358,12 +358,15 @@ impl Engine {
     /// definition under an existing version, or conflicting stream ownership.
     pub fn preview(&self, mut plan: Plan) -> Result<PlanPreview> {
         normalize_plan(&mut plan)?;
-        let snapshot = {
+        let (snapshot, can_stage) = {
             let mut store = self.store()?;
             store.check_activation(&plan)?;
-            store.snapshot.clone()
+            (
+                store.snapshot.clone(),
+                self.limits.stage_rebuilds && store.supports_sealing(),
+            )
         };
-        scheduler::preview(&snapshot, plan, &self.limits)
+        scheduler::preview(&snapshot, plan, &self.limits, can_stage)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -524,33 +527,17 @@ impl Engine {
                 Request::ApplyRefresh { id } => refresh = Some(id),
             }
         }
-        if activated {
+        let activation = if activated {
             store::cached::activate(&old, &mut candidate);
-        }
-        let rebuild = staging.as_ref().filter(|_| {
-            self.limits.stage_rebuilds
-                && activated
-                && refresh.is_none()
-                && candidate
-                    .plan
-                    .as_ref()
-                    .is_some_and(|plan| scheduler::rebuild::eligible(&old, plan))
-        });
-        if rebuild.is_none()
-            && activated
-            && let Some(plan) = &candidate.plan
-        {
-            // Redefined and removed operators lose their outputs, which also
-            // handles changed ports and bucket geometry without stale keys.
-            for stream in scheduler::cleared_streams(old.plan.as_deref(), plan) {
-                if let Some(rows) = candidate.streams.remove(&stream) {
-                    delta
-                        .entry(stream)
-                        .or_default()
-                        .extend(rows.keys().collect::<Result<Vec<_>>>()?);
-                }
-            }
-        }
+            scheduler::prepare_activation(
+                &old,
+                &mut candidate,
+                &mut delta,
+                staging.as_ref().filter(|_| self.limits.stage_rebuilds),
+            )?
+        } else {
+            None
+        };
         let refreshed = if let Some(id) = &refresh {
             let staging = staging
                 .as_ref()
@@ -576,11 +563,15 @@ impl Engine {
             limits,
             progress: &self.progress,
         };
-        let result = if let Some(staging) = rebuild {
-            scheduler::rebuild::evaluate(&old, candidate, delta, context, staging)
-        } else {
-            scheduler::evaluate(&old, candidate, delta, context, &self.execution_pool, retry)
-        };
+        let result = scheduler::evaluate(
+            &old,
+            candidate,
+            delta,
+            context,
+            &self.execution_pool,
+            retry,
+            activation,
+        );
         let mut evaluated = match result {
             Ok(evaluated) => evaluated,
             Err(error) => {
@@ -602,6 +593,7 @@ impl Engine {
                     .iter()
                     .map(|block| block.changes)
                     .sum::<usize>(),
+            staged_blocks: evaluated.staged.len(),
             peak_workers: evaluated.peak_workers,
             requests: request_count,
             source_mutations,

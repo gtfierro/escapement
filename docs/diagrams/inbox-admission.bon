@@ -1,0 +1,70 @@
+// The logical inbox, shown in request order.
+canvas page 552 374
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param code_fill: Color = #e5eff9
+param selected_fill: Color = #dce9f6
+param inbox_width: Length = 504
+param row_height: Length = 38
+rectangle background fill:paper stroke:none
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:20 align:left padding:12
+style_set heading use:cell fill:ink stroke:ink color:paper font-weight:bold
+style_set action fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8 color:ink font-size:20 line-height:27
+
+define Cell(target: Box, content: Text) {
+  label target content
+  style target use:cell
+}
+
+rectangle gateway use:action
+label gateway Gateway sends a correction\nReplace B at 2 s with 10
+rectangle inbox_label use:heading
+label inbox_label Inbox · stored in DuckDB
+rectangle receipt use:cell align:center
+label receipt Receipt 3
+
+table inbox_rows {
+  columns 1 3.2
+  row id_header content_header
+  row plan_id plan_content
+  row first_id first_content
+  row correction_id correction_content
+}
+use Cell(id_header, "Request")
+use Cell(content_header, "Contents")
+use Cell(plan_id, "1")
+use Cell(plan_content, "Set the room plan")
+use Cell(first_id, "2")
+use Cell(first_content, "A at 1 s = 20 · B at 2 s = 30")
+use Cell(correction_id, "3")
+use Cell(correction_content, "Replace B at 2 s with 10")
+style id_header font-weight:bold
+style content_header font-weight:bold
+style correction_id fill:selected_fill font-weight:bold
+style correction_content fill:selected_fill
+
+column inbox {
+  items inbox_label inbox_rows
+  gap 0
+}
+column composition {
+  items gateway inbox receipt
+  gap 30
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  same_width(inbox_label, inbox_rows)
+  inbox_label.width == inbox_width
+  inbox_label.height == row_height
+  inbox_rows.height == 4 * row_height
+  gateway.width == 330
+  gateway.height == 62
+  receipt.width == 180
+  receipt.height == 36
+}
+edge write gateway.south -> inbox_label.north
+edge ack inbox_rows.south -> receipt.north

@@ -62,8 +62,7 @@ Use measurement time to choose data. For example, "tank 3 is anoxic from
 
 Use epochs to audit. Each epoch records which requests it applied and which
 plan was active. Every read can be pinned to an epoch with
-`query(..., epoch=)`, `versions` or `epochs`. [](#fig-two-clocks) shows both
-clocks together.
+`query(..., epoch=)`, `versions` or `epochs`. See [measurement time and epochs](../concepts/model.md#two-clocks).
 
 ## How an epoch works
 
@@ -76,7 +75,7 @@ An epoch takes up to `epoch_requests` requests from the inbox. It then:
 4. Compares the results with the stored rows.
 5. Commits the differences in one transaction.
 
-[](#fig-epoch-pipeline) shows one epoch in detail.
+[Follow one correction through an epoch](../concepts/epochs.md#inside-one-epoch).
 
 The committed differences form the **change feed**. Read it with
 `changes(epoch, ordinal)`. The cursor is exclusive. Each row has a weight: +1

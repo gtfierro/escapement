@@ -1,0 +1,73 @@
+// The epoch starts from two inputs: published rows and one request.
+canvas page 552 463
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8b9aaa
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param column_width: Length = 238
+rectangle background fill:paper stroke:none
+rectangle candidate_frame fill:paper stroke:line stroke-width:1.15
+style_set data fill:state_fill stroke:line stroke-width:1.2 color:ink font-size:20 line-height:27
+style_set disk fill:ink stroke:ink color:paper font-size:20 font-weight:bold
+style_set title fill:none stroke:none color:ink font-size:20 font-weight:bold
+style_set action fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8 color:ink font-size:20 line-height:27
+
+rectangle previous use:data
+label previous Snapshot · epoch 1\nB = 30 · room mean = 25
+rectangle inbox_label use:disk
+label inbox_label Inbox
+rectangle request use:data fill:paper
+label request Request 3\nReplace B at 2 s with 10
+
+rectangle candidate_title use:title
+label candidate_title Epoch 2 · candidate in memory
+rectangle apply use:action
+label apply Apply request 3
+rectangle compute use:action
+label compute Compute the room mean\n(20 + 10) / 2 = 15
+rectangle inputs use:data
+label inputs A at 1 s = 20 · B at 2 s = 10
+rectangle result use:data
+label result B = 10 · room mean = 15
+
+column inbox {
+  items inbox_label request
+  gap 0
+}
+row starting_point {
+  items previous inbox
+  gap 28
+}
+column candidate {
+  items candidate_title apply inputs compute result
+  gap 22
+}
+column composition {
+  items starting_point candidate_frame
+  gap 38
+}
+constraint layout {
+  center(composition, page)
+  center(background, composition)
+  background.width == page.width
+  background.height == page.height
+  pack(candidate_frame, candidate, padding: 10)
+  same_width(previous, inbox_label, request)
+  previous.width == column_width
+  previous.height == inbox.height
+  inbox_label.height == 30
+  request.height == 56
+  same_width(candidate_title, apply, inputs, compute, result)
+  candidate_title.width == 342
+  candidate_title.height == 22
+  apply.height == 37
+  inputs.height == 37
+  compute.height == 60
+  result.height == 37
+}
+edge start previous.south -> candidate_frame.north(0.3)
+edge take request.south -> candidate_frame.north(0.7)
+edge rows apply.south -> inputs.north
+edge evaluate inputs.south -> compute.north
+edge stage compute.south -> result.north

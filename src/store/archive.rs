@@ -223,6 +223,27 @@ pub(crate) struct SealedBlock {
 }
 
 impl SealedBlock {
+    /// Keys with a version (including tombstones) written in this epoch.
+    pub(crate) fn changed_slots(&self, epoch: u64) -> impl Iterator<Item = Result<Slot>> + '_ {
+        self.summary
+            .groups
+            .iter()
+            .enumerate()
+            .filter(move |(_, summary)| (summary.first_epoch..=summary.last_epoch).contains(&epoch))
+            .flat_map(move |(index, _)| match self.load_group(index) {
+                Ok(rows) => rows
+                    .iter()
+                    .filter_map(|(slot, history)| {
+                        history
+                            .versions()
+                            .any(|(version, _)| version.since == epoch)
+                            .then_some(Ok(*slot))
+                    })
+                    .collect(),
+                Err(error) => vec![Err(error)],
+            })
+    }
+
     pub(super) fn new(
         path: PathBuf,
         cache: Arc<BlockCache>,
@@ -420,27 +441,9 @@ impl Archive {
                 .iter()
                 .filter(move |(_, through)| epoch <= **through)
                 .flat_map(move |(day, _)| {
-                    let block = &self.streams[stream][day];
-                    block
-                        .summary
-                        .groups
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, summary)| {
-                            (summary.first_epoch..=summary.last_epoch).contains(&epoch)
-                        })
-                        .flat_map(move |(index, _)| match block.load_group(index) {
-                            Ok(rows) => rows
-                                .iter()
-                                .filter_map(|(slot, history)| {
-                                    history
-                                        .versions()
-                                        .any(|(version, _)| version.since == epoch)
-                                        .then_some(Ok((stream.as_str(), *slot)))
-                                })
-                                .collect(),
-                            Err(error) => vec![Err(error)],
-                        })
+                    self.streams[stream][day]
+                        .changed_slots(epoch)
+                        .map(move |slot| Ok((stream.as_str(), slot?)))
                 })
         })
     }
