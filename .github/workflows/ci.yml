@@ -24,7 +24,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
-  # Must match EMBEDDED_VERSION in tests/postgres.rs; it keys the binary cache.
+  # Must match EMBEDDED_VERSION in tests/postgres.rs and in
+  # crates/store/tests/common/mod.rs; it keys the binary cache.
   POSTGRES_EMBEDDED_VERSION: "18.7.0"
 
 jobs:
@@ -73,7 +74,16 @@ jobs:
         # GitHub rate limit on its first download.
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked -- --include-ignored
+        run: cargo test --locked -p escapement-core -- --include-ignored
+      - name: Engine crates (geometry, series, store)
+        # Release: the store's tests run the bundled DuckDB, which is many
+        # times slower unoptimised. uv sync has already built it in release.
+        # The TimescaleDB tests are skipped here and run in their own job.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          cargo test --locked --release --all-features
+          -p escapement-geometry -p escapement-series -p escapement-store
       - name: Python binding tests
         run: >-
           uv run --locked python -m unittest -v
@@ -83,6 +93,42 @@ jobs:
         run: |
           cargo run --locked --example demo
           uv run --locked python examples/demo.py
+
+  timescale:
+    name: Store on TimescaleDB
+    runs-on: ubuntu-latest
+    services:
+      timescale:
+        # The image the build plan verified.
+        image: timescale/timescaledb-ha:pg18.4-ts2.28.3
+        env:
+          POSTGRES_PASSWORD: bench
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      ESCAPEMENT_TEST_TIMESCALE: postgresql://postgres:bench@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache embedded PostgreSQL
+        uses: actions/cache@v4
+        with:
+          path: ~/.theseus
+          key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
+      - name: Install the extension in the test database
+        run: psql "$ESCAPEMENT_TEST_TIMESCALE" -c "CREATE EXTENSION IF NOT EXISTS timescaledb"
+      - name: Store tests, with TimescaleDB
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo test --locked --release -p escapement-store
+      - name: Benchmark runs on a small fixture
+        run: >-
+          cargo run --locked --release -p escapement-store --bin escapement-store-bench --
+          --duckdb --timescale "$ESCAPEMENT_TEST_TIMESCALE" --streams 4 --days 15
 
   python-versions:
     name: Python ${{ matrix.python }}

@@ -1,4 +1,4 @@
-.PHONY: test lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
+.PHONY: test test-engine bench-store lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
 
 PYTHON_TESTS = python.test_bindings python.test_client python.test_benchmarks \
 	python.test_live_example python.test_provenance_graph
@@ -6,10 +6,25 @@ PYTHON_TESTS = python.test_bindings python.test_client python.test_benchmarks \
 # The CI test job: Rust (with an embedded PostgreSQL), Python bindings, demos.
 test:
 	uv sync --locked
-	cargo test --locked -- --include-ignored
+	cargo test --locked -p escapement-core -- --include-ignored
+	$(MAKE) test-engine
 	uv run --locked python -m unittest $(PYTHON_TESTS)
 	cargo run --locked --example demo
 	uv run --locked python examples/demo.py
+
+# The engine crates. The store's TimescaleDB tests run when
+# ESCAPEMENT_TEST_TIMESCALE names a database with the extension installed,
+# and print that they were skipped otherwise.
+test-engine:
+	cargo test --locked --release --all-features \
+		-p escapement-geometry -p escapement-series -p escapement-store
+
+# The store benchmark on the full fixture. Name the servers with
+# BENCH_TIMESCALE and BENCH_POSTGRES (a database without the extension).
+bench-store:
+	cargo run --locked --release -p escapement-store --bin escapement-store-bench -- --duckdb \
+		$(if $(BENCH_TIMESCALE),--timescale $(BENCH_TIMESCALE)) \
+		$(if $(BENCH_POSTGRES),--postgres $(BENCH_POSTGRES))
 
 # The CI lint job.
 lint:

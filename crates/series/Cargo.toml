@@ -1,0 +1,28 @@
+[package]
+name = "escapement-series"
+description = "The storage interface of the Escapement engine: versions, snapshots, an in-memory reference store and the contract tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+escapement-geometry = { path = "../geometry" }
+# The version DuckDB uses, so record batches pass between them.
+arrow-array = "=60.1.0"
+arrow-schema = "=60.1.0"
+thiserror = "2"
+# Only for the contract suite, which other crates run against their stores.
+proptest = { version = "1", optional = true }
+
+[features]
+# The contract suite every implementation of `Store` must pass.
+contract = ["dep:proptest"]
+
+[dev-dependencies]
+proptest = "1"
+# The crate's own tests run the contract against the reference store.
+escapement-series = { path = ".", features = ["contract"] }

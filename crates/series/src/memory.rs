@@ -1,0 +1,319 @@
+//! The reference store: every version of every key in an ordered map.
+
+use crate::batch::{
+    EdgeRow, Extent, Reading, Version, edges_batch, extent_batch, readings_batch, versions_batch,
+};
+use crate::changes::Changes;
+use crate::error::{Error, Result};
+use crate::store::{Edge, End, Store, changed_from_touched, check_feed, check_publish, check_read};
+use crate::types::{Epoch, Key, NewStream, StreamId, StreamInfo, Value};
+use arrow_array::RecordBatch;
+use escapement_geometry::{Interval, IntervalSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
+
+#[derive(Clone, Debug)]
+struct Held {
+    value: Value,
+    since: Epoch,
+    until: Option<Epoch>,
+}
+
+impl Held {
+    fn current_at(&self, epoch: Epoch) -> bool {
+        self.since <= epoch && self.until.is_none_or(|u| u > epoch)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    published: Epoch,
+    retention: Epoch,
+    streams: BTreeMap<StreamId, StreamInfo>,
+    /// Each key's versions, oldest first.
+    versions: BTreeMap<Key, Vec<Held>>,
+}
+
+impl Inner {
+    fn value_at(&self, key: &Key, epoch: Epoch) -> Option<&Value> {
+        self.versions
+            .get(key)?
+            .iter()
+            .find(|h| h.current_at(epoch))
+            .map(|h| &h.value)
+    }
+
+    fn readings(&self, epoch: Epoch, stream: StreamId, interval: Interval) -> Vec<Reading> {
+        if interval.is_empty() {
+            return Vec::new();
+        }
+        self.versions
+            .range(Key::new(stream, interval.start)..Key::new(stream, interval.end))
+            .filter_map(|(key, held)| {
+                let h = held.iter().find(|h| h.current_at(epoch))?;
+                Some(Reading {
+                    stream: key.stream,
+                    time: key.time,
+                    value: h.value.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn all_streams(&self) -> BTreeSet<StreamId> {
+        self.versions.keys().map(|k| k.stream).collect()
+    }
+}
+
+/// The reference implementation of [`Store`]. Written to be obviously right,
+/// not fast; it holds every version in memory and saves nothing.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    inner: RwLock<Inner>,
+}
+
+impl MemoryStore {
+    /// An empty store, at epoch 0.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn checked(&self, epoch: Epoch) -> Result<std::sync::RwLockReadGuard<'_, Inner>> {
+        let inner = self.read();
+        check_read(epoch, inner.published, inner.retention)?;
+        Ok(inner)
+    }
+}
+
+impl Store for MemoryStore {
+    fn published(&self) -> Result<Epoch> {
+        Ok(self.read().published)
+    }
+
+    fn retention(&self) -> Result<Epoch> {
+        Ok(self.read().retention)
+    }
+
+    fn streams(&self) -> Result<Vec<StreamInfo>> {
+        Ok(self.read().streams.values().cloned().collect())
+    }
+
+    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
+        let inner = self.read();
+        Ok(names
+            .iter()
+            .map(|name| {
+                inner
+                    .streams
+                    .values()
+                    .find(|s| s.name == *name)
+                    .map(|s| s.id)
+            })
+            .collect())
+    }
+
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
+        let inner = self.checked(epoch)?;
+        let mut rows: BTreeMap<Key, Value> = BTreeMap::new();
+        for &(stream, interval) in requests {
+            for r in inner.readings(epoch, stream, interval) {
+                rows.insert(r.key(), r.value);
+            }
+        }
+        let rows: Vec<Reading> = rows
+            .into_iter()
+            .map(|(k, value)| Reading {
+                stream: k.stream,
+                time: k.time,
+                value,
+            })
+            .collect();
+        Ok(readings_batch(&rows))
+    }
+
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
+        let inner = self.checked(epoch)?;
+        let mut rows = Vec::new();
+        for (i, edge) in requests.iter().enumerate() {
+            let mut found = inner.readings(epoch, edge.stream, edge.interval);
+            if edge.end == End::Newest {
+                found.reverse();
+            }
+            let request =
+                u32::try_from(i).map_err(|_| Error::Invalid("too many requests".into()))?;
+            rows.extend(
+                found
+                    .into_iter()
+                    .take(usize::try_from(edge.limit).unwrap_or(usize::MAX))
+                    .map(|reading| EdgeRow { request, reading }),
+            );
+        }
+        Ok(edges_batch(&rows))
+    }
+
+    fn extent(
+        &self,
+        epoch: Epoch,
+        streams: Option<&[StreamId]>,
+        interval: Interval,
+    ) -> Result<RecordBatch> {
+        let inner = self.checked(epoch)?;
+        let streams: BTreeSet<StreamId> = match streams {
+            Some(s) => s.iter().copied().collect(),
+            None => inner.all_streams(),
+        };
+        let rows: Vec<Extent> = streams
+            .into_iter()
+            .filter_map(|stream| {
+                let found = inner.readings(epoch, stream, interval);
+                Some(Extent {
+                    stream,
+                    count: found.len() as u64,
+                    first: found.first()?.time,
+                    last: found.last()?.time,
+                })
+            })
+            .collect();
+        Ok(extent_batch(&rows))
+    }
+
+    fn changed(
+        &self,
+        streams: &[StreamId],
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<Vec<IntervalSet>> {
+        let inner = self.read();
+        check_feed(after, through, inner.published, inner.retention)?;
+        let touched = |e: Epoch| after < e && e <= through;
+        Ok(streams
+            .iter()
+            .map(|&stream| {
+                changed_from_touched(
+                    inner
+                        .versions
+                        .range(Key::new(stream, i64::MIN)..=Key::new(stream, i64::MAX))
+                        .filter(|(_, held)| {
+                            held.iter()
+                                .any(|h| touched(h.since) || h.until.is_some_and(touched))
+                        })
+                        .map(|(k, _)| k.time),
+                )
+            })
+            .collect())
+    }
+
+    fn versions(
+        &self,
+        through: Epoch,
+        streams: Option<&[StreamId]>,
+        interval: Interval,
+        after: Option<Epoch>,
+    ) -> Result<RecordBatch> {
+        let inner = self.read();
+        match after {
+            Some(after) => check_feed(after, through, inner.published, inner.retention)?,
+            None => check_read(through, inner.published, inner.retention)?,
+        }
+        let wanted: Option<BTreeSet<StreamId>> = streams.map(|s| s.iter().copied().collect());
+        let mut rows = Vec::new();
+        for (key, held) in &inner.versions {
+            if !interval.contains(key.time)
+                || wanted.as_ref().is_some_and(|w| !w.contains(&key.stream))
+            {
+                continue;
+            }
+            for h in held {
+                if h.since > through {
+                    continue;
+                }
+                let until = h.until.filter(|&u| u <= through);
+                let fresh = match after {
+                    None => true,
+                    Some(a) => h.since > a || until.is_some_and(|u| u > a),
+                };
+                if fresh {
+                    rows.push(Version {
+                        stream: key.stream,
+                        time: key.time,
+                        value: h.value.clone(),
+                        since: h.since,
+                        until,
+                    });
+                }
+            }
+        }
+        Ok(versions_batch(&rows))
+    }
+
+    fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        check_publish(epoch, inner.published, changes)?;
+        // Check everything before changing anything.
+        let mut ids: BTreeSet<StreamId> = inner.streams.keys().copied().collect();
+        let mut names: BTreeSet<&str> = inner.streams.values().map(|s| s.name.as_str()).collect();
+        for s in streams {
+            if !ids.insert(s.id) || !names.insert(&s.name) {
+                return Err(Error::StreamExists {
+                    id: s.id,
+                    name: s.name.clone(),
+                });
+            }
+        }
+        for (key, change) in changes.iter() {
+            if !ids.contains(&key.stream) {
+                return Err(Error::UnknownStream(key.stream));
+            }
+            if let Some(value) = &change.after {
+                value.check()?;
+            }
+            if inner.value_at(key, inner.published) != change.before.as_ref() {
+                return Err(Error::Conflict(format!(
+                    "stream {} at {} does not hold the value the changes expect",
+                    key.stream, key.time
+                )));
+            }
+        }
+        for s in streams {
+            inner.streams.insert(s.id, s.clone());
+        }
+        for (key, change) in changes.iter() {
+            let held = inner.versions.entry(*key).or_default();
+            if let Some(current) = held.iter_mut().find(|h| h.until.is_none()) {
+                current.until = Some(epoch);
+            }
+            if let Some(value) = &change.after {
+                held.push(Held {
+                    value: value.clone(),
+                    since: epoch,
+                    until: None,
+                });
+            }
+        }
+        inner.published = epoch;
+        Ok(())
+    }
+
+    fn prune(&self, before: Epoch) -> Result<()> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if before > inner.published {
+            return Err(Error::NotPublished {
+                epoch: before,
+                published: inner.published,
+            });
+        }
+        if before <= inner.retention {
+            return Ok(());
+        }
+        for held in inner.versions.values_mut() {
+            held.retain(|h| h.until.is_none_or(|u| u > before));
+        }
+        inner.versions.retain(|_, held| !held.is_empty());
+        inner.retention = before;
+        Ok(())
+    }
+}

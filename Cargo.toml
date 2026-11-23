@@ -15,8 +15,8 @@ categories = ["database-implementations", "science"]
 include = ["/src/**", "/python/worker.py", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [workspace]
-members = ["bindings/python"]
-default-members = ["."]
+members = ["bindings/python", "crates/geometry", "crates/series", "crates/store"]
+default-members = [".", "crates/geometry", "crates/series", "crates/store"]
 resolver = "3"
 
 # One version for the crate and the Python wheel; pyproject.toml reads it from
