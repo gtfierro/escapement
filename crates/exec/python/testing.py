@@ -9,6 +9,7 @@ the tests of isolation. "pids", when set, is a file each such function
 appends its process id to.
 """
 
+import math
 import os
 import subprocess
 import sys
@@ -28,9 +29,9 @@ def summary_value(anchor, parameters, rows, inputs):
     for i, (role, stream, t, v, text) in enumerate(rows):
         x = v if v is not None else float(len(text.encode())) * 3.0
         s += float(i + 1) * (bounded(t) + x + float(len(role.encode())) + float(len(stream.encode())) * 0.25)
-    for j, (cs, ce, vf, vt, rs, re, context, port) in enumerate(inputs):
+    for j, (cs, ce, rs, re, context, port) in enumerate(inputs):
         s += float(j + 1) * 0.125 * (
-            bounded(cs) + bounded(ce) + bounded(vf) * 0.5 + bounded(vt) * 0.25
+            bounded(cs) + bounded(ce)
             + bounded(rs) + bounded(re) + float(len(context.encode()))
             + (1.0 if port is not None else 0.0))
     return s
@@ -62,7 +63,7 @@ def summary(rows, context):
     listed = list(zip(rows["role"].to_list(), rows["stream"].to_list(),
                       rows["time"].dt.epoch("ns").to_list(), rows["value"].to_list(),
                       rows["text"].to_list()))
-    inputs = [(i["covers_ns"][0], i["covers_ns"][1], i["valid_from_ns"], i["valid_to_ns"],
+    inputs = [(i["covers_ns"][0], i["covers_ns"][1],
                i["reads_ns"][0], i["reads_ns"][1], i["context"], i.get("port"))
               for i in context["inputs"]]
     s = summary_value(context["anchor_ns"], len(parameters), listed, inputs)
@@ -84,7 +85,7 @@ def summary_vectorized(rows, context):
     inputs = context["inputs"]
     inputs_by = {}
     for key in zip(inputs["instance"].to_list(), ns(inputs, "anchor"), ns(inputs, "covers_start"),
-                   ns(inputs, "covers_end"), ns(inputs, "valid_from"), ns(inputs, "valid_to"),
+                   ns(inputs, "covers_end"),
                    ns(inputs, "reads_start"), ns(inputs, "reads_end"),
                    inputs["context"].to_list()):
         inputs_by.setdefault(key[:2], []).append((*key[2:], None))
@@ -135,3 +136,18 @@ def running(rows, context):
         total = min(total, float(cap))
     start = context["body_ns"][0]
     return {p: frame(start, total * 2.0 if p == "p1" else total) for p in parameters["ports"]}
+
+
+def signed(rows, context):
+    count, latest = 0, None
+    for role, v in zip(rows["role"].to_list(), rows["value"].to_list()):
+        if role == "prev":
+            latest = v
+        else:
+            count += 1
+    if latest is not None and latest == 0.0 and math.copysign(1.0, latest) < 0:
+        v = 1.0
+    else:
+        v = -0.0 if count % 2 == 1 else 0.0
+    start = context["body_ns"][0]
+    return {p: frame(start, v) for p in context["parameters"]["ports"]}

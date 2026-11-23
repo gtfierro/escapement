@@ -83,7 +83,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           cargo test --locked --release --all-features
-          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec
+          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair
       - name: Python binding tests
         run: >-
           uv run --locked python -m unittest -v

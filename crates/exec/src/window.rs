@@ -15,6 +15,10 @@ use std::collections::BTreeMap;
 /// what the window reads, or a port an own-ports role reads. A window has
 /// every such input, including those with no readings in it, so that a
 /// function can tell a silent sensor from a missing one.
+///
+/// A window sees a binding only as far as it reads: `covers`, not the
+/// binding's whole span. The dirty rule re-evaluates a window when what it
+/// reads is rebound, and a span's ends beyond that are not.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Input {
     /// The role.
@@ -24,8 +28,6 @@ pub struct Input {
     pub stream: String,
     /// The binding's context; empty for a port.
     pub context: String,
-    /// The binding's span, `[valid_from, valid_to)`; every time for a port.
-    pub span: Interval,
     /// What the window reads from the role.
     pub reads: Interval,
     /// The part of `reads` the input covers: `reads ∩ span`.
@@ -87,7 +89,6 @@ pub(crate) fn bound(prepared: &Prepared, instance: &str, t: Time) -> (Vec<Readin
                 role: name.to_owned(),
                 stream: b.stream.clone(),
                 context: b.context.clone(),
-                span: b.span,
                 reads,
                 covers: cover,
                 port: None,
@@ -150,7 +151,6 @@ pub(crate) fn own_inputs(context: &Context, instance: &str, t: Time) -> Vec<Inpu
                 role: name.to_owned(),
                 stream: outputs[port].clone(),
                 context: String::new(),
-                span: Interval::ALL,
                 reads,
                 covers: reads,
                 port: Some(port.clone()),

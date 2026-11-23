@@ -131,6 +131,51 @@ impl Changes {
         set
     }
 
+    /// The changes to `streams` alone, on the same base.
+    pub fn restrict(&self, streams: &BTreeSet<StreamId>) -> Changes {
+        let mut keys = BTreeMap::new();
+        for &stream in streams {
+            keys.extend(
+                self.range(stream, Interval::ALL)
+                    .map(|(k, c)| (*k, c.clone())),
+            );
+        }
+        Changes {
+            base: self.base,
+            keys,
+        }
+    }
+
+    /// Replaces the changes to `streams` with those `other` makes to them.
+    /// Refuses `other` on another base, or with changes to other streams.
+    pub fn replace(&mut self, streams: &BTreeSet<StreamId>, other: &Changes) -> Result<()> {
+        if other.base != self.base {
+            return Err(Error::Invalid(format!(
+                "changes on top of epoch {} cannot replace changes on top of epoch {}",
+                other.base, self.base
+            )));
+        }
+        if let Some((key, _)) = other
+            .keys
+            .iter()
+            .find(|(k, _)| !streams.contains(&k.stream))
+        {
+            return Err(Error::Invalid(format!(
+                "a change to stream {} is not among the streams replaced",
+                key.stream.0
+            )));
+        }
+        for &stream in streams {
+            let keys: Vec<Key> = self.range(stream, Interval::ALL).map(|(k, _)| *k).collect();
+            for key in keys {
+                self.keys.remove(&key);
+            }
+        }
+        self.keys
+            .extend(other.keys.iter().map(|(k, c)| (*k, c.clone())));
+        Ok(())
+    }
+
     /// The keys and intervals `ops` touch: a point for each put, the
     /// interval of each delete. To apply `ops`, read the published readings
     /// there.
@@ -254,6 +299,30 @@ mod tests {
                 value: Value::Number(x),
             })
             .collect()
+    }
+
+    #[test]
+    fn restricting_and_replacing_streams() {
+        let t = StreamId(9);
+        let mut c = Changes::new(2);
+        let other = |s: StreamId, time: i64, x: f64| Op::Put {
+            stream: s,
+            time,
+            value: Value::Number(x),
+        };
+        c.apply_rows(&[put(1, 1.0), put(2, 2.0), other(t, 1, 3.0)], &[])
+            .unwrap();
+        let only_s = c.restrict(&[S].into());
+        assert_eq!(only_s.len(), 2);
+        assert_eq!(only_s.base(), 2);
+        let mut replacement = Changes::new(2);
+        replacement.apply_rows(&[put(5, 5.0)], &[]).unwrap();
+        c.replace(&[S].into(), &replacement).unwrap();
+        let keys: Vec<Key> = c.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, [Key::new(S, 5), Key::new(t, 1)]);
+        // Changes to a stream not replaced, or on another base, are refused.
+        assert!(c.replace(&[t].into(), &replacement).is_err());
+        assert!(c.replace(&[S].into(), &Changes::new(3)).is_err());
     }
 
     #[test]

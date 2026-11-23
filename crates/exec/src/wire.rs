@@ -12,7 +12,7 @@
 //! - `windows`: instance, anchor, body_start, body_end, direct, and each
 //!   window's slices of the other two tables (rows_start, rows_end,
 //!   inputs_start, inputs_end), sorted by instance and anchor.
-//! - `inputs`: window, role, stream, context, valid_from, valid_to,
+//! - `inputs`: window, role, stream, context,
 //!   reads_start, reads_end, covers_start, covers_end, port, latest; each
 //!   window's inputs in order, null where an end is unbounded.
 //! - `rows`: window, role, stream, time, value, text; each window's
@@ -223,8 +223,6 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
             "context",
             strings(inputs.iter().map(|(_, i, _)| i.context.as_str()).collect()),
         ),
-        ("valid_from", end(|i| i.span.start)),
-        ("valid_to", end(|i| i.span.end)),
         ("reads_start", end(|i| i.reads.start)),
         ("reads_end", end(|i| i.reads.end)),
         ("covers_start", end(|i| i.covers.start)),

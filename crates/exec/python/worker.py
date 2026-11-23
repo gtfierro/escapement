@@ -261,6 +261,12 @@ def failure(kind, message):
     return {"kind": kind, "message": message}
 
 
+def kept(old, new):
+    """`old` if it equals `new`, numbers by ==, as storage keeps a stored
+    value that a write equals; `new` otherwise. Each is (number, text)."""
+    return old if old == new else new
+
+
 def raised(e):
     return excerpt("".join(traceback.format_exception(e)))
 
@@ -290,11 +296,9 @@ class Run:
 
     def input(self, j):
         c = self.inputs
-        vf, vt = c["valid_from"][j], c["valid_to"][j]
         rs, re = c["reads_start"][j], c["reads_end"][j]
         cs, ce = c["covers_start"][j], c["covers_end"][j]
         d = {"role": c["role"][j], "stream": c["stream"][j], "context": c["context"][j],
-             "valid_from": dt(vf), "valid_from_ns": vf, "valid_to": dt(vt), "valid_to_ns": vt,
              "reads": [dt(rs), dt(re)], "reads_ns": [rs, re],
              "covers": [dt(cs), dt(ce)], "covers_ns": [cs, ce]}
         if c["port"][j] is not None:
@@ -350,7 +354,7 @@ class Run:
 
     def own_view(self, state, own_inputs):
         """What the own-ports inputs read of `state`: (role, stream, time,
-        value key) for each row, the value compared by its bits."""
+        value key) for each row, numbers compared by ==, as storage does."""
         view = []
         for j in own_inputs:
             c = self.inputs
@@ -362,7 +366,7 @@ class Run:
                 lo = max(lo, hi - 1)
             for k in range(lo, hi):
                 v, text = values[k]
-                key = ("n", v.hex()) if v is not None else ("t", text)
+                key = ("n", v) if v is not None else ("t", text)
                 view.append((c["role"][j], c["stream"][j], times[k], key, v, text))
         return view
 
@@ -403,7 +407,10 @@ class Run:
             for port in read_ports:
                 times, values = state[port]
                 lo, hi = bisect_left(times, start), bisect_left(times, end)
-                new = sorted((t, (v, x)) for p, t, v, x in out if p == port)
+                # As storage replaces a body: a row equal to the one there
+                # keeps the value there.
+                there = dict(zip(times[lo:hi], values[lo:hi]))
+                new = sorted((t, kept(there.get(t), (v, x))) for p, t, v, x in out if p == port)
                 times[lo:hi] = [t for t, _ in new]
                 values[lo:hi] = [v for _, v in new]
             evaluated.append(anchor)
@@ -423,7 +430,7 @@ class Run:
         }).hstack(frame.drop("window"))
         rows = times(tagged(rows), ["anchor", "time"])
         inputs = times(tagged(inputs).drop("port", "latest"),
-                       ["anchor", "valid_from", "valid_to", "reads_start", "reads_end",
+                       ["anchor", "reads_start", "reads_end",
                         "covers_start", "covers_end"])
         windows = times(windows.select("instance", "anchor", "body_start", "body_end"),
                         ["anchor", "body_start", "body_end"])

@@ -17,12 +17,13 @@ pub enum Value {
     Text(String),
 }
 
-/// Numbers are equal when their bits are, as the store compares a write
-/// with the stored value: `-0.0` differs from `0.0`.
+/// Numbers are equal by `==`, as the store compares a write with the
+/// stored value: `-0.0` equals `0.0`. Values are finite, so equality is an
+/// equivalence.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
+            (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             _ => false,
         }
@@ -458,65 +459,66 @@ pub(crate) struct Prepared<'a> {
     pub stored: BTreeMap<(String, String), BTreeMap<Time, Value>>,
 }
 
+impl Context {
+    /// Of `windows`, those that exist, and of `rows`, those they read: what
+    /// a run of them may hold. A window exists when a driving role has a
+    /// reading in what it reads, or, at instant anchors, at its anchor, so
+    /// `rows` should hold every reading the windows' driving roles read.
+    ///
+    /// Refuses what a run refuses of its windows and rows, except a window
+    /// that does not exist and a row no window reads.
+    pub fn existing(
+        &self,
+        windows: &[WindowRef],
+        rows: Vec<InputRow>,
+    ) -> Result<(Vec<WindowRef>, Vec<InputRow>)> {
+        if windows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut prepared = Prepared {
+            context: self,
+            windows: Prepared::windows(self, windows)?,
+            rows: BTreeMap::new(),
+            stored: BTreeMap::new(),
+        };
+        for row in &rows {
+            prepared.read(row)?;
+            prepared.insert(row.clone())?;
+        }
+        let exists: Vec<WindowRef> = windows
+            .iter()
+            .filter(|w| crate::window::exists(&prepared, &w.instance, w.anchor))
+            .cloned()
+            .collect();
+        prepared.windows.clear();
+        for w in &exists {
+            prepared
+                .windows
+                .entry(w.instance.clone())
+                .or_default()
+                .insert(w.anchor, w.direct);
+        }
+        let rows = rows
+            .into_iter()
+            .filter(|r| prepared.read(r).unwrap_or(false))
+            .collect();
+        Ok((exists, rows))
+    }
+}
+
 impl<'a> Prepared<'a> {
     /// Checks `run` against the rules of a run, and indexes it.
     pub fn new(run: &Run<'a>) -> Result<Self> {
         let context = run.context;
-        let template = context.template();
-        let window = &template.window;
-        if run.windows.is_empty() {
-            return Err(invalid("a run needs at least one window"));
-        }
-        let own = context.own_roles().next().is_some();
-        let mut windows: BTreeMap<String, BTreeMap<Time, bool>> = BTreeMap::new();
-        for w in &run.windows {
-            if context.instance(&w.instance).is_none() {
-                return Err(invalid(format!("no instance {:?}", w.instance)));
-            }
-            let allowed = match window.anchors_in(Interval::point(w.anchor)) {
-                Some(range) => range.contains(w.anchor),
-                None => w.anchor != Time::MIN && w.anchor != Time::MAX,
-            };
-            if !allowed {
-                return Err(invalid(format!(
-                    "{} is not an anchor of the template's windows",
-                    w.anchor
-                )));
-            }
-            if !w.direct && !own {
-                return Err(invalid(
-                    "only a template with an own-ports role may have windows that are not direct",
-                ));
-            }
-            let anchors = windows.entry(w.instance.clone()).or_default();
-            if anchors.insert(w.anchor, w.direct).is_some() {
-                return Err(invalid(format!(
-                    "window {}/{} appears twice",
-                    w.instance, w.anchor
-                )));
-            }
-        }
         let mut prepared = Self {
             context,
-            windows,
+            windows: Self::windows(context, &run.windows)?,
             rows: BTreeMap::new(),
             stored: BTreeMap::new(),
         };
         for row in input_rows(&run.rows)? {
             prepared.check_row(&row)?;
-            let key = (row.instance.clone(), row.role.clone(), row.stream.clone());
-            if prepared
-                .rows
-                .entry(key)
-                .or_default()
-                .insert(row.time, row.value)
-                .is_some()
-            {
-                return Err(invalid(format!(
-                    "two readings of {} in role {} for instance {} at {}",
-                    row.stream, row.role, row.instance, row.time
-                )));
-            }
+            prepared.insert(row)?;
         }
         let read_ports = context.read_ports();
         for row in output_rows(&run.stored)? {
@@ -549,10 +551,85 @@ impl<'a> Prepared<'a> {
         Ok(prepared)
     }
 
+    /// A run's windows, checked and indexed: each of an instance of the
+    /// context, at an anchor of the template, once, and direct unless the
+    /// template reads its own output.
+    fn windows(
+        context: &Context,
+        refs: &[WindowRef],
+    ) -> Result<BTreeMap<String, BTreeMap<Time, bool>>> {
+        let window = &context.template().window;
+        if refs.is_empty() {
+            return Err(invalid("a run needs at least one window"));
+        }
+        let own = context.own_roles().next().is_some();
+        let mut windows: BTreeMap<String, BTreeMap<Time, bool>> = BTreeMap::new();
+        for w in refs {
+            if context.instance(&w.instance).is_none() {
+                return Err(invalid(format!("no instance {:?}", w.instance)));
+            }
+            let allowed = match window.anchors_in(Interval::point(w.anchor)) {
+                Some(range) => range.contains(w.anchor),
+                None => w.anchor != Time::MIN && w.anchor != Time::MAX,
+            };
+            if !allowed {
+                return Err(invalid(format!(
+                    "{} is not an anchor of the template's windows",
+                    w.anchor
+                )));
+            }
+            if !w.direct && !own {
+                return Err(invalid(
+                    "only a template with an own-ports role may have windows that are not direct",
+                ));
+            }
+            let anchors = windows.entry(w.instance.clone()).or_default();
+            if anchors.insert(w.anchor, w.direct).is_some() {
+                return Err(invalid(format!(
+                    "window {}/{} appears twice",
+                    w.instance, w.anchor
+                )));
+            }
+        }
+        Ok(windows)
+    }
+
+    /// Indexes a row, refusing a second reading of one key.
+    fn insert(&mut self, row: InputRow) -> Result<()> {
+        let key = (row.instance.clone(), row.role.clone(), row.stream.clone());
+        if self
+            .rows
+            .entry(key)
+            .or_default()
+            .insert(row.time, row.value)
+            .is_some()
+        {
+            return Err(invalid(format!(
+                "two readings of {} in role {} for instance {} at {}",
+                row.stream, row.role, row.instance, row.time
+            )));
+        }
+        Ok(())
+    }
+
     /// A row must name an instance of the run, one of its bound roles and a
     /// stream bound to it in that role, and lie in what some window of the
     /// instance reads through such a binding.
     fn check_row(&self, row: &InputRow) -> Result<()> {
+        if self.read(row)? {
+            Ok(())
+        } else {
+            Err(invalid(format!(
+                "the reading of {} at {} for {}/{} is read by no window of the run",
+                row.stream, row.time, row.instance, row.role
+            )))
+        }
+    }
+
+    /// Whether some window reads `row`. Refuses a row for an instance with
+    /// no window, a role that is not bound, or a stream not bound to the
+    /// instance in that role.
+    fn read(&self, row: &InputRow) -> Result<bool> {
         let context = self.context;
         let Some(anchors) = self.windows.get(&row.instance) else {
             return Err(invalid(format!(
@@ -583,20 +660,17 @@ impl<'a> Prepared<'a> {
                 .window
                 .readers(&role, Interval::point(row.time));
             if anchors.range(readers.start..readers.end).next().is_some() {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(invalid(if bound {
-            format!(
-                "the reading of {} at {} for {}/{} is read by no window of the run",
-                row.stream, row.time, row.instance, row.role
-            )
+        if bound {
+            Ok(false)
         } else {
-            format!(
+            Err(invalid(format!(
                 "{} is not bound to {} in role {}",
                 row.stream, row.instance, row.role
-            )
-        }))
+            )))
+        }
     }
 
     /// Every window must exist: a driving role has a reading in what it

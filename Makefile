@@ -18,7 +18,7 @@ test:
 test-engine:
 	uv sync --locked
 	cargo test --locked --release --all-features \
-		-p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec
+		-p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair
 
 # The store benchmark on the full fixture. Name the servers with
 # BENCH_TIMESCALE and BENCH_POSTGRES (a database without the extension).

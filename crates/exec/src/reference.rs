@@ -227,14 +227,25 @@ fn own_instance(
         if let Err(message) = checked(prepared, t, &ports) {
             return failed(FailureKind::Invalid, message);
         }
+        // The body is replaced as storage would replace it: a row equal to
+        // the one there keeps the value there.
         let body = window.body(t);
         for port in &read_ports {
             let kept = state.get_mut(port).expect("a read port");
-            let replaced: Vec<Time> = kept.range(body.start..body.end).map(|(t, _)| *t).collect();
-            for time in replaced {
-                kept.remove(&time);
+            let mut replaced: BTreeMap<Time, Value> = kept
+                .range(body.start..body.end)
+                .map(|(t, v)| (*t, v.clone()))
+                .collect();
+            for time in replaced.keys() {
+                kept.remove(time);
             }
-            kept.extend(ports[port].iter().cloned());
+            for (time, value) in &ports[port] {
+                let value = match replaced.remove(time) {
+                    Some(old) if old == *value => old,
+                    _ => value.clone(),
+                };
+                kept.insert(*time, value);
+            }
         }
         evaluated.push(t);
         rows.extend(rows_of(instance, ports));

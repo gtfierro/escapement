@@ -793,6 +793,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapement-repair"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "escapement-exec",
+ "escapement-geometry",
+ "escapement-plan",
+ "escapement-repair",
+ "escapement-series",
+ "escapement-store",
+ "proptest",
+ "rayon",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "escapement-series"
 version = "0.1.0"
 dependencies = [

@@ -32,7 +32,7 @@ pub const HORIZON: Time = 100;
 /// The source streams.
 pub const STREAMS: usize = 4;
 
-/// The own-ports role of a [`Kind::Running`] template.
+/// The own-ports role of a [`Kind::Running`] or [`Kind::Signed`] template.
 pub const PREV: &str = "prev";
 
 /// Which test function a scenario's template calls.
@@ -44,6 +44,15 @@ pub enum Kind {
     Vectorized,
     /// [`running`], with an own-ports role.
     Running,
+    /// [`signed`], with an own-ports role.
+    Signed,
+}
+
+impl Kind {
+    /// Whether the template reads its own output through [`PREV`].
+    pub fn own(self) -> bool {
+        matches!(self, Self::Running | Self::Signed)
+    }
 }
 
 /// A plan with one template, and the readings of its sources.
@@ -109,6 +118,7 @@ fn span((kind, a, b): (u8, i64, i64)) -> Interval {
 fn value() -> impl Strategy<Value = Value> {
     prop_oneof![
         7 => (-80i32..80).prop_map(|k| Value::Number(f64::from(k) / 8.0)),
+        2 => prop_oneof![Just(Value::Number(0.0)), Just(Value::Number(-0.0))],
         1 => "[xy]{1,2}".prop_map(Value::Text),
     ]
 }
@@ -148,7 +158,7 @@ fn template(kind: Kind, window: Window, mut roles: Vec<RoleSpec>, own: (Reach, b
     } else {
         ["p0".into()].into()
     };
-    if kind == Kind::Running {
+    if kind.own() {
         let spec = RoleSpec {
             reach,
             driving: false,
@@ -160,6 +170,7 @@ fn template(kind: Kind, window: Window, mut roles: Vec<RoleSpec>, own: (Reach, b
         Kind::Summary => ("summary", Mode::PerWindow),
         Kind::Vectorized => ("summary_vectorized", Mode::Vectorized),
         Kind::Running => ("running", Mode::PerWindow),
+        Kind::Signed => ("signed", Mode::PerWindow),
     };
     Template {
         function: Function {
@@ -260,7 +271,7 @@ fn build(
                 }
             }
         }
-        if kind == Kind::Running {
+        if kind.own() {
             let mut times = BTreeSet::new();
             for (time, value) in outputs {
                 if window.owner(time).is_some() && times.insert(time) {
@@ -309,7 +320,6 @@ pub fn expected(
                 role: name.clone(),
                 stream: b.stream.clone(),
                 context: b.context.clone(),
-                span: b.span,
                 reads,
                 covers,
                 port: None,
@@ -478,7 +488,8 @@ impl Scenario {
 }
 
 /// `stored` with each evaluated window's body replaced by the output, on
-/// every port, for the instances that succeeded. Sorted.
+/// every port, for the instances that succeeded, as storage replaces it: a
+/// row equal to the stored one keeps the stored value. Sorted.
 pub fn apply(context: &Context, stored: &[OutputRow], result: &RunResult) -> Vec<OutputRow> {
     let window = &context.template().window;
     let mut rows: BTreeMap<(String, String, Time), Value> = stored
@@ -490,6 +501,7 @@ pub fn apply(context: &Context, stored: &[OutputRow], result: &RunResult) -> Vec
             )
         })
         .collect();
+    let before = rows.clone();
     for (instance, outcome) in &result.instances {
         if let crate::Outcome::Done { evaluated } = outcome {
             for &t in evaluated {
@@ -499,7 +511,12 @@ pub fn apply(context: &Context, stored: &[OutputRow], result: &RunResult) -> Vec
         }
     }
     for r in result.rows() {
-        rows.insert((r.instance, r.port, r.time), r.value);
+        let key = (r.instance, r.port, r.time);
+        let value = match before.get(&key) {
+            Some(old) if *old == r.value => old.clone(),
+            _ => r.value,
+        };
+        rows.insert(key, value);
     }
     rows.into_iter()
         .map(|((instance, port, time), value)| OutputRow {
@@ -509,6 +526,32 @@ pub fn apply(context: &Context, stored: &[OutputRow], result: &RunResult) -> Vec
             value,
         })
         .collect()
+}
+
+/// A row with its value exactly: a number by its bits, so that `-0.0` and
+/// `0.0` differ.
+pub type Exact = (String, String, Time, std::result::Result<u64, String>);
+
+/// `rows` compared exactly, sorted.
+pub fn exact(rows: &[OutputRow]) -> Vec<Exact> {
+    let mut exact: Vec<Exact> = rows
+        .iter()
+        .map(|r| {
+            let value = match &r.value {
+                Value::Number(x) => Ok(x.to_bits()),
+                Value::Text(t) => Err(t.clone()),
+            };
+            (r.instance.clone(), r.port.clone(), r.time, value)
+        })
+        .collect();
+    exact.sort();
+    exact
+}
+
+/// Scenarios of either kind that reads its own output.
+pub fn own_scenarios(instances: usize) -> impl Strategy<Value = Scenario> {
+    prop_oneof![Just(Kind::Running), Just(Kind::Signed)]
+        .prop_flat_map(move |kind| scenarios(kind, instances))
 }
 
 fn bounded(t: Time) -> f64 {
@@ -537,8 +580,6 @@ pub fn summary_value(call: &WindowCall) -> f64 {
             * 0.125
             * (bounded(input.covers.start)
                 + bounded(input.covers.end)
-                + bounded(input.span.start) * 0.5
-                + bounded(input.span.end) * 0.25
                 + bounded(input.reads.start)
                 + bounded(input.reads.end)
                 + input.context.len() as f64
@@ -596,10 +637,34 @@ pub fn running(call: &WindowCall, ports: &BTreeSet<String>) -> Ports {
         .collect()
 }
 
+/// Zero on every port, at the start of the body: `-0.0` when the window
+/// reads an odd number of rows through bound roles, `0.0` otherwise; but
+/// `1.0` when the latest row [`PREV`] reads is `-0.0`. It tells the two
+/// zeros apart, as storage does not, so a run that handed a later window a
+/// zero storage would not keep shows.
+pub fn signed(call: &WindowCall, ports: &BTreeSet<String>) -> Ports {
+    let count = call.rows.iter().filter(|r| r.role != PREV).count();
+    let latest = call.rows.iter().rfind(|r| r.role == PREV);
+    let negative_zero = latest
+        .and_then(|r| r.value.number())
+        .is_some_and(|x| x == 0.0 && x.is_sign_negative());
+    let v = if negative_zero {
+        1.0
+    } else if count % 2 == 1 {
+        -0.0
+    } else {
+        0.0
+    };
+    ports
+        .iter()
+        .map(|p| (p.clone(), vec![(call.body.start, Value::Number(v))]))
+        .collect()
+}
+
 /// A [`Reference`] with the test functions for a template with `ports`:
-/// `summary`, `summary_vectorized` and `running`.
+/// `summary`, `summary_vectorized`, `running` and `signed`.
 pub fn reference(ports: &BTreeSet<String>) -> Reference {
-    let (a, b, c) = (ports.clone(), ports.clone(), ports.clone());
+    let (a, b, c, d) = (ports.clone(), ports.clone(), ports.clone(), ports.clone());
     let summary_fn: PerWindow = Arc::new(move |call| {
         let raise_at = call.parameters.get("raise_at").and_then(Json::as_array);
         if raise_at.is_some_and(|at| at.iter().any(|t| t.as_i64() == Some(call.anchor))) {
@@ -611,6 +676,7 @@ pub fn reference(ports: &BTreeSet<String>) -> Reference {
         Ok(summary(call, &a))
     });
     let running_fn: PerWindow = Arc::new(move |call| Ok(running(call, &b)));
+    let signed_fn: PerWindow = Arc::new(move |call| Ok(signed(call, &d)));
     let vectorized_fn: Vectorized = Arc::new(move |calls| {
         let ports = &c;
         let mut out: RunPorts = ports.iter().map(|p| (p.clone(), Vec::new())).collect();
@@ -628,6 +694,7 @@ pub fn reference(ports: &BTreeSet<String>) -> Reference {
     Reference::new()
         .per_window(MODULE, "summary", summary_fn)
         .per_window(MODULE, "running", running_fn)
+        .per_window(MODULE, "signed", signed_fn)
         .vectorized(MODULE, "summary_vectorized", vectorized_fn)
 }
 

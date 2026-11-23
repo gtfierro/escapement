@@ -4,7 +4,7 @@
 //! named by `ESCAPEMENT_PYTHON`, with polars and pyarrow.
 
 use escapement_exec::testing::{
-    Kind, MODULE, Scenario, reference, scenarios, write_python_functions,
+    Kind, MODULE, Scenario, exact, own_scenarios, reference, scenarios, write_python_functions,
 };
 use escapement_exec::{
     Context, Error, FailureKind, InputRow, Mode, Outcome, OutputRow, Plan, Pool, Reloaded, Retired,
@@ -175,7 +175,7 @@ proptest! {
     /// Own ports and early cutoff, with random `direct` flags.
     #[test]
     fn own_ports_agree_with_the_reference(
-        s in scenarios(Kind::Running, 3),
+        s in own_scenarios(3),
         direct in prop::collection::vec(any::<bool>(), 200),
     ) {
         let windows: Vec<WindowRef> = s
@@ -187,7 +187,7 @@ proptest! {
         prop_assume!(!windows.is_empty());
         let (got, expected) = both(&s, windows, &s.stored);
         prop_assert_eq!(outcomes(&got), outcomes(&expected));
-        prop_assert_eq!(got.rows(), expected.rows());
+        prop_assert_eq!(exact(&got.rows()), exact(&expected.rows()));
     }
 }
 
@@ -807,7 +807,8 @@ fn concurrent_runs_get_the_references_results() {
                 let strategy = prop_oneof![
                     Just(Kind::Summary),
                     Just(Kind::Vectorized),
-                    Just(Kind::Running)
+                    Just(Kind::Running),
+                    Just(Kind::Signed)
                 ]
                 .prop_flat_map(|k| scenarios(k, 4));
                 for _ in 0..10 {
