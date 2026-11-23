@@ -40,8 +40,8 @@ pub use error::{Error, Result};
 pub use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 pub use memory::MemoryStore;
 pub use store::{
-    CHANGED_POINTS, Edge, End, LatestRequest, Store, changed_from_touched, check_feed,
-    check_publish, check_read,
+    CHANGED_POINTS, Edge, End, LatestRequest, Store, by_stream, changed_from_touched, check_feed,
+    check_prune, check_publish, check_read, check_versions,
 };
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
 

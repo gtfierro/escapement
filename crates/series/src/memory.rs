@@ -5,7 +5,10 @@ use crate::batch::{
 };
 use crate::changes::Changes;
 use crate::error::{Error, Result};
-use crate::store::{Edge, End, Store, changed_from_touched, check_feed, check_publish, check_read};
+use crate::store::{
+    Edge, End, Store, changed_from_touched, check_feed, check_prune, check_publish, check_read,
+    check_versions,
+};
 use crate::types::{Epoch, Key, NewStream, StreamId, StreamInfo, Value};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet};
@@ -124,14 +127,7 @@ impl Store for MemoryStore {
                 rows.insert(r.key(), r.value);
             }
         }
-        let rows: Vec<Reading> = rows
-            .into_iter()
-            .map(|(k, value)| Reading {
-                stream: k.stream,
-                time: k.time,
-                value,
-            })
-            .collect();
+        let rows: Vec<Reading> = rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect();
         Ok(readings_batch(&rows))
     }
 
@@ -215,10 +211,7 @@ impl Store for MemoryStore {
         after: Option<Epoch>,
     ) -> Result<RecordBatch> {
         let inner = self.read();
-        match after {
-            Some(after) => check_feed(after, through, inner.published, inner.retention)?,
-            None => check_read(through, inner.published, inner.retention)?,
-        }
+        check_versions(through, after, inner.published, inner.retention)?;
         let wanted: Option<BTreeSet<StreamId>> = streams.map(|s| s.iter().copied().collect());
         let mut rows = Vec::new();
         for (key, held) in &inner.versions {
@@ -252,7 +245,7 @@ impl Store for MemoryStore {
 
     fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        check_publish(epoch, inner.published, changes)?;
+        check_publish(epoch, inner.published, streams, changes)?;
         // Check everything before changing anything.
         let mut ids: BTreeSet<StreamId> = inner.streams.keys().copied().collect();
         let mut names: BTreeSet<&str> = inner.streams.values().map(|s| s.name.as_str()).collect();
@@ -300,13 +293,7 @@ impl Store for MemoryStore {
 
     fn prune(&self, before: Epoch) -> Result<()> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if before > inner.published {
-            return Err(Error::NotPublished {
-                epoch: before,
-                published: inner.published,
-            });
-        }
-        if before <= inner.retention {
+        if !check_prune(before, inner.published, inner.retention)? {
             return Ok(());
         }
         for held in inner.versions.values_mut() {

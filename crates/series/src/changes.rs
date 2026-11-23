@@ -2,6 +2,7 @@
 
 use crate::batch::{Reading, readings_rows};
 use crate::error::{Error, Result};
+use crate::store::by_stream;
 use crate::types::{Epoch, Key, StreamId, Value};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet, Time};
@@ -44,7 +45,8 @@ pub struct Change {
 /// starts from, its base.
 ///
 /// Only net effects are held: a key that ends the epoch with the value it had
-/// at the base is not in `Changes`, however often the epoch wrote it.
+/// at the base is not in `Changes`, however often the epoch wrote it. Every
+/// new value is finite: [`apply`](Self::apply) refuses any other.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Changes {
     base: Epoch,
@@ -165,10 +167,7 @@ impl Changes {
                 }
             }
         }
-        let mut touched: BTreeMap<StreamId, IntervalSet> = BTreeMap::new();
-        for (stream, interval) in Self::touched(ops) {
-            touched.entry(stream).or_default().insert(interval);
-        }
+        let touched = by_stream(Self::touched(ops));
         let inside = |key: &Key| {
             touched
                 .get(&key.stream)

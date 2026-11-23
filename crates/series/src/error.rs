@@ -60,11 +60,31 @@ pub enum Error {
 }
 
 impl Error {
-    /// A backend error from any error value.
+    /// A backend error from any error value. Its message includes the
+    /// value's causes: a database client's own message can be as little as
+    /// "db error", with the server's message in its source.
     pub fn backend(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Self::Backend(e.into())
+        Self::Backend(Box::new(Causes(e.into())))
     }
 }
+
+/// An error that prints its causes after its own message.
+#[derive(Debug)]
+struct Causes(Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for Causes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut cause = self.0.source();
+        while let Some(e) = cause {
+            write!(f, ": {e}")?;
+            cause = e.source();
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Causes {}
 
 impl From<arrow_schema::ArrowError> for Error {
     fn from(e: arrow_schema::ArrowError) -> Self {

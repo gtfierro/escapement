@@ -2,7 +2,7 @@
 //! installed.
 
 use crate::sql;
-use crate::{Gate, LAYOUT, Options, backend};
+use crate::{Gate, LAYOUT, Options, changed_sets, lock, mismatched, raced};
 use duckdb::arrow::array::{
     ArrayRef, Float64Builder, Int64Builder, StringBuilder, UInt32Builder, UInt64Builder,
 };
@@ -12,7 +12,8 @@ use escapement_series::batch::{
 };
 use escapement_series::{
     Changes, Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, RecordBatch, Result, Store,
-    StreamId, StreamInfo, StreamKind, changed_from_touched, check_feed, check_publish, check_read,
+    StreamId, StreamInfo, StreamKind, check_feed, check_prune, check_publish, check_read,
+    check_versions,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -20,7 +21,7 @@ use postgres::types::Type;
 use postgres::{Client, NoTls, Transaction};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The advisory lock class held by the store's owner; the key is derived
@@ -78,10 +79,6 @@ fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn quote(name: &str) -> String {
@@ -153,14 +150,14 @@ impl PostgresStore {
     /// needed. Refuses a schema another engine owns, one that holds other
     /// tables named `readings`, or a store of another layout version.
     pub fn open(url: &str, options: &Options) -> Result<Self> {
-        let mut client = Client::connect(url, NoTls).map_err(backend)?;
+        let mut client = Client::connect(url, NoTls).map_err(Error::backend)?;
         let schema = match &options.schema {
             Some(s) => s.clone(),
             None => client
                 .query_one("SELECT current_schema()", &[])
-                .map_err(backend)?
+                .map_err(Error::backend)?
                 .try_get::<_, Option<String>>(0)
-                .map_err(backend)?
+                .map_err(Error::backend)?
                 .ok_or_else(|| Error::Invalid("the connection has no current schema".into()))?,
         };
         client
@@ -168,13 +165,13 @@ impl PostgresStore {
                 "CREATE SCHEMA IF NOT EXISTS {s}; SET search_path TO {s}, public;",
                 s = quote(&schema)
             ))
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let owned: bool = client
             .query_one(
                 "SELECT pg_try_advisory_lock($1, hashtext(current_database() || '.' || $2))",
                 &[&LOCK_CLASS, &schema],
             )
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .get(0);
         if !owned {
             return Err(Error::Invalid(format!(
@@ -186,7 +183,7 @@ impl PostgresStore {
                 "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb')",
                 &[],
             )
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .get(0);
         let exists = |client: &mut Client, table: &str| -> Result<bool> {
             Ok(client
@@ -194,7 +191,7 @@ impl PostgresStore {
                     "SELECT to_regclass($1) IS NOT NULL",
                     &[&format!("{}.{table}", quote(&schema))],
                 )
-                .map_err(backend)?
+                .map_err(Error::backend)?
                 .get(0))
         };
         if !exists(&mut client, "store_state")? {
@@ -203,14 +200,14 @@ impl PostgresStore {
                     "schema {schema:?} holds tables that are not an Escapement store of layout {LAYOUT}"
                 )));
             }
-            let mut tx = client.transaction().map_err(backend)?;
+            let mut tx = client.transaction().map_err(Error::backend)?;
             tx.batch_execute(&tables(timescale, options))
-                .map_err(backend)?;
-            tx.commit().map_err(backend)?;
+                .map_err(Error::backend)?;
+            tx.commit().map_err(Error::backend)?;
         }
         let row = client
             .query_one("SELECT layout, published, retention FROM store_state", &[])
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let layout: i32 = row.get(0);
         if layout != LAYOUT {
             return Err(Error::Invalid(format!(
@@ -224,7 +221,7 @@ impl PostgresStore {
                  CREATE TEMP TABLE began (stream INTEGER, event_time BIGINT,
                      value DOUBLE PRECISION, text TEXT) ON COMMIT DELETE ROWS;",
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         Ok(Self {
             url: url.to_owned(),
             schema,
@@ -254,12 +251,12 @@ impl PostgresStore {
         let client = match lock(&self.pool).pop() {
             Some(c) => c,
             None => {
-                let mut c = Client::connect(&self.url, NoTls).map_err(backend)?;
+                let mut c = Client::connect(&self.url, NoTls).map_err(Error::backend)?;
                 c.batch_execute(&format!(
                     "SET search_path TO {}, public",
                     quote(&self.schema)
                 ))
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
                 c
             }
         };
@@ -269,10 +266,16 @@ impl PostgresStore {
         })
     }
 
-    fn read<T>(&self, epoch: Epoch, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+    /// Runs `f` in a [`snapshot`](Self::snapshot) once `check`, given the
+    /// published epoch and the retention point, passes, holding the gate
+    /// until it returns.
+    fn read<T>(
+        &self,
+        check: impl FnOnce(Epoch, Epoch) -> Result<()>,
+        f: impl FnOnce(&mut Client) -> Result<T>,
+    ) -> Result<T> {
         let _gate = self.gate.read();
-        check_read(
-            epoch,
+        check(
             self.published.load(Ordering::Acquire),
             self.retention.load(Ordering::Acquire),
         )?;
@@ -287,7 +290,7 @@ impl PostgresStore {
         let client = pooled.client();
         client
             .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let out = f(client);
         let end = client.batch_execute(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
         if end.is_err() {
@@ -295,7 +298,7 @@ impl PostgresStore {
             pooled.client = None;
         }
         let out = out?;
-        end.map_err(backend)?;
+        end.map_err(Error::backend)?;
         Ok(out)
     }
 
@@ -336,7 +339,7 @@ impl PostgresStore {
                  ORDER BY range_start_integer, hypertable_name",
                 &[&self.schema],
             )
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .iter()
             .map(|r| {
                 let status: i32 = r.get(3);
@@ -368,7 +371,7 @@ impl PostgresStore {
                     "SELECT compress_chunk($1::text::regclass, if_not_compressed => true)",
                     &[&chunks[i].name],
                 )
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             chunks[i].compressed = true;
             chunks[i].partial = false;
         }
@@ -410,11 +413,13 @@ impl PostgresStore {
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut client = lock(&self.owner);
-        check_publish(epoch, self.published.load(Ordering::Acquire), changes)?;
+        check_publish(
+            epoch,
+            self.published.load(Ordering::Acquire),
+            streams,
+            changes,
+        )?;
         let e = i64::try_from(epoch).map_err(|_| Error::Invalid("epoch exceeds BIGINT".into()))?;
-        for (_, value) in changes.began() {
-            value.check()?;
-        }
         // Compressed before the transaction: a failure leaves the epoch
         // unpublished, to try again.
         let chunks = if self.timescale {
@@ -425,32 +430,30 @@ impl PostgresStore {
         // Held from the first write into a compressed chunk until the epoch
         // is published.
         let mut _gate = None;
-        let mut tx = client.transaction().map_err(backend)?;
+        let mut tx = client.transaction().map_err(Error::backend)?;
         if self.timescale {
             // Recomputing ninety days of one stream replaces 129,600 rows;
             // TimescaleDB's default limit is 100,000.
             tx.batch_execute(
                 "SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0",
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         }
         let taken = tx
             .execute(
                 "UPDATE store_state SET published = $1 WHERE published = $2",
                 &[&e, &(e - 1)],
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         if taken != 1 {
-            return Err(Error::Conflict(
-                "another publisher changed the store".to_owned(),
-            ));
+            return Err(raced());
         }
         add_streams(&mut tx, streams)?;
         let altered: Vec<i32> = changes.streams().iter().map(|s| s.0 as i32).collect();
         if !altered.is_empty() {
             let present: Vec<i32> = tx
                 .query("SELECT id FROM streams WHERE id = ANY($1)", &[&altered])
-                .map_err(backend)?
+                .map_err(Error::backend)?
                 .iter()
                 .map(|r| r.get(0))
                 .collect();
@@ -499,7 +502,9 @@ impl PostgresStore {
                             "r.stream = {stream} AND r.event_time >= {} AND r.event_time < {}",
                             run.start, run.end
                         );
-                        moved += tx.execute(&move_rows(&within), &[]).map_err(backend)?;
+                        moved += tx
+                            .execute(&move_rows(&within), &[])
+                            .map_err(Error::backend)?;
                     } else {
                         let stretch = compressed.partition_point(|c| c.end <= run.start);
                         stretches.entry(stretch).or_default().push((stream, run));
@@ -510,25 +515,18 @@ impl PostgresStore {
             }
             for together in stretches.values() {
                 let within = sql::runs_predicate(together, "r.");
-                moved += tx.execute(&move_rows(&within), &[]).map_err(backend)?;
+                moved += tx
+                    .execute(&move_rows(&within), &[])
+                    .map_err(Error::backend)?;
             }
             if moved != ended {
-                return Err(Error::Conflict(format!(
-                    "{moved} stored readings match the {} keys the epoch alters, \
-                     where {ended} were expected",
-                    changes.len()
-                )));
+                return Err(mismatched(moved, changes));
             }
-            tx.execute(
-                &format!(
-                    "INSERT INTO readings SELECT stream, event_time, value, text, {e} FROM began"
-                ),
-                &[],
-            )
-            .map_err(backend)?;
+            tx.execute(&sql::insert_began(epoch), &[])
+                .map_err(Error::backend)?;
         }
         before_commit()?;
-        tx.commit().map_err(backend)?;
+        tx.commit().map_err(Error::backend)?;
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
@@ -550,16 +548,18 @@ impl Drop for PostgresStore {
 /// Loads the keys the epoch alters, and its new versions, into the
 /// temporary tables.
 fn load(tx: &mut Transaction<'_>, changes: &Changes) -> Result<()> {
-    let writer = tx.copy_in("COPY keys FROM STDIN BINARY").map_err(backend)?;
+    let writer = tx
+        .copy_in("COPY keys FROM STDIN BINARY")
+        .map_err(Error::backend)?;
     let mut keys = BinaryCopyInWriter::new(writer, &[Type::INT4, Type::INT8]);
     for (key, _) in changes.iter() {
         keys.write(&[&(key.stream.0 as i32), &key.time])
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
     }
-    keys.finish().map_err(backend)?;
+    keys.finish().map_err(Error::backend)?;
     let writer = tx
         .copy_in("COPY began FROM STDIN BINARY")
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     let mut began =
         BinaryCopyInWriter::new(writer, &[Type::INT4, Type::INT8, Type::FLOAT8, Type::TEXT]);
     for (key, value) in changes.began() {
@@ -570,28 +570,25 @@ fn load(tx: &mut Transaction<'_>, changes: &Changes) -> Result<()> {
                 &value.as_number(),
                 &value.as_text(),
             ])
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
     }
-    began.finish().map_err(backend)?;
-    tx.batch_execute("ANALYZE keys").map_err(backend)?;
+    began.finish().map_err(Error::backend)?;
+    tx.batch_execute("ANALYZE keys").map_err(Error::backend)?;
     Ok(())
 }
 
 /// Adds `streams`, refusing an id or name already taken.
 fn add_streams(tx: &mut Transaction<'_>, streams: &[NewStream]) -> Result<()> {
-    for (i, s) in streams.iter().enumerate() {
+    for s in streams {
         let id = s.id.0 as i32;
         let taken: i64 = tx
             .query_one(
                 "SELECT count(*) FROM streams WHERE id = $1 OR name = $2",
                 &[&id, &s.name],
             )
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .get(0);
-        let repeated = streams[..i]
-            .iter()
-            .any(|t| t.id == s.id || t.name == s.name);
-        if taken > 0 || repeated {
+        if taken > 0 {
             return Err(Error::StreamExists {
                 id: s.id,
                 name: s.name.clone(),
@@ -601,7 +598,7 @@ fn add_streams(tx: &mut Transaction<'_>, streams: &[NewStream]) -> Result<()> {
             "INSERT INTO streams VALUES ($1, $2, $3)",
             &[&id, &s.name, &s.kind.as_str()],
         )
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     }
     Ok(())
 }
@@ -617,14 +614,18 @@ struct ReadingColumns {
 
 impl ReadingColumns {
     fn push(&mut self, row: &BinaryCopyOutRow, offset: usize) -> Result<()> {
-        let stream: i32 = row.try_get(offset).map_err(backend)?;
+        let stream: i32 = row.try_get(offset).map_err(Error::backend)?;
         self.stream.append_value(stream as u32);
         self.time
-            .append_value(row.try_get(offset + 1).map_err(backend)?);
-        self.value
-            .append_option(row.try_get::<Option<f64>>(offset + 2).map_err(backend)?);
-        self.text
-            .append_option(row.try_get::<Option<&str>>(offset + 3).map_err(backend)?);
+            .append_value(row.try_get(offset + 1).map_err(Error::backend)?);
+        self.value.append_option(
+            row.try_get::<Option<f64>>(offset + 2)
+                .map_err(Error::backend)?,
+        );
+        self.text.append_option(
+            row.try_get::<Option<&str>>(offset + 3)
+                .map_err(Error::backend)?,
+        );
         Ok(())
     }
 
@@ -648,9 +649,9 @@ fn copy_out(
 ) -> Result<()> {
     let reader = client
         .copy_out(&format!("COPY ({query}) TO STDOUT BINARY"))
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     let mut rows = BinaryCopyOutIter::new(reader, types);
-    while let Some(row) = rows.next().map_err(backend)? {
+    while let Some(row) = rows.next().map_err(Error::backend)? {
         each(&row)?;
     }
     Ok(())
@@ -678,7 +679,7 @@ impl Store for PostgresStore {
         pooled
             .client()
             .query("SELECT id, name, kind FROM streams ORDER BY id", &[])
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .iter()
             .map(|r| {
                 Ok(StreamInfo {
@@ -693,51 +694,52 @@ impl Store for PostgresStore {
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
         let mut pooled = self.reader()?;
         let client = pooled.client();
-        let statement = client
-            .prepare("SELECT id FROM streams WHERE name = $1")
-            .map_err(backend)?;
-        names
+        let ids: BTreeMap<String, StreamId> = client
+            .query(
+                "SELECT name, id FROM streams WHERE name = ANY($1)",
+                &[&names],
+            )
+            .map_err(Error::backend)?
             .iter()
-            .map(|name| {
-                Ok(client
-                    .query_opt(&statement, &[name])
-                    .map_err(backend)?
-                    .map(|r| StreamId(r.get::<_, i32>(0) as u32)))
-            })
-            .collect()
+            .map(|r| (r.get(0), StreamId(r.get::<_, i32>(1) as u32)))
+            .collect();
+        Ok(names.iter().map(|n| ids.get(*n).copied()).collect())
     }
 
     fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
-        self.read(epoch, |client| {
-            let merged = sql::merge(requests);
-            if merged.is_empty() {
-                return Ok(RecordBatch::new_empty(readings_schema()));
-            }
-            let selection = sql::select(&merged);
-            let columns = "stream, event_time, value, text";
-            let query = if selection.exact {
-                let inner = sql::as_of(epoch, columns, &selection.predicate);
-                format!("SELECT {columns} FROM ({inner}) x ORDER BY stream, event_time")
-            } else {
-                let values = sql::values_rows(selection.intervals.iter().map(|(s, lo, hi)| {
-                    [format!("{s}"), format!("{lo}::int8"), format!("{hi}::int8")]
-                }));
-                let inner = sql::as_of(
-                    epoch,
-                    columns,
-                    "stream = q.stream AND event_time >= q.lo AND event_time < q.hi",
-                );
-                format!(
-                    "SELECT x.* FROM (VALUES {values}) q(stream, lo, hi) \
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |client| {
+                let merged = sql::merge(requests);
+                if merged.is_empty() {
+                    return Ok(RecordBatch::new_empty(readings_schema()));
+                }
+                let selection = sql::select(&merged);
+                let columns = "stream, event_time, value, text";
+                let query = if selection.exact {
+                    let inner = sql::as_of(epoch, columns, &selection.predicate);
+                    format!("SELECT {columns} FROM ({inner}) x ORDER BY stream, event_time")
+                } else {
+                    let values = sql::values_rows(selection.intervals.iter().map(|(s, lo, hi)| {
+                        [format!("{s}"), format!("{lo}::int8"), format!("{hi}::int8")]
+                    }));
+                    let inner = sql::as_of(
+                        epoch,
+                        columns,
+                        "stream = q.stream AND event_time >= q.lo AND event_time < q.hi",
+                    );
+                    format!(
+                        "SELECT x.* FROM (VALUES {values}) q(stream, lo, hi) \
                      CROSS JOIN LATERAL ({inner}) x ORDER BY x.stream, x.event_time"
-                )
-            };
-            readings(client, &query, readings_schema())
-        })
+                    )
+                };
+                readings(client, &query, readings_schema())
+            },
+        )
     }
 
     fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
-        self.read(epoch, |client| {
+        self.read(|p, r| check_read(epoch, p, r), |client| {
             let mut blocks = Vec::new();
             for (end, order, ord) in [
                 (End::Newest, "DESC", "-x.event_time"),
@@ -748,12 +750,10 @@ impl Store for PostgresStore {
                     .enumerate()
                     .filter(|(_, e)| e.end == end && e.limit > 0 && !e.interval.is_empty())
                     .map(|(i, e)| {
+                        let (lo, hi, limit) = sql::edge_bounds(e);
                         format!(
-                            "({i}, {}, {}::int8, {}::int8, {}::int8)",
-                            e.stream.0,
-                            e.interval.start.max(sql::FIRST_TIME),
-                            e.interval.end,
-                            e.limit.min(i64::MAX as u64)
+                            "({i}, {}, {lo}::int8, {hi}::int8, {limit}::int8)",
+                            e.stream.0
                         )
                     })
                     .collect();
@@ -788,7 +788,7 @@ impl Store for PostgresStore {
             let mut columns = ReadingColumns::default();
             let types = [Type::INT4, Type::INT4, Type::INT8, Type::FLOAT8, Type::TEXT];
             copy_out(client, &query, &types, |row| {
-                request.append_value(row.try_get::<i32>(0).map_err(backend)? as u32);
+                request.append_value(row.try_get::<i32>(0).map_err(Error::backend)? as u32);
                 columns.push(row, 1)
             })?;
             let mut all: Vec<ArrayRef> = vec![Arc::new(request.finish())];
@@ -803,29 +803,32 @@ impl Store for PostgresStore {
         streams: Option<&[StreamId]>,
         interval: Interval,
     ) -> Result<RecordBatch> {
-        self.read(epoch, |client| {
-            let predicate = sql::streams_within(streams, interval);
-            let inner = sql::as_of(epoch, "stream, event_time", &predicate);
-            let rows = client
-                .query(
-                    &format!(
-                        "SELECT stream, count(*), min(event_time), max(event_time) \
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |client| {
+                let predicate = sql::streams_within(streams, interval);
+                let inner = sql::as_of(epoch, "stream, event_time", &predicate);
+                let rows = client
+                    .query(
+                        &format!(
+                            "SELECT stream, count(*), min(event_time), max(event_time) \
                          FROM ({inner}) x GROUP BY stream ORDER BY stream"
-                    ),
-                    &[],
-                )
-                .map_err(backend)?;
-            let rows: Vec<Extent> = rows
-                .iter()
-                .map(|r| Extent {
-                    stream: StreamId(r.get::<_, i32>(0) as u32),
-                    count: r.get::<_, i64>(1) as u64,
-                    first: r.get(2),
-                    last: r.get(3),
-                })
-                .collect();
-            Ok(extent_batch(&rows))
-        })
+                        ),
+                        &[],
+                    )
+                    .map_err(Error::backend)?;
+                let rows: Vec<Extent> = rows
+                    .iter()
+                    .map(|r| Extent {
+                        stream: StreamId(r.get::<_, i32>(0) as u32),
+                        count: r.get::<_, i64>(1) as u64,
+                        first: r.get(2),
+                        last: r.get(3),
+                    })
+                    .collect();
+                Ok(extent_batch(&rows))
+            },
+        )
     }
 
     fn changed(
@@ -834,35 +837,32 @@ impl Store for PostgresStore {
         after: Epoch,
         through: Epoch,
     ) -> Result<Vec<IntervalSet>> {
-        let _gate = self.gate.read();
-        check_feed(
-            after,
-            through,
-            self.published.load(Ordering::Acquire),
-            self.retention.load(Ordering::Acquire),
-        )?;
-        if streams.is_empty() {
-            return Ok(Vec::new());
-        }
         let query = format!(
             "SELECT DISTINCT stream, event_time FROM ({}) x",
-            sql::touched(&sql::streams_in(streams.iter().copied()), after, through)
+            sql::touched(
+                &sql::streams_in("stream", streams.iter().copied()),
+                after,
+                through
+            )
         );
         let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
-        self.snapshot(|client| {
-            copy_out(client, &query, &[Type::INT4, Type::INT8], |row| {
-                let stream: i32 = row.try_get(0).map_err(backend)?;
-                times
-                    .entry(StreamId(stream as u32))
-                    .or_default()
-                    .push(row.try_get(1).map_err(backend)?);
-                Ok(())
-            })
-        })?;
-        Ok(streams
-            .iter()
-            .map(|s| changed_from_touched(times.get(s).cloned().unwrap_or_default()))
-            .collect())
+        self.read(
+            |p, r| check_feed(after, through, p, r),
+            |client| {
+                if streams.is_empty() {
+                    return Ok(());
+                }
+                copy_out(client, &query, &[Type::INT4, Type::INT8], |row| {
+                    let stream: i32 = row.try_get(0).map_err(Error::backend)?;
+                    times
+                        .entry(StreamId(stream as u32))
+                        .or_default()
+                        .push(row.try_get(1).map_err(Error::backend)?);
+                    Ok(())
+                })
+            },
+        )?;
+        Ok(changed_sets(streams, times))
     }
 
     fn versions(
@@ -872,15 +872,6 @@ impl Store for PostgresStore {
         interval: Interval,
         after: Option<Epoch>,
     ) -> Result<RecordBatch> {
-        let _gate = self.gate.read();
-        let (published, retention) = (
-            self.published.load(Ordering::Acquire),
-            self.retention.load(Ordering::Acquire),
-        );
-        match after {
-            Some(a) => check_feed(a, through, published, retention)?,
-            None => check_read(through, published, retention)?,
-        }
         let inner = sql::versions(through, &sql::streams_within(streams, interval), after);
         let query = format!("SELECT * FROM ({inner}) x ORDER BY stream, event_time, since");
         let mut columns = ReadingColumns::default();
@@ -894,18 +885,21 @@ impl Store for PostgresStore {
             Type::INT8,
             Type::INT8,
         ];
-        self.snapshot(|client| {
-            copy_out(client, &query, &types, |row| {
-                columns.push(row, 0)?;
-                since.append_value(row.try_get::<i64>(4).map_err(backend)? as u64);
-                until.append_option(
-                    row.try_get::<Option<i64>>(5)
-                        .map_err(backend)?
-                        .map(|u| u as u64),
-                );
-                Ok(())
-            })
-        })?;
+        self.read(
+            |p, r| check_versions(through, after, p, r),
+            |client| {
+                copy_out(client, &query, &types, |row| {
+                    columns.push(row, 0)?;
+                    since.append_value(row.try_get::<i64>(4).map_err(Error::backend)? as u64);
+                    until.append_option(
+                        row.try_get::<Option<i64>>(5)
+                            .map_err(Error::backend)?
+                            .map(|u| u as u64),
+                    );
+                    Ok(())
+                })
+            },
+        )?;
         let mut all = columns.finish();
         all.push(Arc::new(since.finish()));
         all.push(Arc::new(until.finish()));
@@ -919,29 +913,24 @@ impl Store for PostgresStore {
     fn prune(&self, before: Epoch) -> Result<()> {
         let mut client = lock(&self.owner);
         let _gate = self.gate.write();
-        let published = self.published.load(Ordering::Acquire);
-        if before > published {
-            return Err(Error::NotPublished {
-                epoch: before,
-                published,
-            });
-        }
-        if before <= self.retention.load(Ordering::Acquire) {
+        let moves = check_prune(
+            before,
+            self.published.load(Ordering::Acquire),
+            self.retention.load(Ordering::Acquire),
+        )?;
+        if !moves {
             return Ok(());
         }
-        let mut tx = client.transaction().map_err(backend)?;
+        let mut tx = client.transaction().map_err(Error::backend)?;
         if self.timescale {
             tx.batch_execute(
                 "SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0",
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         }
-        tx.batch_execute(&format!(
-            "DELETE FROM history WHERE until <= {before};
-             UPDATE store_state SET retention = {before};"
-        ))
-        .map_err(backend)?;
-        tx.commit().map_err(backend)?;
+        tx.batch_execute(&sql::prune(before))
+            .map_err(Error::backend)?;
+        tx.commit().map_err(Error::backend)?;
         self.retention.store(before, Ordering::Release);
         Ok(())
     }

@@ -24,7 +24,10 @@ pub use duck::DuckStore;
 #[cfg(feature = "postgres")]
 pub use pg::PostgresStore;
 
-use escapement_series::{Error, Result, Store};
+use escapement_series::{
+    Changes, Error, IntervalSet, Result, Store, StreamId, changed_from_touched,
+};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this crate writes. Opening a store with another one is
@@ -81,28 +84,39 @@ pub fn open(target: &str, options: &Options) -> Result<Box<dyn Store>> {
     Ok(Box::new(DuckStore::open(target.as_ref(), options)?))
 }
 
-fn backend(e: impl std::error::Error + Send + Sync + 'static) -> Error {
-    Error::Backend(Box::new(Causes(Box::new(e))))
+/// Locks `m`, recovering it if a holder panicked: every value behind the
+/// store's locks stays valid between statements.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A backend error that prints its causes: the PostgreSQL client's own
-/// message is only "db error", with the server's message in its source.
-#[derive(Debug)]
-struct Causes(Box<dyn std::error::Error + Send + Sync>);
-
-impl std::fmt::Display for Causes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)?;
-        let mut cause = self.0.source();
-        while let Some(e) = cause {
-            write!(f, ": {e}")?;
-            cause = e.source();
-        }
-        Ok(())
-    }
+/// The error for a publication that found the store at another epoch.
+fn raced() -> Error {
+    Error::Conflict("another publisher changed the store".to_owned())
 }
 
-impl std::error::Error for Causes {}
+/// The error for a publication whose ended keys do not match the stored
+/// readings: its changes were worked out against another snapshot.
+fn mismatched(moved: u64, changes: &Changes) -> Error {
+    Error::Conflict(format!(
+        "{moved} stored readings match the {} keys the epoch alters, where {} were expected",
+        changes.len(),
+        changes.ended().count()
+    ))
+}
+
+/// [`Store::changed`]'s answer from the keys each stream had a version
+/// begin or end at.
+fn changed_sets(streams: &[StreamId], times: BTreeMap<StreamId, Vec<i64>>) -> Vec<IntervalSet> {
+    let sets: BTreeMap<StreamId, IntervalSet> = times
+        .into_iter()
+        .map(|(s, t)| (s, changed_from_touched(t)))
+        .collect();
+    streams
+        .iter()
+        .map(|s| sets.get(s).cloned().unwrap_or_default())
+        .collect()
+}
 
 /// Shared by readers, or held by one writer. Readers that arrive while a
 /// writer waits queue behind it: with an `RwLock` alone, a reader that
@@ -122,12 +136,12 @@ struct Writing<'a> {
 
 impl Gate {
     fn read(&self) -> RwLockReadGuard<'_, ()> {
-        let _turnstile = self.turnstile.lock().unwrap_or_else(|e| e.into_inner());
+        let _turnstile = lock(&self.turnstile);
         self.lock.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn write(&self) -> Writing<'_> {
-        let turnstile = self.turnstile.lock().unwrap_or_else(|e| e.into_inner());
+        let turnstile = lock(&self.turnstile);
         Writing {
             _lock: self.lock.write().unwrap_or_else(|e| e.into_inner()),
             _turnstile: turnstile,

@@ -67,9 +67,12 @@ impl Interval {
         !self.intersect(other).is_empty()
     }
 
-    /// Whether every time of `other` lies in this interval.
-    pub fn covers(&self, other: &Interval) -> bool {
-        other.is_empty() || (self.start <= other.start && other.end <= self.end)
+    /// The smallest interval holding both, which must not be empty.
+    pub fn hull(&self, other: &Interval) -> Interval {
+        Interval {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
     }
 }
 

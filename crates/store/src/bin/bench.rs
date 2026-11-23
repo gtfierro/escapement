@@ -409,13 +409,6 @@ mod pg {
     use escapement_store::PostgresStore;
     use postgres::{Client, NoTls};
 
-    fn sql(e: postgres::Error) -> Error {
-        Error::Invalid(match e.as_db_error() {
-            Some(db) => db.to_string(),
-            None => e.to_string(),
-        })
-    }
-
     pub struct Bench {
         pub url: String,
         pub schema: String,
@@ -425,10 +418,10 @@ mod pg {
     impl Bench {
         pub fn open(url: &str, options: Options) -> Result<Self> {
             let schema = format!("bench_{}", std::process::id());
-            let mut client = Client::connect(url, NoTls).map_err(sql)?;
+            let mut client = Client::connect(url, NoTls).map_err(Error::backend)?;
             client
                 .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-                .map_err(sql)?;
+                .map_err(Error::backend)?;
             let mut bench = Self {
                 url: url.to_owned(),
                 schema,
@@ -456,10 +449,10 @@ mod pg {
         }
 
         pub fn client(&self) -> Result<Client> {
-            let mut client = Client::connect(&self.url, NoTls).map_err(sql)?;
+            let mut client = Client::connect(&self.url, NoTls).map_err(Error::backend)?;
             client
                 .batch_execute(&format!("SET search_path TO {}, public", self.schema))
-                .map_err(sql)?;
+                .map_err(Error::backend)?;
             Ok(client)
         }
 
@@ -470,13 +463,15 @@ mod pg {
             for table in ["readings", "history"] {
                 client
                     .batch_execute(&format!("VACUUM ANALYZE {table}"))
-                    .map_err(sql)?;
+                    .map_err(Error::backend)?;
             }
             Ok(())
         }
 
         pub fn exec(&self, statements: &str) -> Result<()> {
-            self.client()?.batch_execute(statements).map_err(sql)
+            self.client()?
+                .batch_execute(statements)
+                .map_err(Error::backend)
         }
 
         fn bytes(&self) -> Result<i64> {
@@ -485,7 +480,11 @@ mod pg {
             } else {
                 "SELECT (pg_total_relation_size('readings') + pg_total_relation_size('history'))::bigint"
             };
-            Ok(self.client()?.query_one(query, &[]).map_err(sql)?.get(0))
+            Ok(self
+                .client()?
+                .query_one(query, &[])
+                .map_err(Error::backend)?
+                .get(0))
         }
 
         /// Compresses every chunk but the newest of each table.
@@ -497,7 +496,7 @@ mod pg {
                      WHERE hypertable_schema = $1",
                     &[&self.schema],
                 )
-                .map_err(sql)?
+                .map_err(Error::backend)?
                 .get(0);
             let started = Instant::now();
             if let Some(newest) = newest {
@@ -638,7 +637,7 @@ mod pg {
             let size: i64 = bench
                 .client()?
                 .query_one("SELECT pg_relation_size('readings_since')", &[])
-                .map_err(sql)?
+                .map_err(Error::backend)?
                 .get(0);
             report.note(
                 b,

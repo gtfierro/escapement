@@ -7,7 +7,7 @@
 //! literal in either dialect, and neither end is a valid reading time.
 
 use escapement_series::{
-    Edge, End, Epoch, Interval, IntervalSet, Key, StreamId, UNBOUNDED_END, UNBOUNDED_START,
+    Edge, Epoch, Interval, IntervalSet, Key, StreamId, UNBOUNDED_END, UNBOUNDED_START, by_stream,
 };
 use std::collections::BTreeMap;
 
@@ -23,37 +23,20 @@ pub const HULL_TERMS: usize = 8;
 /// The earliest valid time, written in place of an unbounded start.
 pub const FIRST_TIME: i64 = i64::MIN + 1;
 
-/// The first window an edge search tries, from the requested end: one hour.
-pub const FIRST_WINDOW: i64 = 3_600_000_000_000;
-
-/// How much each later window is wider than the one before.
-pub const WINDOW_GROWTH: i64 = 32;
-
-/// `edge` limited to the `width` of its interval nearest its requested end.
-pub fn window(edge: &Edge, width: i128) -> Edge {
-    let (start, end) = (edge.interval.start as i128, edge.interval.end as i128);
-    let interval = match edge.end {
-        End::Newest if end - start > width => {
-            Interval::new((end - width) as i64, edge.interval.end)
-        }
-        End::Oldest if end - start > width => {
-            Interval::new(edge.interval.start, (start + width) as i64)
-        }
-        _ => edge.interval,
-    };
-    Edge { interval, ..*edge }
-}
-
 /// Requests merged per stream, so that overlapping requests read each
 /// reading once.
 pub fn merge(requests: &[(StreamId, Interval)]) -> BTreeMap<StreamId, IntervalSet> {
-    let mut merged: BTreeMap<StreamId, IntervalSet> = BTreeMap::new();
-    for &(stream, interval) in requests {
-        if !interval.is_empty() {
-            merged.entry(stream).or_default().insert(interval);
-        }
-    }
-    merged
+    by_stream(requests.iter().copied())
+}
+
+/// An edge request's interval and limit as SQL values: (lo, hi, limit), the
+/// start written as a valid time.
+pub fn edge_bounds(edge: &Edge) -> (i64, i64, i64) {
+    (
+        edge.interval.start.max(FIRST_TIME),
+        edge.interval.end,
+        edge.limit.min(i64::MAX as u64) as i64,
+    )
 }
 
 /// `event_time` within `interval`, or `None` when it has no bound.
@@ -72,13 +55,13 @@ pub fn time_bounds(interval: Interval) -> Option<String> {
     }
 }
 
-/// `stream IN (...)`, or `FALSE` for no streams.
-pub fn streams_in(streams: impl IntoIterator<Item = StreamId>) -> String {
+/// `column IN (...)`, or `FALSE` for no streams.
+pub fn streams_in(column: &str, streams: impl IntoIterator<Item = StreamId>) -> String {
     let list: Vec<String> = streams.into_iter().map(|s| s.0.to_string()).collect();
     if list.is_empty() {
         "FALSE".to_owned()
     } else {
-        format!("stream IN ({})", list.join(", "))
+        format!("{column} IN ({})", list.join(", "))
     }
 }
 
@@ -109,21 +92,20 @@ pub fn select(merged: &BTreeMap<StreamId, IntervalSet>) -> Selection {
     // Streams whose readings are selected at any time.
     let mut whole = Vec::new();
     for (stream, set) in merged {
-        let parts: Vec<Option<String>> = if exact {
+        // The stream's time bounds, or `None` to select it at any time.
+        let parts: Option<Vec<String>> = if exact {
             set.iter().map(|i| time_bounds(*i)).collect()
         } else if merged.len() <= HULL_TERMS {
-            vec![set.hull().and_then(time_bounds)]
+            set.hull().and_then(time_bounds).map(|b| vec![b])
         } else {
             // Many streams: listed, with the bounds of every interval
             // below. A term per stream costs more to evaluate than the
             // readings it saves.
-            vec![None]
+            None
         };
-        if parts.iter().any(Option::is_none) {
-            whole.push(stream.to_string());
-        } else {
-            let parts: Vec<String> = parts.into_iter().flatten().collect();
-            terms.push(format!("(stream = {stream} AND ({}))", parts.join(" OR ")));
+        match parts {
+            Some(parts) => terms.push(format!("(stream = {stream} AND ({}))", parts.join(" OR "))),
+            None => whole.push(stream.to_string()),
         }
     }
     // The bounds of every interval together, a conjunct implied by the terms
@@ -131,7 +113,7 @@ pub fn select(merged: &BTreeMap<StreamId, IntervalSet>) -> Selection {
     let hull = merged
         .values()
         .filter_map(IntervalSet::hull)
-        .reduce(|a, b| Interval::new(a.start.min(b.start), a.end.max(b.end)));
+        .reduce(|a, b| a.hull(&b));
     if !whole.is_empty() {
         terms.push(format!("stream IN ({})", whole.join(", ")));
     }
@@ -200,7 +182,7 @@ pub fn versions(through: Epoch, predicate: &str, after: Option<Epoch>) -> String
 pub fn streams_within(streams: Option<&[StreamId]>, interval: Interval) -> String {
     let mut parts = Vec::new();
     if let Some(streams) = streams {
-        parts.push(streams_in(streams.iter().copied()));
+        parts.push(streams_in("stream", streams.iter().copied()));
     }
     if interval.is_empty() {
         parts.push("FALSE".to_owned());
@@ -254,18 +236,34 @@ pub fn runs_predicate(runs: &[(StreamId, Interval)], prefix: &str) -> String {
     }
     let mut hulls: BTreeMap<StreamId, Interval> = BTreeMap::new();
     for &(s, i) in runs {
-        hulls
-            .entry(s)
-            .and_modify(|h| *h = Interval::new(h.start.min(i.start), h.end.max(i.end)))
-            .or_insert(i);
+        hulls.entry(s).and_modify(|h| *h = h.hull(&i)).or_insert(i);
     }
     if hulls.len() <= LITERAL_TERMS {
         return join(hulls.into_iter().map(|(s, i)| term(s, i)).collect());
     }
-    let (start, end) = hulls.values().fold((i64::MAX, i64::MIN), |(a, b), h| {
-        (a.min(h.start), b.max(h.end))
-    });
-    format!("({prefix}event_time >= {start} AND {prefix}event_time < {end})")
+    let all = hulls
+        .values()
+        .copied()
+        .reduce(|a, b| a.hull(&b))
+        .expect("runs");
+    format!(
+        "({prefix}event_time >= {} AND {prefix}event_time < {})",
+        all.start, all.end
+    )
+}
+
+/// Inserts the epoch's new versions, from the temporary table `began`.
+pub fn insert_began(epoch: Epoch) -> String {
+    format!("INSERT INTO readings SELECT stream, event_time, value, text, {epoch} FROM began")
+}
+
+/// Deletes the versions that ended at or before `before`, and records it
+/// as the retention point.
+pub fn prune(before: Epoch) -> String {
+    format!(
+        "DELETE FROM history WHERE until <= {before}; \
+         UPDATE store_state SET retention = {before};"
+    )
 }
 
 /// `(a, b, c), (d, e, f)`: rows for a `VALUES` list.

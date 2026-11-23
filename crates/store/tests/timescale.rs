@@ -6,18 +6,14 @@
 
 mod common;
 
-use common::{Compressed, Pg, timescale};
+use common::{Compressed, Pg, timescale, timescale_options};
 use escapement_series::contract::Fixture;
 use escapement_store::Options;
 
 /// Small chunks, so that the contract's times fall in several, and no
 /// compression policy: the fixture compresses.
 fn options() -> Options {
-    Options {
-        chunk_interval: 8,
-        compress_after: None,
-        ..Options::default()
-    }
+    timescale_options(8)
 }
 
 fn fresh() -> Option<Box<dyn Fixture>> {

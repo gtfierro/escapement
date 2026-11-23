@@ -1,7 +1,7 @@
 //! The storage interface on a DuckDB file.
 
 use crate::sql;
-use crate::{Gate, LAYOUT, Options, backend};
+use crate::{Gate, LAYOUT, Options, changed_sets, lock, mismatched, raced};
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};
@@ -11,12 +11,13 @@ use escapement_series::batch::{
 };
 use escapement_series::{
     Changes, Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, RecordBatch, Result, Store,
-    StreamId, StreamInfo, StreamKind, changed_from_touched, check_feed, check_publish, check_read,
+    StreamId, StreamInfo, StreamKind, check_feed, check_prune, check_publish, check_read,
+    check_versions,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 const TABLES: &str = "
 CREATE TABLE streams (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE,
@@ -41,7 +42,10 @@ pub struct DuckStore {
     path: PathBuf,
     /// The connection that publishes.
     owner: Mutex<Connection>,
-    /// Connections for reads, cloned from the owner as needed.
+    /// A connection only cloned, so that opening a reader never waits for a
+    /// publication to release the owner.
+    source: Mutex<Connection>,
+    /// Connections for reads, cloned from `source` as needed.
     pool: Mutex<Vec<Connection>>,
     published: AtomicU64,
     retention: AtomicU64,
@@ -51,8 +55,25 @@ pub struct DuckStore {
     run_gap: i64,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// The first window an edge search tries, from the requested end: one hour.
+const FIRST_WINDOW: i128 = 3_600_000_000_000;
+
+/// How much each later window is wider than the one before.
+const WINDOW_GROWTH: i128 = 32;
+
+/// `edge` limited to the `width` of its interval nearest its requested end.
+fn window(edge: &Edge, width: i128) -> Edge {
+    let (start, end) = (edge.interval.start as i128, edge.interval.end as i128);
+    let interval = match edge.end {
+        End::Newest if end - start > width => {
+            Interval::new((end - width) as i64, edge.interval.end)
+        }
+        End::Oldest if end - start > width => {
+            Interval::new(edge.interval.start, (start + width) as i64)
+        }
+        _ => edge.interval,
+    };
+    Edge { interval, ..*edge }
 }
 
 /// A reader connection, returned to the pool when dropped.
@@ -77,11 +98,10 @@ impl Drop for Pooled<'_> {
 }
 
 fn count(conn: &Connection, sql: &str) -> Result<i64> {
-    conn.query_row(sql, [], |r| r.get(0)).map_err(backend)
+    conn.query_row(sql, [], |r| r.get(0))
+        .map_err(Error::backend)
 }
 
-/// Runs a query and returns its result as one batch with `schema`, whose
-/// columns the query must produce in order and with the same types.
 /// Replaces the reader connection's requests with `rows`, of (request,
 /// stream, lo, hi, limit, newest). A list of thousands of rows is far
 /// cheaper appended than parsed as SQL.
@@ -90,10 +110,10 @@ fn fill_requests(
     rows: impl IntoIterator<Item = (usize, u32, i64, i64, i64, bool)>,
 ) -> Result<()> {
     conn.execute_batch("DELETE FROM requests")
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     let mut appender = conn
         .appender_to_catalog_and_db("requests", "temp", "main")
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     for (request, stream, lo, hi, limit, newest) in rows {
         appender
             .append_row(params![
@@ -104,9 +124,9 @@ fn fill_requests(
                 limit,
                 newest
             ])
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
     }
-    appender.flush().map_err(backend)?;
+    appender.flush().map_err(Error::backend)?;
     Ok(())
 }
 
@@ -128,14 +148,8 @@ fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Resu
     fill_requests(
         conn,
         asked.iter().map(|(i, e)| {
-            (
-                *i,
-                e.stream.0,
-                e.interval.start.max(sql::FIRST_TIME),
-                e.interval.end,
-                e.limit.min(i64::MAX as u64) as i64,
-                e.end == End::Newest,
-            )
+            let (lo, hi, limit) = sql::edge_bounds(e);
+            (*i, e.stream.0, lo, hi, limit, e.end == End::Newest)
         }),
     )?;
     let query = format!(
@@ -152,13 +166,15 @@ fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Resu
     batch(conn, &query, edges_schema())
 }
 
+/// Runs a query and returns its result as one batch with `schema`, whose
+/// columns the query must produce in order and with the same types.
 fn batch(conn: &Connection, sql: &str, schema: SchemaRef) -> Result<RecordBatch> {
-    let mut statement = conn.prepare(sql).map_err(backend)?;
-    let batches: Vec<RecordBatch> = statement.query_arrow([]).map_err(backend)?.collect();
+    let mut statement = conn.prepare(sql).map_err(Error::backend)?;
+    let batches: Vec<RecordBatch> = statement.query_arrow([]).map_err(Error::backend)?.collect();
     let Some(first) = batches.first() else {
         return Ok(RecordBatch::new_empty(schema));
     };
-    let whole = concat_batches(&first.schema(), &batches).map_err(backend)?;
+    let whole = concat_batches(&first.schema(), &batches).map_err(Error::backend)?;
     RecordBatch::try_new(schema, whole.columns().to_vec())
         .map_err(|e| Error::Invalid(format!("DuckDB returned columns of unexpected types: {e}")))
 }
@@ -168,7 +184,7 @@ impl DuckStore {
     /// the tables if needed. Refuses a file that holds other tables named
     /// `readings`, or a store of another layout version.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
-        let conn = Connection::open(path).map_err(backend)?;
+        let conn = Connection::open(path).map_err(Error::backend)?;
         let table = |name: &str| {
             count(
                 &conn,
@@ -189,7 +205,7 @@ impl DuckStore {
             conn.execute_batch(&format!(
                 "BEGIN; {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0); COMMIT;"
             ))
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         }
         let (layout, published, retention): (i32, i64, i64) = conn
             .query_row(
@@ -197,7 +213,7 @@ impl DuckStore {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         if layout != LAYOUT {
             return Err(Error::Invalid(format!(
                 "{} is a store of layout {layout}; this build reads layout {LAYOUT}",
@@ -209,9 +225,10 @@ impl DuckStore {
              CREATE TEMP TABLE began (stream INTEGER, event_time BIGINT, value DOUBLE,
                                       text VARCHAR);",
         )
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
         Ok(Self {
             path: path.to_owned(),
+            source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             owner: Mutex::new(conn),
             pool: Mutex::new(Vec::new()),
             published: AtomicU64::new(published as u64),
@@ -229,7 +246,7 @@ impl DuckStore {
     /// A new connection to the store's database, for reading the tables
     /// with SQL by hand. Writing through it is invisible to the engine.
     pub fn connection(&self) -> Result<Connection> {
-        lock(&self.owner).try_clone().map_err(backend)
+        lock(&self.source).try_clone().map_err(Error::backend)
     }
 
     fn reader(&self) -> Result<Pooled<'_>> {
@@ -242,7 +259,7 @@ impl DuckStore {
                     "CREATE TEMP TABLE requests (request INTEGER, stream INTEGER, \
                        lo BIGINT, hi BIGINT, lim BIGINT, newest BOOLEAN)",
                 )
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
                 c
             }
         };
@@ -252,12 +269,16 @@ impl DuckStore {
         })
     }
 
-    /// Runs `f` on a reader connection after checking that `epoch` can be
-    /// read, holding off pruning until it returns.
-    fn read<T>(&self, epoch: Epoch, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    /// Runs `f` on a reader connection once `check`, given the published
+    /// epoch and the retention point, passes, holding off pruning until it
+    /// returns.
+    fn read<T>(
+        &self,
+        check: impl FnOnce(Epoch, Epoch) -> Result<()>,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         let _gate = self.gate.read();
-        check_read(
-            epoch,
+        check(
             self.published.load(Ordering::Acquire),
             self.retention.load(Ordering::Acquire),
         )?;
@@ -274,14 +295,16 @@ impl DuckStore {
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut conn = lock(&self.owner);
-        check_publish(epoch, self.published.load(Ordering::Acquire), changes)?;
+        check_publish(
+            epoch,
+            self.published.load(Ordering::Acquire),
+            streams,
+            changes,
+        )?;
         if i64::try_from(epoch).is_err() {
             return Err(Error::Invalid("epoch exceeds BIGINT".to_owned()));
         }
-        for (_, value) in changes.began() {
-            value.check()?;
-        }
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn.transaction().map_err(Error::backend)?;
         let taken = tx
             .execute(
                 &format!(
@@ -290,11 +313,9 @@ impl DuckStore {
                 ),
                 [],
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         if taken != 1 {
-            return Err(Error::Conflict(
-                "another publisher changed the store".to_owned(),
-            ));
+            return Err(raced());
         }
         add_streams(&tx, streams)?;
         let altered = changes.streams();
@@ -302,33 +323,33 @@ impl DuckStore {
             let mut found = tx
                 .prepare(&format!(
                     "SELECT id FROM streams WHERE {}",
-                    sql::streams_in(altered.iter().copied()).replace("stream IN", "id IN")
+                    sql::streams_in("id", altered.iter().copied())
                 ))
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             let present: Vec<u32> = found
                 .query_map([], |r| r.get(0))
-                .map_err(backend)?
+                .map_err(Error::backend)?
                 .collect::<std::result::Result<_, _>>()
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             if let Some(missing) = altered.iter().find(|s| !present.contains(&s.0)) {
                 return Err(Error::UnknownStream(*missing));
             }
         }
 
         tx.execute_batch("DELETE FROM keys; DELETE FROM began;")
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         {
             let mut keys = tx
                 .appender_to_catalog_and_db("keys", "temp", "main")
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             for (key, _) in changes.iter() {
                 keys.append_row(params![key.stream.0, key.time])
-                    .map_err(backend)?;
+                    .map_err(Error::backend)?;
             }
-            keys.flush().map_err(backend)?;
+            keys.flush().map_err(Error::backend)?;
             let mut began = tx
                 .appender_to_catalog_and_db("began", "temp", "main")
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             for (key, value) in changes.began() {
                 began
                     .append_row(params![
@@ -337,9 +358,9 @@ impl DuckStore {
                         value.as_number(),
                         value.as_text()
                     ])
-                    .map_err(backend)?;
+                    .map_err(Error::backend)?;
             }
-            began.flush().map_err(backend)?;
+            began.flush().map_err(Error::backend)?;
         }
 
         // Move every key the epoch alters out of `readings`. Only the keys it
@@ -361,7 +382,7 @@ impl DuckStore {
                     ),
                     [],
                 )
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             let deleted = tx
                 .execute(
                     &format!(
@@ -371,25 +392,15 @@ impl DuckStore {
                     ),
                     [],
                 )
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             if moved != ended || deleted != ended {
-                return Err(Error::Conflict(format!(
-                    "{deleted} stored readings match the {} keys the epoch alters, \
-                     where {ended} were expected",
-                    changes.len()
-                )));
+                return Err(mismatched(deleted as u64, changes));
             }
-            tx.execute(
-                &format!(
-                    "INSERT INTO readings SELECT stream, event_time, value, text, {epoch} \
-                     FROM began"
-                ),
-                [],
-            )
-            .map_err(backend)?;
+            tx.execute(&sql::insert_began(epoch), [])
+                .map_err(Error::backend)?;
         }
         before_commit()?;
-        tx.commit().map_err(backend)?;
+        tx.commit().map_err(Error::backend)?;
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
@@ -397,18 +408,15 @@ impl DuckStore {
 
 /// Adds `streams`, refusing an id or name already taken.
 fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
-    for (i, s) in streams.iter().enumerate() {
+    for s in streams {
         let taken: i64 = tx
             .query_row(
                 "SELECT count(*) FROM streams WHERE id = ? OR name = ?",
                 params![s.id.0, s.name],
                 |r| r.get(0),
             )
-            .map_err(backend)?;
-        let repeated = streams[..i]
-            .iter()
-            .any(|t| t.id == s.id || t.name == s.name);
-        if taken > 0 || repeated {
+            .map_err(Error::backend)?;
+        if taken > 0 {
             return Err(Error::StreamExists {
                 id: s.id,
                 name: s.name.clone(),
@@ -418,7 +426,7 @@ fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
             "INSERT INTO streams VALUES (?, ?, ?)",
             params![s.id.0, s.name, s.kind.as_str()],
         )
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     }
     Ok(())
 }
@@ -436,7 +444,7 @@ impl Store for DuckStore {
         let conn = self.reader()?;
         let mut statement = conn
             .prepare("SELECT id, name, kind FROM streams ORDER BY id")
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let rows = statement
             .query_map([], |r| {
                 Ok((
@@ -445,9 +453,9 @@ impl Store for DuckStore {
                     r.get::<_, String>(2)?,
                 ))
             })
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         rows.map(|row| {
-            let (id, name, kind) = row.map_err(backend)?;
+            let (id, name, kind) = row.map_err(Error::backend)?;
             Ok(StreamInfo {
                 id: StreamId(id),
                 name,
@@ -461,13 +469,13 @@ impl Store for DuckStore {
         let conn = self.reader()?;
         let mut statement = conn
             .prepare("SELECT id FROM streams WHERE name = ?")
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         names
             .iter()
             .map(|name| {
-                let mut rows = statement.query(params![name]).map_err(backend)?;
-                match rows.next().map_err(backend)? {
-                    Some(row) => Ok(Some(StreamId(row.get(0).map_err(backend)?))),
+                let mut rows = statement.query(params![name]).map_err(Error::backend)?;
+                match rows.next().map_err(Error::backend)? {
+                    Some(row) => Ok(Some(StreamId(row.get(0).map_err(Error::backend)?))),
                     None => Ok(None),
                 }
             })
@@ -475,43 +483,46 @@ impl Store for DuckStore {
     }
 
     fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
-        self.read(epoch, |conn| {
-            let merged = sql::merge(requests);
-            if merged.is_empty() {
-                return Ok(RecordBatch::new_empty(readings_schema()));
-            }
-            let selection = sql::select(&merged);
-            let inner = sql::as_of(
-                epoch,
-                "stream, event_time, value, text",
-                &selection.predicate,
-            );
-            let query = if selection.exact {
-                format!(
-                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |conn| {
+                let merged = sql::merge(requests);
+                if merged.is_empty() {
+                    return Ok(RecordBatch::new_empty(readings_schema()));
+                }
+                let selection = sql::select(&merged);
+                let inner = sql::as_of(
+                    epoch,
+                    "stream, event_time, value, text",
+                    &selection.predicate,
+                );
+                let query = if selection.exact {
+                    format!(
+                        "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
                      ORDER BY stream, event_time"
-                )
-            } else {
-                // The intervals of a stream are disjoint, so the latest that
-                // starts at or before a reading is the only one that can hold
-                // it.
-                fill_requests(
-                    conn,
-                    selection
-                        .intervals
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &(s, lo, hi))| (i, s, lo, hi, 0, false)),
-                )?;
-                format!(
-                    "SELECT x.stream::UINTEGER, x.event_time, x.value, x.text FROM ({inner}) x \
+                    )
+                } else {
+                    // The intervals of a stream are disjoint, so the latest that
+                    // starts at or before a reading is the only one that can hold
+                    // it.
+                    fill_requests(
+                        conn,
+                        selection
+                            .intervals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(s, lo, hi))| (i, s, lo, hi, 0, false)),
+                    )?;
+                    format!(
+                        "SELECT x.stream::UINTEGER, x.event_time, x.value, x.text FROM ({inner}) x \
                      ASOF JOIN requests q \
                        ON x.stream = q.stream AND x.event_time >= q.lo \
                      WHERE x.event_time < q.hi ORDER BY 1, 2"
-                )
-            };
-            batch(conn, &query, readings_schema())
-        })
+                    )
+                };
+                batch(conn, &query, readings_schema())
+            },
+        )
     }
 
     /// Searched from the requested end in windows that widen until each
@@ -519,41 +530,44 @@ impl Store for DuckStore {
     /// every stream, so only time prunes, and the newest reading of a stream
     /// would otherwise mean ranking every reading it has.
     fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
-        self.read(epoch, |conn| {
-            let mut pending: Vec<usize> = (0..requests.len())
-                .filter(|&i| requests[i].limit > 0 && !requests[i].interval.is_empty())
-                .collect();
-            let mut found: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
-            let mut width = sql::FIRST_WINDOW as i128;
-            while !pending.is_empty() {
-                let narrowed: Vec<(usize, Edge)> = pending
-                    .iter()
-                    .map(|&i| (i, sql::window(&requests[i], width)))
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |conn| {
+                let mut pending: Vec<usize> = (0..requests.len())
+                    .filter(|&i| requests[i].limit > 0 && !requests[i].interval.is_empty())
                     .collect();
-                let rows = edges_rows(&edges_query(conn, epoch, &narrowed)?, requests)?;
-                let mut got: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
-                for row in rows {
-                    got.entry(row.request).or_default().push(row);
+                let mut found: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
+                let mut width = FIRST_WINDOW;
+                while !pending.is_empty() {
+                    let narrowed: Vec<(usize, Edge)> = pending
+                        .iter()
+                        .map(|&i| (i, window(&requests[i], width)))
+                        .collect();
+                    let rows = edges_rows(&edges_query(conn, epoch, &narrowed)?, requests)?;
+                    let mut got: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
+                    for row in rows {
+                        got.entry(row.request).or_default().push(row);
+                    }
+                    pending = narrowed
+                        .into_iter()
+                        .filter_map(|(i, edge)| {
+                            let rows = got.remove(&(i as u32)).unwrap_or_default();
+                            let done = rows.len() as u64 >= edge.limit
+                                || edge.interval == requests[i].interval;
+                            if done {
+                                found.insert(i as u32, rows);
+                                None
+                            } else {
+                                Some(i)
+                            }
+                        })
+                        .collect();
+                    width *= WINDOW_GROWTH;
                 }
-                pending = narrowed
-                    .into_iter()
-                    .filter_map(|(i, edge)| {
-                        let rows = got.remove(&(i as u32)).unwrap_or_default();
-                        let done = rows.len() as u64 >= edge.limit
-                            || edge.interval == requests[i].interval;
-                        if done {
-                            found.insert(i as u32, rows);
-                            None
-                        } else {
-                            Some(i)
-                        }
-                    })
-                    .collect();
-                width *= sql::WINDOW_GROWTH as i128;
-            }
-            let rows: Vec<EdgeRow> = found.into_values().flatten().collect();
-            Ok(edges_batch(&rows))
-        })
+                let rows: Vec<EdgeRow> = found.into_values().flatten().collect();
+                Ok(edges_batch(&rows))
+            },
+        )
     }
 
     fn extent(
@@ -562,15 +576,18 @@ impl Store for DuckStore {
         streams: Option<&[StreamId]>,
         interval: Interval,
     ) -> Result<RecordBatch> {
-        self.read(epoch, |conn| {
-            let predicate = sql::streams_within(streams, interval);
-            let inner = sql::as_of(epoch, "stream, event_time", &predicate);
-            let query = format!(
-                "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), max(event_time) \
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |conn| {
+                let predicate = sql::streams_within(streams, interval);
+                let inner = sql::as_of(epoch, "stream, event_time", &predicate);
+                let query = format!(
+                    "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), max(event_time) \
                  FROM ({inner}) x GROUP BY stream ORDER BY stream"
-            );
-            batch(conn, &query, extent_schema())
-        })
+                );
+                batch(conn, &query, extent_schema())
+            },
+        )
     }
 
     fn changed(
@@ -579,37 +596,35 @@ impl Store for DuckStore {
         after: Epoch,
         through: Epoch,
     ) -> Result<Vec<IntervalSet>> {
-        let _gate = self.gate.read();
-        check_feed(
-            after,
-            through,
-            self.published.load(Ordering::Acquire),
-            self.retention.load(Ordering::Acquire),
-        )?;
-        if streams.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.reader()?;
-        let query = format!(
-            "SELECT DISTINCT stream::UINTEGER, event_time FROM ({}) x",
-            sql::touched(&sql::streams_in(streams.iter().copied()), after, through)
-        );
-        let mut statement = conn.prepare(&query).map_err(backend)?;
-        let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
-        for b in statement.query_arrow([]).map_err(backend)? {
-            let stream = b.column(0).as_primitive::<UInt32Type>();
-            let time = b.column(1).as_primitive::<Int64Type>();
-            for i in 0..b.num_rows() {
-                times
-                    .entry(StreamId(stream.value(i)))
-                    .or_default()
-                    .push(time.value(i));
-            }
-        }
-        Ok(streams
-            .iter()
-            .map(|s| changed_from_touched(times.get(s).cloned().unwrap_or_default()))
-            .collect())
+        self.read(
+            |p, r| check_feed(after, through, p, r),
+            |conn| {
+                if streams.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let query = format!(
+                    "SELECT DISTINCT stream::UINTEGER, event_time FROM ({}) x",
+                    sql::touched(
+                        &sql::streams_in("stream", streams.iter().copied()),
+                        after,
+                        through
+                    )
+                );
+                let mut statement = conn.prepare(&query).map_err(Error::backend)?;
+                let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
+                for b in statement.query_arrow([]).map_err(Error::backend)? {
+                    let stream = b.column(0).as_primitive::<UInt32Type>();
+                    let time = b.column(1).as_primitive::<Int64Type>();
+                    for i in 0..b.num_rows() {
+                        times
+                            .entry(StreamId(stream.value(i)))
+                            .or_default()
+                            .push(time.value(i));
+                    }
+                }
+                Ok(changed_sets(streams, times))
+            },
+        )
     }
 
     fn versions(
@@ -619,22 +634,18 @@ impl Store for DuckStore {
         interval: Interval,
         after: Option<Epoch>,
     ) -> Result<RecordBatch> {
-        let _gate = self.gate.read();
-        let (published, retention) = (
-            self.published.load(Ordering::Acquire),
-            self.retention.load(Ordering::Acquire),
-        );
-        match after {
-            Some(a) => check_feed(a, through, published, retention)?,
-            None => check_read(through, published, retention)?,
-        }
-        let conn = self.reader()?;
-        let inner = sql::versions(through, &sql::streams_within(streams, interval), after);
-        let query = format!(
-            "SELECT stream::UINTEGER, event_time, value, text, since::UBIGINT, until::UBIGINT \
-             FROM ({inner}) x ORDER BY stream, event_time, since"
-        );
-        batch(&conn, &query, versions_schema())
+        self.read(
+            |p, r| check_versions(through, after, p, r),
+            |conn| {
+                let inner = sql::versions(through, &sql::streams_within(streams, interval), after);
+                let query = format!(
+                    "SELECT stream::UINTEGER, event_time, value, text, since::UBIGINT, \
+                        until::UBIGINT \
+                 FROM ({inner}) x ORDER BY stream, event_time, since"
+                );
+                batch(conn, &query, versions_schema())
+            },
+        )
     }
 
     fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()> {
@@ -642,25 +653,20 @@ impl Store for DuckStore {
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {
-        let _gate = self.gate.write();
         let mut conn = lock(&self.owner);
-        let published = self.published.load(Ordering::Acquire);
-        if before > published {
-            return Err(Error::NotPublished {
-                epoch: before,
-                published,
-            });
-        }
-        if before <= self.retention.load(Ordering::Acquire) {
+        let _gate = self.gate.write();
+        let moves = check_prune(
+            before,
+            self.published.load(Ordering::Acquire),
+            self.retention.load(Ordering::Acquire),
+        )?;
+        if !moves {
             return Ok(());
         }
-        let tx = conn.transaction().map_err(backend)?;
-        tx.execute_batch(&format!(
-            "DELETE FROM history WHERE until <= {before};
-             UPDATE store_state SET retention = {before};"
-        ))
-        .map_err(backend)?;
-        tx.commit().map_err(backend)?;
+        let tx = conn.transaction().map_err(Error::backend)?;
+        tx.execute_batch(&sql::prune(before))
+            .map_err(Error::backend)?;
+        tx.commit().map_err(Error::backend)?;
         self.retention.store(before, Ordering::Release);
         Ok(())
     }

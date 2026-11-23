@@ -10,30 +10,16 @@
 
 mod common;
 
-use common::{Duck, Pg, postgres, timescale};
-use escapement_series::batch::versions_rows;
+use common::{Duck, Pg, all_versions, postgres, streams, timescale_options, timescale_or_skip};
 use escapement_series::contract::Fixture;
 use escapement_series::view::{apply, apply_and_publish};
-use escapement_series::{
-    Changes, Interval, MemoryStore, Op, Result, Store, StreamId, StreamInfo, StreamKind, Value,
-    Version,
-};
+use escapement_series::{Changes, Interval, MemoryStore, Op, Result, Store, StreamId, Value};
 use escapement_store::{DuckStore, Options, PostgresStore};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "ESCAPEMENT_STOP_CHILD";
 const AT: &str = "ESCAPEMENT_STOP_AT";
-
-fn streams() -> Vec<StreamInfo> {
-    (0..2)
-        .map(|i| StreamInfo {
-            id: StreamId(i),
-            name: format!("s{i}"),
-            kind: StreamKind::Source,
-        })
-        .collect()
-}
 
 fn first() -> Vec<Op> {
     (0..50)
@@ -83,9 +69,7 @@ fn child() {
     let before = std::env::var(AT).unwrap() == "before";
     let options = Options {
         schema: std::env::var("ESCAPEMENT_STOP_SCHEMA").ok(),
-        chunk_interval: 16,
-        compress_after: None,
-        ..Options::default()
+        ..timescale_options(16)
     };
     if target.contains("://") {
         let store = PostgresStore::open(&target, &options).unwrap();
@@ -99,7 +83,7 @@ fn child() {
 type PublishWith<'a> = dyn Fn(&Changes, &mut dyn FnMut() -> Result<()>) -> Result<()> + 'a;
 
 fn stop(store: &dyn Store, publish_with: &PublishWith<'_>, before: bool) {
-    apply_and_publish(store, &streams(), &first()).unwrap();
+    apply_and_publish(store, &streams(2), &first()).unwrap();
     let mut changes = Changes::new(1);
     apply(store, &mut changes, &second()).unwrap();
     publish_with(&changes, &mut || {
@@ -126,15 +110,10 @@ fn run_child(target: &str, schema: Option<&str>, at: &str) {
     assert!(!status.success(), "the child should have stopped itself");
 }
 
-fn all_versions(store: &dyn Store) -> Vec<Version> {
-    let p = store.published().unwrap();
-    versions_rows(&store.versions(p, None, Interval::ALL, None).unwrap()).unwrap()
-}
-
 /// Checks the reopened store against the reference, then publishes on.
 fn check(store: &dyn Store, at: &str) {
     let reference = MemoryStore::new();
-    apply_and_publish(&reference, &streams(), &first()).unwrap();
+    apply_and_publish(&reference, &streams(2), &first()).unwrap();
     if at == "after" {
         apply_and_publish(&reference, &[], &second()).unwrap();
     }
@@ -184,14 +163,6 @@ fn pg(mut fixture: Pg, at: &str) {
     check(fixture.store(), at);
 }
 
-fn ts_options() -> Options {
-    Options {
-        chunk_interval: 16,
-        compress_after: None,
-        ..Options::default()
-    }
-}
-
 #[test]
 fn duckdb_stopped_before_commit() {
     duck("before");
@@ -214,11 +185,10 @@ fn postgres_stopped_after_commit() {
 
 #[test]
 fn timescale_stopped_around_commit() {
-    let Some(server) = timescale() else {
-        eprintln!("timescale_stopped_around_commit: skipped, ESCAPEMENT_TEST_TIMESCALE is not set");
+    let Some(server) = timescale_or_skip("timescale_stopped_around_commit") else {
         return;
     };
     for at in ["before", "after"] {
-        pg(Pg::new(server.clone(), ts_options()), at);
+        pg(Pg::new(server.clone(), timescale_options(16)), at);
     }
 }

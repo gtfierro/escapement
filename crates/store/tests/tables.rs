@@ -7,26 +7,14 @@
 
 mod common;
 
-use common::{Duck, Pg, postgres, timescale};
+use common::{Duck, Pg, all_versions, postgres, streams, timescale_options, timescale_or_skip};
 use escapement_series::batch::{edges_rows, readings_rows, versions_rows};
 use escapement_series::contract::Fixture;
 use escapement_series::view::apply_and_publish;
-use escapement_series::{
-    Edge, End, Interval, MemoryStore, Op, Store, StreamId, StreamInfo, StreamKind, Value, Version,
-};
+use escapement_series::{Edge, End, Interval, MemoryStore, Op, Store, StreamId, Value, Version};
 use escapement_store::Options;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
-
-fn streams() -> Vec<StreamInfo> {
-    (0..3)
-        .map(|i| StreamInfo {
-            id: StreamId(i),
-            name: format!("s{i}"),
-            kind: StreamKind::Source,
-        })
-        .collect()
-}
 
 fn op() -> impl Strategy<Value = Op> {
     let value = prop_oneof![
@@ -48,12 +36,6 @@ fn op() -> impl Strategy<Value = Op> {
 
 fn history() -> impl Strategy<Value = Vec<Vec<Op>>> {
     prop::collection::vec(prop::collection::vec(op(), 0..10), 1..10)
-}
-
-/// Every version the reference holds through its published epoch.
-fn reference_versions(reference: &MemoryStore) -> Vec<Version> {
-    let p = reference.published().unwrap();
-    versions_rows(&reference.versions(p, None, Interval::ALL, None).unwrap()).unwrap()
 }
 
 /// Versions from rows of (stream, event_time, value, text, since, until).
@@ -120,13 +102,13 @@ fn check_tables(fixture: &dyn Fixture, tables: &dyn Fn() -> Vec<Version>) {
             let replay = reference_history(fixture.store(), base);
             // The streams were created in epoch 1.
             for (i, ops) in replay.iter().enumerate() {
-                let created = if i == 0 { streams() } else { Vec::new() };
+                let created = if i == 0 { streams(3) } else { Vec::new() };
                 apply_and_publish(&reference, &created, ops).unwrap();
             }
             for ops in &history {
                 apply_and_publish(fixture.store(), &[], ops).unwrap();
                 apply_and_publish(&reference, &[], ops).unwrap();
-                prop_assert_eq!(tables(), reference_versions(&reference));
+                prop_assert_eq!(tables(), all_versions(&reference));
             }
             Ok(())
         })
@@ -166,34 +148,24 @@ fn reference_history(store: &dyn Store, through: u64) -> Vec<Vec<Op>> {
 #[test]
 fn duckdb_tables_are_the_snapshot() {
     let fixture = Duck::new();
-    apply_and_publish(fixture.store(), &streams(), &[]).unwrap();
+    apply_and_publish(fixture.store(), &streams(3), &[]).unwrap();
     check_tables(&fixture, &|| duck_tables(&fixture));
 }
 
 #[test]
 fn postgres_tables_are_the_snapshot() {
     let fixture = Pg::new(postgres(), Options::default());
-    apply_and_publish(fixture.store(), &streams(), &[]).unwrap();
+    apply_and_publish(fixture.store(), &streams(3), &[]).unwrap();
     check_tables(&fixture, &|| pg_tables(&fixture));
 }
 
 #[test]
 fn timescale_tables_are_the_snapshot() {
-    let Some(server) = timescale() else {
-        eprintln!(
-            "timescale_tables_are_the_snapshot: skipped, ESCAPEMENT_TEST_TIMESCALE is not set"
-        );
+    let Some(server) = timescale_or_skip("timescale_tables_are_the_snapshot") else {
         return;
     };
-    let fixture = Pg::new(
-        server,
-        Options {
-            chunk_interval: 8,
-            compress_after: None,
-            ..Options::default()
-        },
-    );
-    apply_and_publish(fixture.store(), &streams(), &[]).unwrap();
+    let fixture = Pg::new(server, timescale_options(8));
+    apply_and_publish(fixture.store(), &streams(3), &[]).unwrap();
     check_tables(&fixture, &|| {
         fixture.compress_closed_chunks();
         pg_tables(&fixture)
@@ -213,7 +185,7 @@ fn many_requests(store: &dyn Store) {
         })
         .collect();
     for target in [store, &reference as &dyn Store] {
-        apply_and_publish(target, &streams(), &ops).unwrap();
+        apply_and_publish(target, &streams(3), &ops).unwrap();
         apply_and_publish(
             target,
             &[],
@@ -262,17 +234,9 @@ fn postgres_many_requests() {
 
 #[test]
 fn timescale_many_requests() {
-    let Some(server) = timescale() else {
-        eprintln!("timescale_many_requests: skipped, ESCAPEMENT_TEST_TIMESCALE is not set");
+    let Some(server) = timescale_or_skip("timescale_many_requests") else {
         return;
     };
-    let fixture = Pg::new(
-        server,
-        Options {
-            chunk_interval: 1000,
-            compress_after: None,
-            ..Options::default()
-        },
-    );
+    let fixture = Pg::new(server, timescale_options(1000));
     many_requests(fixture.store());
 }

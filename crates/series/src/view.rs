@@ -11,7 +11,7 @@ use crate::batch::{
 };
 use crate::changes::{Changes, Op};
 use crate::error::{Error, Result};
-use crate::store::{Edge, End, LatestRequest, Store};
+use crate::store::{Edge, End, LatestRequest, Store, by_stream};
 use crate::types::{Epoch, Key, NewStream, StreamId, Value};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet};
@@ -67,6 +67,12 @@ pub fn range(
     let Some(changes) = view.overlay()? else {
         return Ok(stored);
     };
+    if !requests
+        .iter()
+        .any(|&(s, i)| changes.range(s, i).next().is_some())
+    {
+        return Ok(stored);
+    }
     let mut rows: BTreeMap<Key, Value> = readings_rows(&stored)?
         .into_iter()
         .map(|r| (r.key(), r.value))
@@ -79,20 +85,17 @@ pub fn range(
             };
         }
     }
-    let rows: Vec<Reading> = rows
-        .into_iter()
-        .map(|(k, value)| Reading {
-            stream: k.stream,
-            time: k.time,
-            value,
-        })
-        .collect();
+    let rows: Vec<Reading> = rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect();
     Ok(readings_batch(&rows))
 }
 
 /// [`Store::edges`] through a view.
 pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<RecordBatch> {
-    let Some(changes) = view.overlay()? else {
+    let Some(changes) = view.overlay()?.filter(|c| {
+        requests
+            .iter()
+            .any(|e| c.range(e.stream, e.interval).next().is_some())
+    }) else {
         return store.edges(view.epoch, requests);
     };
     // The answer to a request is the first `limit` readings, from its end, of
@@ -118,11 +121,7 @@ pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<Record
                 discarded += 1;
             }
             if let Some(value) = &change.after {
-                found.push(Reading {
-                    stream: key.stream,
-                    time: key.time,
-                    value: value.clone(),
-                });
+                found.push(Reading::new(*key, value.clone()));
             }
         }
         puts.push(found);
@@ -265,11 +264,7 @@ pub fn changed(
 /// days of minutes is one read, not 129,600. The readings in the gaps are
 /// ignored.
 pub fn apply(store: &dyn Store, changes: &mut Changes, ops: &[Op]) -> Result<()> {
-    let mut touched: BTreeMap<StreamId, IntervalSet> = BTreeMap::new();
-    for (stream, interval) in Changes::touched(ops) {
-        touched.entry(stream).or_default().insert(interval);
-    }
-    let read: Vec<(StreamId, Interval)> = touched
+    let read: Vec<(StreamId, Interval)> = by_stream(Changes::touched(ops))
         .into_iter()
         .flat_map(|(stream, set)| {
             set.coalesce(READ_INTERVALS)

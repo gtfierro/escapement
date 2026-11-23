@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::types::{Epoch, NewStream, StreamId, StreamInfo};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
+use std::collections::BTreeMap;
 
 /// Up to this many touched keys, [`Store::changed`] returns them exactly.
 pub const CHANGED_POINTS: usize = 1024;
@@ -184,9 +185,41 @@ pub fn check_feed(after: Epoch, through: Epoch, published: Epoch, retention: Epo
     Ok(())
 }
 
+/// [`Store::versions`]' check: [`check_feed`] with `after`, otherwise
+/// [`check_read`].
+pub fn check_versions(
+    through: Epoch,
+    after: Option<Epoch>,
+    published: Epoch,
+    retention: Epoch,
+) -> Result<()> {
+    match after {
+        Some(a) => check_feed(a, through, published, retention),
+        None => check_read(through, published, retention),
+    }
+}
+
+/// [`Store::prune`]'s check: refuses a point not yet published, and returns
+/// whether the point moves, which it does only forward.
+pub fn check_prune(before: Epoch, published: Epoch, retention: Epoch) -> Result<bool> {
+    if before > published {
+        return Err(Error::NotPublished {
+            epoch: before,
+            published,
+        });
+    }
+    Ok(before > retention)
+}
+
 /// Refuses a publication of `epoch` with `changes` onto a store at
-/// `published`.
-pub fn check_publish(epoch: Epoch, published: Epoch, changes: &Changes) -> Result<()> {
+/// `published`, or one whose new streams repeat an id or a name. Whether a
+/// new stream's id or name is already in the store is the store's to check.
+pub fn check_publish(
+    epoch: Epoch,
+    published: Epoch,
+    streams: &[NewStream],
+    changes: &Changes,
+) -> Result<()> {
     if epoch != published + 1 || changes.base() != published {
         return Err(Error::OutOfOrder {
             published,
@@ -197,7 +230,32 @@ pub fn check_publish(epoch: Epoch, published: Epoch, changes: &Changes) -> Resul
             },
         });
     }
+    for (i, s) in streams.iter().enumerate() {
+        if streams[..i]
+            .iter()
+            .any(|t| t.id == s.id || t.name == s.name)
+        {
+            return Err(Error::StreamExists {
+                id: s.id,
+                name: s.name.clone(),
+            });
+        }
+    }
     Ok(())
+}
+
+/// `requests` grouped by stream, each stream's intervals merged; empty
+/// intervals are dropped.
+pub fn by_stream(
+    requests: impl IntoIterator<Item = (StreamId, Interval)>,
+) -> BTreeMap<StreamId, IntervalSet> {
+    let mut merged: BTreeMap<StreamId, IntervalSet> = BTreeMap::new();
+    for (stream, interval) in requests {
+        if !interval.is_empty() {
+            merged.entry(stream).or_default().insert(interval);
+        }
+    }
+    merged
 }
 
 /// The answer to [`Store::changed`] for one stream, from the times of the

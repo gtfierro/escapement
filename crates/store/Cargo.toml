@@ -11,7 +11,6 @@ publish = false
 
 [dependencies]
 escapement-series = { path = "../series" }
-escapement-geometry = { path = "../geometry" }
 # The version the root package pins (DuckDB 2.0.0). It re-exports the Arrow
 # crate the series batches use.
 duckdb = { version = "=1.20000.2", features = ["bundled"] }

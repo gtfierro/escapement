@@ -235,10 +235,6 @@ fn clamp(x: i128) -> Time {
 }
 
 /// `a / b` rounded toward negative infinity, for `b > 0`.
-fn floor_div(a: i128, b: i128) -> i128 {
-    a.div_euclid(b)
-}
-
 impl Window {
     /// A window shape, checked.
     pub fn new(anchors: Anchors, body: Body) -> Result<Self, ShapeError> {
@@ -404,8 +400,8 @@ impl Window {
         }
         // The first k with origin + k * step >= start, and the last with
         // origin + k * step < end.
-        let first_k = -floor_div(origin - start, step_i);
-        let last_k = floor_div(end - 1 - origin, step_i);
+        let first_k = -(origin - start).div_euclid(step_i);
+        let last_k = (end - 1 - origin).div_euclid(step_i);
         if last_k < first_k {
             return Some(empty);
         }
@@ -429,7 +425,7 @@ impl Window {
                 ((s as i128 - origin as i128).rem_euclid(step as i128) == 0).then_some(s)
             }
             (Anchors::Grid { origin, step }, Body::Bucket) => {
-                let k = floor_div(s as i128 - origin as i128, step as i128);
+                let k = (s as i128 - origin as i128).div_euclid(step as i128);
                 Time::try_from(origin as i128 + k * step as i128).ok()
             }
         }

@@ -12,13 +12,11 @@
 
 mod common;
 
-use common::{Pg, timescale};
+use common::{Pg, streams, timescale_options, timescale_or_skip};
 use escapement_series::batch::{readings_rows, versions_rows};
 use escapement_series::contract::Fixture;
 use escapement_series::view::apply_and_publish;
-use escapement_series::{
-    Changes, Error, Interval, MemoryStore, Op, Store, StreamId, StreamInfo, StreamKind, Value,
-};
+use escapement_series::{Changes, Error, Interval, MemoryStore, Op, Store, StreamId, Value};
 use escapement_store::Options;
 
 const MINUTE: i64 = 60_000_000_000;
@@ -29,16 +27,6 @@ const DAYS: i64 = 100;
 
 fn at(day: i64, minute: i64) -> i64 {
     T0 + day * DAY + minute * MINUTE
-}
-
-fn streams() -> Vec<StreamInfo> {
-    (0..2)
-        .map(|i| StreamInfo {
-            id: StreamId(i),
-            name: format!("s{i}"),
-            kind: StreamKind::Source,
-        })
-        .collect()
 }
 
 fn puts(stream: u32, days: std::ops::Range<i64>, value: impl Fn(i64) -> f64) -> Vec<Op> {
@@ -115,25 +103,15 @@ impl Case {
 
 #[test]
 fn corrections_on_compressed_chunks() {
-    let Some(server) = timescale() else {
-        eprintln!(
-            "corrections_on_compressed_chunks: skipped, ESCAPEMENT_TEST_TIMESCALE is not set"
-        );
+    let Some(server) = timescale_or_skip("corrections_on_compressed_chunks") else {
         return;
     };
     let case = Case {
-        store: Pg::new(
-            server,
-            Options {
-                chunk_interval: 7 * DAY,
-                compress_after: None,
-                ..Options::default()
-            },
-        ),
+        store: Pg::new(server, timescale_options(7 * DAY)),
         reference: MemoryStore::new(),
     };
-    apply_and_publish(case.store.store(), &streams(), &[]).unwrap();
-    apply_and_publish(&case.reference, &streams(), &[]).unwrap();
+    apply_and_publish(case.store.store(), &streams(2), &[]).unwrap();
+    apply_and_publish(&case.reference, &streams(2), &[]).unwrap();
     // Loaded ten days an epoch.
     for start in (0..DAYS).step_by(10) {
         let mut ops = puts(0, start..start + 10, |t| (t / MINUTE % 1000) as f64);
@@ -218,10 +196,7 @@ fn corrections_on_compressed_chunks() {
 /// hour; TimescaleDB runs no policy.
 #[test]
 fn publication_compresses_due_chunks() {
-    let Some(server) = timescale() else {
-        eprintln!(
-            "publication_compresses_due_chunks: skipped, ESCAPEMENT_TEST_TIMESCALE is not set"
-        );
+    let Some(server) = timescale_or_skip("publication_compresses_due_chunks") else {
         return;
     };
     // Chunks that end by day 14 are due.
@@ -276,8 +251,8 @@ fn publication_compresses_due_chunks() {
         value: Value::Number(value),
     };
 
-    apply_and_publish(case.store.store(), &streams(), &[]).unwrap();
-    apply_and_publish(&case.reference, &streams(), &[]).unwrap();
+    apply_and_publish(case.store.store(), &streams(2), &[]).unwrap();
+    apply_and_publish(&case.reference, &streams(2), &[]).unwrap();
     case.publish(&puts(0, 0..28, |t| (t / MINUTE % 1000) as f64));
     assert!(chunks().iter().all(|c| !c.2), "nothing compressed yet");
     // The next publication compresses the due chunks, and only those.
@@ -321,24 +296,14 @@ fn publication_compresses_due_chunks() {
 /// epoch replaces one reading, so every read must count the same.
 #[test]
 fn reads_during_corrections_of_compressed_chunks() {
-    let Some(server) = timescale() else {
-        eprintln!(
-            "reads_during_corrections_of_compressed_chunks: skipped, ESCAPEMENT_TEST_TIMESCALE is not set"
-        );
+    let Some(server) = timescale_or_skip("reads_during_corrections_of_compressed_chunks") else {
         return;
     };
-    let fixture = Pg::new(
-        server,
-        Options {
-            chunk_interval: 7 * DAY,
-            compress_after: None,
-            ..Options::default()
-        },
-    );
+    let fixture = Pg::new(server, timescale_options(7 * DAY));
     let store = fixture.store();
     apply_and_publish(
         store,
-        &streams(),
+        &streams(2),
         &puts(0, 0..28, |t| (t / MINUTE % 1000) as f64),
     )
     .unwrap();

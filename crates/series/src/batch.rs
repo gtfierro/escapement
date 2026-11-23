@@ -32,6 +32,15 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// The reading at `key`.
+    pub fn new(key: Key, value: Value) -> Self {
+        Self {
+            stream: key.stream,
+            time: key.time,
+            value,
+        }
+    }
+
     /// The reading's key.
     pub const fn key(&self) -> Key {
         Key::new(self.stream, self.time)
