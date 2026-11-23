@@ -22,58 +22,17 @@ use escapement_series::plan::{
 use escapement_series::view::{self, View};
 use escapement_series::{
     Changes, Epoch, Interval, LatestRequest, NewStream, Op, Publication, Result, Store, StreamId,
-    StreamInfo, StreamKind, Value,
+    Value,
 };
+use escapement_store::fixture::{MINUTE, Shape, T0, day_of, load, moved, show, value};
 use escapement_store::{DAY, DuckStore, Options};
 use std::time::{Duration, Instant};
 
-const MINUTE: i64 = 60_000_000_000;
-/// 2024-01-01, midnight, in nanoseconds.
-const T0: i64 = 1_704_067_200 * 1_000_000_000;
 const LIVE: u64 = 60;
 
-#[derive(Clone)]
-struct Shape {
-    streams: u32,
-    days: i64,
-}
-
-impl Shape {
-    fn end(&self) -> i64 {
-        T0 + self.days * DAY
-    }
-
-    /// The time the live epochs reach.
-    fn now(&self) -> i64 {
-        self.end() + LIVE as i64 * MINUTE
-    }
-
-    /// Stream `n`, or another when the fixture has fewer streams.
-    fn stream(&self, n: u32) -> StreamId {
-        StreamId(n % self.streams)
-    }
-
-    /// The day the reads and corrections of one day use: day 45 of 90.
-    fn mid(&self) -> i64 {
-        self.days / 2
-    }
-}
-
-fn value(stream: u32, time: i64) -> f64 {
-    ((stream as i64 * 31 + time / MINUTE) % 1000) as f64 / 10.0
-}
-
-fn day_of(stream: u32, day: i64, offset: f64) -> Vec<Op> {
-    (0..1440)
-        .map(|m| {
-            let time = T0 + day * DAY + m * MINUTE;
-            Op::Put {
-                stream: StreamId(stream),
-                time,
-                value: Value::Number(value(stream, time) + offset),
-            }
-        })
-        .collect()
+/// The time the live epochs reach.
+fn now(shape: &Shape) -> i64 {
+    shape.end() + LIVE as i64 * MINUTE
 }
 
 /// Rows of one measurement table: the operation and a figure for each
@@ -132,17 +91,6 @@ impl Report {
     }
 }
 
-fn show(d: Duration) -> String {
-    let ms = d.as_secs_f64() * 1000.0;
-    if ms >= 1000.0 {
-        format!("{:.2} s", ms / 1000.0)
-    } else if ms >= 10.0 {
-        format!("{ms:.0} ms")
-    } else {
-        format!("{ms:.2} ms")
-    }
-}
-
 /// The median of `runs` timed runs of `f`, after one warm-up run.
 fn median<T>(runs: usize, mut f: impl FnMut() -> Result<T>) -> Result<Duration> {
     f()?;
@@ -167,34 +115,6 @@ fn publish(store: &dyn Store, streams: &[NewStream], ops: &[Op]) -> Result<(Dura
     let started = Instant::now();
     store.publish(p + 1, &Publication::new(streams, &changes))?;
     Ok((applied, started.elapsed()))
-}
-
-/// The streams, then one epoch a day of fresh readings. Fresh readings need
-/// no read of the store, so the changes are built directly.
-fn load(store: &dyn Store, shape: &Shape) -> Result<Duration> {
-    let started = Instant::now();
-    let streams: Vec<StreamInfo> = (0..shape.streams)
-        .map(|i| StreamInfo {
-            id: StreamId(i),
-            name: format!("s{i}"),
-            kind: StreamKind::Source,
-        })
-        .collect();
-    let p = store.published()?;
-    store.publish(p + 1, &Publication::new(&streams, &Changes::new(p)))?;
-    for day in 0..shape.days {
-        let ops: Vec<Op> = (0..shape.streams)
-            .flat_map(|s| day_of(s, day, 0.0))
-            .collect();
-        let p = store.published()?;
-        let mut changes = Changes::new(p);
-        changes.apply_rows(&ops, &[])?;
-        store.publish(p + 1, &Publication::new(&[], &changes))?;
-        if (day + 1) % 10 == 0 {
-            println!("  loaded {} days in {}", day + 1, show(started.elapsed()));
-        }
-    }
-    Ok(started.elapsed())
 }
 
 /// Sixty live epochs: each minute's new readings, and a revision of the
@@ -276,7 +196,7 @@ fn benicia_plan(shape: &Shape) -> Plan {
             );
             for j in 0..3 {
                 let n = (t * 30 + k) * 3 + j;
-                let stream = format!("s{}", shape.stream(n).0);
+                let stream = shape.name(n);
                 plan.bindings.insert(Binding::new(id.clone(), "x", stream));
             }
         }
@@ -292,35 +212,6 @@ fn object(fields: &[(&str, Json)]) -> Json {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
     )
-}
-
-/// `plan` with instance `app0/group0`'s first binding ending at `at`, and
-/// its stream bound to another group of `app0` from then: a sensor moving
-/// between groups.
-fn moved(plan: &Plan, at: i64) -> Plan {
-    let mut plan = plan.clone();
-    let from = InstanceId::new("app0", "group0");
-    let first = plan.bindings_of(&from).next().expect("bound").clone();
-    plan.bindings.remove(&first);
-    let stream = first.stream.clone();
-    // Another group that does not read the stream already, as on a small
-    // fixture one may. Without the first condition, `from` is found: its
-    // binding of the stream was just removed.
-    let to = plan
-        .instances
-        .keys()
-        .find(|id| {
-            id.template == "app0"
-                && **id != from
-                && plan.bindings_of(id).all(|b| b.stream != stream)
-        })
-        .expect("a group without the stream")
-        .clone();
-    plan.bindings
-        .insert(first.during(Interval::new(i64::MIN, at)));
-    plan.bindings
-        .insert(Binding::new(to, "x", stream).during(Interval::new(at, i64::MAX)));
-    plan
 }
 
 /// The plan rows activating `new` over `active` writes.
@@ -372,7 +263,7 @@ fn plans(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
     // Moving one sensor, back and forth: each activation ends a row and
     // adds two, or the reverse.
     let at = shape.end();
-    let other = moved(&plan, at);
+    let other = moved(&plan, "app0", at);
     let mut toggle = false;
     let took = median(10, || {
         toggle = !toggle;
@@ -423,10 +314,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         show(median(5, || store.range(p, &all).map(|b| rows(&b)))?),
     );
     // Thirty of the live minutes of this day were revised after epoch p - 30.
-    let recent = [(
-        shape.stream(7),
-        Interval::new(shape.now() - DAY, shape.now()),
-    )];
+    let recent = [(shape.stream(7), Interval::new(now(shape) - DAY, now(shape)))];
     report.put(
         "`range` at an earlier epoch: one stream, one day",
         backend,
@@ -434,7 +322,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
             store.range(p - 30, &recent).map(|b| rows(&b))
         })?),
     );
-    let at = shape.now();
+    let at = now(shape);
     let latest_one = [LatestRequest::new(shape.stream(7), at)];
     report.put(
         "`latest`: one stream",

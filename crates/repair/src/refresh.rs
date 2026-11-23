@@ -107,8 +107,8 @@ pub fn refresh(
                 pinned,
                 definition,
                 finished: s.finished.hull().map_or(UNBOUNDED_START, |h| h.end),
-                region: s.region.clone(),
-                resume: Some((s.region, rows)),
+                region: s.region,
+                resume: Some(rows),
             }
         }
         other => {
@@ -126,7 +126,9 @@ pub fn refresh(
     };
 
     let mut plans: BTreeMap<Number, Plan> = BTreeMap::new();
-    plans.insert(record.reflects, store.plan(record.reflects)?);
+    if record.reflects != pinned {
+        plans.insert(record.reflects, store.plan(record.reflects)?);
+    }
     plans.insert(pinned, plan.clone());
     let comparisons = plans
         .iter()
@@ -148,6 +150,7 @@ pub fn refresh(
     };
     let retry = BTreeSet::new();
     let clock = crate::Clock::default();
+    let outputs = plan.outputs().map(|(s, _, _)| s).collect();
     let shared = Shared {
         store,
         executor,
@@ -155,6 +158,7 @@ pub fn refresh(
         base: pinned,
         base_plan: &plan,
         plan: &plan,
+        outputs: &outputs,
         dag: &dag,
         records: &records,
         retry: &retry,

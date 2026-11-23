@@ -726,16 +726,8 @@ fn instances_of_a_template_share_runs() {
 fn a_failure_in_a_shared_run_is_only_its_instance_s() {
     let (plan, [a, b, c]) = three();
     let plan = with(&plan, &b, "raise_in", Some(Json::from([20, 40])));
-    let plan = with(&plan, &c, "crash", Some(Json::from(true)));
-    let crashing: PerWindow = {
-        let mean = mean();
-        Arc::new(move |call| {
-            if call.parameters.contains_key("crash") {
-                return Err(Raise::Run(Failure::new(FailureKind::Crashed, "crashed")));
-            }
-            mean(call)
-        })
-    };
+    let crashing =
+        escapement_exec::testing::crashing(mean(), [c.key.clone()].into(), FailureKind::Crashed);
     let history = [
         every_five(&[0, 1, 2]),
         vec![Write::Put(0, 5, Value::Number(2.0))],

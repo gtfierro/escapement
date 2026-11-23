@@ -28,7 +28,6 @@ use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
 /// What the tasks have done.
 pub(crate) struct Board {
@@ -293,18 +292,16 @@ impl Job<'_> {
         let results = runs
             .into_par_iter()
             .map(|(windows, input, stored)| {
-                let started = Instant::now();
                 let run = Run::new(context, windows, &input, &stored);
-                let result = escapement_exec::run(executor, &run);
-                clock.add(Part::Executor, started);
-                Ok(result?)
+                Ok(clock.time(Part::Executor, || escapement_exec::run(executor, &run))?)
             })
             .collect::<Result<Vec<RunResult>>>()?;
         let mut answers = Vec::with_capacity(pending.len());
         for (batch, mut result) in batches.into_iter().zip(results) {
             let mut output: BTreeMap<String, Vec<OutputRow>> = BTreeMap::new();
-            for row in result.rows() {
-                output.entry(row.instance.clone()).or_default().push(row);
+            for mut row in result.rows() {
+                let instance = std::mem::take(&mut row.instance);
+                output.entry(instance).or_default().push(row);
             }
             for (_, p) in &pending[batch] {
                 answers.push((
@@ -318,11 +315,11 @@ impl Job<'_> {
 
     /// Takes instance `id`'s turn into the epoch.
     fn merge(&self, board: &mut Board, id: &InstanceId, visited: Visited) -> Result<()> {
-        let started = Instant::now();
         if let Some(changes) = &visited.changes {
-            board.changes.replace(&visited.owned, changes)?;
+            (self.shared.clock).time(Part::Comparison, || {
+                board.changes.replace(&visited.owned, changes)
+            })?;
         }
-        self.shared.clock.add(Part::Comparison, started);
         if self.shared.records.get(id) != visited.record.as_ref() {
             board.records.insert(id.clone(), visited.record.clone());
         }

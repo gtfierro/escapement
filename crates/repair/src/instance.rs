@@ -16,7 +16,6 @@ use escapement_series::{
     Changes, Edge, End, Op, Reading, Record, RecordError, Records, Staging, Store, StreamId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 /// What every instance's task in an epoch shares.
 pub(crate) struct Shared<'a> {
@@ -28,6 +27,8 @@ pub(crate) struct Shared<'a> {
     pub base_plan: &'a Plan,
     /// The plan of the epoch being built.
     pub plan: &'a Plan,
+    /// Every stream the plan outputs.
+    pub outputs: &'a BTreeSet<&'a str>,
     pub dag: &'a Dag,
     /// The records at the base.
     pub records: &'a Records,
@@ -84,6 +85,18 @@ pub(crate) struct Visited {
     pub report: InstanceReport,
 }
 
+impl Visited {
+    /// A turn that changes no stream.
+    fn unchanged(record: Option<Record>, status: Status) -> Self {
+        Self {
+            changes: None,
+            owned: BTreeSet::new(),
+            record,
+            report: InstanceReport::new(status),
+        }
+    }
+}
+
 impl Shared<'_> {
     fn id_of(&self, name: &str) -> Result<StreamId> {
         self.ids
@@ -110,7 +123,7 @@ impl Shared<'_> {
         id: &InstanceId,
         then: &'p Plan,
     ) -> impl Iterator<Item = &'p str> + 'p {
-        let outputs: BTreeSet<&str> = self.plan.outputs().map(|(s, _, _)| s).collect();
+        let outputs = self.outputs;
         then.instances
             .get(id)
             .into_iter()
@@ -151,12 +164,7 @@ pub(crate) fn begin<'a>(
     let template = &shared.plan.templates[&id.template];
     let record = shared.records.get(id);
     let (reflects, definition) = shared.cut(id);
-    let unchanged = |status| Visited {
-        changes: None,
-        owned: BTreeSet::new(),
-        record: record.cloned(),
-        report: InstanceReport::new(status),
-    };
+    let unchanged = |status| Visited::unchanged(record.cloned(), status);
     if template.freshness == Freshness::Asynchronous {
         let work = Work::new(shared, id, template, changes, reflects, definition)?;
         return Ok(Begun::Done(work.asynchronous(record)?));
@@ -261,8 +269,9 @@ pub(crate) struct Stage {
     /// Every window before this anchor is finished.
     pub finished: Time,
     pub region: IntervalSet,
-    /// A staged refresh to resume: its region and rows.
-    pub resume: Option<(IntervalSet, Vec<Reading>)>,
+    /// A staged refresh to resume: its rows, which replace the output in
+    /// `region`.
+    pub resume: Option<Vec<Reading>>,
 }
 
 fn kind_name(kind: FailureKind) -> &'static str {
@@ -368,30 +377,26 @@ impl<'a> Work<'a> {
     /// otherwise the readers of each binding's changed times and of each
     /// rebound span.
     fn dirty(&self, after: Number) -> Result<Option<IntervalSet>> {
-        let started = Instant::now();
-        let out = self.dirty_untimed(after);
-        self.shared.clock.add(Part::Dirty, started);
-        out
-    }
-
-    fn dirty_untimed(&self, after: Number) -> Result<Option<IntervalSet>> {
-        let then = &self.shared.plans[&after];
-        if then.digest(self.id) != self.shared.plan.digest(self.id) {
-            return Ok(None);
-        }
-        let streams: Vec<StreamId> = self.bound.iter().map(|b| b.id).collect();
-        let changed = view::changed(self.store(), &building(&self.changes), &streams, after)?;
-        let mut dirty = IntervalSet::new();
-        for (b, set) in self.bound.iter().zip(changed) {
-            let set = set.intersect(&b.span.into());
-            dirty = dirty.union(&anchors::readers(&self.window, &b.geometry, &set));
-        }
-        let template = self.context.template();
-        for (role, spans) in self.shared.comparisons[&after].rebound_spans(self.id) {
-            let geometry = template.roles[&role].role();
-            dirty = dirty.union(&anchors::readers(&self.window, &geometry, &spans));
-        }
-        Ok(Some(dirty))
+        let clock = self.shared.clock;
+        clock.time(Part::Dirty, || {
+            let then = &self.shared.plans[&after];
+            if then.digest(self.id) != self.shared.plan.digest(self.id) {
+                return Ok(None);
+            }
+            let streams: Vec<StreamId> = self.bound.iter().map(|b| b.id).collect();
+            let changed = view::changed(self.store(), &building(&self.changes), &streams, after)?;
+            let mut dirty = IntervalSet::new();
+            for (b, set) in self.bound.iter().zip(changed) {
+                let set = set.intersect(&b.span.into());
+                dirty = dirty.union(&anchors::readers(&self.window, &b.geometry, &set));
+            }
+            let template = self.context.template();
+            for (role, spans) in self.shared.comparisons[&after].rebound_spans(self.id) {
+                let geometry = template.roles[&role].role();
+                dirty = dirty.union(&anchors::readers(&self.window, &geometry, &spans));
+            }
+            Ok(Some(dirty))
+        })
     }
 
     /// Whether a failed instance is retried (decision 8): on request; when
@@ -446,12 +451,6 @@ impl<'a> Work<'a> {
     /// that the refresher tries again; and one with none gets one, at its
     /// cut, when the epoch dirties it.
     fn asynchronous(self, record: Option<&Record>) -> Result<Visited> {
-        let skipped = |record: Option<Record>, status| Visited {
-            changes: None,
-            owned: BTreeSet::new(),
-            record,
-            report: InstanceReport::new(status),
-        };
         let base = self.shared.base;
         match self.shared.applying {
             Some(Applying::Rows {
@@ -470,7 +469,7 @@ impl<'a> Work<'a> {
                     error: Some(error.clone()),
                     ..record.clone()
                 };
-                return Ok(skipped(
+                return Ok(Visited::unchanged(
                     Some(if due { record.clone() } else { failed }),
                     Status::Failed,
                 ));
@@ -496,7 +495,7 @@ impl<'a> Work<'a> {
                 _ => Some(plain),
             },
         };
-        Ok(skipped(record, Status::Skipped))
+        Ok(Visited::unchanged(record, Status::Skipped))
     }
 
     /// Installs a refresh pinned at `pinned`: the output in `region` is
@@ -516,22 +515,10 @@ impl<'a> Work<'a> {
             .orphaned(self.id, then)
             .map(|s| self.shared.id_of(s))
             .collect::<Result<_>>()?;
-        let mut ops: Vec<Op> = Vec::new();
-        for stream in self.output_streams() {
-            ops.extend(
-                region
-                    .iter()
-                    .map(|&interval| Op::Delete { stream, interval }),
-            );
-        }
+        let mut ops = self.replace(region, rows.iter().cloned());
         ops.extend(orphaned.iter().map(|&stream| Op::Delete {
             stream,
             interval: Interval::ALL,
-        }));
-        ops.extend(rows.iter().map(|r| Op::Put {
-            stream: r.stream,
-            time: r.time,
-            value: r.value.clone(),
         }));
         self.apply(&ops)?;
         let behind = self.dirty(pinned)?.is_none_or(|d| !d.is_empty());
@@ -576,49 +563,45 @@ impl<'a> Work<'a> {
     /// The anchors to consider within `scope`: for a grid, those in the
     /// hull; for instant anchors, the times of driving readings.
     fn candidates(&self, scope: &IntervalSet) -> Result<Vec<Time>> {
-        let started = Instant::now();
-        let out = self.candidates_untimed(scope);
-        self.shared.clock.add(Part::Dirty, started);
-        out
-    }
-
-    fn candidates_untimed(&self, scope: &IntervalSet) -> Result<Vec<Time>> {
-        if !matches!(self.window.anchors(), Anchors::Instant) {
-            // A bounded scope is enumerated as it is: `existing` drops the
-            // windows that do not exist. An unbounded one, when computed
-            // whole or carried to the end, is bounded by the readings.
-            let bounded = scope
-                .hull()
-                .is_none_or(|h| h.start > UNBOUNDED_START && h.end < UNBOUNDED_END);
-            let scope = match bounded {
-                true => scope.clone(),
-                false => scope.intersect(&self.hull()?.expect("a grid")),
-            };
-            return Ok(anchors::grid(&self.window, &scope).expect("a grid"));
-        }
-        let mut requests = Vec::new();
-        for b in self.bound.iter().filter(|b| b.geometry.driving) {
-            for i in scope.intersect(&b.span.into()).iter() {
-                requests.push((b.id, *i));
+        let clock = self.shared.clock;
+        clock.time(Part::Dirty, || {
+            if !matches!(self.window.anchors(), Anchors::Instant) {
+                // A bounded scope is enumerated as it is: `existing` drops the
+                // windows that do not exist. An unbounded one, when computed
+                // whole or carried to the end, is bounded by the readings.
+                let bounded = scope
+                    .hull()
+                    .is_none_or(|h| h.start > UNBOUNDED_START && h.end < UNBOUNDED_END);
+                let scope = match bounded {
+                    true => scope.clone(),
+                    false => scope.intersect(&self.hull()?.expect("a grid")),
+                };
+                return Ok(anchors::grid(&self.window, &scope).expect("a grid"));
             }
-        }
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
-        let found = view::range(self.store(), &building(&self.changes), &requests)?;
-        let mut times: Vec<Time> = Vec::new();
-        for r in readings_rows(&found)? {
-            let driving = self
-                .bound
-                .iter()
-                .any(|b| b.geometry.driving && b.id == r.stream && b.span.contains(r.time));
-            if driving && scope.contains(r.time) {
-                times.push(r.time);
+            let mut requests = Vec::new();
+            for b in self.bound.iter().filter(|b| b.geometry.driving) {
+                for i in scope.intersect(&b.span.into()).iter() {
+                    requests.push((b.id, *i));
+                }
             }
-        }
-        times.sort_unstable();
-        times.dedup();
-        Ok(times)
+            if requests.is_empty() {
+                return Ok(Vec::new());
+            }
+            let found = view::range(self.store(), &building(&self.changes), &requests)?;
+            let mut times: Vec<Time> = Vec::new();
+            for r in readings_rows(&found)? {
+                let driving = self
+                    .bound
+                    .iter()
+                    .any(|b| b.geometry.driving && b.id == r.stream && b.span.contains(r.time));
+                if driving && scope.contains(r.time) {
+                    times.push(r.time);
+                }
+            }
+            times.sort_unstable();
+            times.dedup();
+            Ok(times)
+        })
     }
 
     /// What binding `k` of window `t` covers: what the window reads,
@@ -631,62 +614,58 @@ impl<'a> Work<'a> {
     /// The readings `anchors` read, by binding: every reading a `Span`
     /// binding covers, and the latest each window's `Latest` binding covers.
     fn read(&self, anchors: &[Time]) -> Result<Rows> {
-        let started = Instant::now();
-        let out = self.read_untimed(anchors);
-        self.shared.clock.add(Part::Reads, started);
-        out
-    }
-
-    fn read_untimed(&self, anchors: &[Time]) -> Result<Rows> {
-        let mut rows: Rows = vec![BTreeMap::new(); self.bound.len()];
-        if anchors.is_empty() {
-            return Ok(rows);
-        }
-        let mut spans: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
-        let (mut edges, mut owners) = (Vec::new(), Vec::new());
-        for &t in anchors {
-            for (k, b) in self.bound.iter().enumerate() {
-                let covers = self.covers(k, t);
-                if covers.is_empty() {
-                    continue;
-                }
-                if b.latest {
-                    edges.push(Edge {
-                        stream: b.id,
-                        interval: covers,
-                        limit: 1,
-                        end: End::Newest,
-                    });
-                    owners.push(k);
-                } else {
-                    spans[k].insert(covers);
-                }
+        let clock = self.shared.clock;
+        clock.time(Part::Reads, || {
+            let mut rows: Rows = vec![BTreeMap::new(); self.bound.len()];
+            if anchors.is_empty() {
+                return Ok(rows);
             }
-        }
-        let view = building(&self.changes);
-        let requests: Vec<(StreamId, Interval)> = self
-            .bound
-            .iter()
-            .zip(&spans)
-            .flat_map(|(b, set)| set.iter().map(move |i| (b.id, *i)))
-            .collect();
-        if !requests.is_empty() {
-            let found = readings_rows(&view::range(self.store(), &view, &requests)?)?;
-            for (k, (b, set)) in self.bound.iter().zip(&spans).enumerate() {
-                for r in found.iter().filter(|r| r.stream == b.id) {
-                    if set.contains(r.time) {
-                        rows[k].insert(r.time, r.value.clone());
+            let mut spans: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
+            let (mut edges, mut owners) = (Vec::new(), Vec::new());
+            for &t in anchors {
+                for (k, b) in self.bound.iter().enumerate() {
+                    let covers = self.covers(k, t);
+                    if covers.is_empty() {
+                        continue;
+                    }
+                    if b.latest {
+                        edges.push(Edge {
+                            stream: b.id,
+                            interval: covers,
+                            limit: 1,
+                            end: End::Newest,
+                        });
+                        owners.push(k);
+                    } else {
+                        spans[k].insert(covers);
                     }
                 }
             }
-        }
-        if !edges.is_empty() {
-            let found = view::edges(self.store(), &view, &edges)?;
-            for row in edges_rows(&found, &edges)? {
-                rows[owners[row.request as usize]].insert(row.reading.time, row.reading.value);
+            let view = building(&self.changes);
+            let requests: Vec<(StreamId, Interval)> = self
+                .bound
+                .iter()
+                .zip(&spans)
+                .flat_map(|(b, set)| set.iter().map(move |i| (b.id, *i)))
+                .collect();
+            if !requests.is_empty() {
+                let found = readings_rows(&view::range(self.store(), &view, &requests)?)?;
+                for (k, (b, set)) in self.bound.iter().zip(&spans).enumerate() {
+                    for r in found.iter().filter(|r| r.stream == b.id) {
+                        if set.contains(r.time) {
+                            rows[k].insert(r.time, r.value.clone());
+                        }
+                    }
+                }
             }
-        }
-        Ok(rows)
+            if !edges.is_empty() {
+                let found = view::edges(self.store(), &view, &edges)?;
+                for row in edges_rows(&found, &edges)? {
+                    rows[owners[row.request as usize]].insert(row.reading.time, row.reading.value);
+                }
+            }
+            Ok(rows)
+        })
     }
 
     fn input_row(&self, k: usize, time: Time, value: &Value) -> InputRow {
@@ -702,54 +681,57 @@ impl<'a> Work<'a> {
 
     /// Of `anchors`, those whose windows exist, by `exec`'s rule.
     fn existing(&self, anchors: &[Time], rows: &Rows) -> Result<Vec<Time>> {
-        let started = Instant::now();
-        let out = self.existing_untimed(anchors, rows);
-        self.shared.clock.add(Part::Dirty, started);
-        out
-    }
-
-    fn existing_untimed(&self, anchors: &[Time], rows: &Rows) -> Result<Vec<Time>> {
-        let windows: Vec<WindowRef> = anchors
-            .iter()
-            .map(|t| WindowRef::new(&self.id.key, *t))
-            .collect();
-        let input: Vec<InputRow> = rows
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| self.bound[*k].geometry.driving)
-            .flat_map(|(k, r)| r.iter().map(move |(t, v)| self.input_row(k, *t, v)))
-            .collect();
-        let (exists, _) = self.context.existing(&windows, input)?;
-        Ok(exists.into_iter().map(|w| w.anchor).collect())
+        let clock = self.shared.clock;
+        clock.time(Part::Dirty, || {
+            let windows: Vec<WindowRef> = anchors
+                .iter()
+                .map(|t| WindowRef::new(&self.id.key, *t))
+                .collect();
+            let input: Vec<InputRow> = rows
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| self.bound[*k].geometry.driving)
+                .flat_map(|(k, r)| r.iter().map(move |(t, v)| self.input_row(k, *t, v)))
+                .collect();
+            let (exists, _) = self.context.existing(&windows, input)?;
+            Ok(exists.into_iter().map(|w| w.anchor).collect())
+        })
     }
 
     fn apply(&mut self, ops: &[Op]) -> Result<()> {
-        let started = Instant::now();
-        let out = self.apply_untimed(ops);
-        self.shared.clock.add(Part::Comparison, started);
-        out
-    }
-
-    fn apply_untimed(&mut self, ops: &[Op]) -> Result<()> {
-        view::apply(self.store(), &mut self.changes, ops)?;
-        Ok(())
+        let clock = self.shared.clock;
+        clock.time(Part::Comparison, || {
+            view::apply(self.store(), &mut self.changes, ops)?;
+            Ok(())
+        })
     }
 
     fn output_streams(&self) -> impl Iterator<Item = StreamId> + '_ {
         self.outputs.values().copied()
     }
 
-    /// Deletes what the anchors in `set` own, on every output.
-    fn retract(&mut self, set: &IntervalSet) -> Result<()> {
-        let bodies = anchors::bodies(&self.window, set);
-        let ops: Vec<Op> = self
+    /// The ops that replace the output in `region`, on every output, with
+    /// `rows`.
+    fn replace(&self, region: &IntervalSet, rows: impl IntoIterator<Item = Reading>) -> Vec<Op> {
+        let mut ops: Vec<Op> = self
             .output_streams()
             .flat_map(|stream| {
-                bodies
+                region
                     .iter()
                     .map(move |&interval| Op::Delete { stream, interval })
             })
             .collect();
+        ops.extend(rows.into_iter().map(|r| Op::Put {
+            stream: r.stream,
+            time: r.time,
+            value: r.value,
+        }));
+        ops
+    }
+
+    /// Deletes what the anchors in `set` own, on every output.
+    fn retract(&mut self, set: &IntervalSet) -> Result<()> {
+        let ops = self.replace(&anchors::bodies(&self.window, set), []);
         self.apply(&ops)
     }
 
@@ -757,67 +739,68 @@ impl<'a> Work<'a> {
     /// at the base: for a `Span`, the readers of every changed time; for a
     /// `Latest`, the anchors whose latest row is one that changed.
     fn carry(&self, after: Time) -> Result<IntervalSet> {
-        let started = Instant::now();
-        let out = self.carry_untimed(after);
-        self.shared.clock.add(Part::Dirty, started);
-        out
-    }
-
-    fn carry_untimed(&self, after: Time) -> Result<IntervalSet> {
-        let mut carried = IntervalSet::new();
-        for own in &self.own {
-            for (_, stream) in &own.ports {
-                let changed: BTreeSet<Time> = self
-                    .changes
-                    .range(*stream, Interval::ALL)
-                    .map(|(k, _)| k.time)
-                    .collect();
-                let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else {
-                    continue;
-                };
-                match own.reach {
-                    Reach::Span { .. } => {
-                        let set = anchors::points(changed.iter().copied());
-                        carried =
-                            carried.union(&anchors::readers(&self.window, &own.geometry, &set));
-                    }
-                    Reach::Latest { max_age } => {
-                        // The times now stored that this epoch has not
-                        // changed, which every state agrees on.
-                        let view = building(&self.changes);
-                        let mut kept: BTreeSet<Time> = BTreeSet::new();
-                        let span = interval(first as i128, last as i128 + 1);
-                        for r in
-                            readings_rows(&view::range(self.store(), &view, &[(*stream, span)])?)?
-                        {
-                            if !changed.contains(&r.time) {
-                                kept.insert(r.time);
-                            }
+        let clock = self.shared.clock;
+        clock.time(Part::Dirty, || {
+            let mut carried = IntervalSet::new();
+            for own in &self.own {
+                for (_, stream) in &own.ports {
+                    let changed: BTreeSet<Time> = self
+                        .changes
+                        .range(*stream, Interval::ALL)
+                        .map(|(k, _)| k.time)
+                        .collect();
+                    let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else {
+                        continue;
+                    };
+                    match own.reach {
+                        Reach::Span { .. } => {
+                            let set = anchors::points(changed.iter().copied());
+                            carried =
+                                carried.union(&anchors::readers(&self.window, &own.geometry, &set));
                         }
-                        let next = Edge {
-                            stream: *stream,
-                            interval: interval(last as i128 + 1, UNBOUNDED_END as i128),
-                            limit: 1,
-                            end: End::Oldest,
-                        };
-                        let found = view::edges(self.store(), &view, &[next])?;
-                        kept.extend(edges_rows(&found, &[next])?.iter().map(|r| r.reading.time));
-                        // A window at w reads the latest row before w, in
-                        // [w - max_age, w): the changed row c is that row
-                        // for w in (c, n], n the next kept row.
-                        for &c in &changed {
-                            let n = kept.range(c + 1..).next().copied().unwrap_or(UNBOUNDED_END);
-                            let mut end = n as i128 + 1;
-                            if let Some(m) = max_age {
-                                end = end.min(c as i128 + m as i128 + 1);
+                        Reach::Latest { max_age } => {
+                            // The times now stored that this epoch has not
+                            // changed, which every state agrees on.
+                            let view = building(&self.changes);
+                            let mut kept: BTreeSet<Time> = BTreeSet::new();
+                            let span = interval(first as i128, last as i128 + 1);
+                            for r in readings_rows(&view::range(
+                                self.store(),
+                                &view,
+                                &[(*stream, span)],
+                            )?)? {
+                                if !changed.contains(&r.time) {
+                                    kept.insert(r.time);
+                                }
                             }
-                            carried.insert(interval(c as i128 + 1, end));
+                            let next = Edge {
+                                stream: *stream,
+                                interval: interval(last as i128 + 1, UNBOUNDED_END as i128),
+                                limit: 1,
+                                end: End::Oldest,
+                            };
+                            let found = view::edges(self.store(), &view, &[next])?;
+                            kept.extend(
+                                edges_rows(&found, &[next])?.iter().map(|r| r.reading.time),
+                            );
+                            // A window at w reads the latest row before w, in
+                            // [w - max_age, w): the changed row c is that row
+                            // for w in (c, n], n the next kept row.
+                            for &c in &changed {
+                                let n =
+                                    kept.range(c + 1..).next().copied().unwrap_or(UNBOUNDED_END);
+                                let mut end = n as i128 + 1;
+                                if let Some(m) = max_age {
+                                    end = end.min(c as i128 + m as i128 + 1);
+                                }
+                                carried.insert(interval(c as i128 + 1, end));
+                            }
                         }
                     }
                 }
             }
-        }
-        Ok(carried.intersect(&interval(after as i128 + 1, UNBOUNDED_END as i128).into()))
+            Ok(carried.intersect(&interval(after as i128 + 1, UNBOUNDED_END as i128).into()))
+        })
     }
 
     /// The stored output a run of `windows` reads through its own-ports
@@ -827,168 +810,161 @@ impl<'a> Work<'a> {
     /// keeps a published value that a new row equals. Elsewhere it is the
     /// epoch so far, with what no longer exists retracted.
     fn stored(&self, windows: &[WindowRef]) -> Result<Vec<OutputRow>> {
-        let started = Instant::now();
-        let out = self.stored_untimed(windows);
-        self.shared.clock.add(Part::Reads, started);
-        out
-    }
-
-    fn stored_untimed(&self, windows: &[WindowRef]) -> Result<Vec<OutputRow>> {
-        let (first, last) = (windows[0].anchor, windows[windows.len() - 1].anchor);
-        let view = building(&self.changes);
-        let end = self.window.body(last).end;
-        let mut rows: BTreeMap<(String, Time), Value> = BTreeMap::new();
-        for own in &self.own {
-            let reads = self.window.reads(&own.geometry, first);
-            for (port, stream) in &own.ports {
-                let found = match own.reach {
-                    Reach::Span { .. } => readings_rows(&view::range(
-                        self.store(),
-                        &view,
-                        &[(*stream, Interval::new(reads.start, end))],
-                    )?)?,
-                    Reach::Latest { .. } => {
-                        let mut found = readings_rows(&view::range(
+        if self.own.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clock = self.shared.clock;
+        clock.time(Part::Reads, || {
+            let (first, last) = (windows[0].anchor, windows[windows.len() - 1].anchor);
+            let view = building(&self.changes);
+            let end = self.window.body(last).end;
+            let mut rows: BTreeMap<(String, Time), Value> = BTreeMap::new();
+            for own in &self.own {
+                let reads = self.window.reads(&own.geometry, first);
+                for (port, stream) in &own.ports {
+                    let found = match own.reach {
+                        Reach::Span { .. } => readings_rows(&view::range(
                             self.store(),
                             &view,
-                            &[(*stream, Interval::new(first, end))],
-                        )?)?;
-                        let before = Edge {
-                            stream: *stream,
-                            interval: reads,
-                            limit: 1,
-                            end: End::Newest,
-                        };
-                        let latest = view::edges(self.store(), &view, &[before])?;
-                        found.extend(
-                            edges_rows(&latest, &[before])?
-                                .into_iter()
-                                .map(|r| r.reading),
-                        );
-                        found
-                    }
-                };
-                for r in found {
-                    rows.insert((port.clone(), r.time), r.value);
-                }
-            }
-        }
-        let bodies: Vec<Interval> = windows.iter().map(|w| self.window.body(w.anchor)).collect();
-        for own in &self.own {
-            for (port, stream) in &own.ports {
-                for body in &bodies {
-                    let keys: Vec<(String, Time)> = rows
-                        .range((port.clone(), body.start)..(port.clone(), body.end))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for key in keys {
-                        rows.remove(&key);
+                            &[(*stream, Interval::new(reads.start, end))],
+                        )?)?,
+                        Reach::Latest { .. } => {
+                            let mut found = readings_rows(&view::range(
+                                self.store(),
+                                &view,
+                                &[(*stream, Interval::new(first, end))],
+                            )?)?;
+                            let before = Edge {
+                                stream: *stream,
+                                interval: reads,
+                                limit: 1,
+                                end: End::Newest,
+                            };
+                            let latest = view::edges(self.store(), &view, &[before])?;
+                            found.extend(
+                                edges_rows(&latest, &[before])?
+                                    .into_iter()
+                                    .map(|r| r.reading),
+                            );
+                            found
+                        }
+                    };
+                    for r in found {
+                        rows.insert((port.clone(), r.time), r.value);
                     }
                 }
-                let requests: Vec<(StreamId, Interval)> =
-                    bodies.iter().map(|b| (*stream, *b)).collect();
-                let base = view::range(
-                    self.store(),
-                    &escapement_series::view::View::published(self.shared.base),
-                    &requests,
-                )?;
-                for r in readings_rows(&base)? {
-                    rows.insert((port.clone(), r.time), r.value);
+            }
+            let bodies: Vec<Interval> =
+                windows.iter().map(|w| self.window.body(w.anchor)).collect();
+            for own in &self.own {
+                for (port, stream) in &own.ports {
+                    for body in &bodies {
+                        let keys: Vec<(String, Time)> = rows
+                            .range((port.clone(), body.start)..(port.clone(), body.end))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for key in keys {
+                            rows.remove(&key);
+                        }
+                    }
+                    let requests: Vec<(StreamId, Interval)> =
+                        bodies.iter().map(|b| (*stream, *b)).collect();
+                    let base = view::range(
+                        self.store(),
+                        &escapement_series::view::View::published(self.shared.base),
+                        &requests,
+                    )?;
+                    for r in readings_rows(&base)? {
+                        rows.insert((port.clone(), r.time), r.value);
+                    }
                 }
             }
-        }
-        Ok(rows
-            .into_iter()
-            .map(|((port, time), value)| OutputRow {
-                instance: self.id.key.clone(),
-                port,
-                time,
-                value: to_exec(&value),
-            })
-            .collect())
+            Ok(rows
+                .into_iter()
+                .map(|((port, time), value)| OutputRow {
+                    instance: self.id.key.clone(),
+                    port,
+                    time,
+                    value: to_exec(&value),
+                })
+                .collect())
+        })
     }
 
     /// The windows from `exists[start]` that fit in one run, and the rows
     /// they read: windows are added until the rows would pass the budget,
     /// and a run has at least one.
     fn take(&self, exists: &[Time], start: usize, rows: &Rows) -> (usize, Vec<InputRow>) {
-        let started = Instant::now();
-        let out = self.take_untimed(exists, start, rows);
-        self.shared.clock.add(Part::Reads, started);
-        out
-    }
-
-    fn take_untimed(&self, exists: &[Time], start: usize, rows: &Rows) -> (usize, Vec<InputRow>) {
-        let budget = self.shared.settings.row_budget;
-        let mut covered: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
-        let mut latest: BTreeSet<(usize, Time)> = BTreeSet::new();
-        let mut count = 0usize;
-        let mut end = start;
-        while end < exists.len() {
-            let t = exists[end];
-            let mut new = 0usize;
-            let mut add_covers = Vec::new();
-            let mut add_latest = Vec::new();
-            for k in 0..self.bound.len() {
-                let covers = self.covers(k, t);
-                if covers.is_empty() {
-                    continue;
-                }
-                if self.bound[k].latest {
-                    if let Some((&time, _)) = rows[k].range(covers.start..covers.end).next_back()
-                        && !latest.contains(&(k, time))
-                    {
-                        new += 1;
-                        add_latest.push((k, time));
+        let clock = self.shared.clock;
+        clock.time(Part::Reads, || {
+            let budget = self.shared.settings.row_budget;
+            let mut covered: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
+            let mut latest: BTreeSet<(usize, Time)> = BTreeSet::new();
+            let mut count = 0usize;
+            let mut end = start;
+            while end < exists.len() {
+                let t = exists[end];
+                let mut new = 0usize;
+                let mut add_covers = Vec::new();
+                let mut add_latest = Vec::new();
+                for k in 0..self.bound.len() {
+                    let covers = self.covers(k, t);
+                    if covers.is_empty() {
+                        continue;
                     }
-                } else {
-                    let fresh = IntervalSet::from(covers).subtract(&covers_of(&covered[k], covers));
-                    for i in fresh.iter() {
-                        new += rows[k].range(i.start..i.end).count();
+                    if self.bound[k].latest {
+                        if let Some((&time, _)) =
+                            rows[k].range(covers.start..covers.end).next_back()
+                            && !latest.contains(&(k, time))
+                        {
+                            new += 1;
+                            add_latest.push((k, time));
+                        }
+                    } else {
+                        let fresh =
+                            IntervalSet::from(covers).subtract(&covers_of(&covered[k], covers));
+                        for i in fresh.iter() {
+                            new += rows[k].range(i.start..i.end).count();
+                        }
+                        add_covers.push((k, covers));
                     }
-                    add_covers.push((k, covers));
+                }
+                if end > start && count + new > budget {
+                    break;
+                }
+                count += new;
+                for (k, c) in add_covers {
+                    covered[k].insert(c);
+                }
+                latest.extend(add_latest);
+                end += 1;
+            }
+            let mut input = Vec::with_capacity(count);
+            for (k, set) in covered.iter().enumerate() {
+                for i in set.iter() {
+                    for (time, value) in rows[k].range(i.start..i.end) {
+                        input.push(self.input_row(k, *time, value));
+                    }
                 }
             }
-            if end > start && count + new > budget {
-                break;
-            }
-            count += new;
-            for (k, c) in add_covers {
-                covered[k].insert(c);
-            }
-            latest.extend(add_latest);
-            end += 1;
-        }
-        let mut input = Vec::with_capacity(count);
-        for (k, set) in covered.iter().enumerate() {
-            for i in set.iter() {
-                for (time, value) in rows[k].range(i.start..i.end) {
-                    input.push(self.input_row(k, *time, value));
+            for &(k, time) in &latest {
+                if !covered[k].contains(time) {
+                    input.push(self.input_row(k, time, &rows[k][&time]));
                 }
             }
-        }
-        for &(k, time) in &latest {
-            if !covered[k].contains(time) {
-                input.push(self.input_row(k, time, &rows[k][&time]));
-            }
-        }
-        (end, input)
+            (end, input)
+        })
     }
 
     /// Evaluates one run alone, retrying a crash or a timeout once. The
     /// anchors evaluated, and the output rows; or why the instance stops.
     fn evaluate(&mut self, windows: Vec<WindowRef>, rows: &[InputRow]) -> Result<Step> {
-        let stored = if self.own.is_empty() {
-            Vec::new()
-        } else {
-            self.stored(&windows)?
-        };
+        let stored = self.stored(&windows)?;
         loop {
             let run = Run::new(self.context, windows.clone(), rows, &stored);
-            let started = Instant::now();
-            let result = escapement_exec::run(self.shared.executor, &run);
-            self.shared.clock.add(Part::Executor, started);
-            let result = result?;
+            let executor = self.shared.executor;
+            let result = (self.shared.clock)
+                .time(Part::Executor, || escapement_exec::run(executor, &run))?;
             let outcome = result.instances.get(&self.id.key);
             if let Some(step) = self.answer(outcome, result.rows(), rows.len())? {
                 return Ok(step);
@@ -1063,45 +1039,32 @@ impl<'a> Work<'a> {
         let whole = dirty.is_none();
         let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
         if dirty.is_empty() {
-            return Ok(Begun::Done(Visited {
-                changes: None,
-                owned: BTreeSet::new(),
-                record: None,
-                report: InstanceReport::new(Status::Current),
-            }));
+            return Ok(Begun::Done(Visited::unchanged(None, Status::Current)));
         }
         let prepared = match self.prepare(whole, &dirty)? {
             Ok(p) => p,
             Err(stop) => return Ok(Begun::Done(self.finish(Err(stop), dirty)?)),
         };
-        let first = prepared.next(prepared.start);
-        let first = match first {
-            Some(start) => {
-                let (end, input) = self.take(&prepared.exists, start, &prepared.rows);
-                if prepared.next(end).is_none() {
-                    let windows = self.windows(&prepared.exists[start..end], &prepared.pending);
-                    let stored = if self.own.is_empty() {
-                        Vec::new()
-                    } else {
-                        self.stored(&windows)?
-                    };
-                    return Ok(Begun::Run(Pending {
-                        work: self,
-                        rows: input.len(),
-                        input,
-                        stored,
-                        windows,
-                        prepared,
-                        start,
-                        end,
-                        dirty,
-                    }));
-                }
-                Some((start, end, input))
+        if let Some(start) = prepared.next(prepared.start) {
+            let (end, input) = self.take(&prepared.exists, start, &prepared.rows);
+            if prepared.next(end).is_none() {
+                let windows = self.windows(&prepared.exists[start..end], &prepared.pending);
+                let stored = self.stored(&windows)?;
+                return Ok(Begun::Run(Pending {
+                    work: self,
+                    rows: input.len(),
+                    input,
+                    stored,
+                    windows,
+                    prepared,
+                    start,
+                    end,
+                    dirty,
+                }));
             }
-            None => None,
-        };
-        let stopped = self.runs(prepared, first)?;
+        }
+        // More than one run: they go alone, the first taken again.
+        let stopped = self.runs(prepared)?;
         Ok(Begun::Done(self.finish(stopped, dirty)?))
     }
 
@@ -1152,17 +1115,12 @@ impl<'a> Work<'a> {
         let dirty = self.dirty(self.reflects)?;
         let whole = dirty.is_none();
         let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
-        let error = if dirty.is_empty() {
-            if let Some(stage) = &mut self.stage {
-                stage.finished = UNBOUNDED_END;
-            }
-            self.staged(&[])?;
-            None
+        let stopped = if dirty.is_empty() {
+            self.conclude(None)?
         } else {
             self.evaluate_dirty(whole, &dirty)?
-                .err()
-                .map(|stop| stop.error(dirty))
         };
+        let error = stopped.err().map(|stop| stop.error(dirty));
         self.report.evaluated.sort_unstable();
         if error.is_some() {
             self.report.status = Status::Failed;
@@ -1186,7 +1144,7 @@ impl<'a> Work<'a> {
 
     fn evaluate_dirty(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<()>> {
         match self.prepare(whole, dirty)? {
-            Ok(prepared) => self.runs(prepared, None),
+            Ok(prepared) => self.runs(prepared),
             Err(stop) => Ok(Err(stop)),
         }
     }
@@ -1228,17 +1186,10 @@ impl<'a> Work<'a> {
         // What no longer exists is retracted: everything, when computed
         // whole.
         let mut start = 0;
-        if let Some(stage) = &mut self.stage {
-            let retracted = if whole {
-                Interval::ALL.into()
-            } else {
-                let existing =
-                    anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
-                anchors::bodies(&self.window, &dirty.subtract(&existing))
-            };
-            stage.region = stage.region.union(&retracted);
-        }
         if whole {
+            if let Some(stage) = &mut self.stage {
+                stage.region = Interval::ALL.into();
+            }
             let ops: Vec<Op> = self
                 .output_streams()
                 .chain(self.orphaned.iter().copied())
@@ -1250,30 +1201,21 @@ impl<'a> Work<'a> {
             self.apply(&ops)?;
         } else {
             let existing = anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
-            self.retract(&dirty.subtract(&existing))?;
+            let gone = dirty.subtract(&existing);
+            if let Some(stage) = &mut self.stage {
+                stage.region = stage.region.union(&anchors::bodies(&self.window, &gone));
+            }
+            self.retract(&gone)?;
         }
-        let resume = self.stage.as_mut().and_then(|stage| {
-            let resume = stage.resume.take()?;
-            stage.region = stage.region.union(&resume.0);
-            Some((stage.finished, stage.region.clone(), resume.1))
-        });
+        let resume = self
+            .stage
+            .as_mut()
+            .and_then(|stage| Some((stage.finished, stage.region.clone(), stage.resume.take()?)));
         if let Some((finished, region, rows)) = resume {
             // Resumed: the staged rows replace the output in their region,
             // as they did when they were staged.
             start = exists.partition_point(|t| *t < finished);
-            let mut ops: Vec<Op> = Vec::new();
-            for stream in self.output_streams() {
-                ops.extend(
-                    region
-                        .iter()
-                        .map(|&interval| Op::Delete { stream, interval }),
-                );
-            }
-            ops.extend(rows.into_iter().map(|r| Op::Put {
-                stream: r.stream,
-                time: r.time,
-                value: r.value,
-            }));
+            let ops = self.replace(&region, rows);
             self.apply(&ops)?;
         }
         let mut pending = dirty.clone();
@@ -1300,20 +1242,15 @@ impl<'a> Work<'a> {
             .collect()
     }
 
-    /// Every run, one after another, from `prepared`'s start; `first`, the
-    /// first run's (start, end, input rows), when already taken.
-    fn runs(
-        &mut self,
-        prepared: Prepared,
-        first: Option<(usize, usize, Vec<InputRow>)>,
-    ) -> Result<Stopped<()>> {
+    /// Every run, one after another, from `prepared`'s start.
+    fn runs(&mut self, prepared: Prepared) -> Result<Stopped<()>> {
         let Prepared {
             exists,
             rows,
             start,
             mut pending,
         } = prepared;
-        self.runs_from(&exists, &rows, start, &mut pending, None, first)
+        self.runs_from(&exists, &rows, start, &mut pending, None)
     }
 
     /// The runs from window `i` of `exists`, after a raise if `raised`.
@@ -1324,13 +1261,9 @@ impl<'a> Work<'a> {
         mut i: usize,
         pending: &mut IntervalSet,
         mut raised: Option<Stop>,
-        mut first: Option<(usize, usize, Vec<InputRow>)>,
     ) -> Result<Stopped<()>> {
-        while let Some(start) = (i..exists.len()).find(|&j| pending.contains(exists[j])) {
-            let (end, input) = match first.take() {
-                Some((s, end, input)) if s == start => (end, input),
-                _ => self.take(exists, start, rows),
-            };
+        while let Some(start) = next(exists, pending, i) {
+            let (end, input) = self.take(exists, start, rows);
             let windows = self.windows(&exists[start..end], pending);
             let step = self.evaluate(windows, &input)?;
             if let Some(stop) = self.absorb(exists, end, step, &mut raised, pending)? {
@@ -1369,18 +1302,7 @@ impl<'a> Work<'a> {
             }
             (Err(stop), _) => return Ok(Some(stop)),
         };
-        let mut ops = Vec::new();
-        let mut bodies = IntervalSet::new();
-        for &t in &evaluated {
-            let body = self.window.body(t);
-            bodies.insert(body);
-            for stream in self.output_streams() {
-                ops.push(Op::Delete {
-                    stream,
-                    interval: body,
-                });
-            }
-        }
+        let bodies: IntervalSet = evaluated.iter().map(|&t| self.window.body(t)).collect();
         let rows: Vec<Reading> = output
             .into_iter()
             .map(|row| Reading {
@@ -1389,13 +1311,10 @@ impl<'a> Work<'a> {
                 value: to_series(row.value),
             })
             .collect();
-        ops.extend(rows.iter().map(|r| Op::Put {
-            stream: r.stream,
-            time: r.time,
-            value: r.value.clone(),
-        }));
+        let staged = self.stage.is_some().then(|| rows.clone());
+        let ops = self.replace(&bodies, rows);
         self.apply(&ops)?;
-        if let Some(stage) = &mut self.stage {
+        if let (Some(stage), Some(rows)) = (&mut self.stage, staged) {
             stage.region = stage.region.union(&bodies);
             stage.finished = exists[end - 1].saturating_add(1);
             self.staged(&rows)?;
@@ -1442,8 +1361,13 @@ struct Prepared {
 impl Prepared {
     /// The first window at or after `i` that a run evaluates.
     fn next(&self, i: usize) -> Option<usize> {
-        (i..self.exists.len()).find(|&j| self.pending.contains(self.exists[j]))
+        next(&self.exists, &self.pending, i)
     }
+}
+
+/// The first of `exists` at or after `i` in `pending`.
+fn next(exists: &[Time], pending: &IntervalSet, i: usize) -> Option<usize> {
+    (i..exists.len()).find(|&j| pending.contains(exists[j]))
 }
 
 /// How far an instance's turn got.
@@ -1529,7 +1453,7 @@ impl<'a> Pending<'a> {
         let mut raised = None;
         let stopped = match work.absorb(&exists, end, step, &mut raised, &mut pending)? {
             Some(stop) => Err(stop),
-            None => work.runs_from(&exists, &rows, end, &mut pending, raised, None)?,
+            None => work.runs_from(&exists, &rows, end, &mut pending, raised)?,
         };
         work.finish(stopped, dirty)
     }

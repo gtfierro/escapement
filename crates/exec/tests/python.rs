@@ -26,13 +26,7 @@ use std::time::{Duration, Instant};
 const SECOND: Time = 1_000_000_000;
 
 fn python() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let venv = if cfg!(windows) {
-        root.join(".venv/Scripts/python.exe")
-    } else {
-        root.join(".venv/bin/python")
-    };
-    let path = std::env::var_os("ESCAPEMENT_PYTHON").map_or(venv, PathBuf::from);
+    let path = escapement_exec::testing::python();
     assert!(
         path.is_file(),
         "no Python at {}: run `uv sync`, or set ESCAPEMENT_PYTHON",

@@ -290,9 +290,13 @@ pub(crate) enum Part {
 pub(crate) struct Clock([std::sync::atomic::AtomicU64; 4]);
 
 impl Clock {
-    pub fn add(&self, part: Part, started: std::time::Instant) {
+    /// Runs `f`, adding the time it takes to `part`.
+    pub fn time<T>(&self, part: Part, f: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let out = f();
         let nanos = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         self.0[part as usize].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+        out
     }
 
     fn timings(&self) -> Timings {
@@ -441,6 +445,7 @@ fn build_on(
         .keys()
         .map(|t| Ok((t.clone(), escapement_exec::Context::new(plan, t)?)))
         .collect::<Result<_>>()?;
+    let outputs = plan.outputs().map(|(s, _, _)| s).collect();
     let shared = instance::Shared {
         store,
         executor,
@@ -448,6 +453,7 @@ fn build_on(
         base,
         base_plan: &base_plan,
         plan,
+        outputs: &outputs,
         dag: &dag,
         records: &records,
         retry: &epoch.retry,
@@ -458,7 +464,8 @@ fn build_on(
         applying: applying.as_ref(),
         clock,
     };
-    let base_changes = changes.clone();
+    // A refresh epoch has no source changes: a rejected one publishes none.
+    let unchanged = Changes::new(changes.base());
     let board = schedule::run(&shared, changes)?;
     report.instances.extend(board.report);
     if let Some(instance::Applying::Rows { id, .. }) = &applying
@@ -471,7 +478,7 @@ fn build_on(
             .status = Status::Rejected;
         return Ok(Built {
             streams,
-            changes: base_changes,
+            changes: unchanged,
             records: rejected,
             applied,
             report,

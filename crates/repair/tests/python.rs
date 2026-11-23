@@ -13,24 +13,18 @@ use escapement_plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use escapement_repair::testing::{
-    Write, changes, epoch, functions, prepared_plans, sources, with_parameter, writes,
+    Write, changes, epoch, functions, prepared_plans, sources, with_parameter, without_work, writes,
 };
 use escapement_repair::{Built, Epoch, Settings, Status};
 use escapement_series::{MemoryStore, RecordError, Store, Value};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn python() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let venv = if cfg!(windows) {
-        root.join(".venv/Scripts/python.exe")
-    } else {
-        root.join(".venv/bin/python")
-    };
-    let path = std::env::var_os("ESCAPEMENT_PYTHON").map_or(venv, PathBuf::from);
+    let path = escapement_exec::testing::python();
     assert!(
         path.is_file(),
         "no Python at {}: run `uv sync`, or set ESCAPEMENT_PYTHON",
@@ -72,12 +66,8 @@ fn settings() -> Settings {
 /// `built` as both executors build it: without the work counts, which
 /// differ by executor only in a crash's retry, and without messages, which
 /// the twins word apart.
-fn comparable(mut built: Built) -> Built {
-    for r in built.report.instances.values_mut() {
-        r.runs = 0;
-        r.input_rows = 0;
-        r.output_rows = 0;
-    }
+fn comparable(built: Built) -> Built {
+    let mut built = without_work(built);
     for record in built.records.values_mut().flatten() {
         if let Some(RecordError::Failed { message, .. }) = &mut record.error {
             message.clear();

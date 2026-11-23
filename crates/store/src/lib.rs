@@ -28,6 +28,7 @@
 #![warn(missing_docs)]
 
 mod duck;
+pub mod fixture;
 #[cfg(feature = "postgres")]
 mod pg;
 mod sql;

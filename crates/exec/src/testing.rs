@@ -793,3 +793,15 @@ pub fn crashing_vectorized(
         }
     })
 }
+
+/// The interpreter `ESCAPEMENT_PYTHON` names, or else the workspace's
+/// `.venv` one, which `uv sync` builds: there or not.
+pub fn python() -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let venv = if cfg!(windows) {
+        root.join(".venv/Scripts/python.exe")
+    } else {
+        root.join(".venv/bin/python")
+    };
+    std::env::var_os("ESCAPEMENT_PYTHON").map_or(venv, std::path::PathBuf::from)
+}

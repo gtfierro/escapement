@@ -13,11 +13,7 @@ use escapement_series::{MemoryStore, Store};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
-/// Signed and asynchronous templates.
-const MIXED: Flavor = Flavor {
-    signed: true,
-    asynchronous: true,
-};
+const MIXED: Flavor = Flavor::MIXED;
 
 /// Recovery is exact: once every failure is lifted, every instance
 /// retried and every asynchronous one refreshed, there are no records and
@@ -30,10 +26,7 @@ fn recovers(store: &MemoryStore) -> Result<(), TestCaseError> {
         .keys()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    let mut lifted = plan;
-    for name in ["raise_in", "raise_over", "raise_value", "crash"] {
-        lifted = escapement_repair::testing::with_parameter(lifted, &every, name, None);
-    }
+    let lifted = escapement_repair::testing::lift(plan, &every);
     let e = Epoch::new(changes(store, &[]))
         .activating(&lifted)
         .retrying(every.clone());
@@ -196,13 +189,7 @@ proptest! {
                 settings.share_runs = share;
             }
             run_history(&store, &functions(), &settings, plan.clone(), &steps, MIXED, |_, _, built| {
-                let mut built = built.clone();
-                for r in built.report.instances.values_mut() {
-                    r.runs = 0;
-                    r.input_rows = 0;
-                    r.output_rows = 0;
-                }
-                builts.push(built);
+                builts.push(escapement_repair::testing::without_work(built.clone()));
                 Ok::<(), TestCaseError>(())
             }).unwrap();
             builts

@@ -139,14 +139,14 @@ impl Flavor {
         signed: false,
         asynchronous: false,
     };
-    /// Some `signed` templates.
-    pub const SIGNED: Flavor = Flavor {
-        signed: true,
-        asynchronous: false,
-    };
     /// Some asynchronous templates.
     pub const ASYNCHRONOUS: Flavor = Flavor {
         signed: false,
+        asynchronous: true,
+    };
+    /// Some `signed` templates and some asynchronous ones.
+    pub const MIXED: Flavor = Flavor {
+        signed: true,
         asynchronous: true,
     };
 }
@@ -247,6 +247,34 @@ pub fn edit(plan: &Plan, edits: &[Edit]) -> Plan {
 /// [`edit`], with templates of `flavor`.
 pub fn edit_with(plan: &Plan, edits: &[Edit], flavor: Flavor) -> Plan {
     prepare_with(fit(apply(plan, edits)), flavor)
+}
+
+/// The parameters that make the test functions fail.
+pub const FAILURES: [&str; 6] = [
+    "raise_in",
+    "raise_at",
+    "raise_over",
+    "raise_value",
+    "crash",
+    "exit",
+];
+
+/// `plan` without any of [`FAILURES`] on `instances`.
+pub fn lift(plan: Plan, instances: &BTreeSet<InstanceId>) -> Plan {
+    FAILURES.iter().fold(plan, |plan, name| {
+        with_parameter(plan, instances, name, None)
+    })
+}
+
+/// `built` without the work it took, which how runs are divided changes:
+/// runs and rows.
+pub fn without_work(mut built: crate::Built) -> crate::Built {
+    for r in built.report.instances.values_mut() {
+        r.runs = 0;
+        r.input_rows = 0;
+        r.output_rows = 0;
+    }
+    built
 }
 
 /// Sets parameter `name` of the instances in `instances` to `value`, or
@@ -570,16 +598,7 @@ pub fn after(plan: &Plan, step: &Step, flavor: Flavor) -> (Option<Plan>, BTreeSe
             let plan = with_parameter(plan.clone(), &one(*n), "crash", Some(Json::from(true)));
             (Some(plan), BTreeSet::new())
         }
-        Step::Lift(n, _) => {
-            let ids = one(*n);
-            let plan = with_parameter(plan.clone(), &ids, "raise_in", None);
-            let plan = with_parameter(plan, &ids, "raise_over", None);
-            let plan = with_parameter(plan, &ids, "raise_value", None);
-            (
-                Some(with_parameter(plan, &ids, "crash", None)),
-                BTreeSet::new(),
-            )
-        }
+        Step::Lift(n, _) => (Some(lift(plan.clone(), &one(*n))), BTreeSet::new()),
         Step::Retry(ns, _) => (None, ns.iter().flat_map(|n| one(*n)).collect()),
     }
 }

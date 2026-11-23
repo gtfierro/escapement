@@ -25,7 +25,8 @@ use escapement_plan::{
 };
 use escapement_repair::{Built, Epoch, Refresh, Settings, Timings, build_timed, publish, refresh};
 use escapement_series::view;
-use escapement_series::{Changes, Op, Publication, Store, StreamId, StreamInfo, StreamKind, Value};
+use escapement_series::{Changes, Op, Publication, Store, StreamId, StreamInfo};
+use escapement_store::fixture::{MINUTE, Shape, T0, day_of, load, moved, put, show, value};
 use escapement_store::{DAY, DuckStore, Options};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,9 +34,6 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const MINUTE: i64 = 60_000_000_000;
-/// 2024-01-01, midnight, in nanoseconds.
-const T0: i64 = 1_704_067_200 * 1_000_000_000;
 /// The module every template's function is in.
 const MODULE: &str = "bench_apps";
 /// A reading that a fragile instance raises on.
@@ -65,47 +63,6 @@ def mean(rows, context):
     time = pl.Series([start], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
     return {"out": pl.DataFrame({"time": time, "value": [value]})}
 "#;
-
-#[derive(Clone)]
-struct Shape {
-    streams: u32,
-    days: i64,
-}
-
-impl Shape {
-    fn end(&self) -> i64 {
-        T0 + self.days * DAY
-    }
-
-    fn stream(&self, n: u32) -> StreamId {
-        StreamId(n % self.streams)
-    }
-
-    fn name(&self, n: u32) -> String {
-        format!("s{}", self.stream(n).0)
-    }
-}
-
-fn value(stream: u32, time: i64) -> f64 {
-    ((stream as i64 * 31 + time / MINUTE) % 1000) as f64 / 10.0
-}
-
-fn put(stream: u32, time: i64, value: f64) -> Op {
-    Op::Put {
-        stream: StreamId(stream),
-        time,
-        value: Value::Number(value),
-    }
-}
-
-fn day_of(stream: u32, day: i64, offset: f64) -> Vec<Op> {
-    (0..1440)
-        .map(|m| {
-            let time = T0 + day * DAY + m * MINUTE;
-            put(stream, time, value(stream, time) + offset)
-        })
-        .collect()
-}
 
 /// The mean of the numbers a window reads, at the start of its body. An
 /// instance with the `fragile` parameter raises on [`MAGIC`].
@@ -185,42 +142,6 @@ fn benicia_plan(shape: &Shape, digest: &str) -> Plan {
         add_template(&mut plan, shape, t, digest);
     }
     plan
-}
-
-/// `plan` with `app1/group0`'s first stream bound, from `at`, to another
-/// group of `app1` instead: a probe moving between groups.
-fn moved(plan: &Plan, at: i64) -> Plan {
-    let mut plan = plan.clone();
-    let from = InstanceId::new("app1", "group0");
-    let first = plan.bindings_of(&from).next().expect("bound").clone();
-    plan.bindings.remove(&first);
-    let stream = first.stream.clone();
-    let to = plan
-        .instances
-        .keys()
-        .find(|id| {
-            id.template == "app1"
-                && **id != from
-                && plan.bindings_of(id).all(|b| b.stream != stream)
-        })
-        .expect("a group without the stream")
-        .clone();
-    plan.bindings
-        .insert(first.during(Interval::new(i64::MIN, at)));
-    plan.bindings
-        .insert(Binding::new(to, "x", stream).during(Interval::new(at, i64::MAX)));
-    plan
-}
-
-fn show(d: Duration) -> String {
-    let ms = d.as_secs_f64() * 1000.0;
-    if ms >= 1000.0 {
-        format!("{:.2} s", ms / 1000.0)
-    } else if ms >= 10.0 {
-        format!("{ms:.0} ms")
-    } else {
-        format!("{ms:.2} ms")
-    }
 }
 
 /// The median and the slowest of `times`.
@@ -524,34 +445,8 @@ impl Store for Counting<'_> {
     }
 }
 
-/// The streams, then one epoch a day of fresh readings, which need no
-/// read of the store.
-fn load(store: &dyn Store, shape: &Shape) -> Result<Duration> {
-    let started = Instant::now();
-    let streams: Vec<StreamInfo> = (0..shape.streams)
-        .map(|i| StreamInfo {
-            id: StreamId(i),
-            name: format!("s{i}"),
-            kind: StreamKind::Source,
-        })
-        .collect();
-    let p = store.published()?;
-    store.publish(p + 1, &Publication::new(&streams, &Changes::new(p)))?;
-    for day in 0..shape.days {
-        let ops: Vec<Op> = (0..shape.streams)
-            .flat_map(|s| day_of(s, day, 0.0))
-            .collect();
-        let p = store.published()?;
-        let mut changes = Changes::new(p);
-        changes.apply_rows(&ops, &[])?;
-        store.publish(p + 1, &Publication::new(&[], &changes))?;
-    }
-    Ok(started.elapsed())
-}
-
 fn python() -> Option<PathBuf> {
-    let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/python");
-    let path = std::env::var_os("ESCAPEMENT_PYTHON").map_or(venv, PathBuf::from);
+    let path = escapement_exec::testing::python();
     path.is_file().then_some(path)
 }
 
@@ -622,7 +517,7 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
     let mut bench = Bench {
         store,
         now: shape.end(),
-        shape: shape.clone(),
+        shape,
         reference: Reference::new().per_window(MODULE, "mean", mean()),
         settings,
         plan: Plan::default(),
@@ -698,7 +593,7 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
     );
 
     // A correction of one stream's day.
-    let mid = shape.days / 2;
+    let mid = shape.mid();
     let mut corrections = Vec::new();
     for k in 0..=runs {
         let offset = if k % 2 == 0 { 1.0 } else { 0.0 };
@@ -718,7 +613,7 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
 
     // A probe moving to another group, 30 days back.
     let at = shape.end() - 30 * DAY;
-    let (original, probe) = (bench.plan.clone(), moved(&bench.plan, at));
+    let (original, probe) = (bench.plan.clone(), moved(&bench.plan, "app1", at));
     let mut moves = Vec::new();
     for k in 0..=runs {
         let next = if k % 2 == 0 { &probe } else { &original };
@@ -751,15 +646,11 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
                 firsts.push(f);
             }
         }
-        let label = if budgets.len() == 1 || budget == Settings::default().row_budget {
-            "The first evaluation of a new template over 90 days".to_owned()
-        } else {
-            format!("  the same, with a row budget of {budget}")
-        };
-        let label = if i == 0 && budgets.len() > 1 && budget != Settings::default().row_budget {
-            format!("The first evaluation of a new template over 90 days, row budget {budget}")
-        } else {
-            label
+        let first = "The first evaluation of a new template over 90 days";
+        let label = match (budget == Settings::default().row_budget, i) {
+            (true, _) => first.to_owned(),
+            (false, 0) => format!("{first}, row budget {budget}"),
+            (false, _) => format!("  the same, with a row budget of {budget}"),
         };
         bench.put(
             &label,
@@ -918,10 +809,7 @@ fn python_or_note() -> Option<PathBuf> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mut shape = Shape {
-        streams: 112,
-        days: 90,
-    };
+    let mut shape = Shape::default();
     let (mut runs, mut python) = (5usize, true);
     let mut budgets = vec![10_000, Settings::default().row_budget, 1_000_000];
     while let Some(arg) = args.next() {

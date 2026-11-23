@@ -15,14 +15,14 @@ use escapement_plan::testing::plans;
 use escapement_plan::{Freshness, InstanceId};
 use escapement_repair::testing::{
     Flavor, History, Interrupting, Step, check_maintenance, epoch, functions, prepare_with,
-    prepared_plans, recompute, refreshing_steps, steps, stored, writes,
+    prepared_plans, recompute, refreshing_steps, steps, stored, without_work, writes,
 };
 use escapement_repair::{Built, Epoch, Refresh, Settings, Status, refresh};
 use escapement_series::batch::readings_rows;
 use escapement_series::contract::Fixture;
 use escapement_series::{MemoryStore, Record, RecordError, Records, Store, Version};
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 fn settings(row_budget: usize) -> Settings {
     Settings {
@@ -158,14 +158,15 @@ impl Tables for common::Pg {
     }
 }
 
-/// `built` without the work counts, which depend on the row budget.
-fn without_work(mut built: Built) -> Built {
-    for r in built.report.instances.values_mut() {
-        r.runs = 0;
-        r.input_rows = 0;
-        r.output_rows = 0;
-    }
-    built
+/// A runner of `cases` cases, the same ones on every run, so that what the
+/// tests count does not vary from run to run.
+fn runner(cases: u32) -> TestRunner {
+    let config = Config {
+        cases,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha))
 }
 
 /// Runs `steps` on `fixture` and on the memory store in step, reopening
@@ -230,11 +231,7 @@ fn in_step(
 /// A history with no failures, and one with failures and refreshes, on
 /// fresh backends from `open`.
 fn laws(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
-    let mut runner = TestRunner::new(Config {
-        cases,
-        failure_persistence: None,
-        ..Config::default()
-    });
+    let mut runner = runner(cases);
     let reopen = || prop::collection::vec(prop::bool::weighted(0.3), 8);
     runner
         .run(
@@ -280,11 +277,7 @@ fn staged(
 /// store, stages what one that ran straight through does; and the epoch
 /// that applies it builds the same.
 fn resumes(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
-    let mut runner = TestRunner::new(Config {
-        cases,
-        failure_persistence: None,
-        ..Config::default()
-    });
+    let mut runner = runner(cases);
     let asynchronous = plans()
         .prop_map(|p| prepare_with(p, Flavor::ASYNCHRONOUS))
         .prop_filter("an asynchronous instance", |p| {

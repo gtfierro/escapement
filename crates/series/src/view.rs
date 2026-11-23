@@ -270,6 +270,9 @@ pub fn changed(
 /// days of minutes is one read, not 129,600. The readings in the gaps are
 /// ignored.
 pub fn apply(store: &dyn Store, changes: &mut Changes, ops: &[Op]) -> Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
     let read: Vec<(StreamId, Interval)> = by_stream(Changes::touched(ops))
         .into_iter()
         .flat_map(|(stream, set)| {
