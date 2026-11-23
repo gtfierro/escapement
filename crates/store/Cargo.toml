@@ -13,7 +13,9 @@ publish = false
 escapement-series = { path = "../series" }
 # The version the root package pins (DuckDB 2.0.0). It re-exports the Arrow
 # crate the series batches use.
-duckdb = { version = "=1.20000.2", features = ["bundled"] }
+# `json`: the plan tables' JSON columns. Linked in, so DuckDB never
+# downloads the extension.
+duckdb = { version = "=1.20000.2", features = ["bundled", "json"] }
 postgres = { version = "0.19", optional = true }
 
 [features]

@@ -22,6 +22,10 @@ pub use pg::*;
 
 use escapement_series::batch::versions_rows;
 use escapement_series::contract::Fixture;
+use escapement_series::plan::{
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Window,
+};
 use escapement_series::{Interval, Store, StreamId, StreamInfo, StreamKind, Version};
 use escapement_store::{DuckStore, Options};
 
@@ -34,6 +38,40 @@ pub fn streams(n: u32) -> Vec<StreamInfo> {
             kind: StreamKind::Source,
         })
         .collect()
+}
+
+/// A plan with one template, `mean`, and an instance of it, `a`, that
+/// reads `s0` and `s1` and outputs `derived:a`.
+pub fn small_plan() -> Plan {
+    let mut plan = Plan::default();
+    plan.templates.insert(
+        "mean".into(),
+        Template {
+            function: Function {
+                module: "means.py".into(),
+                name: "mean".into(),
+                digest: "0".into(),
+                mode: Mode::PerWindow,
+            },
+            window: Window::buckets(0, 10).unwrap(),
+            roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
+            ports: ["mean".to_string()].into(),
+            freshness: Freshness::Synchronous,
+            annotations: Json::Null,
+        },
+    );
+    let a = InstanceId::new("mean", "a");
+    plan.instances.insert(
+        a.clone(),
+        Instance {
+            outputs: [("mean".to_string(), "derived:a".to_string())].into(),
+            ..Instance::default()
+        },
+    );
+    for s in ["s0", "s1"] {
+        plan.bindings.insert(Binding::new(a.clone(), "x", s));
+    }
+    plan
 }
 
 /// Every version `store` holds through its published epoch.

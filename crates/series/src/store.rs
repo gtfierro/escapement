@@ -2,10 +2,11 @@
 
 use crate::changes::Changes;
 use crate::error::{Error, Result};
-use crate::types::{Epoch, NewStream, StreamId, StreamInfo};
+use crate::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use std::collections::BTreeMap;
+use escapement_plan::Plan;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Up to this many touched keys, [`Store::changed`] returns them exactly.
 pub const CHANGED_POINTS: usize = 1024;
@@ -79,6 +80,38 @@ impl LatestRequest {
     }
 }
 
+/// What one epoch publishes.
+#[derive(Clone, Copy, Debug)]
+pub struct Publication<'a> {
+    /// Streams to add.
+    pub streams: &'a [NewStream],
+    /// The readings that change.
+    pub changes: &'a Changes,
+    /// A plan to activate, whole. The store compares it with the plan active
+    /// at the published epoch and stores the rows that differ. `None` keeps
+    /// the active plan.
+    pub plan: Option<&'a Plan>,
+}
+
+impl<'a> Publication<'a> {
+    /// Adds `streams` and publishes `changes`, keeping the active plan.
+    pub const fn new(streams: &'a [NewStream], changes: &'a Changes) -> Self {
+        Self {
+            streams,
+            changes,
+            plan: None,
+        }
+    }
+
+    /// The same publication, also activating `plan`.
+    pub const fn activating(self, plan: &'a Plan) -> Self {
+        Self {
+            plan: Some(plan),
+            ..self
+        }
+    }
+}
+
 /// Published readings and their versions, in a database or in memory.
 ///
 /// Every read is as of an epoch between the retention point and the
@@ -143,10 +176,17 @@ pub trait Store: Send + Sync {
     ) -> Result<RecordBatch>;
 
     /// Publishes `epoch`, which must be the published epoch plus one, in one
-    /// transaction: adds `streams`, ends the published versions `changes`
-    /// lists, and begins its new ones. An epoch with no changes still
-    /// publishes. Refuses changes worked out against another snapshot.
-    fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()>;
+    /// transaction: adds the publication's streams, ends the published
+    /// versions its changes list, begins their new ones, and activates its
+    /// plan. An epoch with no changes still publishes. Refuses changes
+    /// worked out against another snapshot, and a plan [`check_plan`]
+    /// refuses against the streams as they would be.
+    fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()>;
+
+    /// The plan active at `epoch`: the empty plan at epoch 0. Any published
+    /// epoch can be read, even before the retention point, because pruning
+    /// removes no plan rows.
+    fn plan(&self, epoch: Epoch) -> Result<Plan>;
 
     /// Deletes the versions that ended at or before `before`, and makes it
     /// the retention point. Current values are untouched. A point earlier
@@ -211,15 +251,20 @@ pub fn check_prune(before: Epoch, published: Epoch, retention: Epoch) -> Result<
     Ok(before > retention)
 }
 
-/// Refuses a publication of `epoch` with `changes` onto a store at
-/// `published`, or one whose new streams repeat an id or a name. Whether a
-/// new stream's id or name is already in the store is the store's to check.
-pub fn check_publish(
-    epoch: Epoch,
-    published: Epoch,
-    streams: &[NewStream],
-    changes: &Changes,
-) -> Result<()> {
+/// [`Store::plan`]'s check: refuses an epoch not yet published.
+pub fn check_plan_read(epoch: Epoch, published: Epoch) -> Result<()> {
+    if epoch > published {
+        return Err(Error::NotPublished { epoch, published });
+    }
+    Ok(())
+}
+
+/// Refuses a publication of `epoch` onto a store at `published` whose
+/// changes have another base, or whose new streams repeat an id or a name.
+/// Whether a new stream's id or name is already in the store is the store's
+/// to check.
+pub fn check_publish(epoch: Epoch, published: Epoch, publication: &Publication) -> Result<()> {
+    let (streams, changes) = (publication.streams, publication.changes);
     if epoch != published + 1 || changes.base() != published {
         return Err(Error::OutOfOrder {
             published,
@@ -271,4 +316,83 @@ pub fn changed_from_touched(times: impl IntoIterator<Item = Time>) -> IntervalSe
     } else {
         set
     }
+}
+
+/// Refuses a plan that is not valid, or that does not fit the streams:
+/// every output must name a derived stream, and every bound stream must
+/// exist and, if derived, be an output of the plan. `kind` gives the kind
+/// of each named stream, as the store would hold them after the
+/// publication's new streams, or `None` for a name it would not hold.
+pub fn check_plan(plan: &Plan, kind: impl Fn(&str) -> Option<StreamKind>) -> Result<()> {
+    plan.validate()
+        .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
+    let outputs: BTreeSet<&str> = plan.outputs().map(|(stream, _, _)| stream).collect();
+    for &stream in &outputs {
+        match kind(stream) {
+            Some(StreamKind::Derived) => {}
+            Some(StreamKind::Source) => {
+                return Err(Error::Invalid(format!(
+                    "plan: output {stream:?} is a source stream"
+                )));
+            }
+            None => {
+                return Err(Error::Invalid(format!(
+                    "plan: output {stream:?} does not exist"
+                )));
+            }
+        }
+    }
+    for b in &plan.bindings {
+        match kind(&b.stream) {
+            Some(StreamKind::Source) => {}
+            Some(StreamKind::Derived) if outputs.contains(b.stream.as_str()) => {}
+            Some(StreamKind::Derived) => {
+                return Err(Error::Invalid(format!(
+                    "plan: {} binds {:?}, a derived stream no instance outputs",
+                    b.instance, b.stream
+                )));
+            }
+            None => {
+                return Err(Error::Invalid(format!(
+                    "plan: {} binds {:?}, which does not exist",
+                    b.instance, b.stream
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The streams `plan` needs that `known` lacks, numbered from `next`: each
+/// output as a derived stream, and each other bound stream as a source
+/// stream, in name order. Refuses a plan that [`check_plan`] would refuse
+/// with them added.
+pub fn plan_streams(plan: &Plan, known: &[StreamInfo], next: StreamId) -> Result<Vec<NewStream>> {
+    let mut kinds: BTreeMap<&str, StreamKind> =
+        known.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+    let mut wanted: BTreeMap<&str, StreamKind> = BTreeMap::new();
+    for (stream, _, _) in plan.outputs() {
+        wanted.insert(stream, StreamKind::Derived);
+    }
+    for b in &plan.bindings {
+        wanted.entry(&b.stream).or_insert(StreamKind::Source);
+    }
+    let mut id = next.0;
+    let mut new = Vec::new();
+    for (name, kind) in wanted {
+        if kinds.contains_key(name) {
+            continue;
+        }
+        kinds.insert(name, kind);
+        new.push(StreamInfo {
+            id: StreamId(id),
+            name: name.to_owned(),
+            kind,
+        });
+        id = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Invalid("stream ids are exhausted".into()))?;
+    }
+    check_plan(plan, |name| kinds.get(name).copied())?;
+    Ok(new)
 }

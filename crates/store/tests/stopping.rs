@@ -1,7 +1,8 @@
 //! A process that stops around a commit: aborted inside the publishing
 //! transaction, the store reopens at the epoch before; aborted just after
-//! the commit, at the new one. Either way the tables match the reference and
-//! the next epoch publishes.
+//! the commit, at the new one. Either way the tables match the reference,
+//! the plan is the old one or the new one entirely, and the next epoch
+//! publishes.
 //!
 //! The parent test runs this test binary again as a child, naming the store
 //! and the moment to stop in the environment.
@@ -10,10 +11,15 @@
 
 mod common;
 
-use common::{Duck, Pg, all_versions, postgres, streams, timescale_options, timescale_or_skip};
+use common::{
+    Duck, Pg, all_versions, postgres, small_plan, streams, timescale_options, timescale_or_skip,
+};
 use escapement_series::contract::Fixture;
 use escapement_series::view::{apply, apply_and_publish};
-use escapement_series::{Changes, Interval, MemoryStore, Op, Result, Store, StreamId, Value};
+use escapement_series::{
+    Changes, Interval, MemoryStore, NewStream, Op, Publication, Result, Store, StreamId, Value,
+    plan_streams,
+};
 use escapement_store::{DuckStore, Options, PostgresStore};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -73,20 +79,27 @@ fn child() {
     };
     if target.contains("://") {
         let store = PostgresStore::open(&target, &options).unwrap();
-        stop(&store, &|c, f| store.publish_with(2, &[], c, f), before);
+        stop(&store, &|p, f| store.publish_with(2, p, f), before);
     } else {
         let store = DuckStore::open(target.as_ref(), &options).unwrap();
-        stop(&store, &|c, f| store.publish_with(2, &[], c, f), before);
+        stop(&store, &|p, f| store.publish_with(2, p, f), before);
     }
 }
 
-type PublishWith<'a> = dyn Fn(&Changes, &mut dyn FnMut() -> Result<()>) -> Result<()> + 'a;
+type PublishWith<'a> = dyn Fn(&Publication, &mut dyn FnMut() -> Result<()>) -> Result<()> + 'a;
+
+/// The streams the second epoch's plan adds.
+fn plan_added(store: &dyn Store) -> Vec<NewStream> {
+    plan_streams(&small_plan(), &store.streams().unwrap(), StreamId(10)).unwrap()
+}
 
 fn stop(store: &dyn Store, publish_with: &PublishWith<'_>, before: bool) {
     apply_and_publish(store, &streams(2), &first()).unwrap();
     let mut changes = Changes::new(1);
     apply(store, &mut changes, &second()).unwrap();
-    publish_with(&changes, &mut || {
+    let (plan, added) = (small_plan(), plan_added(store));
+    let publication = Publication::new(&added, &changes).activating(&plan);
+    publish_with(&publication, &mut || {
         if before {
             std::process::abort();
         }
@@ -115,7 +128,12 @@ fn check(store: &dyn Store, at: &str) {
     let reference = MemoryStore::new();
     apply_and_publish(&reference, &streams(2), &first()).unwrap();
     if at == "after" {
-        apply_and_publish(&reference, &[], &second()).unwrap();
+        let mut changes = Changes::new(1);
+        apply(&reference, &mut changes, &second()).unwrap();
+        let (plan, added) = (small_plan(), plan_added(&reference));
+        reference
+            .publish(2, &Publication::new(&added, &changes).activating(&plan))
+            .unwrap();
     }
     let expected = if at == "after" { 2 } else { 1 };
     assert_eq!(
@@ -124,6 +142,16 @@ fn check(store: &dyn Store, at: &str) {
         "stopped {at} the commit"
     );
     assert_eq!(all_versions(store), all_versions(&reference));
+    assert_eq!(store.streams().unwrap(), reference.streams().unwrap());
+    for epoch in 0..=expected {
+        assert_eq!(store.plan(epoch).unwrap(), reference.plan(epoch).unwrap());
+    }
+    let active = if at == "after" {
+        small_plan()
+    } else {
+        Default::default()
+    };
+    assert_eq!(store.plan(expected).unwrap(), active);
     apply_and_publish(store, &[], &third()).unwrap();
     apply_and_publish(&reference, &[], &third()).unwrap();
     assert_eq!(all_versions(store), all_versions(&reference));

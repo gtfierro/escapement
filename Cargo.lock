@@ -781,6 +781,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "escapement-geometry",
+ "escapement-plan",
  "escapement-series",
  "proptest",
  "thiserror",

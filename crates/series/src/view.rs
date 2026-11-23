@@ -11,10 +11,11 @@ use crate::batch::{
 };
 use crate::changes::{Changes, Op};
 use crate::error::{Error, Result};
-use crate::store::{Edge, End, LatestRequest, Store, by_stream};
+use crate::store::{Edge, End, LatestRequest, Publication, Store, by_stream, plan_streams};
 use crate::types::{Epoch, Key, NewStream, StreamId, Value};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet};
+use escapement_plan::Plan;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A snapshot to read: a published epoch, or the epoch being built on top of
@@ -285,6 +286,22 @@ pub fn apply_and_publish(store: &dyn Store, streams: &[NewStream], ops: &[Op]) -
     let base = store.published()?;
     let mut changes = Changes::new(base);
     apply(store, &mut changes, ops)?;
-    store.publish(base + 1, streams, &changes)?;
+    store.publish(base + 1, &Publication::new(streams, &changes))?;
+    Ok(base + 1)
+}
+
+/// Publishes an epoch with no readings that activates `plan`, adding the
+/// streams it needs ([`plan_streams`]) numbered after the highest id in the
+/// store. Returns the epoch published.
+pub fn activate(store: &dyn Store, plan: &Plan) -> Result<Epoch> {
+    let base = store.published()?;
+    let known = store.streams()?;
+    let next = known.last().map_or(0, |s| s.id.0 + 1);
+    let streams = plan_streams(plan, &known, StreamId(next))?;
+    let changes = Changes::new(base);
+    store.publish(
+        base + 1,
+        &Publication::new(&streams, &changes).activating(plan),
+    )?;
     Ok(base + 1)
 }

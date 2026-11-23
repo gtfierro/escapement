@@ -2,7 +2,10 @@
 //! installed.
 
 use crate::sql;
-use crate::{Gate, LAYOUT, Options, changed_sets, lock, mismatched, raced};
+use crate::{
+    Gate, LAYOUT, Names, Options, StoredBinding, active_at, binding_row, changed_sets,
+    instance_row, lock, mismatched, plan_changes, plan_moved, raced, stored_plan, template_row,
+};
 use duckdb::arrow::array::{
     ArrayRef, Float64Builder, Int64Builder, StringBuilder, UInt32Builder, UInt64Builder,
 };
@@ -10,15 +13,16 @@ use duckdb::arrow::datatypes::SchemaRef;
 use escapement_series::batch::{
     Extent, edges_schema, extent_batch, readings_schema, versions_schema,
 };
+use escapement_series::plan::{Plan, Rows};
 use escapement_series::{
-    Changes, Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, RecordBatch, Result, Store,
-    StreamId, StreamInfo, StreamKind, check_feed, check_prune, check_publish, check_read,
-    check_versions,
+    Changes, Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, Publication, RecordBatch,
+    Result, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read, check_prune,
+    check_publish, check_read, check_versions,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Type;
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -118,7 +122,21 @@ fn tables(timescale: bool, options: &Options) -> String {
                                value DOUBLE PRECISION, text TEXT, since BIGINT NOT NULL,
                                until BIGINT NOT NULL);
          CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
-                                   retention BIGINT NOT NULL);",
+                                   retention BIGINT NOT NULL);
+         -- The plan, each row with the epoch that added it and the one that
+         -- ended it. JSON, not JSONB: JSONB rewrites numbers.
+         CREATE TABLE templates (id TEXT COLLATE \"C\" NOT NULL, definition JSON NOT NULL,
+                                 annotations JSON NOT NULL, since BIGINT NOT NULL,
+                                 until BIGINT);
+         CREATE TABLE instances (template TEXT COLLATE \"C\" NOT NULL,
+                                 key TEXT COLLATE \"C\" NOT NULL, parameters JSON NOT NULL,
+                                 outputs JSON NOT NULL, annotations JSON NOT NULL,
+                                 since BIGINT NOT NULL, until BIGINT);
+         CREATE TABLE bindings (template TEXT COLLATE \"C\" NOT NULL,
+                                instance TEXT COLLATE \"C\" NOT NULL,
+                                role TEXT COLLATE \"C\" NOT NULL, stream INTEGER NOT NULL,
+                                valid_from BIGINT, valid_to BIGINT, context TEXT NOT NULL,
+                                since BIGINT NOT NULL, until BIGINT);",
     );
     if timescale {
         let chunk = options.chunk_interval;
@@ -408,17 +426,12 @@ impl PostgresStore {
     pub fn publish_with(
         &self,
         epoch: Epoch,
-        streams: &[NewStream],
-        changes: &Changes,
+        publication: &Publication,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut client = lock(&self.owner);
-        check_publish(
-            epoch,
-            self.published.load(Ordering::Acquire),
-            streams,
-            changes,
-        )?;
+        check_publish(epoch, self.published.load(Ordering::Acquire), publication)?;
+        let (streams, changes) = (publication.streams, publication.changes);
         let e = i64::try_from(epoch).map_err(|_| Error::Invalid("epoch exceeds BIGINT".into()))?;
         // Compressed before the transaction: a failure leaves the epoch
         // unpublished, to try again.
@@ -449,6 +462,9 @@ impl PostgresStore {
             return Err(raced());
         }
         add_streams(&mut tx, streams)?;
+        if let Some(plan) = publication.plan {
+            write_plan(&mut tx, epoch, plan)?;
+        }
         let altered: Vec<i32> = changes.streams().iter().map(|s| s.0 as i32).collect();
         if !altered.is_empty() {
             let present: Vec<i32> = tx
@@ -577,29 +593,196 @@ fn load(tx: &mut Transaction<'_>, changes: &Changes) -> Result<()> {
     Ok(())
 }
 
-/// Adds `streams`, refusing an id or name already taken.
-fn add_streams(tx: &mut Transaction<'_>, streams: &[NewStream]) -> Result<()> {
-    for s in streams {
-        let id = s.id.0 as i32;
-        let taken: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM streams WHERE id = $1 OR name = $2",
-                &[&id, &s.name],
-            )
-            .map_err(Error::backend)?
-            .get(0);
-        if taken > 0 {
-            return Err(Error::StreamExists {
-                id: s.id,
-                name: s.name.clone(),
-            });
-        }
+/// Every stream, by name and id.
+fn names(client: &mut impl GenericClient) -> Result<Names> {
+    let streams = client
+        .query("SELECT id, name, kind FROM streams", &[])
+        .map_err(Error::backend)?
+        .iter()
+        .map(|r| {
+            Ok(StreamInfo {
+                id: StreamId(r.get::<_, i32>(0) as u32),
+                name: r.get(1),
+                kind: StreamKind::parse(r.get(2))?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Names::new(streams))
+}
+
+/// The plan active at `epoch`, read from the plan tables.
+fn load_plan(client: &mut impl GenericClient, epoch: Epoch, names: &Names) -> Result<Plan> {
+    let active = active_at(epoch);
+    let mut rows = Rows::default();
+    let query = |client: &mut _, sql: String| -> Result<Vec<postgres::Row>> {
+        GenericClient::query(client, &sql, &[]).map_err(Error::backend)
+    };
+    for r in query(
+        client,
+        format!("SELECT id, definition::text, annotations::text FROM templates WHERE {active}"),
+    )? {
+        rows.templates
+            .insert(template_row(r.get(0), r.get(1), r.get(2))?);
+    }
+    for r in query(
+        client,
+        format!(
+            "SELECT template, key, parameters::text, outputs::text, annotations::text \
+             FROM instances WHERE {active}"
+        ),
+    )? {
+        rows.instances.insert(instance_row(
+            names,
+            r.get(0),
+            r.get(1),
+            [r.get(2), r.get(3), r.get(4)],
+        )?);
+    }
+    for r in query(
+        client,
+        format!(
+            "SELECT template, instance, role, stream, valid_from, valid_to, context \
+             FROM bindings WHERE {active}"
+        ),
+    )? {
+        let stored: StoredBinding = (
+            r.get(0),
+            r.get(1),
+            r.get(2),
+            r.get(3),
+            r.get(4),
+            r.get(5),
+            r.get(6),
+        );
+        rows.bindings.insert(binding_row(names, stored)?);
+    }
+    stored_plan(&rows)
+}
+
+/// Ends the active plan rows `plan` lacks and adds the rows it has that the
+/// active plan lacks, at `epoch`. The publication's streams are added.
+fn write_plan(tx: &mut Transaction<'_>, epoch: Epoch, plan: &Plan) -> Result<()> {
+    let names = names(tx)?;
+    let active = load_plan(tx, epoch - 1, &names)?;
+    let (ended, added) = plan_changes(&active, plan, &names)?;
+    let e = epoch as i64;
+    // Each ended row must be exactly one active row.
+    let one = |n: std::result::Result<u64, postgres::Error>, table: &str| match n
+        .map_err(Error::backend)?
+    {
+        1 => Ok(()),
+        _ => Err(plan_moved(table)),
+    };
+    let end = tx
+        .prepare("UPDATE templates SET until = $1 WHERE id = $2 AND until IS NULL")
+        .map_err(Error::backend)?;
+    for r in &ended.templates {
+        one(tx.execute(&end, &[&e, &r.id]), "templates")?;
+    }
+    let end = tx
+        .prepare(
+            "UPDATE instances SET until = $1 WHERE template = $2 AND key = $3 AND until IS NULL",
+        )
+        .map_err(Error::backend)?;
+    for r in &ended.instances {
+        one(tx.execute(&end, &[&e, &r.template, &r.key]), "instances")?;
+    }
+    let end = tx
+        .prepare(
+            "UPDATE bindings SET until = $1 WHERE template = $2 AND instance = $3 AND role = $4 \
+             AND stream = $5 AND valid_from IS NOT DISTINCT FROM $6 \
+             AND valid_to IS NOT DISTINCT FROM $7 AND context = $8 AND until IS NULL",
+        )
+        .map_err(Error::backend)?;
+    for r in &ended.bindings {
+        let stream = names.id(&r.stream)?;
+        let n = tx.execute(
+            &end,
+            &[
+                &e,
+                &r.template,
+                &r.instance,
+                &r.role,
+                &stream,
+                &r.valid_from,
+                &r.valid_to,
+                &r.context,
+            ],
+        );
+        one(n, "bindings")?;
+    }
+    let add = tx
+        .prepare(
+            "INSERT INTO templates VALUES ($1, CAST($2::text AS json), CAST($3::text AS json), \
+             $4, NULL)",
+        )
+        .map_err(Error::backend)?;
+    for r in &added.templates {
         tx.execute(
-            "INSERT INTO streams VALUES ($1, $2, $3)",
-            &[&id, &s.name, &s.kind.as_str()],
+            &add,
+            &[&r.id, &r.definition.as_str(), &r.annotations.as_str(), &e],
         )
         .map_err(Error::backend)?;
     }
+    let add = tx
+        .prepare(
+            "INSERT INTO instances VALUES ($1, $2, CAST($3::text AS json), \
+             CAST($4::text AS json), CAST($5::text AS json), $6, NULL)",
+        )
+        .map_err(Error::backend)?;
+    for r in &added.instances {
+        let outputs = names.outputs_json(&r.outputs)?;
+        tx.execute(
+            &add,
+            &[
+                &r.template,
+                &r.key,
+                &r.parameters.as_str(),
+                &outputs,
+                &r.annotations.as_str(),
+                &e,
+            ],
+        )
+        .map_err(Error::backend)?;
+    }
+    let add = tx
+        .prepare("INSERT INTO bindings VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)")
+        .map_err(Error::backend)?;
+    for r in &added.bindings {
+        let stream = names.id(&r.stream)?;
+        tx.execute(
+            &add,
+            &[
+                &r.template,
+                &r.instance,
+                &r.role,
+                &stream,
+                &r.valid_from,
+                &r.valid_to,
+                &r.context,
+                &e,
+            ],
+        )
+        .map_err(Error::backend)?;
+    }
+    Ok(())
+}
+
+/// Adds `streams`, refusing an id or name already taken.
+fn add_streams(tx: &mut Transaction<'_>, streams: &[NewStream]) -> Result<()> {
+    if streams.is_empty() {
+        return Ok(());
+    }
+    names(tx)?.check_new(streams)?;
+    let writer = tx
+        .copy_in("COPY streams FROM STDIN BINARY")
+        .map_err(Error::backend)?;
+    let mut add = BinaryCopyInWriter::new(writer, &[Type::INT4, Type::TEXT, Type::TEXT]);
+    for s in streams {
+        add.write(&[&(s.id.0 as i32), &s.name, &s.kind.as_str()])
+            .map_err(Error::backend)?;
+    }
+    add.finish().map_err(Error::backend)?;
     Ok(())
 }
 
@@ -906,8 +1089,18 @@ impl Store for PostgresStore {
         Ok(RecordBatch::try_new(versions_schema(), all)?)
     }
 
-    fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()> {
-        self.publish_with(epoch, streams, changes, &mut || Ok(()))
+    fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
+        self.publish_with(epoch, publication, &mut || Ok(()))
+    }
+
+    /// Reads in one snapshot, without waiting for compression: the plan
+    /// tables are never compressed.
+    fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        self.snapshot(|client| {
+            let names = names(client)?;
+            load_plan(client, epoch, &names)
+        })
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

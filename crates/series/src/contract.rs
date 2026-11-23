@@ -9,7 +9,9 @@
 //! Each property runs on random histories: several streams; puts of numbers
 //! and text; rewrites of the same value; late writes far in the past and at
 //! the extremes of time; single and range deletes; keys written more than
-//! once in an epoch; empty epochs. [`MemoryStore`] is the reference.
+//! once in an epoch; empty epochs. Some epochs also activate a plan: an edit
+//! of the one before, the same plan again, or a new one. [`MemoryStore`] is
+//! the reference.
 //!
 //! `ESCAPEMENT_CONTRACT_CASES` sets the number of histories per property
 //! (default 32).
@@ -21,10 +23,15 @@ use crate::batch::{
 use crate::changes::{Changes, Op};
 use crate::error::Error;
 use crate::memory::MemoryStore;
-use crate::store::{CHANGED_POINTS, Edge, End, LatestRequest, Store, changed_from_touched};
+use crate::store::{
+    CHANGED_POINTS, Edge, End, LatestRequest, Publication, Store, changed_from_touched,
+    plan_streams,
+};
 use crate::types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
 use crate::view::{self, View, apply_and_publish};
 use escapement_geometry::{Interval, IntervalSet, Time};
+use escapement_plan::testing::{Edit, apply as edit_plan, edits, fit, plans};
+use escapement_plan::{Binding, Plan};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use std::collections::BTreeMap;
@@ -64,7 +71,8 @@ macro_rules! store_contract {
             retention,
             reopening,
             readers_see_whole_epochs,
-            batches_are_well_formed
+            batches_are_well_formed,
+            plans_fit_the_streams
         );
     };
     (@each $fresh:expr; $($name:ident),*) => {
@@ -183,8 +191,61 @@ fn epoch_ops() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(op(), 0..7)
 }
 
-fn history(epochs: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Vec<Op>>> {
-    prop::collection::vec(epoch_ops(), epochs)
+/// One epoch of a history: its operations, and a plan it activates.
+#[derive(Clone, Debug)]
+struct Step {
+    ops: Vec<Op>,
+    plan: Option<Plan>,
+}
+
+/// What an epoch does to the plan.
+#[derive(Clone, Debug)]
+enum PlanStep {
+    Keep,
+    Again,
+    Edit(Vec<Edit>),
+    Fresh(Plan),
+}
+
+fn plan_step() -> impl Strategy<Value = PlanStep> {
+    prop_oneof![
+        4 => Just(PlanStep::Keep),
+        1 => Just(PlanStep::Again),
+        2 => edits().prop_map(PlanStep::Edit),
+        1 => plans().prop_map(PlanStep::Fresh),
+    ]
+}
+
+/// Streams created by plans are numbered from here, clear of the
+/// histories' own.
+const PLAN_STREAMS: u32 = 100;
+
+fn history_of(
+    ops: impl Strategy<Value = Vec<Op>>,
+    epochs: std::ops::Range<usize>,
+) -> impl Strategy<Value = Vec<Step>> {
+    (prop::collection::vec((ops, plan_step()), epochs), plans()).prop_map(|(raw, first)| {
+        let mut active: Option<Plan> = None;
+        raw.into_iter()
+            .map(|(ops, step)| {
+                let base = active.as_ref().unwrap_or(&first);
+                let plan = match step {
+                    PlanStep::Keep => None,
+                    PlanStep::Again => Some(base.clone()),
+                    PlanStep::Edit(e) => Some(fit(edit_plan(base, &e))),
+                    PlanStep::Fresh(p) => Some(fit(p)),
+                };
+                if let Some(p) = &plan {
+                    active = Some(p.clone());
+                }
+                Step { ops, plan }
+            })
+            .collect()
+    })
+}
+
+fn history(epochs: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Step>> {
+    history_of(epoch_ops(), epochs)
 }
 
 fn streams_probed() -> impl Strategy<Value = Vec<StreamId>> {
@@ -396,6 +457,25 @@ fn compare_all(subject: &dyn Store, reference: &dyn Store, probes: &[Probe]) -> 
     for epoch in 0..=published + 1 {
         compare(subject, reference, &all, epoch)?;
     }
+    compare_plans(subject, reference)
+}
+
+/// The plan at every epoch, and a refusal after the published one.
+fn compare_plans(subject: &dyn Store, reference: &dyn Store) -> Checked<()> {
+    let published = reference.published().map_err(fail)?;
+    for epoch in 0..=published {
+        prop_assert_eq!(
+            subject.plan(epoch).map_err(fail)?,
+            reference.plan(epoch).map_err(fail)?,
+            "the plan as of epoch {}",
+            epoch
+        );
+    }
+    prop_assert!(
+        matches!(subject.plan(published + 1), Err(Error::NotPublished { .. })),
+        "{}",
+        "a plan after the published epoch was not refused"
+    );
     Ok(())
 }
 
@@ -417,13 +497,52 @@ fn snapshot(store: &dyn Store, epoch: Epoch) -> Checked<Vec<Reading>> {
 }
 
 /// Publishes each epoch of `history` on every store given.
-fn publish_history(stores: &[&dyn Store], history: &[Vec<Op>], offset: usize) -> Checked<()> {
-    for (i, ops) in history.iter().enumerate() {
+fn publish_history(stores: &[&dyn Store], history: &[Step], offset: usize) -> Checked<()> {
+    for (i, step) in history.iter().enumerate() {
         for store in stores {
-            apply_and_publish(*store, &new_streams(i + offset), ops).map_err(fail)?;
+            publish_step(*store, i + offset, step).map_err(fail)?;
         }
     }
     Ok(())
+}
+
+/// The streams `plan` needs on `store` once `adding` is added, numbered
+/// from [`PLAN_STREAMS`] or after the highest id.
+fn streams_for(
+    store: &dyn Store,
+    adding: &[NewStream],
+    plan: &Plan,
+) -> Result<Vec<NewStream>, Error> {
+    let mut known = store.streams()?;
+    known.extend(adding.iter().cloned());
+    let next = known
+        .iter()
+        .map(|s| s.id.0 + 1)
+        .max()
+        .unwrap_or(0)
+        .max(PLAN_STREAMS);
+    plan_streams(plan, &known, StreamId(next))
+}
+
+/// Publishes the epoch `step` describes, the `index`th of its history:
+/// its readings, the history's streams for that epoch, and its plan with
+/// the streams the plan needs.
+fn publish_step(store: &dyn Store, index: usize, step: &Step) -> Result<Epoch, Error> {
+    let base = store.published()?;
+    let mut changes = Changes::new(base);
+    view::apply(store, &mut changes, &step.ops)?;
+    let mut streams = new_streams(index);
+    if let Some(plan) = &step.plan {
+        let more = streams_for(store, &streams, plan)?;
+        streams.extend(more);
+    }
+    let publication = Publication::new(&streams, &changes);
+    let publication = match &step.plan {
+        Some(plan) => publication.activating(plan),
+        None => publication,
+    };
+    store.publish(base + 1, &publication)?;
+    Ok(base + 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -481,13 +600,20 @@ pub fn agrees_with_the_reference(fresh: &Fresh) {
         |fixture, (history, probes)| {
             let store = fixture.store();
             let reference = MemoryStore::new();
-            for (i, ops) in history.iter().enumerate() {
-                let streams = new_streams(i);
-                apply_and_publish(store, &streams, ops).map_err(fail)?;
-                apply_and_publish(&reference, &streams, ops).map_err(fail)?;
+            // The plan each epoch activated, or the one before.
+            let mut expected = vec![Plan::default()];
+            for (i, step) in history.iter().enumerate() {
+                publish_step(store, i, step).map_err(fail)?;
+                publish_step(&reference, i, step).map_err(fail)?;
                 let e = i as Epoch + 1;
                 compare(store, &reference, &probes, e)?;
                 compare(store, &reference, &probes, (e * 7 + 3) % (e + 1))?;
+                let active = step.plan.clone().unwrap_or_else(|| expected[i].clone());
+                prop_assert_eq!(&store.plan(e).map_err(fail)?, &active);
+                expected.push(active);
+            }
+            for (e, plan) in expected.iter().enumerate() {
+                prop_assert_eq!(&store.plan(e as Epoch).map_err(fail)?, plan);
             }
             compare_all(store, &reference, &probes)
         },
@@ -644,8 +770,8 @@ pub fn feed_rebuilds_the_store(fresh: &Fresh) {
                 cursor = through;
                 Ok(())
             };
-            for (i, ops) in history.iter().enumerate() {
-                apply_and_publish(store, &new_streams(i), ops).map_err(fail)?;
+            for (i, step) in history.iter().enumerate() {
+                publish_step(store, i, step).map_err(fail)?;
                 if pulls[i] {
                     pull(&mut copy)?;
                 }
@@ -717,7 +843,10 @@ pub fn view_equals_the_next_epoch(fresh: &Fresh) {
                 .map(|probe| run_view(store, &view, probe, p))
                 .collect::<Checked<_>>()?;
             store
-                .publish(p + 1, &new_streams(history.len()), &changes)
+                .publish(
+                    p + 1,
+                    &Publication::new(&new_streams(history.len()), &changes),
+                )
                 .map_err(fail)?;
             for (probe, seen) in readable.iter().zip(seen) {
                 let after = match probe {
@@ -741,8 +870,8 @@ pub fn publication_is_atomic(fresh: &Fresh) {
         "publication_is_atomic",
         fresh,
         cases(),
-        (history(1..6), epoch_ops(), any::<bool>(), probes()),
-        |fixture, (history, ops, absent, probes)| {
+        (history(1..6), epoch_ops(), any::<bool>(), plans(), probes()),
+        |fixture, (history, ops, absent, plan, probes)| {
             let store = fixture.store();
             let reference = MemoryStore::new();
             publish_history(&[store, &reference], &history, 0)?;
@@ -781,12 +910,17 @@ pub fn publication_is_atomic(fresh: &Fresh) {
             changes
                 .apply(std::slice::from_ref(&lie.0), &readings_batch(&lie.1))
                 .map_err(fail)?;
-            let extra = StreamInfo {
+            // The false publication also adds streams and activates a plan.
+            let mut extra = vec![StreamInfo {
                 id: StreamId(7),
                 name: "s7".into(),
                 kind: StreamKind::Derived,
-            };
-            let result = store.publish(p + 1, std::slice::from_ref(&extra), &changes);
+            }];
+            let plan = fit(plan);
+            let more = streams_for(store, &extra, &plan).map_err(fail)?;
+            extra.extend(more);
+            let result =
+                store.publish(p + 1, &Publication::new(&extra, &changes).activating(&plan));
             prop_assert!(
                 matches!(result, Err(Error::Conflict(_))),
                 "a false publication returned {:?}",
@@ -795,10 +929,10 @@ pub fn publication_is_atomic(fresh: &Fresh) {
             prop_assert_eq!(store.stream_ids(&["s7"]).map_err(fail)?, vec![None]);
             compare_all(store, &reference, &probes)?;
             // The store is still usable.
-            store
-                .publish(p + 1, std::slice::from_ref(&extra), &good)
-                .map_err(fail)?;
-            reference.publish(p + 1, &[extra], &good).map_err(fail)?;
+            let publication = Publication::new(&extra, &good).activating(&plan);
+            store.publish(p + 1, &publication).map_err(fail)?;
+            reference.publish(p + 1, &publication).map_err(fail)?;
+            prop_assert_eq!(&store.plan(p + 1).map_err(fail)?, &plan);
             compare_all(store, &reference, &probes)
         },
     );
@@ -819,7 +953,7 @@ pub fn epochs_are_in_order(fresh: &Fresh) {
             let mut changes = Changes::new(p);
             view::apply(store, &mut changes, &ops).map_err(fail)?;
             for epoch in [p, p + 2, 0] {
-                let result = store.publish(epoch, &[], &changes);
+                let result = store.publish(epoch, &Publication::new(&[], &changes));
                 prop_assert!(
                     matches!(result, Err(Error::OutOfOrder { .. })),
                     "{}",
@@ -828,7 +962,7 @@ pub fn epochs_are_in_order(fresh: &Fresh) {
             }
             for base in [p.wrapping_sub(1), p + 1] {
                 let stale = Changes::new(base);
-                let result = store.publish(p + 1, &[], &stale);
+                let result = store.publish(p + 1, &Publication::new(&[], &stale));
                 prop_assert!(
                     matches!(result, Err(Error::OutOfOrder { .. })),
                     "{}",
@@ -836,8 +970,12 @@ pub fn epochs_are_in_order(fresh: &Fresh) {
                 );
             }
             compare_all(store, &reference, &probes)?;
-            store.publish(p + 1, &[], &changes).map_err(fail)?;
-            reference.publish(p + 1, &[], &changes).map_err(fail)?;
+            store
+                .publish(p + 1, &Publication::new(&[], &changes))
+                .map_err(fail)?;
+            reference
+                .publish(p + 1, &Publication::new(&[], &changes))
+                .map_err(fail)?;
             compare_all(store, &reference, &probes)
         },
     );
@@ -860,6 +998,9 @@ pub fn retention(fresh: &Fresh) {
             let full: Vec<Outcome> = (0..=p)
                 .map(|e| run(store, e, &everything()))
                 .collect::<Checked<_>>()?;
+            let plans: Vec<Plan> = (0..=p)
+                .map(|e| store.plan(e).map_err(fail))
+                .collect::<Checked<_>>()?;
             let h = 1 + h % p;
             store.prune(h).map_err(fail)?;
             reference.prune(h).map_err(fail)?;
@@ -868,6 +1009,10 @@ pub fn retention(fresh: &Fresh) {
                 Outcome::Readings(snapshot(store, p)?),
                 Outcome::Readings(current)
             );
+            // Pruning removes no plan rows: every plan is still readable.
+            for (e, plan) in plans.iter().enumerate() {
+                prop_assert_eq!(&store.plan(e as Epoch).map_err(fail)?, plan);
+            }
             for (e, before) in full.iter().enumerate() {
                 let now = run(store, e as Epoch, &everything())?;
                 if (e as Epoch) < h {
@@ -941,7 +1086,7 @@ pub fn readers_see_whole_epochs(fresh: &Fresh) {
         fresh,
         cases().div_ceil(8),
         (
-            prop::collection::vec(prop::collection::vec(op(), 4..16), 10..20),
+            history_of(prop::collection::vec(op(), 4..16), 10..20),
             probes(),
         ),
         |fixture, (history, probes)| {
@@ -977,6 +1122,12 @@ pub fn readers_see_whole_epochs(fresh: &Fresh) {
                                         "{probe:?} as of epoch {epoch}: got {g:?}, want {w:?}"
                                     )),
                                 }
+                            }
+                            match (store.plan(epoch), reference.plan(epoch)) {
+                                (Ok(g), Ok(w)) if g == w => seen += 1,
+                                (g, w) => failures.lock().unwrap().push(format!(
+                                    "the plan as of epoch {epoch}: got {g:?}, want {w:?}"
+                                )),
                             }
                             if last {
                                 break;
@@ -1016,8 +1167,8 @@ pub fn batches_are_well_formed(fresh: &Fresh) {
         (history(1..8), probes()),
         |fixture, (history, probes)| {
             let store = fixture.store();
-            for (i, ops) in history.iter().enumerate() {
-                apply_and_publish(store, &new_streams(i), ops).map_err(fail)?;
+            for (i, step) in history.iter().enumerate() {
+                publish_step(store, i, step).map_err(fail)?;
                 let e = i as Epoch + 1;
                 for probe in &probes {
                     run(store, e, probe)?;
@@ -1028,6 +1179,73 @@ pub fn batches_are_well_formed(fresh: &Fresh) {
                 run(store, e, &Probe::Versions(None, Interval::ALL, Some(e / 2)))?;
             }
             Ok(())
+        },
+    );
+}
+
+/// A plan must fit the streams. An output naming a source stream, a
+/// binding of a stream that does not exist, and a binding of a derived
+/// stream that no instance outputs are each refused, and change nothing.
+pub fn plans_fit_the_streams(fresh: &Fresh) {
+    check(
+        "plans_fit_the_streams",
+        fresh,
+        cases(),
+        (history(1..4), plans(), probes()),
+        |fixture, (history, plan, probes)| {
+            let store = fixture.store();
+            let reference = MemoryStore::new();
+            publish_history(&[store, &reference], &history, 0)?;
+            let p = store.published().map_err(fail)?;
+            let plan = fit(plan);
+            let streams = streams_for(store, &[], &plan).map_err(fail)?;
+            let Some((id, instance)) = plan.instances.iter().next() else {
+                return Ok(());
+            };
+            let role = escapement_plan::testing::bound_roles(&plan, id)[0].clone();
+            let mut wrong = Vec::new();
+            // An output renamed to a source stream, which s0 is.
+            let mut source_output = plan.clone();
+            let port = instance.outputs.keys().next().expect("a port").clone();
+            source_output
+                .instances
+                .get_mut(id)
+                .expect("exists")
+                .outputs
+                .insert(port, "s0".into());
+            source_output
+                .bindings
+                .retain(|b| !b.stream.starts_with("out:"));
+            wrong.push(("an output naming a source stream", source_output));
+            // A binding of a stream that is neither in the store nor added.
+            let mut unknown = plan.clone();
+            unknown
+                .bindings
+                .insert(Binding::new(id.clone(), &role, "nonesuch"));
+            wrong.push(("a binding of a stream that does not exist", unknown));
+            // A binding of a derived stream, s1, that no instance outputs.
+            let mut orphan = plan.clone();
+            orphan
+                .bindings
+                .insert(Binding::new(id.clone(), &role, "s1"));
+            wrong.push(("a binding of a derived stream nothing outputs", orphan));
+            let changes = Changes::new(p);
+            for (what, bad) in &wrong {
+                let result =
+                    store.publish(p + 1, &Publication::new(&streams, &changes).activating(bad));
+                prop_assert!(
+                    matches!(result, Err(Error::Invalid(_))),
+                    "{} returned {:?}",
+                    what,
+                    result.map_err(|e| e.to_string())
+                );
+                compare_all(store, &reference, &probes)?;
+            }
+            // The plan itself is accepted.
+            let publication = Publication::new(&streams, &changes).activating(&plan);
+            store.publish(p + 1, &publication).map_err(fail)?;
+            reference.publish(p + 1, &publication).map_err(fail)?;
+            compare_all(store, &reference, &probes)
         },
     );
 }

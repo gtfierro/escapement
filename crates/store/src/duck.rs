@@ -1,7 +1,10 @@
 //! The storage interface on a DuckDB file.
 
 use crate::sql;
-use crate::{Gate, LAYOUT, Options, changed_sets, lock, mismatched, raced};
+use crate::{
+    Gate, LAYOUT, Names, Options, StoredBinding, active_at, binding_row, changed_sets,
+    instance_row, lock, mismatched, plan_changes, plan_moved, raced, stored_plan, template_row,
+};
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};
@@ -9,10 +12,11 @@ use duckdb::{Connection, params};
 use escapement_series::batch::{
     EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, readings_schema, versions_schema,
 };
+use escapement_series::plan::{Plan, Rows};
 use escapement_series::{
-    Changes, Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, RecordBatch, Result, Store,
-    StreamId, StreamInfo, StreamKind, check_feed, check_prune, check_publish, check_read,
-    check_versions,
+    Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, Publication, RecordBatch, Result,
+    Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read, check_prune,
+    check_publish, check_read, check_versions,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +32,16 @@ CREATE TABLE readings (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
 CREATE TABLE history (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
                       value DOUBLE, text VARCHAR, since BIGINT NOT NULL,
                       until BIGINT NOT NULL);
+-- The plan, each row with the epoch that added it and the one that ended it.
+CREATE TABLE templates (id VARCHAR NOT NULL, definition JSON NOT NULL,
+                        annotations JSON NOT NULL, since BIGINT NOT NULL, until BIGINT);
+CREATE TABLE instances (template VARCHAR NOT NULL, key VARCHAR NOT NULL,
+                        parameters JSON NOT NULL, outputs JSON NOT NULL,
+                        annotations JSON NOT NULL, since BIGINT NOT NULL, until BIGINT);
+CREATE TABLE bindings (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
+                       role VARCHAR NOT NULL, stream INTEGER NOT NULL, valid_from BIGINT,
+                       valid_to BIGINT, context VARCHAR NOT NULL, since BIGINT NOT NULL,
+                       until BIGINT);
 -- One row: the layout version, the published epoch and the retention point.
 CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
                           retention BIGINT NOT NULL);
@@ -185,6 +199,11 @@ impl DuckStore {
     /// `readings`, or a store of another layout version.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
         let conn = Connection::open(path).map_err(Error::backend)?;
+        // The JSON extension is linked in. Nothing is ever downloaded.
+        conn.execute_batch(
+            "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        )
+        .map_err(Error::backend)?;
         let table = |name: &str| {
             count(
                 &conn,
@@ -290,17 +309,12 @@ impl DuckStore {
     pub fn publish_with(
         &self,
         epoch: Epoch,
-        streams: &[NewStream],
-        changes: &Changes,
+        publication: &Publication,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut conn = lock(&self.owner);
-        check_publish(
-            epoch,
-            self.published.load(Ordering::Acquire),
-            streams,
-            changes,
-        )?;
+        check_publish(epoch, self.published.load(Ordering::Acquire), publication)?;
+        let (streams, changes) = (publication.streams, publication.changes);
         if i64::try_from(epoch).is_err() {
             return Err(Error::Invalid("epoch exceeds BIGINT".to_owned()));
         }
@@ -318,6 +332,9 @@ impl DuckStore {
             return Err(raced());
         }
         add_streams(&tx, streams)?;
+        if let Some(plan) = publication.plan {
+            write_plan(&tx, epoch, plan)?;
+        }
         let altered = changes.streams();
         if !altered.is_empty() {
             let mut found = tx
@@ -406,29 +423,193 @@ impl DuckStore {
     }
 }
 
-/// Adds `streams`, refusing an id or name already taken.
-fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
-    for s in streams {
-        let taken: i64 = tx
-            .query_row(
-                "SELECT count(*) FROM streams WHERE id = ? OR name = ?",
-                params![s.id.0, s.name],
-                |r| r.get(0),
-            )
-            .map_err(Error::backend)?;
-        if taken > 0 {
-            return Err(Error::StreamExists {
-                id: s.id,
-                name: s.name.clone(),
-            });
-        }
-        tx.execute(
-            "INSERT INTO streams VALUES (?, ?, ?)",
-            params![s.id.0, s.name, s.kind.as_str()],
+/// Every stream, by name and id.
+fn names(conn: &Connection) -> Result<Names> {
+    let mut statement = conn
+        .prepare("SELECT id, name, kind FROM streams")
+        .map_err(Error::backend)?;
+    let rows = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(Error::backend)?;
+    let streams = rows
+        .map(|row| {
+            let (id, name, kind) = row.map_err(Error::backend)?;
+            Ok(StreamInfo {
+                id: StreamId(id),
+                name,
+                kind: StreamKind::parse(&kind)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Names::new(streams))
+}
+
+/// The plan active at `epoch`, read from the plan tables.
+fn load_plan(conn: &Connection, epoch: Epoch, names: &Names) -> Result<Plan> {
+    let active = active_at(epoch);
+    let mut rows = Rows::default();
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT id, definition::VARCHAR, annotations::VARCHAR FROM templates WHERE {active}"
+        ))
+        .map_err(Error::backend)?;
+    let mut found = statement.query([]).map_err(Error::backend)?;
+    while let Some(r) = found.next().map_err(Error::backend)? {
+        let text = |i| r.get::<_, String>(i).map_err(Error::backend);
+        rows.templates
+            .insert(template_row(text(0)?, &text(1)?, &text(2)?)?);
+    }
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT template, key, parameters::VARCHAR, outputs::VARCHAR, annotations::VARCHAR \
+             FROM instances WHERE {active}"
+        ))
+        .map_err(Error::backend)?;
+    let mut found = statement.query([]).map_err(Error::backend)?;
+    while let Some(r) = found.next().map_err(Error::backend)? {
+        let text = |i| r.get::<_, String>(i).map_err(Error::backend);
+        rows.instances.insert(instance_row(
+            names,
+            text(0)?,
+            text(1)?,
+            [&text(2)?, &text(3)?, &text(4)?],
+        )?);
+    }
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT template, instance, role, stream, valid_from, valid_to, context \
+             FROM bindings WHERE {active}"
+        ))
+        .map_err(Error::backend)?;
+    let stored = statement
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .map_err(Error::backend)?;
+    for row in stored {
+        let row: StoredBinding = row.map_err(Error::backend)?;
+        rows.bindings.insert(binding_row(names, row)?);
+    }
+    stored_plan(&rows)
+}
+
+/// Ends the active plan rows `plan` lacks and adds the rows it has that the
+/// active plan lacks, at `epoch`. The publication's streams are added.
+fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan) -> Result<()> {
+    let names = names(tx)?;
+    let active = load_plan(tx, epoch - 1, &names)?;
+    let (ended, added) = plan_changes(&active, plan, &names)?;
+    let e = epoch as i64;
+    // Each ended row must be exactly one active row.
+    let one = |n: duckdb::Result<usize>, table: &str| match n.map_err(Error::backend)? {
+        1 => Ok(()),
+        _ => Err(plan_moved(table)),
+    };
+    let mut end = tx
+        .prepare("UPDATE templates SET until = ? WHERE id = ? AND until IS NULL")
+        .map_err(Error::backend)?;
+    for r in &ended.templates {
+        one(end.execute(params![e, r.id]), "templates")?;
+    }
+    let mut end = tx
+        .prepare("UPDATE instances SET until = ? WHERE template = ? AND key = ? AND until IS NULL")
+        .map_err(Error::backend)?;
+    for r in &ended.instances {
+        one(end.execute(params![e, r.template, r.key]), "instances")?;
+    }
+    let mut end = tx
+        .prepare(
+            "UPDATE bindings SET until = ? WHERE template = ? AND instance = ? AND role = ? \
+             AND stream = ? AND valid_from IS NOT DISTINCT FROM ? \
+             AND valid_to IS NOT DISTINCT FROM ? AND context = ? AND until IS NULL",
         )
         .map_err(Error::backend)?;
+    for r in &ended.bindings {
+        let n = end.execute(params![
+            e,
+            r.template,
+            r.instance,
+            r.role,
+            names.id(&r.stream)?,
+            r.valid_from,
+            r.valid_to,
+            r.context
+        ]);
+        one(n, "bindings")?;
     }
+    // Appended: a prepared insert per row costs a millisecond in DuckDB.
+    let none: Option<i64> = None;
+    let mut add = tx.appender("templates").map_err(Error::backend)?;
+    for r in &added.templates {
+        add.append_row(params![
+            r.id,
+            r.definition.as_str(),
+            r.annotations.as_str(),
+            e,
+            none
+        ])
+        .map_err(Error::backend)?;
+    }
+    add.flush().map_err(Error::backend)?;
+    let mut add = tx.appender("instances").map_err(Error::backend)?;
+    for r in &added.instances {
+        add.append_row(params![
+            r.template,
+            r.key,
+            r.parameters.as_str(),
+            names.outputs_json(&r.outputs)?,
+            r.annotations.as_str(),
+            e,
+            none
+        ])
+        .map_err(Error::backend)?;
+    }
+    add.flush().map_err(Error::backend)?;
+    let mut add = tx.appender("bindings").map_err(Error::backend)?;
+    for r in &added.bindings {
+        add.append_row(params![
+            r.template,
+            r.instance,
+            r.role,
+            names.id(&r.stream)?,
+            r.valid_from,
+            r.valid_to,
+            r.context,
+            e,
+            none
+        ])
+        .map_err(Error::backend)?;
+    }
+    add.flush().map_err(Error::backend)?;
     Ok(())
+}
+
+/// Adds `streams`, refusing an id or name already taken.
+fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
+    if streams.is_empty() {
+        return Ok(());
+    }
+    names(tx)?.check_new(streams)?;
+    let mut add = tx.appender("streams").map_err(Error::backend)?;
+    for s in streams {
+        add.append_row(params![s.id.0, s.name, s.kind.as_str()])
+            .map_err(Error::backend)?;
+    }
+    add.flush().map_err(Error::backend)
 }
 
 impl Store for DuckStore {
@@ -648,8 +829,17 @@ impl Store for DuckStore {
         )
     }
 
-    fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()> {
-        self.publish_with(epoch, streams, changes, &mut || Ok(()))
+    fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
+        self.publish_with(epoch, publication, &mut || Ok(()))
+    }
+
+    /// Reads rows no later publication changes: those of epoch `epoch` or
+    /// before, with an `until`, if any, after it. So the three queries need
+    /// no common snapshot, and pruning cannot reach them.
+    fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        let conn = self.reader()?;
+        load_plan(&conn, epoch, &names(&conn)?)
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

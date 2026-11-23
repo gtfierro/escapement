@@ -1,7 +1,7 @@
 //! PostgreSQL and TimescaleDB servers and fixtures.
 
 use escapement_series::contract::Fixture;
-use escapement_series::{Changes, Epoch, NewStream, Store};
+use escapement_series::{Epoch, Store};
 use escapement_store::{Options, PostgresStore};
 use postgres::{Client, NoTls};
 use postgresql_embedded::{VersionReq, blocking::PostgreSQL};
@@ -161,7 +161,10 @@ impl Drop for Pg {
 pub struct Compressed(pub Pg);
 
 type R<T> = escapement_series::Result<T>;
-use escapement_series::{Edge, Interval, IntervalSet, RecordBatch, StreamId, StreamInfo};
+use escapement_series::plan::Plan;
+use escapement_series::{
+    Edge, Interval, IntervalSet, Publication, RecordBatch, StreamId, StreamInfo,
+};
 
 impl Store for Compressed {
     fn published(&self) -> R<Epoch> {
@@ -202,10 +205,13 @@ impl Store for Compressed {
     ) -> R<RecordBatch> {
         self.0.pg().versions(through, streams, interval, after)
     }
-    fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> R<()> {
-        self.0.pg().publish(epoch, streams, changes)?;
+    fn publish(&self, epoch: Epoch, publication: &Publication) -> R<()> {
+        self.0.pg().publish(epoch, publication)?;
         self.0.compress_closed_chunks();
         Ok(())
+    }
+    fn plan(&self, epoch: Epoch) -> R<Plan> {
+        self.0.pg().plan(epoch)
     }
     fn prune(&self, before: Epoch) -> R<()> {
         self.0.pg().prune(before)

@@ -16,7 +16,9 @@ use common::{Pg, streams, timescale_options, timescale_or_skip};
 use escapement_series::batch::{readings_rows, versions_rows};
 use escapement_series::contract::Fixture;
 use escapement_series::view::apply_and_publish;
-use escapement_series::{Changes, Error, Interval, MemoryStore, Op, Store, StreamId, Value};
+use escapement_series::{
+    Changes, Error, Interval, MemoryStore, Op, Publication, Store, StreamId, Value,
+};
 use escapement_store::Options;
 
 const MINUTE: i64 = 60_000_000_000;
@@ -174,7 +176,9 @@ fn corrections_on_compressed_chunks() {
         )
         .unwrap();
     assert!(matches!(
-        case.store.store().publish(p + 1, &[], &lying),
+        case.store
+            .store()
+            .publish(p + 1, &Publication::new(&[], &lying)),
         Err(Error::Conflict(_))
     ));
     let inserted = case.store.client().execute(

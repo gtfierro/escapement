@@ -29,6 +29,11 @@ pub fn json() -> impl Strategy<Value = Json> {
         any::<bool>().prop_map(Json::Bool),
         (-1000i64..1000).prop_map(Json::from),
         (-1000i32..1000).prop_map(|x| Json::from(f64::from(x) / 8.0)),
+        // Floats a database could rewrite: exponents, the smallest, a
+        // negative zero, and integers too large for any integer type.
+        prop::sample::select(vec![1e16, 1e19, 1e300, -0.0, 0.1, 5e-324, 2.0]).prop_map(Json::from),
+        Just(Json::from(u64::MAX)),
+        Just(Json::from(i64::MIN)),
         "[a-c\"é ]{0,3}".prop_map(Json::String),
     ];
     leaf.prop_recursive(2, 12, 3, |inner| {
@@ -444,6 +449,18 @@ pub fn apply(plan: &Plan, edits: &[Edit]) -> Plan {
             }
         }
     }
+    plan
+}
+
+/// `plan` without bindings of the generator's output streams, named
+/// `out:`, that no instance of it outputs. An edit that removes an instance
+/// or renames an output leaves its readers bound to a derived stream that
+/// nothing maintains, which a store refuses.
+pub fn fit(mut plan: Plan) -> Plan {
+    let outputs: std::collections::BTreeSet<String> =
+        plan.outputs().map(|(s, _, _)| s.to_owned()).collect();
+    plan.bindings
+        .retain(|b| !b.stream.starts_with("out:") || outputs.contains(&b.stream));
     plan
 }
 

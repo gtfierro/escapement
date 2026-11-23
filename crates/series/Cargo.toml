@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 escapement-geometry = { path = "../geometry" }
+escapement-plan = { path = "../plan" }
 # The version DuckDB uses, so record batches pass between them.
 arrow-array = "=60.1.0"
 arrow-schema = "=60.1.0"
@@ -20,7 +21,7 @@ proptest = { version = "1", optional = true }
 
 [features]
 # The contract suite every implementation of `Store` must pass.
-contract = ["dep:proptest"]
+contract = ["dep:proptest", "escapement-plan/testing"]
 
 [dev-dependencies]
 proptest = "1"

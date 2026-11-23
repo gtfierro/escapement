@@ -38,12 +38,16 @@ pub use batch::{EdgeRow, Extent, Reading, Version};
 pub use changes::{Change, Changes, Op};
 pub use error::{Error, Result};
 pub use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-pub use memory::MemoryStore;
+pub use memory::{Dated, MemoryStore, PlanHistory};
 pub use store::{
-    CHANGED_POINTS, Edge, End, LatestRequest, Store, by_stream, changed_from_touched, check_feed,
-    check_prune, check_publish, check_read, check_versions,
+    CHANGED_POINTS, Edge, End, LatestRequest, Publication, Store, by_stream, changed_from_touched,
+    check_feed, check_plan, check_plan_read, check_prune, check_publish, check_read,
+    check_versions, plan_streams,
 };
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
+
+/// Re-exported so that stores and their callers use the same plan types.
+pub use escapement_plan as plan;
 
 /// Re-exported so that implementations use the same Arrow types.
 pub use arrow_array::RecordBatch;

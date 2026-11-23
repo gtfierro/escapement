@@ -1,6 +1,8 @@
 //! Measures the stores on a fixture shaped like the Benicia plant: 112
 //! streams, one reading a minute, 90 days, loaded one epoch a day, then 60
-//! live epochs of 224 rows each, half of them revisions.
+//! live epochs of 224 rows each, half of them revisions. Then plan
+//! activation, with a plan shaped like Benicia's: 300 instances of 10
+//! templates, each reading 3 streams.
 //!
 //! ```text
 //! escapement-store-bench [--duckdb] [--postgres URL] [--timescale URL]
@@ -13,10 +15,14 @@
 
 #![forbid(unsafe_code)]
 
+use escapement_series::plan::{
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Window, compare,
+};
 use escapement_series::view::{self, View};
 use escapement_series::{
-    Changes, Epoch, Interval, LatestRequest, NewStream, Op, Result, Store, StreamId, StreamInfo,
-    StreamKind, Value,
+    Changes, Epoch, Interval, LatestRequest, NewStream, Op, Publication, Result, Store, StreamId,
+    StreamInfo, StreamKind, Value,
 };
 use escapement_store::{DAY, DuckStore, Options};
 use std::time::{Duration, Instant};
@@ -159,7 +165,7 @@ fn publish(store: &dyn Store, streams: &[NewStream], ops: &[Op]) -> Result<(Dura
     view::apply(store, &mut changes, ops)?;
     let applied = started.elapsed();
     let started = Instant::now();
-    store.publish(p + 1, streams, &changes)?;
+    store.publish(p + 1, &Publication::new(streams, &changes))?;
     Ok((applied, started.elapsed()))
 }
 
@@ -175,7 +181,7 @@ fn load(store: &dyn Store, shape: &Shape) -> Result<Duration> {
         })
         .collect();
     let p = store.published()?;
-    store.publish(p + 1, &streams, &Changes::new(p))?;
+    store.publish(p + 1, &Publication::new(&streams, &Changes::new(p)))?;
     for day in 0..shape.days {
         let ops: Vec<Op> = (0..shape.streams)
             .flat_map(|s| day_of(s, day, 0.0))
@@ -183,7 +189,7 @@ fn load(store: &dyn Store, shape: &Shape) -> Result<Duration> {
         let p = store.published()?;
         let mut changes = Changes::new(p);
         changes.apply_rows(&ops, &[])?;
-        store.publish(p + 1, &[], &changes)?;
+        store.publish(p + 1, &Publication::new(&[], &changes))?;
         if (day + 1) % 10 == 0 {
             println!("  loaded {} days in {}", day + 1, show(started.elapsed()));
         }
@@ -225,6 +231,165 @@ fn summary(mut times: Vec<Duration>) -> String {
         show(times[times.len() / 2]),
         show(*times.last().unwrap())
     )
+}
+
+/// A plan shaped like Benicia's: 10 templates of 30 instances, each
+/// instance reading 3 source streams and owning one series.
+fn benicia_plan(shape: &Shape) -> Plan {
+    let mut plan = Plan::default();
+    for t in 0..10 {
+        let template = format!("app{t}");
+        plan.templates.insert(
+            template.clone(),
+            Template {
+                function: Function {
+                    module: format!("apps/app{t}.py"),
+                    name: "compute".into(),
+                    digest: format!("{t:064x}"),
+                    mode: Mode::PerWindow,
+                },
+                window: Window::buckets(T0, 15 * MINUTE).expect("a window"),
+                roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
+                ports: ["out".to_string()].into(),
+                freshness: Freshness::Synchronous,
+                annotations: object(&[
+                    ("app", Json::from(template.clone())),
+                    ("version", Json::from(3)),
+                ]),
+            },
+        );
+        for k in 0..30 {
+            let id = InstanceId::new(&template, format!("group{k}"));
+            plan.instances.insert(
+                id.clone(),
+                Instance {
+                    parameters: match object(&[
+                        ("threshold", Json::from(0.5)),
+                        ("unit", Json::from("degC")),
+                    ]) {
+                        Json::Object(o) => o,
+                        _ => unreachable!(),
+                    },
+                    outputs: [("out".to_string(), format!("derived:{template}/group{k}"))].into(),
+                    annotations: object(&[("group", Json::from(k))]),
+                },
+            );
+            for j in 0..3 {
+                let n = (t * 30 + k) * 3 + j;
+                let stream = format!("s{}", shape.stream(n).0);
+                plan.bindings.insert(Binding::new(id.clone(), "x", stream));
+            }
+        }
+    }
+    plan
+}
+
+/// A JSON object of `fields`.
+fn object(fields: &[(&str, Json)]) -> Json {
+    Json::Object(
+        fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+/// `plan` with instance `app0/group0`'s first binding ending at `at`, and
+/// its stream bound to another group of `app0` from then: a sensor moving
+/// between groups.
+fn moved(plan: &Plan, at: i64) -> Plan {
+    let mut plan = plan.clone();
+    let from = InstanceId::new("app0", "group0");
+    let first = plan.bindings_of(&from).next().expect("bound").clone();
+    plan.bindings.remove(&first);
+    let stream = first.stream.clone();
+    // A group that does not read the stream already, as on a small fixture
+    // one may.
+    let to = plan
+        .instances
+        .keys()
+        .find(|id| id.template == "app0" && plan.bindings_of(id).all(|b| b.stream != stream))
+        .expect("a group without the stream")
+        .clone();
+    plan.bindings
+        .insert(first.during(Interval::new(i64::MIN, at)));
+    plan.bindings
+        .insert(Binding::new(to, "x", stream).during(Interval::new(at, i64::MAX)));
+    plan
+}
+
+/// The plan rows activating `new` over `active` writes.
+fn rows_written(active: &Plan, new: &Plan) -> usize {
+    let c = compare(active, new);
+    c.ended.len() + c.added.len()
+}
+
+/// Plan activation: validating and comparing in memory, activating into
+/// a store with no plan, activating the same plan again, moving one sensor
+/// between groups, and reading the plan back.
+fn plans(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -> Result<()> {
+    let plan = benicia_plan(shape);
+    let invalid =
+        |e: escapement_series::plan::Invalid| escapement_series::Error::Invalid(e.to_string());
+    let active = store.plan(store.published()?)?;
+    if backend == "DuckDB" {
+        // Pure computation: the same on every backend.
+        report.put(
+            "Validate and compare a 300-instance plan, in memory",
+            backend,
+            show(median(20, || {
+                plan.validate().map_err(invalid)?;
+                Ok(compare(&active, &plan))
+            })?),
+        );
+    }
+    let started = Instant::now();
+    let first = view::activate(store, &plan)?;
+    report.put(
+        "Activate it into a store with no plan",
+        backend,
+        format!(
+            "{} ({} rows)",
+            show(started.elapsed()),
+            rows_written(&active, &plan)
+        ),
+    );
+    assert_eq!(store.plan(first)?, plan);
+    report.put(
+        "Activate the same plan again",
+        backend,
+        format!(
+            "{} ({} rows)",
+            show(median(10, || view::activate(store, &plan))?),
+            rows_written(&plan, &plan)
+        ),
+    );
+    // Moving one sensor, back and forth: each activation ends a row and
+    // adds two, or the reverse.
+    let at = shape.end();
+    let other = moved(&plan, at);
+    let mut toggle = false;
+    let took = median(10, || {
+        toggle = !toggle;
+        view::activate(store, if toggle { &other } else { &plan })
+    })?;
+    report.put(
+        "Move one sensor between groups",
+        backend,
+        format!("{} ({} rows)", show(took), rows_written(&plan, &other)),
+    );
+    let latest = store.published()?;
+    report.put(
+        "`plan` at the latest epoch",
+        backend,
+        show(median(20, || store.plan(latest))?),
+    );
+    report.put(
+        "`plan` at the first epoch with this plan",
+        backend,
+        show(median(20, || store.plan(first))?),
+    );
+    Ok(())
 }
 
 /// The reads of the measurement table.
@@ -395,6 +560,7 @@ fn duckdb(shape: &Shape, report: &mut Report) -> Result<()> {
         B,
         show(replaced_read(&store, shape, before)?),
     );
+    plans(&store, shape, report, B)?;
     drop(conn);
     drop(store);
     let _ = std::fs::remove_file(&path);
@@ -649,6 +815,7 @@ mod pg {
                 ),
             );
         }
+        plans(store, shape, report, b)?;
         Ok(())
     }
 

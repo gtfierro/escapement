@@ -8,6 +8,13 @@
 //! query as of an epoch. Where TimescaleDB is installed, both tables are
 //! hypertables and closed chunks are compressed.
 //!
+//! The plan lives in `templates`, `instances` and `bindings`, each row with
+//! the epoch that added it (`since`) and the one that ended it (`until`).
+//! An epoch that activates a plan ends the rows the new plan lacks and adds
+//! the rows the active plan lacks, in the same transaction as its readings.
+//! Their JSON columns hold the plan crate's canonical text, which both
+//! databases keep exactly.
+//!
 //! All SQL in the engine lives in this crate. The meaning of every call is
 //! [`escapement_series::Store`]'s; the contract suite in that crate checks
 //! both implementations against the reference store.
@@ -24,15 +31,19 @@ pub use duck::DuckStore;
 #[cfg(feature = "postgres")]
 pub use pg::PostgresStore;
 
+use escapement_series::plan::{
+    BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow, Time,
+};
 use escapement_series::{
-    Changes, Error, IntervalSet, Result, Store, StreamId, changed_from_touched,
+    Changes, Error, IntervalSet, Result, Store, StreamId, StreamInfo, StreamKind,
+    changed_from_touched,
 };
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this crate writes. Opening a store with another one is
 /// refused.
-pub const LAYOUT: i32 = 1;
+pub const LAYOUT: i32 = 2;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -147,4 +158,170 @@ impl Gate {
             _turnstile: turnstile,
         }
     }
+}
+
+/// The streams of a store by name and by id, for turning plan rows, which
+/// name streams, into stored rows, which number them, and back.
+struct Names {
+    ids: BTreeMap<String, (StreamId, StreamKind)>,
+    names: BTreeMap<StreamId, String>,
+}
+
+impl Names {
+    fn new(streams: impl IntoIterator<Item = StreamInfo>) -> Self {
+        let mut ids = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for s in streams {
+            ids.insert(s.name.clone(), (s.id, s.kind));
+            names.insert(s.id, s.name);
+        }
+        Self { ids, names }
+    }
+
+    /// Refuses a new stream whose id or name is taken. The new streams'
+    /// own repeats are [`escapement_series::check_publish`]'s to refuse.
+    fn check_new(&self, streams: &[escapement_series::NewStream]) -> Result<()> {
+        match streams
+            .iter()
+            .find(|s| self.names.contains_key(&s.id) || self.ids.contains_key(&s.name))
+        {
+            Some(s) => Err(Error::StreamExists {
+                id: s.id,
+                name: s.name.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn kind(&self, name: &str) -> Option<StreamKind> {
+        self.ids.get(name).map(|(_, kind)| *kind)
+    }
+
+    /// The id of a stream a checked plan names.
+    fn id(&self, name: &str) -> Result<i32> {
+        self.ids
+            .get(name)
+            .map(|(id, _)| id.0 as i32)
+            .ok_or_else(|| Error::Invalid(format!("plan: stream {name:?} does not exist")))
+    }
+
+    fn name(&self, id: i32) -> Result<String> {
+        self.names
+            .get(&StreamId(id as u32))
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("stored plan: no stream has id {id}")))
+    }
+
+    /// An instance row's outputs as stored: a JSON object of port to id.
+    fn outputs_json(&self, outputs: &BTreeMap<String, String>) -> Result<String> {
+        let object = outputs
+            .iter()
+            .map(|(port, stream)| Ok((port.clone(), Json::from(self.id(stream)?))))
+            .collect::<Result<_>>()?;
+        Ok(Canonical::new(&Json::Object(object)).as_str().to_owned())
+    }
+
+    /// Stored outputs back as port to stream name.
+    fn outputs(&self, text: &str) -> Result<BTreeMap<String, String>> {
+        let Json::Object(object) = canonical(text)?.value() else {
+            return Err(Error::Invalid(
+                "stored plan: outputs is not an object".into(),
+            ));
+        };
+        object
+            .into_iter()
+            .map(|(port, id)| {
+                let id = id
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("stored plan: output {port:?} is not an id"))
+                    })?;
+                Ok((port, self.name(id)?))
+            })
+            .collect()
+    }
+}
+
+/// Stored JSON text, in canonical form.
+fn canonical(text: &str) -> Result<Canonical> {
+    Canonical::parse(text).map_err(|e| Error::Invalid(format!("stored plan: {e}")))
+}
+
+/// The plan stored rows describe.
+fn stored_plan(rows: &Rows) -> Result<Plan> {
+    Plan::from_rows(rows).map_err(|e| Error::Invalid(format!("stored plan: {e}")))
+}
+
+/// A stored template row.
+fn template_row(id: String, definition: &str, annotations: &str) -> Result<TemplateRow> {
+    Ok(TemplateRow {
+        id,
+        definition: canonical(definition)?,
+        annotations: canonical(annotations)?,
+    })
+}
+
+/// A stored instance row.
+fn instance_row(
+    names: &Names,
+    template: String,
+    key: String,
+    texts: [&str; 3],
+) -> Result<InstanceRow> {
+    let [parameters, outputs, annotations] = texts;
+    Ok(InstanceRow {
+        template,
+        key,
+        parameters: canonical(parameters)?,
+        outputs: names.outputs(outputs)?,
+        annotations: canonical(annotations)?,
+    })
+}
+
+/// A stored binding row: (template, instance, role, stream id, valid_from,
+/// valid_to, context).
+type StoredBinding = (
+    String,
+    String,
+    String,
+    i32,
+    Option<Time>,
+    Option<Time>,
+    String,
+);
+
+fn binding_row(names: &Names, stored: StoredBinding) -> Result<BindingRow> {
+    let (template, instance, role, stream, valid_from, valid_to, context) = stored;
+    Ok(BindingRow {
+        template,
+        instance,
+        role,
+        stream: names.name(stream)?,
+        valid_from,
+        valid_to,
+        context,
+    })
+}
+
+/// The rows a publication activating `plan` ends and adds, given the plan
+/// active before it and the streams as they will be. Refuses a plan that
+/// does not fit the streams.
+fn plan_changes(active: &Plan, plan: &Plan, names: &Names) -> Result<(Rows, Rows)> {
+    escapement_series::check_plan(plan, |name| names.kind(name))?;
+    let c = escapement_series::plan::compare(active, plan);
+    Ok((c.ended, c.added))
+}
+
+/// The error for ending a plan row that is not active: the tables do not
+/// hold the plan they were read as holding.
+fn plan_moved(table: &str) -> Error {
+    Error::Conflict(format!(
+        "an active row of {table} changed during the publication"
+    ))
+}
+
+/// The condition selecting the plan rows active at `epoch`.
+fn active_at(epoch: escapement_series::Epoch) -> String {
+    format!("since <= {epoch} AND (until IS NULL OR until > {epoch})")
 }

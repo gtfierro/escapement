@@ -3,15 +3,15 @@
 use crate::batch::{
     EdgeRow, Extent, Reading, Version, edges_batch, extent_batch, readings_batch, versions_batch,
 };
-use crate::changes::Changes;
 use crate::error::{Error, Result};
 use crate::store::{
-    Edge, End, Store, changed_from_touched, check_feed, check_prune, check_publish, check_read,
-    check_versions,
+    Edge, End, Publication, Store, changed_from_touched, check_feed, check_plan, check_plan_read,
+    check_prune, check_publish, check_read, check_versions,
 };
-use crate::types::{Epoch, Key, NewStream, StreamId, StreamInfo, Value};
+use crate::types::{Epoch, Key, StreamId, StreamInfo, Value};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet};
+use escapement_plan::{BindingRow, InstanceRow, Plan, Rows, TemplateRow, compare};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
@@ -28,6 +28,79 @@ impl Held {
     }
 }
 
+/// A row of a plan table, with the epochs it was active.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Dated<T> {
+    /// The row.
+    pub row: T,
+    /// The epoch that added it.
+    pub since: Epoch,
+    /// The epoch that ended it, or `None` while it is active.
+    pub until: Option<Epoch>,
+}
+
+/// Every row the three plan tables have held, with its epochs: what a
+/// store's plan tables hold, since pruning removes none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanHistory {
+    /// Rows of `templates`.
+    pub templates: Vec<Dated<TemplateRow>>,
+    /// Rows of `instances`.
+    pub instances: Vec<Dated<InstanceRow>>,
+    /// Rows of `bindings`.
+    pub bindings: Vec<Dated<BindingRow>>,
+}
+
+impl PlanHistory {
+    /// The same rows, each table sorted, for comparing histories.
+    pub fn sorted(mut self) -> Self {
+        self.templates.sort();
+        self.instances.sort();
+        self.bindings.sort();
+        self
+    }
+
+    /// The rows active at `epoch`.
+    pub fn at(&self, epoch: Epoch) -> Rows {
+        fn current<T: Clone + Ord>(rows: &[Dated<T>], epoch: Epoch) -> BTreeSet<T> {
+            rows.iter()
+                .filter(|r| r.since <= epoch && r.until.is_none_or(|u| u > epoch))
+                .map(|r| r.row.clone())
+                .collect()
+        }
+        Rows {
+            templates: current(&self.templates, epoch),
+            instances: current(&self.instances, epoch),
+            bindings: current(&self.bindings, epoch),
+        }
+    }
+
+    /// Ends the active rows in `ended` and adds those in `added`, at `epoch`.
+    pub fn apply(&mut self, epoch: Epoch, ended: &Rows, added: &Rows) {
+        fn end<T: Ord>(rows: &mut [Dated<T>], ended: &BTreeSet<T>, epoch: Epoch) {
+            for r in rows
+                .iter_mut()
+                .filter(|r| r.until.is_none() && ended.contains(&r.row))
+            {
+                r.until = Some(epoch);
+            }
+        }
+        fn add<T: Clone>(rows: &mut Vec<Dated<T>>, added: &BTreeSet<T>, epoch: Epoch) {
+            rows.extend(added.iter().map(|row| Dated {
+                row: row.clone(),
+                since: epoch,
+                until: None,
+            }));
+        }
+        end(&mut self.templates, &ended.templates, epoch);
+        end(&mut self.instances, &ended.instances, epoch);
+        end(&mut self.bindings, &ended.bindings, epoch);
+        add(&mut self.templates, &added.templates, epoch);
+        add(&mut self.instances, &added.instances, epoch);
+        add(&mut self.bindings, &added.bindings, epoch);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     published: Epoch,
@@ -35,9 +108,15 @@ struct Inner {
     streams: BTreeMap<StreamId, StreamInfo>,
     /// Each key's versions, oldest first.
     versions: BTreeMap<Key, Vec<Held>>,
+    plan: PlanHistory,
 }
 
 impl Inner {
+    fn plan_at(&self, epoch: Epoch) -> Result<Plan> {
+        Plan::from_rows(&self.plan.at(epoch))
+            .map_err(|e| Error::Invalid(format!("stored plan: {e}")))
+    }
+
     fn value_at(&self, key: &Key, epoch: Epoch) -> Option<&Value> {
         self.versions
             .get(key)?
@@ -83,6 +162,11 @@ impl MemoryStore {
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every plan row the store has held, with its epochs.
+    pub fn plan_history(&self) -> PlanHistory {
+        self.read().plan.clone()
     }
 
     fn checked(&self, epoch: Epoch) -> Result<std::sync::RwLockReadGuard<'_, Inner>> {
@@ -243,9 +327,10 @@ impl Store for MemoryStore {
         Ok(versions_batch(&rows))
     }
 
-    fn publish(&self, epoch: Epoch, streams: &[NewStream], changes: &Changes) -> Result<()> {
+    fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        check_publish(epoch, inner.published, streams, changes)?;
+        check_publish(epoch, inner.published, publication)?;
+        let (streams, changes) = (publication.streams, publication.changes);
         // Check everything before changing anything.
         let mut ids: BTreeSet<StreamId> = inner.streams.keys().copied().collect();
         let mut names: BTreeSet<&str> = inner.streams.values().map(|s| s.name.as_str()).collect();
@@ -271,6 +356,23 @@ impl Store for MemoryStore {
                 )));
             }
         }
+        let plan_rows = match publication.plan {
+            Some(plan) => {
+                let kinds: BTreeMap<&str, crate::StreamKind> = inner
+                    .streams
+                    .values()
+                    .chain(streams)
+                    .map(|s| (s.name.as_str(), s.kind))
+                    .collect();
+                check_plan(plan, |name| kinds.get(name).copied())?;
+                let c = compare(&inner.plan_at(inner.published)?, plan);
+                Some((c.ended, c.added))
+            }
+            None => None,
+        };
+        if let Some((ended, added)) = &plan_rows {
+            inner.plan.apply(epoch, ended, added);
+        }
         for s in streams {
             inner.streams.insert(s.id, s.clone());
         }
@@ -289,6 +391,12 @@ impl Store for MemoryStore {
         }
         inner.published = epoch;
         Ok(())
+    }
+
+    fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        let inner = self.read();
+        check_plan_read(epoch, inner.published)?;
+        inner.plan_at(epoch)
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {
