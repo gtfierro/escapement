@@ -750,13 +750,16 @@ name = "escapement-exec"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-ipc",
  "arrow-schema",
  "escapement-exec",
  "escapement-geometry",
  "escapement-plan",
+ "libc",
  "proptest",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
 ]
 

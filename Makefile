@@ -16,6 +16,7 @@ test:
 # ESCAPEMENT_TEST_TIMESCALE names a database with the extension installed,
 # and print that they were skipped otherwise.
 test-engine:
+	uv sync --locked
 	cargo test --locked --release --all-features \
 		-p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec
 

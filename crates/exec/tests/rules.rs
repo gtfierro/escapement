@@ -6,8 +6,8 @@ use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use escapement_exec::reference::{PerWindow, Ports, Reference, RunPorts, Vectorized};
 use escapement_exec::testing::{MODULE, PREV, apply, running};
 use escapement_exec::{
-    Context, Error, FailureKind, InputRow, Interval, Outcome, OutputRow, Run, RunResult, Time,
-    Value, WindowRef, input_schema, output_batch, run,
+    Attempt, Context, Error, Executor, FailureKind, InputRow, Interval, Outcome, OutputRow, Run,
+    RunResult, Time, Value, WindowRef, input_schema, output_batch, run,
 };
 use escapement_geometry::Window;
 use escapement_plan::{
@@ -15,6 +15,7 @@ use escapement_plan::{
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Ten-wide buckets from 0, one driving role `r0`, port `p0`; instances
 /// `a` and `b` each read `s0`.
@@ -222,8 +223,20 @@ fn vectorized_checks_fail_only_the_instance_they_can_name() {
 
 #[test]
 fn a_function_the_executor_lacks_fails_to_load() {
+    /// Counts evaluations.
+    struct Counting(Reference, AtomicUsize);
+    impl Executor for Counting {
+        fn evaluate(&self, run: &Run) -> escapement_exec::Result<Attempt> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.evaluate(run)
+        }
+    }
     let plan = plan("nonesuch", Mode::PerWindow);
-    let result = evaluate(&returning(Ports::new()), &plan);
+    let counting = Counting(returning(Ports::new()), AtomicUsize::new(0));
+    let context = Context::new(&plan, "t").unwrap();
+    let result = run(&counting, &Run::new(&context, windows(), &rows(), &[])).unwrap();
+    // Not bisected: every instance fails the same way.
+    assert_eq!(counting.1.load(Ordering::Relaxed), 1);
     for instance in ["a", "b"] {
         let (kind, message, windows) = failed(&result, instance);
         assert_eq!(kind, FailureKind::Load);
@@ -242,7 +255,7 @@ fn refused(
     let functions = returning(Ports::new());
     match run(&functions, &Run::new(&context, windows, rows, stored)) {
         Err(Error::Invalid(message)) => message,
-        Ok(result) => panic!("accepted: {result:?}"),
+        other => panic!("not refused as invalid: {other:?}"),
     }
 }
 

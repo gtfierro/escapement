@@ -1,12 +1,11 @@
 //! What one window of a run receives.
 //!
-//! These rules are written twice: here, and in the Python worker. The two
-//! must agree on every run.
+//! The pool sends the worker what these rules select for each window, so
+//! the worker only adds what a template reads of its own output, which
+//! changes as the run goes.
 
-#[cfg(feature = "testing")]
-use crate::Context;
 use crate::run::Prepared;
-use crate::{Interval, Object, Time, Value};
+use crate::{Context, Interval, Object, Time, Value};
 use escapement_geometry::{Anchors, Reach};
 #[cfg(feature = "testing")]
 use escapement_plan::RoleSpec;
@@ -137,6 +136,30 @@ fn own_rows<'s>(
     }
 }
 
+/// The inputs of window `t` of `instance` through own-ports roles: one per
+/// port a role reads, on the stream the instance owns there, covering all
+/// the role reads.
+pub(crate) fn own_inputs(context: &Context, instance: &str, t: Time) -> Vec<Input> {
+    let window = &context.template().window;
+    let outputs = &context.instance(instance).expect("an instance").outputs;
+    let mut inputs = Vec::new();
+    for (name, spec, ports) in context.own_roles() {
+        let reads = window.reads(&spec.role(), t);
+        for port in ports {
+            inputs.push(Input {
+                role: name.to_owned(),
+                stream: outputs[port].clone(),
+                context: String::new(),
+                span: Interval::ALL,
+                reads,
+                covers: reads,
+                port: Some(port.clone()),
+            });
+        }
+    }
+    inputs
+}
+
 /// What window `t` of `instance` reads through own-ports roles, from
 /// `state`: the instance's output by port.
 #[cfg(feature = "testing")]
@@ -146,34 +169,22 @@ pub(crate) fn own(
     t: Time,
     state: &BTreeMap<String, BTreeMap<Time, Value>>,
 ) -> (Vec<Reading>, Vec<Input>) {
-    let window = &context.template().window;
-    let outputs = &context.instance(instance).expect("an instance").outputs;
-    let (mut rows, mut inputs) = (Vec::new(), Vec::new());
-    for (name, spec, ports) in context.own_roles() {
-        let reads = window.reads(&spec.role(), t);
-        for port in ports {
-            let stream = &outputs[port];
-            inputs.push(Input {
-                role: name.to_owned(),
-                stream: stream.clone(),
-                context: String::new(),
-                span: Interval::ALL,
-                reads,
-                covers: reads,
-                port: Some(port.clone()),
-            });
-            rows.extend(
-                own_rows(spec, reads, state.get(port))
-                    .into_iter()
-                    .map(|(time, value)| Reading {
-                        role: name.to_owned(),
-                        stream: stream.clone(),
-                        time,
-                        value: value.clone(),
-                    }),
-            );
-        }
-    }
+    let inputs = own_inputs(context, instance, t);
+    let rows = inputs
+        .iter()
+        .flat_map(|input| {
+            let spec: &RoleSpec = &context.template().roles[&input.role];
+            let port = input.port.as_ref().expect("a port");
+            own_rows(spec, input.reads, state.get(port))
+                .into_iter()
+                .map(|(time, value)| Reading {
+                    role: input.role.clone(),
+                    stream: input.stream.clone(),
+                    time,
+                    value: value.clone(),
+                })
+        })
+        .collect();
     (rows, inputs)
 }
 

@@ -2,8 +2,8 @@
 
 use crate::run::Prepared;
 use crate::{
-    Attempt, Executor, Outcome, Result, Run, RunResult, input_batch, input_rows, output_batch,
-    output_rows,
+    Attempt, Executor, FailureKind, Outcome, Result, Run, RunResult, input_batch, input_rows,
+    output_batch, output_rows,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// each half run again, recursively, until each failure is down to one
 /// instance. That instance is `Failed` with every window it had in the
 /// run; the others keep their results. With `f` failing instances of `n`,
-/// that is at most `1 + 2 f ⌈log2 n⌉` evaluations.
+/// that is at most `1 + 2 f ⌈log2 n⌉` evaluations. A module that does not
+/// load fails every instance at once.
 ///
 /// Nothing is retried: whether a timeout or a crash is tried again is the
 /// caller's rule.
@@ -31,18 +32,27 @@ fn isolate(executor: &dyn Executor, run: &Run, instances: &[String]) -> Result<R
         Attempt::Finished(result) => return Ok(result),
         Attempt::Failed(failure) => failure,
     };
-    if let [instance] = instances {
-        let windows = run
-            .windows
+    // A module that does not load fails every instance alike: splitting the
+    // run would only fail each half the same way.
+    if instances.len() == 1 || failure.kind == FailureKind::Load {
+        let instances = instances
             .iter()
-            .filter(|w| &w.instance == instance)
-            .map(|w| w.anchor)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .map(|instance| {
+                let windows = run
+                    .windows
+                    .iter()
+                    .filter(|w| &w.instance == instance)
+                    .map(|w| w.anchor)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let failure = failure.clone();
+                (instance.clone(), Outcome::Failed { failure, windows })
+            })
             .collect();
         return Ok(RunResult {
             outputs: output_batch(&[]),
-            instances: BTreeMap::from([(instance.clone(), Outcome::Failed { failure, windows })]),
+            instances,
         });
     }
     let (left, right) = instances.split_at(instances.len().div_ceil(2));

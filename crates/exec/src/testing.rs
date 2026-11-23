@@ -226,6 +226,10 @@ fn build(
         let id = InstanceId::new(TEMPLATE, &key);
         let mut parameters = Object::new();
         parameters.insert("n".into(), Json::from(i));
+        parameters.insert(
+            "ports".into(),
+            Json::from(Vec::from_iter(template.ports.clone())),
+        );
         if let Some(cap) = cap {
             parameters.insert("cap".into(), Json::from(f64::from(cap) / 4.0));
         }
@@ -596,7 +600,16 @@ pub fn running(call: &WindowCall, ports: &BTreeSet<String>) -> Ports {
 /// `summary`, `summary_vectorized` and `running`.
 pub fn reference(ports: &BTreeSet<String>) -> Reference {
     let (a, b, c) = (ports.clone(), ports.clone(), ports.clone());
-    let summary_fn: PerWindow = Arc::new(move |call| Ok(summary(call, &a)));
+    let summary_fn: PerWindow = Arc::new(move |call| {
+        let raise_at = call.parameters.get("raise_at").and_then(Json::as_array);
+        if raise_at.is_some_and(|at| at.iter().any(|t| t.as_i64() == Some(call.anchor))) {
+            return Err(Raise::Raised(format!(
+                "raised at {}/{}",
+                call.instance, call.anchor
+            )));
+        }
+        Ok(summary(call, &a))
+    });
     let running_fn: PerWindow = Arc::new(move |call| Ok(running(call, &b)));
     let vectorized_fn: Vectorized = Arc::new(move |calls| {
         let ports = &c;
@@ -616,6 +629,57 @@ pub fn reference(ports: &BTreeSet<String>) -> Reference {
         .per_window(MODULE, "summary", summary_fn)
         .per_window(MODULE, "running", running_fn)
         .vectorized(MODULE, "summary_vectorized", vectorized_fn)
+}
+
+/// The Python twins of the test functions, `python/testing.py`.
+pub const PYTHON_FUNCTIONS: &str = include_str!("../python/testing.py");
+
+/// Writes the package that holds [`MODULE`], with the Python twins of the
+/// test functions, under `directory`, which a pool should put on its path.
+pub fn write_python_functions(directory: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let package = directory.join("escapement_test");
+    std::fs::create_dir_all(&package)?;
+    std::fs::write(package.join("__init__.py"), "")?;
+    let file = package.join("functions.py");
+    std::fs::write(&file, PYTHON_FUNCTIONS)?;
+    Ok(file)
+}
+
+impl Scenario {
+    /// The scenario with its function at `digest`, as a pool resolved it.
+    pub fn at_digest(mut self, digest: &str) -> Self {
+        let template = self.plan.templates.get_mut(TEMPLATE).expect("the template");
+        template.function.digest = digest.to_owned();
+        self
+    }
+
+    /// The scenario with `summary` raising at the windows in `at`, through
+    /// each instance's `raise_at` parameter, which both twins read.
+    pub fn raising_at(mut self, at: &BTreeSet<(String, Time)>) -> Self {
+        for (id, instance) in &mut self.plan.instances {
+            let anchors: Vec<Time> = at
+                .iter()
+                .filter(|(i, _)| *i == id.key)
+                .map(|(_, t)| *t)
+                .collect();
+            if !anchors.is_empty() {
+                instance
+                    .parameters
+                    .insert("raise_at".into(), Json::from(anchors));
+            }
+        }
+        self
+    }
+
+    /// The scenario with parameter `name` set to `value` for `instances`.
+    pub fn with_parameter(mut self, instances: &BTreeSet<String>, name: &str, value: Json) -> Self {
+        for (id, instance) in &mut self.plan.instances {
+            if instances.contains(&id.key) {
+                instance.parameters.insert(name.into(), value.clone());
+            }
+        }
+        self
+    }
 }
 
 /// `f`, raising at the windows in `at`.

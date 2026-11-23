@@ -22,17 +22,20 @@
 mod check;
 mod context;
 mod isolate;
+mod pool;
 #[cfg(feature = "testing")]
 pub mod reference;
 mod run;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod window;
+mod wire;
 
 pub use context::{Context, InstanceContext};
 pub use escapement_geometry::{Interval, Time};
 pub use escapement_plan::{Mode, Object, Plan};
 pub use isolate::run;
+pub use pool::{Pool, Reloaded, Resolved, Retired, Settings, Stats};
 pub use run::{
     Attempt, Executor, Failure, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult, Value,
     WindowRef, input_batch, input_rows, input_schema, output_batch, output_rows, output_schema,
@@ -43,9 +46,19 @@ pub use window::{Input, Reading, WindowCall};
 /// `Error`: it is an [`Outcome`].
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The run, its context or a batch breaks the run's rules.
-    #[error("invalid run: {0}")]
+    /// The run, its context, a batch or the pool's settings break the
+    /// rules.
+    #[error("invalid: {0}")]
     Invalid(String),
+    /// A worker could not be started, or failed outside a run.
+    #[error("worker: {0}")]
+    Worker(String),
+    /// No worker became free in time.
+    #[error("no worker became free within {0:?}")]
+    Busy(std::time::Duration),
+    /// A module, or its function, could not be found or loaded.
+    #[error("module: {0}")]
+    Module(String),
 }
 
 /// What this crate returns.
