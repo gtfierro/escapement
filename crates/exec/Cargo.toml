@@ -17,7 +17,6 @@ arrow-array = "=60.1.0"
 arrow-schema = "=60.1.0"
 arrow-ipc = "=60.1.0"
 serde_json = "1"
-sha2 = "0.10"
 thiserror = "2"
 # The directory that holds the worker script.
 tempfile = "3"

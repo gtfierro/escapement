@@ -117,6 +117,10 @@ pub struct Module {
     pub module: String,
     /// The caller's digest of `bytes`.
     pub digest: String,
+    /// The file it was read from, which the module sees as `__file__`.
+    pub file: String,
+    /// Whether it is a package, read from its `__init__.py`.
+    pub package: bool,
     /// The module's source.
     pub bytes: Vec<u8>,
 }

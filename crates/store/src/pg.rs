@@ -149,6 +149,7 @@ fn tables(timescale: bool, options: &Options) -> String {
          CREATE INDEX epochs_requests ON epochs (last_request);
          -- The bytes of each version of a module a plan names.
          CREATE TABLE modules (module TEXT COLLATE \"C\" NOT NULL, digest TEXT NOT NULL,
+                               file TEXT NOT NULL, package BOOLEAN NOT NULL,
                                bytes BYTEA NOT NULL, PRIMARY KEY (module, digest));
          -- The plan, each row with the epoch that added it and the one that
          -- ended it. JSON, not JSONB: JSONB rewrites numbers.
@@ -1518,8 +1519,8 @@ impl Store for PostgresStore {
         }
         for m in modules {
             tx.execute(
-                "INSERT INTO modules VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                &[&m.module, &m.digest, &m.bytes],
+                "INSERT INTO modules VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                &[&m.module, &m.digest, &m.file, &m.package, &m.bytes],
             )
             .map_err(Error::backend)?;
         }
@@ -1590,16 +1591,22 @@ impl Store for PostgresStore {
             .collect()
     }
 
-    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {
         let found = self
             .reader()?
             .client()
             .query_opt(
-                "SELECT bytes FROM modules WHERE module = $1 AND digest = $2",
+                "SELECT file, package, bytes FROM modules WHERE module = $1 AND digest = $2",
                 &[&module, &digest],
             )
             .map_err(Error::backend)?;
-        Ok(found.map(|r| r.get(0)))
+        Ok(found.map(|r| Module {
+            module: module.to_owned(),
+            digest: digest.to_owned(),
+            file: r.get(0),
+            package: r.get(1),
+            bytes: r.get(2),
+        }))
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

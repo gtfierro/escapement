@@ -746,6 +746,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapement-engine"
+version = "0.1.0"
+dependencies = [
+ "escapement-exec",
+ "escapement-geometry",
+ "escapement-plan",
+ "escapement-repair",
+ "escapement-series",
+ "escapement-store",
+ "postgres",
+ "postgresql_embedded",
+ "proptest",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "escapement-exec"
 version = "0.1.0"
 dependencies = [
@@ -758,7 +775,6 @@ dependencies = [
  "libc",
  "proptest",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror",
 ]

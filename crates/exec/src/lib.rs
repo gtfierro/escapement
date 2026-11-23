@@ -35,7 +35,7 @@ pub use context::{Context, InstanceContext};
 pub use escapement_geometry::{Interval, Time};
 pub use escapement_plan::{Mode, Object, Plan};
 pub use isolate::run;
-pub use pool::{Pool, Reloaded, Resolved, Retired, Settings, Stats};
+pub use pool::{Held, Pool, Reloaded, Resolved, Retired, Settings, Source, Sourced, Stats};
 pub use run::{
     Attempt, Executor, Failure, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult, Value,
     WindowRef, input_batch, input_rows, input_schema, output_batch, output_rows, output_schema,

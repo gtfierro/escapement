@@ -4,7 +4,6 @@ use crate::json::{self, Canonical, DecodeError, Decoded};
 use crate::model::{Binding, Instance, InstanceId, Plan, Template};
 use crate::{Interval, Json, Time, UNBOUNDED_END, UNBOUNDED_START};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A row of `templates`.
@@ -236,7 +235,6 @@ impl Plan {
     /// The lowercase hex SHA-256 of the definition of `id`.
     pub fn digest(&self, id: &InstanceId) -> Option<String> {
         let definition = self.definition(id)?;
-        let hash = Sha256::digest(definition.as_str().as_bytes());
-        Some(hash.iter().map(|b| format!("{b:02x}")).collect())
+        Some(crate::sha256_hex(definition.as_str().as_bytes()))
     }
 }

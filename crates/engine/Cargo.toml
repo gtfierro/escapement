@@ -1,0 +1,35 @@
+[package]
+name = "escapement-engine"
+description = "The Escapement engine: admission, the epoch driver, the refresher, retention, snapshots and the query interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+escapement-geometry = { path = "../geometry" }
+escapement-plan = { path = "../plan" }
+escapement-series = { path = "../series" }
+escapement-exec = { path = "../exec" }
+escapement-repair = { path = "../repair" }
+thiserror = "2"
+
+[features]
+default = ["postgres"]
+# Only for the tests: the laws on PostgreSQL, as the store's tests gate them.
+postgres = []
+
+[dev-dependencies]
+proptest = "1"
+escapement-repair = { path = "../repair", features = ["testing"] }
+escapement-exec = { path = "../exec", features = ["testing"] }
+escapement-plan = { path = "../plan", features = ["testing"] }
+escapement-series = { path = "../series", features = ["contract"] }
+escapement-store = { path = "../store" }
+tempfile = "3"
+# The backend tests share the store's test servers, as repair's do.
+postgres = "0.19"
+postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }

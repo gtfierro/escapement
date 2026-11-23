@@ -469,7 +469,7 @@ impl Store for Counting<'_> {
     fn epochs_of(&self, sequences: &[u64]) -> R<Vec<Option<u64>>> {
         self.inner.epochs_of(sequences)
     }
-    fn module(&self, module: &str, digest: &str) -> R<Option<Vec<u8>>> {
+    fn module(&self, module: &str, digest: &str) -> R<Option<escapement_series::Module>> {
         self.inner.module(module, digest)
     }
 }

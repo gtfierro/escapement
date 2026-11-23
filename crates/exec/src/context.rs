@@ -4,7 +4,6 @@ use crate::{Object, Plan, Result, invalid};
 use escapement_geometry::{Role, UNBOUNDED_END, UNBOUNDED_START};
 use escapement_plan::{Binding, Canonical, Json, Reads, RoleSpec, Template};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The template, and each of its instances' parameters, outputs and
@@ -81,10 +80,7 @@ impl Context {
             }))).collect::<serde_json::Map<_, _>>(),
         });
         let json = Canonical::new(&encoded);
-        let digest = Sha256::digest(json.as_str().as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let digest = escapement_plan::sha256_hex(json.as_str().as_bytes());
         Ok(Self {
             id: template.to_owned(),
             template: t.clone(),

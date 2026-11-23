@@ -17,7 +17,6 @@ use escapement_plan::{
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -310,10 +309,7 @@ fn constant(value: f64) -> String {
 }
 
 fn sha(path: &Path) -> String {
-    Sha256::digest(std::fs::read(path).unwrap())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    escapement_plan::sha256_hex(&std::fs::read(path).unwrap())
 }
 
 #[cfg(unix)]
@@ -547,6 +543,53 @@ fn editing_a_file_changes_nothing_until_reload_and_a_new_plan() {
             assert_eq!(failed(&r, k).0, FailureKind::Load, "{module}:{name}");
         }
     }
+}
+
+/// The one version a [`Source`] gives, and how often it was asked.
+struct One {
+    digest: String,
+    bytes: Vec<u8>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl escapement_exec::Source for One {
+    fn version(&self, _: &str, digest: &str) -> Result<Option<escapement_exec::Held>, String> {
+        self.asked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((digest == self.digest).then(|| escapement_exec::Held {
+            file: "/nowhere/heldm.py".into(),
+            package: false,
+            bytes: self.bytes.clone(),
+        }))
+    }
+}
+
+/// A pool with a source runs the bytes it gives, wherever the file was,
+/// asking once per version, and fails to load a version it lacks. (A
+/// module in a package still imports its parent packages from the path.)
+#[test]
+fn a_source_gives_the_bytes_and_no_file_is_read() {
+    let lab = Lab::new();
+    let source = constant(5.0);
+    let digest = escapement_plan::sha256_hex(source.as_bytes());
+    let one = std::sync::Arc::new(One {
+        digest: digest.clone(),
+        bytes: source.into_bytes(),
+        asked: Default::default(),
+    });
+    let pool = lab.pool(|s| {
+        s.workers = 1;
+        // Nothing on the path: only the source's bytes can be loaded.
+        s.path = vec![];
+        s.source = Some(escapement_exec::Sourced(one.clone()));
+    });
+    for _ in 0..2 {
+        let r = go(&pool, &plan("heldm", "f", &digest, Mode::PerWindow, &["a"]));
+        assert_eq!(values(&r, "a"), vec![5.0; 2]);
+    }
+    assert_eq!(one.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let other = go(&pool, &plan("heldm", "f", "0", Mode::PerWindow, &["a"]));
+    assert_eq!(failed(&other, "a").0, FailureKind::Load);
 }
 
 #[test]

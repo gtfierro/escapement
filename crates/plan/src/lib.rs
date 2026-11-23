@@ -48,3 +48,13 @@ pub type Json = serde_json::Value;
 
 /// A JSON object.
 pub type Object = serde_json::Map<String, Json>;
+
+/// The lowercase hex SHA-256 of `bytes`, the form of every digest:
+/// definitions, contexts, module files and requests.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}

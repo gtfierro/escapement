@@ -754,3 +754,52 @@ fn a_failure_in_a_shared_run_is_only_its_instance_s() {
         other => panic!("{other:?}"),
     }
 }
+
+/// An epoch can add source streams and write them, and an activation in it
+/// can bind them. It cannot add a derived stream, or one that exists.
+#[test]
+fn an_epoch_adds_the_source_streams_it_writes() {
+    use escapement_series::{Changes, Op, StreamId, StreamInfo, StreamKind};
+    let store = MemoryStore::new();
+    let functions = functions();
+    let settings = Settings::default();
+    let mut plan = Plan::default();
+    plan.templates.insert("avg".into(), template(false));
+    let avg = add(&mut plan, "avg", "a", &["fresh"]);
+    let fresh = StreamInfo {
+        id: StreamId(0),
+        name: "fresh".into(),
+        kind: StreamKind::Source,
+    };
+    let mut changes = Changes::new(0);
+    changes
+        .apply_rows(
+            &[Op::Put {
+                stream: StreamId(0),
+                time: 3,
+                value: Value::Number(2.0),
+            }],
+            &[],
+        )
+        .unwrap();
+    let e = Epoch::new(changes)
+        .adding(vec![fresh.clone()])
+        .activating(&plan);
+    let (built, _) = epoch(&store, &functions, &settings, e).unwrap();
+    assert_eq!(evaluated(&built, &avg), [0]);
+    assert_eq!(
+        stored(&store, 1, &out(&avg)),
+        [(0, Value::Number(2.0))].into()
+    );
+    assert_eq!(store.streams().unwrap()[0], fresh);
+
+    let derived = StreamInfo {
+        kind: StreamKind::Derived,
+        id: StreamId(9),
+        ..fresh.clone()
+    };
+    for streams in [vec![derived], vec![fresh]] {
+        let e = Epoch::new(Changes::new(1)).adding(streams);
+        assert!(escapement_repair::build(&store, &functions, &settings, e).is_err());
+    }
+}

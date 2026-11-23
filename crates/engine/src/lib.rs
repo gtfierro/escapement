@@ -1,0 +1,493 @@
+//! The Escapement engine: the service that takes requests from writers,
+//! publishes them in epochs, keeps asynchronous instances refreshed, and
+//! answers reads.
+//!
+//! - **Admission** ([`Engine::write`], [`Engine::activate`],
+//!   [`Engine::retry`]) checks a request against everything that could make
+//!   it fail later and appends it to the log. A [`Receipt`] means it is
+//!   durable and will be applied. Concurrent callers share admission
+//!   transactions.
+//! - **The epoch driver**, one thread, takes pending requests in order,
+//!   has `repair` build the epoch, and publishes it with the requests it
+//!   applies and its record, in one transaction.
+//! - **The refresher**, one thread with its own executor, refreshes the
+//!   asynchronous instance furthest behind and asks an epoch to apply it.
+//! - **Snapshots** are epoch numbers. A reader takes one and reads as of
+//!   it, so readers never wait for an epoch.
+//!
+//! The design is `docs/plans/data-processing-model.md` in the Acquirium
+//! repository, sections "The log and epochs", "Threads" and "Queries", and
+//! the build plan is `docs/plans/escapement-engine-build-plan.md`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod admission;
+mod driver;
+mod error;
+mod refresher;
+
+pub use error::{Error, Result};
+pub use escapement_series::{Epoch, EpochRecord, Module, RequestId, Row, Sequence};
+
+use escapement_exec::{Executor, Held, Pool, Source, Sourced};
+use escapement_plan::{InstanceId, Plan};
+use escapement_series::{Request, Store};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How the engine runs.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// How `repair` builds epochs and refreshes.
+    pub repair: escapement_repair::Settings,
+    /// The most requests one epoch applies.
+    pub epoch_requests: usize,
+    /// The most requests pending at once. A full inbox refuses new ones.
+    pub max_pending: u64,
+    /// The most bytes of one request's encoding.
+    pub max_request_bytes: usize,
+    /// The most rows and range deletes in one write.
+    pub max_request_rows: usize,
+    /// The most requests admitted in one transaction.
+    pub admission_requests: usize,
+    /// The most bytes of requests admitted in one transaction. A larger
+    /// request is admitted alone.
+    pub admission_bytes: usize,
+    /// Identities are kept for at least this many of the most recent
+    /// requests. An older identity is accepted again as a new request.
+    pub identities: u64,
+    /// A refresh of an instance starts no sooner than this after the last
+    /// one of it was applied.
+    pub refresh_interval: Duration,
+    /// After a fault, the driver tries the epoch again after a pause that
+    /// doubles up to this.
+    pub fault_backoff: Duration,
+    /// No threads: the caller drives epochs and refreshes with
+    /// [`Engine::step`] and [`Engine::refresh_once`].
+    pub manual: bool,
+}
+
+impl Default for Settings {
+    /// The current engine's defaults, where it has one.
+    fn default() -> Self {
+        Self {
+            repair: escapement_repair::Settings::default(),
+            epoch_requests: 128,
+            max_pending: 10_000,
+            max_request_bytes: 4 << 20,
+            max_request_rows: 10_000,
+            admission_requests: 128,
+            admission_bytes: 16 << 20,
+            identities: 100_000,
+            refresh_interval: Duration::from_secs(1),
+            fault_backoff: Duration::from_secs(30),
+            manual: false,
+        }
+    }
+}
+
+/// What runs functions: one executor for epochs and one for the
+/// refresher, so that refreshes never take workers from epochs.
+#[derive(Clone)]
+pub struct Executors {
+    /// Runs epochs.
+    pub epochs: Arc<dyn Executor>,
+    /// Runs refreshes.
+    pub refresh: Arc<dyn Executor>,
+    /// Whether the executors load the modules plans name from the store,
+    /// so that an activation must bring the bytes the store lacks.
+    pub loads_modules: bool,
+}
+
+impl Executors {
+    /// One executor for both, which loads no modules: the reference
+    /// executor, for tests.
+    pub fn shared(executor: Arc<dyn Executor>) -> Self {
+        Self {
+            epochs: executor.clone(),
+            refresh: executor,
+            loads_modules: false,
+        }
+    }
+
+    /// Two Python pools, one for epochs and one for the refresher, that
+    /// load each module version from the bytes `store` keeps, never from
+    /// its file.
+    pub fn python(
+        store: Arc<dyn Store>,
+        mut epochs: escapement_exec::Settings,
+        mut refresh: escapement_exec::Settings,
+    ) -> Result<Self> {
+        let source = Sourced(Arc::new(StoreSource(store)));
+        epochs.source = Some(source.clone());
+        refresh.source = Some(source);
+        Ok(Self {
+            epochs: Arc::new(Pool::new(epochs)?),
+            refresh: Arc::new(Pool::new(refresh)?),
+            loads_modules: true,
+        })
+    }
+}
+
+/// Module versions, from the store.
+struct StoreSource(Arc<dyn Store>);
+
+impl Source for StoreSource {
+    fn version(&self, module: &str, digest: &str) -> std::result::Result<Option<Held>, String> {
+        let found = self.0.module(module, digest).map_err(|e| e.to_string())?;
+        Ok(found.map(|m| Held {
+            file: m.file.into(),
+            package: m.package,
+            bytes: m.bytes,
+        }))
+    }
+}
+
+/// A request's place in the log: proof that it is durable and will be
+/// applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Receipt {
+    /// Its sequence in the log.
+    pub sequence: Sequence,
+}
+
+/// What the engine is doing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// The latest published epoch.
+    pub published: Epoch,
+    /// The earliest epoch that can be read.
+    pub retention: Epoch,
+    /// The last request accepted.
+    pub accepted: Sequence,
+    /// The last request a published epoch applied.
+    pub applied: Sequence,
+    /// Why the driver is paused, if it is: the last epoch's fault.
+    pub fault: Option<String>,
+    /// The instance being refreshed, and the epoch it reads.
+    pub refreshing: Option<(InstanceId, Epoch)>,
+    /// The refresher's last fault, if its last refresh had one.
+    pub refresh_fault: Option<String>,
+}
+
+impl Status {
+    /// Requests accepted and not yet applied.
+    pub fn pending(&self) -> u64 {
+        self.accepted - self.applied
+    }
+}
+
+/// A published epoch to read as of.
+#[derive(Clone)]
+pub struct Snapshot {
+    epoch: Epoch,
+    store: Arc<dyn Store>,
+}
+
+impl Snapshot {
+    /// The epoch every read on the snapshot is as of.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// The plan active at the snapshot's epoch.
+    pub fn plan(&self) -> Result<Plan> {
+        Ok(self.store.plan(self.epoch)?)
+    }
+
+    /// The store, for reads the query interface does not have yet.
+    pub fn store(&self) -> &dyn Store {
+        &*self.store
+    }
+}
+
+/// What every thread shares.
+pub(crate) struct Shared {
+    pub store: Arc<dyn Store>,
+    pub executors: Executors,
+    pub settings: Settings,
+    pub admission: admission::Admission,
+    pub state: Mutex<State>,
+    /// Notified when an epoch publishes, a request is appended, a refresh
+    /// starts or ends, or the engine closes.
+    pub changed: Condvar,
+    /// Held while an epoch is built.
+    pub stepping: Mutex<()>,
+}
+
+/// What the threads report and wait on.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    pub status: Status,
+    /// `Some(drain)` once the engine closes.
+    pub closing: Option<bool>,
+    /// When each instance's last refresh was applied.
+    pub refreshed: BTreeMap<InstanceId, Instant>,
+    /// Instances a refresh found nothing to do for, and the epoch it read.
+    pub idle: BTreeMap<InstanceId, Epoch>,
+}
+
+impl Shared {
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until `done` holds of the state, or `deadline` passes: the
+    /// state, and whether `done` holds.
+    pub fn wait_until(
+        &self,
+        deadline: Option<Instant>,
+        mut done: impl FnMut(&State) -> bool,
+    ) -> (MutexGuard<'_, State>, bool) {
+        let mut state = self.state();
+        loop {
+            if done(&state) {
+                return (state, true);
+            }
+            state = match deadline {
+                None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return (state, false);
+                    }
+                    self.changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+}
+
+/// The engine, open on one store.
+pub struct Engine {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Engine {
+    /// Opens the engine on `store`, and starts the driver and the
+    /// refresher unless `settings.manual`.
+    pub fn open(store: Arc<dyn Store>, executors: Executors, settings: Settings) -> Result<Self> {
+        if settings.epoch_requests == 0 || settings.admission_requests == 0 {
+            return Err(Error::Refused(
+                "epochs and admissions need room for at least one request".into(),
+            ));
+        }
+        let state = State {
+            status: Status {
+                published: store.published()?,
+                retention: store.retention()?,
+                accepted: store.accepted()?,
+                applied: store.applied()?,
+                ..Status::default()
+            },
+            ..State::default()
+        };
+        let admission = admission::Admission::open(&*store)?;
+        let shared = Arc::new(Shared {
+            store,
+            executors,
+            settings,
+            admission,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            stepping: Mutex::new(()),
+        });
+        let mut threads = Vec::new();
+        if !shared.settings.manual {
+            for (name, run) in [
+                ("escapement-epochs", driver::run as fn(&Shared)),
+                ("escapement-refresher", refresher::run as fn(&Shared)),
+            ] {
+                let shared = shared.clone();
+                let thread = std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || run(&shared))
+                    .map_err(|e| Error::Fault(format!("could not start {name}: {e}")))?;
+                threads.push(thread);
+            }
+        }
+        Ok(Self { shared, threads })
+    }
+
+    /// Admits a write: the range deletes first, then the rows in order.
+    pub fn write(
+        &self,
+        id: RequestId,
+        deletes: Vec<(String, escapement_geometry::Interval)>,
+        rows: Vec<Row>,
+    ) -> Result<Receipt> {
+        self.shared
+            .submit(id, Request::Write { deletes, rows }, Vec::new())
+    }
+
+    /// Admits an activation of `plan`, with the bytes of the modules it
+    /// names that the store does not hold.
+    pub fn activate(&self, id: RequestId, plan: Plan, modules: Vec<Module>) -> Result<Receipt> {
+        self.shared.submit(id, Request::Activate(plan), modules)
+    }
+
+    /// Admits a retry of failed instances, or of every one when empty.
+    pub fn retry(&self, id: RequestId, instances: BTreeSet<InstanceId>) -> Result<Receipt> {
+        self.shared
+            .submit(id, Request::Retry(instances), Vec::new())
+    }
+
+    /// The latest published epoch.
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_of(self.shared.state().status.published)
+    }
+
+    /// Epoch `epoch`, refused if it is not published or is before the
+    /// retention point.
+    pub fn snapshot_at(&self, epoch: Epoch) -> Result<Snapshot> {
+        let (published, retention) = {
+            let status = &self.shared.state().status;
+            (status.published, status.retention)
+        };
+        escapement_series::check_read(epoch, published, retention)?;
+        Ok(self.snapshot_of(epoch))
+    }
+
+    /// The first epoch that applies `receipt`'s request, waiting up to
+    /// `timeout` for it.
+    pub fn snapshot_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
+        let seq = receipt.sequence;
+        if seq == 0 || seq > self.shared.state().status.accepted {
+            return Err(Error::NotFound(format!(
+                "request {seq} has not been accepted"
+            )));
+        }
+        let deadline = Instant::now() + timeout;
+        let applied = self
+            .shared
+            .wait_until(Some(deadline), |s| s.status.applied >= seq)
+            .1;
+        if !applied {
+            return Err(Error::Timeout);
+        }
+        let epoch = self.shared.store.epochs_of(&[receipt.sequence])?[0]
+            .ok_or_else(|| Error::Fault(format!("request {} has no epoch", receipt.sequence)))?;
+        Ok(self.snapshot_of(epoch))
+    }
+
+    fn snapshot_of(&self, epoch: Epoch) -> Snapshot {
+        Snapshot {
+            epoch,
+            store: self.shared.store.clone(),
+        }
+    }
+
+    /// What the engine is doing.
+    pub fn status(&self) -> Status {
+        self.shared.state().status.clone()
+    }
+
+    /// The records of the epochs after `after`, at most `limit`.
+    pub fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        Ok(self.shared.store.epochs(after, limit)?)
+    }
+
+    /// The epoch that applied each receipt's request, if one has.
+    pub fn epochs_of(&self, receipts: &[Receipt]) -> Result<Vec<Option<Epoch>>> {
+        let sequences: Vec<Sequence> = receipts.iter().map(|r| r.sequence).collect();
+        Ok(self.shared.store.epochs_of(&sequences)?)
+    }
+
+    /// Deletes the versions that ended at or before `before`, or at or
+    /// before an earlier epoch the engine still needs: one a refresh reads
+    /// or a staged refresh waits on, or the epoch a record reflects. Returns
+    /// the retention point.
+    pub fn prune(&self, before: Epoch) -> Result<Epoch> {
+        let store = &*self.shared.store;
+        let retention = {
+            // Held while the point is chosen and recorded, so that no
+            // refresh pins an earlier epoch meanwhile, and none after.
+            let mut state = self.shared.state();
+            let status = &mut state.status;
+            let mut point = before.min(status.published);
+            if let Some((_, pinned)) = &status.refreshing {
+                point = point.min(*pinned);
+            }
+            for staging in store.staging()?.values() {
+                point = point.min(staging.pinned);
+            }
+            for record in store.maintenance(status.published)?.values() {
+                point = point.min(record.reflects);
+            }
+            status.retention = status.retention.max(point);
+            status.retention
+        };
+        // Reads before the point are refused from here on: delete them.
+        store.prune(retention)?;
+        Ok(retention)
+    }
+
+    /// Builds and publishes one epoch from the pending requests, on the
+    /// caller's thread: the epoch published, or `None` with nothing
+    /// pending. For an engine opened with `manual`.
+    pub fn step(&self) -> Result<Option<Epoch>> {
+        self.manual()?;
+        driver::step(&self.shared)
+    }
+
+    /// Refreshes the asynchronous instance furthest behind, on the
+    /// caller's thread, and submits what the refresh asks an epoch to do:
+    /// its receipt, or `None` with nothing to refresh. For an engine opened
+    /// with `manual`.
+    pub fn refresh_once(&self) -> Result<Option<Receipt>> {
+        self.manual()?;
+        refresher::refresh_once(&self.shared)
+    }
+
+    fn manual(&self) -> Result<()> {
+        if !self.shared.settings.manual {
+            return Err(Error::Refused(
+                "the engine's threads build epochs and refreshes: it was not opened manual".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stops the threads: with `drain`, once every pending request is
+    /// applied, and otherwise after the epoch being built. A refresh stops
+    /// at its next run, and resumes from what it staged when the store is
+    /// next opened. Requests not applied stay pending.
+    pub fn close(mut self, drain: bool) -> Result<()> {
+        self.stop(drain);
+        if drain && self.shared.settings.manual {
+            while driver::step(&self.shared)?.is_some() {}
+        }
+        match self.shared.state().status.fault.clone() {
+            Some(fault) if drain => Err(Error::Fault(fault)),
+            _ => Ok(()),
+        }
+    }
+
+    fn stop(&mut self, drain: bool) {
+        self.shared.state().closing.get_or_insert(drain);
+        self.shared.changed.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop(false);
+    }
+}
+
+/// The caller's clock, in nanoseconds since 1970.
+pub(crate) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}

@@ -130,7 +130,7 @@ struct Log {
     requests: BTreeMap<Sequence, Logged>,
     /// Every epoch's record, in order.
     epochs: Vec<EpochRecord>,
-    modules: BTreeMap<(String, String), Vec<u8>>,
+    modules: BTreeMap<(String, String), Module>,
 }
 
 #[derive(Debug)]
@@ -575,7 +575,7 @@ impl Store for MemoryStore {
         for m in modules {
             log.modules
                 .entry((m.module.clone(), m.digest.clone()))
-                .or_insert_with(|| m.bytes.clone());
+                .or_insert_with(|| m.clone());
         }
         let (accepted, applied) = (log.accepted, log.applied);
         log.requests
@@ -614,7 +614,7 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {
         Ok(self
             .read()
             .log

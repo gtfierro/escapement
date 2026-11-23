@@ -92,6 +92,8 @@ impl Default for Settings {
 /// One epoch to build.
 #[derive(Clone, Debug)]
 pub struct Epoch<'a> {
+    /// Source streams the epoch adds, which `changes` may write.
+    pub streams: Vec<NewStream>,
     /// The source changes, on top of the published epoch.
     pub changes: Changes,
     /// A plan to activate with this epoch, whole.
@@ -99,6 +101,8 @@ pub struct Epoch<'a> {
     /// Failed instances to retry on request, and asynchronous instances
     /// whose refresh failed or was rejected, to refresh again.
     pub retry: BTreeSet<InstanceId>,
+    /// Also retry every instance whose record has an error.
+    pub retry_failed: bool,
     /// A refresh to apply, which [`refresh`] asked for. An epoch that
     /// applies one has no source changes and activates no plan.
     pub refresh: Option<Refresh>,
@@ -112,9 +116,11 @@ impl<'a> Epoch<'a> {
     /// An epoch of source changes alone.
     pub fn new(changes: Changes) -> Self {
         Self {
+            streams: Vec::new(),
             changes,
             activate: None,
             retry: BTreeSet::new(),
+            retry_failed: false,
             refresh: None,
         }
     }
@@ -127,10 +133,24 @@ impl<'a> Epoch<'a> {
         }
     }
 
+    /// The same epoch, also adding the source streams `streams`.
+    pub fn adding(self, streams: Vec<NewStream>) -> Self {
+        Self { streams, ..self }
+    }
+
     /// The same epoch, also retrying `instances`.
     pub fn retrying(self, instances: impl IntoIterator<Item = InstanceId>) -> Self {
         Self {
             retry: instances.into_iter().collect(),
+            ..self
+        }
+    }
+
+    /// The same epoch, also retrying every instance whose record has an
+    /// error.
+    pub fn retrying_failed(self) -> Self {
+        Self {
+            retry_failed: true,
             ..self
         }
     }
@@ -328,13 +348,24 @@ fn build_on(
             epoch.changes.base()
         )));
     }
-    if epoch.refresh.is_some() && (!epoch.changes.is_empty() || epoch.activate.is_some()) {
+    if epoch.refresh.is_some()
+        && (!epoch.changes.is_empty() || epoch.activate.is_some() || !epoch.streams.is_empty())
+    {
         return Err(Error::Invalid(
             "an epoch that applies a refresh has no source changes and activates no plan".into(),
         ));
     }
     let base_plan = store.plan(base)?;
     let records = store.maintenance(base)?;
+    let mut retry = epoch.retry.clone();
+    if epoch.retry_failed {
+        retry.extend(
+            records
+                .iter()
+                .filter(|(_, r)| r.error.is_some())
+                .map(|(id, _)| id.clone()),
+        );
+    }
     let (applying, applied) = match &epoch.refresh {
         Some(r) => refresh::applying(store, base, &base_plan, &records, r)?,
         None => (None, Vec::new()),
@@ -344,13 +375,26 @@ fn build_on(
         .validate()
         .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     let known = store.streams()?;
-    let streams = match epoch.activate {
-        Some(plan) => {
-            let next = known.last().map_or(0, |s| s.id.0 + 1);
-            plan_streams(plan, &known, StreamId(next))?
+    for s in &epoch.streams {
+        if s.kind != StreamKind::Source {
+            return Err(Error::Invalid(format!(
+                "an epoch adds stream {:?} as derived: only plans add derived streams",
+                s.name
+            )));
         }
-        None => Vec::new(),
-    };
+        if known.iter().any(|k| k.id == s.id || k.name == s.name) {
+            return Err(Error::Invalid(format!(
+                "an epoch adds stream {:?} or its id {}, which exists",
+                s.name, s.id
+            )));
+        }
+    }
+    let mut streams = epoch.streams.clone();
+    if let Some(plan) = epoch.activate {
+        let before: Vec<NewStream> = known.iter().chain(&streams).cloned().collect();
+        let next = before.iter().map(|s| s.id.0 + 1).max().unwrap_or(0);
+        streams.extend(plan_streams(plan, &before, StreamId(next))?);
+    }
     let kinds: BTreeMap<StreamId, StreamKind> = known
         .iter()
         .chain(&streams)
@@ -433,7 +477,7 @@ fn build_on(
         outputs: &outputs,
         dag: &dag,
         records: &records,
-        retry: &epoch.retry,
+        retry: &retry,
         ids: &ids,
         contexts: &contexts,
         plans: &plans,
@@ -520,14 +564,20 @@ fn rejection(
 /// epoch published.
 pub fn publish(store: &dyn Store, built: &Built, plan: Option<&Plan>) -> Result<Number> {
     let epoch = built.changes.base() + 1;
-    let mut publication = Publication::new(&built.streams, &built.changes)
+    store.publish(epoch, &publication(built, plan))?;
+    Ok(epoch)
+}
+
+/// What [`publish`] publishes, for a caller that adds to it: the requests
+/// the epoch applies, and its record.
+pub fn publication<'a>(built: &'a Built, plan: Option<&'a Plan>) -> Publication<'a> {
+    let publication = Publication::new(&built.streams, &built.changes)
         .recording(&built.records)
         .applying(&built.applied);
-    if let Some(plan) = plan {
-        publication = publication.activating(plan);
+    match plan {
+        Some(plan) => publication.activating(plan),
+        None => publication,
     }
-    store.publish(epoch, &publication)?;
-    Ok(epoch)
 }
 
 /// The view of the epoch being built that `changes` give.

@@ -262,7 +262,7 @@ impl Store for Compressed {
     fn epochs_of(&self, sequences: &[Sequence]) -> R<Vec<Option<Epoch>>> {
         self.0.pg().epochs_of(sequences)
     }
-    fn module(&self, module: &str, digest: &str) -> R<Option<Vec<u8>>> {
+    fn module(&self, module: &str, digest: &str) -> R<Option<Module>> {
         self.0.pg().module(module, digest)
     }
 }

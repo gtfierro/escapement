@@ -306,8 +306,8 @@ pub trait Store: Send + Sync {
     /// The epoch that applied each request, or `None` for one not applied.
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>>;
 
-    /// The bytes of `module` at `digest`, if the store holds them.
-    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>>;
+    /// The version of `module` at `digest`, if the store holds it.
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Module>>;
 }
 
 /// Refuses a read as of `epoch` that is not published, or is before the

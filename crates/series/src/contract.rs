@@ -625,6 +625,8 @@ fn module(i: usize, digest: usize) -> Module {
     Module {
         module: format!("pkg.m{i}"),
         digest: format!("{digest:064x}"),
+        file: format!("/srv/pkg/m{i}.py"),
+        package: digest == 1,
         bytes: format!("def f{i}(rows, context):\n    return {digest}\n").into_bytes(),
     }
 }

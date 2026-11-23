@@ -26,6 +26,36 @@ const WORKER: &str = include_str!("../python/worker.py");
 /// killed.
 const LOG_GRACE: Duration = Duration::from_millis(500);
 
+/// Where a pool finds a version of a module that it does not hold, in
+/// place of the module's file.
+pub trait Source: Send + Sync {
+    /// The version of `module` at `digest`, or `None` if there is none. An
+    /// error means it cannot be looked for now: the run fails as one that
+    /// cannot be attempted.
+    fn version(&self, module: &str, digest: &str) -> std::result::Result<Option<Held>, String>;
+}
+
+/// One version of a module, as a [`Source`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The file it was read from, which the module sees as `__file__`.
+    pub file: PathBuf,
+    /// Whether it is a package, read from its `__init__.py`.
+    pub package: bool,
+    /// Its source.
+    pub bytes: Vec<u8>,
+}
+
+/// A [`Source`] in [`Settings`].
+#[derive(Clone)]
+pub struct Sourced(pub Arc<dyn Source>);
+
+impl std::fmt::Debug for Sourced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sourced(..)")
+    }
+}
+
 /// How a pool runs its workers.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -56,13 +86,18 @@ pub struct Settings {
     pub max_log_bytes: usize,
     /// How long a run waits for a free worker.
     pub queue_wait: Duration,
+    /// Where a version of a module the pool does not hold comes from: with
+    /// `None`, its file, read through a worker. A module in a package still
+    /// imports its parent packages from `path`.
+    pub source: Option<Sourced>,
 }
 
 impl Settings {
     /// The defaults, with `python`: as many workers as the machine has
     /// threads, retired after 1,000 runs or an hour, no memory ceiling, 30
     /// seconds to start, 30 seconds a run and 10 milliseconds a window, 256 MiB of output, 64 KiB
-    /// of printed output, and a minute's wait for a worker.
+    /// of printed output, a minute's wait for a worker, and modules read from
+    /// their files.
     pub fn new(python: impl Into<PathBuf>) -> Self {
         Self {
             python: python.into(),
@@ -77,6 +112,7 @@ impl Settings {
             max_output_bytes: 256 << 20,
             max_log_bytes: 64 << 10,
             queue_wait: Duration::from_secs(60),
+            source: None,
         }
     }
 }
@@ -156,12 +192,23 @@ struct Version {
 }
 
 /// Every version of a module the pool holds, and the one `resolve`
-/// returns. The bytes come from the module's file, read through a worker.
-/// Step 6 will keep them in the store and fill this from there.
+/// returns. The bytes come from the module's file, read through a worker,
+/// or from the pool's [`Source`].
 #[derive(Default)]
 struct Module {
     current: String,
     versions: BTreeMap<String, Version>,
+}
+
+impl Module {
+    /// Holds `version` at `digest`, the current one if it is the first; a
+    /// version already held is kept. The version held.
+    fn insert(&mut self, digest: &str, version: Version) -> &Version {
+        if self.versions.is_empty() {
+            self.current = digest.to_owned();
+        }
+        self.versions.entry(digest.to_owned()).or_insert(version)
+    }
 }
 
 struct State {
@@ -281,11 +328,7 @@ impl Pool {
                 let version = version.expect("read with no version held");
                 let mut state = self.lock();
                 let m = state.modules.entry(module.to_owned()).or_default();
-                if m.versions.is_empty() {
-                    m.current = digest.clone();
-                }
-                m.versions.entry(digest.clone()).or_insert(version);
-                let v = m.versions[&digest].clone();
+                let v = m.insert(&digest, version).clone();
                 (digest, v)
             }
         };
@@ -451,6 +494,22 @@ impl Pool {
         {
             return Ok(Ok(v.clone()));
         }
+        if let Some(Sourced(source)) = &self.settings.source {
+            let Some(held) = source.version(module, digest).map_err(Error::Worker)? else {
+                return Ok(Err(Failure::new(
+                    FailureKind::Load,
+                    format!("no version of {module} at digest {digest} is stored"),
+                )));
+            };
+            let version = Version {
+                file: held.file,
+                package: held.package,
+                bytes: held.bytes.into(),
+            };
+            let mut state = self.lock();
+            let m = state.modules.entry(module.to_owned()).or_default();
+            return Ok(Ok(m.insert(digest, version).clone()));
+        }
         let found = self
             .read(&[(module, None)])?
             .remove(module)
@@ -462,10 +521,7 @@ impl Pool {
         let version = version.expect("read with no version held");
         let mut state = self.lock();
         let m = state.modules.entry(module.to_owned()).or_default();
-        if m.versions.is_empty() {
-            m.current = read.clone();
-        }
-        m.versions.entry(read.clone()).or_insert(version.clone());
+        m.insert(&read, version.clone());
         Ok(if read == digest {
             Ok(version)
         } else {

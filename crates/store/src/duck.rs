@@ -75,7 +75,8 @@ CREATE TABLE log_state (accepted BIGINT NOT NULL);
 CREATE TABLE epochs (epoch BIGINT NOT NULL, first_request BIGINT, last_request BIGINT,
                      activated BOOLEAN NOT NULL, committed BIGINT, report JSON);
 -- The bytes of each version of a module a plan names.
-CREATE TABLE modules (module VARCHAR NOT NULL, digest VARCHAR NOT NULL, bytes BLOB NOT NULL);
+CREATE TABLE modules (module VARCHAR NOT NULL, digest VARCHAR NOT NULL, file VARCHAR NOT NULL,
+                      package BOOLEAN NOT NULL, bytes BLOB NOT NULL);
 ";
 
 /// A DuckDB file that holds an Escapement store.
@@ -1278,13 +1279,15 @@ impl Store for DuckStore {
             }
             let mut add = tx
                 .prepare(
-                    "INSERT INTO modules SELECT ?, ?, ? WHERE NOT EXISTS \
+                    "INSERT INTO modules SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS \
                      (SELECT 1 FROM modules WHERE module = ? AND digest = ?)",
                 )
                 .map_err(Error::backend)?;
             for m in modules {
-                add.execute(params![m.module, m.digest, m.bytes, m.module, m.digest])
-                    .map_err(Error::backend)?;
+                add.execute(params![
+                    m.module, m.digest, m.file, m.package, m.bytes, m.module, m.digest
+                ])
+                .map_err(Error::backend)?;
             }
         }
         tx.execute(
@@ -1362,16 +1365,22 @@ impl Store for DuckStore {
             .collect()
     }
 
-    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {
         let conn = self.reader()?;
         let mut statement = conn
-            .prepare("SELECT bytes FROM modules WHERE module = ? AND digest = ?")
+            .prepare("SELECT file, package, bytes FROM modules WHERE module = ? AND digest = ?")
             .map_err(Error::backend)?;
         let mut found = statement
             .query(params![module, digest])
             .map_err(Error::backend)?;
         match found.next().map_err(Error::backend)? {
-            Some(r) => Ok(Some(r.get(0).map_err(Error::backend)?)),
+            Some(r) => Ok(Some(Module {
+                module: module.to_owned(),
+                digest: digest.to_owned(),
+                file: r.get(0).map_err(Error::backend)?,
+                package: r.get(1).map_err(Error::backend)?,
+                bytes: r.get(2).map_err(Error::backend)?,
+            })),
             None => Ok(None),
         }
     }
