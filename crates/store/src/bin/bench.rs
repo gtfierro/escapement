@@ -303,12 +303,17 @@ fn moved(plan: &Plan, at: i64) -> Plan {
     let first = plan.bindings_of(&from).next().expect("bound").clone();
     plan.bindings.remove(&first);
     let stream = first.stream.clone();
-    // A group that does not read the stream already, as on a small fixture
-    // one may.
+    // Another group that does not read the stream already, as on a small
+    // fixture one may. Without the first condition, `from` is found: its
+    // binding of the stream was just removed.
     let to = plan
         .instances
         .keys()
-        .find(|id| id.template == "app0" && plan.bindings_of(id).all(|b| b.stream != stream))
+        .find(|id| {
+            id.template == "app0"
+                && **id != from
+                && plan.bindings_of(id).all(|b| b.stream != stream)
+        })
         .expect("a group without the stream")
         .clone();
     plan.bindings
