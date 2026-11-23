@@ -13,7 +13,8 @@ pub const UNBOUNDED_START: Time = i64::MIN;
 pub const UNBOUNDED_END: Time = i64::MAX;
 
 /// The times `t` with `start <= t < end`. Empty when `start >= end`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// Ordered by start, then end, so that intervals can key ordered sets.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Interval {
     /// The first time in the interval.
     pub start: Time,

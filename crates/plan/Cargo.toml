@@ -1,0 +1,25 @@
+[package]
+name = "escapement-plan"
+description = "Plans for the Escapement engine: templates, instances and bindings, checked, digested and compared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+escapement-geometry = { path = "../geometry" }
+serde_json = "1"
+sha2 = "0.10"
+# Only for the generator of random valid plans, which other crates' tests use.
+proptest = { version = "1", optional = true }
+
+[features]
+# `testing`: strategies for random valid plans and edits of them.
+testing = ["dep:proptest"]
+
+[dev-dependencies]
+proptest = "1"
+escapement-plan = { path = ".", features = ["testing"] }

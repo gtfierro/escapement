@@ -17,7 +17,7 @@ test:
 # and print that they were skipped otherwise.
 test-engine:
 	cargo test --locked --release --all-features \
-		-p escapement-geometry -p escapement-series -p escapement-store
+		-p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store
 
 # The store benchmark on the full fixture. Name the servers with
 # BENCH_TIMESCALE and BENCH_POSTGRES (a database without the extension).
