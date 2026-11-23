@@ -443,6 +443,35 @@ impl Store for Counting<'_> {
     fn discard(&self, instance: &InstanceId) -> R<()> {
         self.count("discard", || self.inner.discard(instance))
     }
+    fn accepted(&self) -> R<u64> {
+        self.inner.accepted()
+    }
+    fn applied(&self) -> R<u64> {
+        self.inner.applied()
+    }
+    fn identities(&self, ids: &[escapement_series::RequestId]) -> R<Vec<Option<(u64, String)>>> {
+        self.inner.identities(ids)
+    }
+    fn append(
+        &self,
+        entries: &[escapement_series::Entry],
+        modules: &[escapement_series::Module],
+        keep: u64,
+    ) -> R<u64> {
+        self.inner.append(entries, modules, keep)
+    }
+    fn pending(&self, after: u64, limit: usize) -> R<Vec<(u64, escapement_series::Request)>> {
+        self.inner.pending(after, limit)
+    }
+    fn epochs(&self, after: u64, limit: usize) -> R<Vec<escapement_series::EpochRecord>> {
+        self.inner.epochs(after, limit)
+    }
+    fn epochs_of(&self, sequences: &[u64]) -> R<Vec<Option<u64>>> {
+        self.inner.epochs_of(sequences)
+    }
+    fn module(&self, module: &str, digest: &str) -> R<Option<Vec<u8>>> {
+        self.inner.module(module, digest)
+    }
 }
 
 fn python() -> Option<PathBuf> {

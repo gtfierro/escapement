@@ -22,6 +22,7 @@ use crate::batch::{
 };
 use crate::changes::{Changes, Op};
 use crate::error::Error;
+use crate::log::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
 use crate::maintenance::{Record, RecordChanges, RecordError, Staging};
 use crate::memory::MemoryStore;
 use crate::store::{
@@ -75,7 +76,8 @@ macro_rules! store_contract {
             batches_are_well_formed,
             plans_fit_the_streams,
             records_are_checked,
-            staging_agrees_with_the_reference
+            staging_agrees_with_the_reference,
+            log_agrees_with_the_reference
         );
     };
     (@each $fresh:expr; $($name:ident),*) => {
@@ -192,6 +194,84 @@ fn op() -> impl Strategy<Value = Op> {
 
 fn epoch_ops() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(op(), 0..7)
+}
+
+fn names() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("s0".to_owned()),
+        Just("new stream".to_owned()),
+        Just("ü 'quoted' \"name\"".to_owned()),
+    ]
+}
+
+fn row() -> impl Strategy<Value = Row> {
+    (names(), time(), prop::option::weighted(0.8, value())).prop_map(|(stream, time, value)| Row {
+        stream,
+        time,
+        value,
+    })
+}
+
+fn instance() -> impl Strategy<Value = InstanceId> {
+    (0..3u8, 0..3u8).prop_map(|(t, k)| InstanceId::new(format!("t{t}"), format!("k{k}")))
+}
+
+/// Requests of every kind.
+pub fn requests() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        4 => (
+            prop::collection::vec((names(), interval()), 0..3),
+            prop::collection::vec(row(), 0..6),
+        )
+            .prop_map(|(deletes, rows)| Request::Write { deletes, rows }),
+        1 => plans().prop_map(Request::Activate),
+        1 => prop::collection::btree_set(instance(), 0..3).prop_map(Request::Retry),
+        1 => instance().prop_map(|id| Request::Refresh(Refresh::Apply(id))),
+        1 => (instance(), 0..9u64, record_error()).prop_map(|(instance, pinned, error)| {
+            Request::Refresh(Refresh::Failed {
+                instance,
+                pinned,
+                error,
+            })
+        }),
+    ]
+}
+
+/// One step of a log's history.
+#[derive(Clone, Debug)]
+enum LogStep {
+    /// Requests under the identities at these indices, with the modules
+    /// at these indices and digests, keeping identities `keep` back.
+    Append {
+        entries: Vec<(usize, Request)>,
+        modules: Vec<(usize, usize)>,
+        keep: u64,
+    },
+    /// An epoch that applies the requests through the applied sequence
+    /// plus `ahead`, which may be past the last accepted one, or before
+    /// the applied one when `ahead` is negative.
+    Publish {
+        ahead: i64,
+        note: bool,
+    },
+    Reopen,
+}
+
+fn log_step() -> impl Strategy<Value = LogStep> {
+    prop_oneof![
+        4 => (
+            prop::collection::vec((0..IDENTITIES, requests()), 0..4),
+            prop::collection::vec((0..MODULES, 0..2usize), 0..2),
+            0..6u64,
+        )
+            .prop_map(|(entries, modules, keep)| LogStep::Append {
+                entries,
+                modules,
+                keep
+            }),
+        3 => (-1..5i64, any::<bool>()).prop_map(|(ahead, note)| LogStep::Publish { ahead, note }),
+        1 => Just(LogStep::Reopen),
+    ]
 }
 
 /// One epoch of a history: its operations, a plan it activates, and the
@@ -528,7 +608,81 @@ fn compare_all(subject: &dyn Store, reference: &dyn Store, probes: &[Probe]) -> 
     }
     compare_plans(subject, reference)?;
     compare_records(subject, reference)?;
-    compare_staging(subject, reference)
+    compare_staging(subject, reference)?;
+    compare_log(subject, reference)
+}
+
+/// The identities of the log's generated requests.
+const IDENTITIES: usize = 6;
+/// The modules of the log's generated activations, each at two digests.
+const MODULES: usize = 2;
+
+fn identity(i: usize) -> RequestId {
+    RequestId::new(format!("source{}", i % 2), format!("r{i}"))
+}
+
+fn module(i: usize, digest: usize) -> Module {
+    Module {
+        module: format!("pkg.m{i}"),
+        digest: format!("{digest:064x}"),
+        bytes: format!("def f{i}(rows, context):\n    return {digest}\n").into_bytes(),
+    }
+}
+
+/// The encoding of each pending request, which tells `-0.0` from `0.0`.
+fn encoded(pending: Vec<(Sequence, Request)>) -> Checked<Vec<(Sequence, String)>> {
+    pending
+        .into_iter()
+        .map(|(s, r)| Ok((s, r.encode().map_err(fail)?)))
+        .collect()
+}
+
+/// Everything the log holds: its frontiers, every generated identity, the
+/// pending requests whole and in pages, the epoch records, the epoch of
+/// every sequence, and every generated module.
+fn compare_log(subject: &dyn Store, reference: &dyn Store) -> Checked<()> {
+    let accepted = reference.accepted().map_err(fail)?;
+    prop_assert_eq!(subject.accepted().map_err(fail)?, accepted);
+    prop_assert_eq!(
+        subject.applied().map_err(fail)?,
+        reference.applied().map_err(fail)?
+    );
+    let ids: Vec<RequestId> = (0..IDENTITIES).map(identity).collect();
+    prop_assert_eq!(
+        subject.identities(&ids).map_err(fail)?,
+        reference.identities(&ids).map_err(fail)?
+    );
+    for (after, limit) in [(0, usize::MAX), (1, 2), (accepted.saturating_sub(1), 1)] {
+        prop_assert_eq!(
+            encoded(subject.pending(after, limit).map_err(fail)?)?,
+            encoded(reference.pending(after, limit).map_err(fail)?)?,
+            "pending after {} at most {}",
+            after,
+            limit
+        );
+    }
+    let published = reference.published().map_err(fail)?;
+    for (after, limit) in [(0, usize::MAX), (published.saturating_sub(1), 1)] {
+        prop_assert_eq!(
+            subject.epochs(after, limit).map_err(fail)?,
+            reference.epochs(after, limit).map_err(fail)?
+        );
+    }
+    let sequences: Vec<Sequence> = (0..=accepted + 1).collect();
+    prop_assert_eq!(
+        subject.epochs_of(&sequences).map_err(fail)?,
+        reference.epochs_of(&sequences).map_err(fail)?
+    );
+    for m in 0..MODULES {
+        for d in 0..2 {
+            let Module { module, digest, .. } = module(m, d);
+            prop_assert_eq!(
+                subject.module(&module, &digest).map_err(fail)?,
+                reference.module(&module, &digest).map_err(fail)?
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The records at every epoch, and a refusal after the published one.
@@ -1087,11 +1241,22 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                     }),
                 );
             }
+            // And it applies requests.
+            let entries: Vec<Entry> = (0..2)
+                .map(|i| Entry {
+                    id: identity(i),
+                    digest: format!("d{i}"),
+                    request: Request::Retry(Default::default()),
+                })
+                .collect();
+            let accepted = store.append(&entries, &[], 0).map_err(fail)?;
+            reference.append(&entries, &[], 0).map_err(fail)?;
             let publication = |changes| {
                 Publication::new(&extra, changes)
                     .activating(&plan)
                     .recording(&records)
                     .applying(&applied)
+                    .through(accepted)
             };
             let result = store.publish(p + 1, &publication(&changes));
             prop_assert!(
@@ -1809,6 +1974,85 @@ pub fn staging_agrees_with_the_reference(fresh: &Fresh) {
                 compare_staging(fixture.store(), &reference)?;
             }
             compare_all(fixture.store(), &reference, &probes)
+        },
+    );
+}
+
+/// The log agrees with the reference through appends, epochs that apply
+/// requests and reopening: what is pending, which identities are kept,
+/// the epoch records and the modules. Appends that repeat an identity, and
+/// epochs that apply requests out of range, are refused by both and change
+/// nothing.
+pub fn log_agrees_with_the_reference(fresh: &Fresh) {
+    check(
+        "log_agrees_with_the_reference",
+        fresh,
+        cases(),
+        prop::collection::vec(log_step(), 1..12),
+        |fixture, steps| {
+            let reference = MemoryStore::new();
+            let digest = |r: &Request| {
+                r.encode()
+                    .map(|e| format!("{}:{}", e.len(), e.chars().take(16).collect::<String>()))
+            };
+            for (n, step) in steps.iter().enumerate() {
+                let store = fixture.store();
+                match step {
+                    LogStep::Append {
+                        entries,
+                        modules,
+                        keep,
+                    } => {
+                        let entries: Vec<Entry> = entries
+                            .iter()
+                            .map(|(i, request)| {
+                                Ok(Entry {
+                                    id: identity(*i),
+                                    digest: digest(request).map_err(fail)?,
+                                    request: request.clone(),
+                                })
+                            })
+                            .collect::<Checked<_>>()?;
+                        let modules: Vec<Module> =
+                            modules.iter().map(|&(m, d)| module(m, d)).collect();
+                        let got = store.append(&entries, &modules, *keep);
+                        let want = reference.append(&entries, &modules, *keep);
+                        prop_assert_eq!(
+                            got.as_ref().map_err(refusal),
+                            want.as_ref().map_err(refusal),
+                            "step {}",
+                            n
+                        );
+                    }
+                    LogStep::Publish { ahead, note } => {
+                        let p = reference.published().map_err(fail)?;
+                        let applied = reference.applied().map_err(fail)? as i64;
+                        let through = (applied + ahead).max(0) as Sequence;
+                        let changes = Changes::new(p);
+                        let noted = EpochNote {
+                            committed: 1_700_000_000_000_000_000 + n as i64,
+                            report: crate::plan::Json::from(format!("epoch {}", p + 1)),
+                        };
+                        let mut publication = Publication::new(&[], &changes).through(through);
+                        if *note {
+                            publication = publication.noting(&noted);
+                        }
+                        let got = store.publish(p + 1, &publication);
+                        let want = reference.publish(p + 1, &publication);
+                        prop_assert_eq!(
+                            got.as_ref().map_err(refusal),
+                            want.as_ref().map_err(refusal),
+                            "step {}",
+                            n
+                        );
+                    }
+                    LogStep::Reopen => {
+                        fixture.reopen();
+                    }
+                }
+                compare_log(fixture.store(), &reference)?;
+            }
+            Ok(())
         },
     );
 }

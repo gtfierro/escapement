@@ -4,8 +4,9 @@
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    instance_row, last_of_each, lock, mismatched, plan_changes, plan_moved, raced, record_row,
-    staging_row, stored_plan, template_row,
+    epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock, mismatched,
+    pending_row, plan_changes, plan_moved, raced, record_row, staging_row, stored_plan,
+    template_row,
 };
 use duckdb::arrow::array::{
     ArrayRef, Float64Builder, Int64Builder, StringBuilder, UInt32Builder, UInt64Builder,
@@ -16,10 +17,11 @@ use escapement_series::batch::{
 };
 use escapement_series::plan::{InstanceId, Plan, Rows};
 use escapement_series::{
-    Changes, Edge, End, Epoch, Error, Interval, IntervalSet, Key, NewStream, Publication, Reading,
-    RecordBatch, Records, Result, Staging, Store, StreamId, StreamInfo, StreamKind, Value,
-    check_feed, check_plan_read, check_prune, check_publish, check_read, check_records,
-    check_stage, check_versions, intervals_text, unstaged,
+    Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Interval, IntervalSet, Key, Module,
+    NewStream, Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence,
+    Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_append, check_feed,
+    check_plan_read, check_prune, check_publish, check_read, check_records, check_stage,
+    check_through, check_versions, intervals_text, unstaged,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -59,6 +61,9 @@ pub struct PostgresStore {
     schema: String,
     timescale: bool,
     owner: Mutex<Client>,
+    /// The connection that appends to the log, so that appends never wait
+    /// for a publication.
+    logger: Mutex<Client>,
     pool: Mutex<Vec<Client>>,
     published: AtomicU64,
     retention: AtomicU64,
@@ -125,7 +130,26 @@ fn tables(timescale: bool, options: &Options) -> String {
                                value DOUBLE PRECISION, text TEXT, since BIGINT NOT NULL,
                                until BIGINT NOT NULL);
          CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
-                                   retention BIGINT NOT NULL);
+                                   retention BIGINT NOT NULL, applied BIGINT NOT NULL);
+         -- The log: each request whose identity is kept, with its encoding
+         -- until an epoch applies it. Appends write it and `log_state`;
+         -- publications only clear payloads, so the two never change the same
+         -- row.
+         CREATE TABLE log (seq BIGINT PRIMARY KEY, source TEXT COLLATE \"C\" NOT NULL,
+                           request_id TEXT COLLATE \"C\" NOT NULL, digest TEXT NOT NULL,
+                           kind TEXT NOT NULL, payload JSON);
+         CREATE INDEX log_identity ON log (source, request_id);
+         -- One row: the last request appended.
+         CREATE TABLE log_state (accepted BIGINT NOT NULL);
+         -- One row per published epoch: the requests it applied, whether it
+         -- activated a plan, and what its publisher noted.
+         CREATE TABLE epochs (epoch BIGINT PRIMARY KEY, first_request BIGINT,
+                              last_request BIGINT, activated BOOLEAN NOT NULL,
+                              committed BIGINT, report JSON);
+         CREATE INDEX epochs_requests ON epochs (last_request);
+         -- The bytes of each version of a module a plan names.
+         CREATE TABLE modules (module TEXT COLLATE \"C\" NOT NULL, digest TEXT NOT NULL,
+                               bytes BYTEA NOT NULL, PRIMARY KEY (module, digest));
          -- The plan, each row with the epoch that added it and the one that
          -- ended it. JSON, not JSONB: JSONB rewrites numbers.
          CREATE TABLE templates (id TEXT COLLATE \"C\" NOT NULL, definition JSON NOT NULL,
@@ -176,7 +200,9 @@ fn tables(timescale: bool, options: &Options) -> String {
         // Reads as of an earlier epoch look up `history` by stream and time.
         ddl.push_str("CREATE INDEX history_key ON history (stream, event_time);");
     }
-    ddl.push_str(&format!("INSERT INTO store_state VALUES ({LAYOUT}, 0, 0);"));
+    ddl.push_str(&format!(
+        "INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0); INSERT INTO log_state VALUES (0);"
+    ));
     ddl
 }
 
@@ -258,11 +284,16 @@ impl PostgresStore {
                      value DOUBLE PRECISION, text TEXT) ON COMMIT DELETE ROWS;",
             )
             .map_err(Error::backend)?;
+        let mut logger = Client::connect(url, NoTls).map_err(Error::backend)?;
+        logger
+            .batch_execute(&format!("SET search_path TO {}, public", quote(&schema)))
+            .map_err(Error::backend)?;
         Ok(Self {
             url: url.to_owned(),
             schema,
             timescale,
             owner: Mutex::new(client),
+            logger: Mutex::new(logger),
             pool: Mutex::new(Vec::new()),
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
@@ -479,6 +510,7 @@ impl PostgresStore {
         if taken != 1 {
             return Err(raced());
         }
+        apply_requests(&mut tx, epoch, publication)?;
         add_streams(&mut tx, streams)?;
         if let Some(plan) = publication.plan {
             write_plan(&mut tx, epoch, plan)?;
@@ -991,6 +1023,76 @@ fn readings(client: &mut Client, query: &str, schema: SchemaRef) -> Result<Recor
     Ok(RecordBatch::try_new(schema, columns.finish())?)
 }
 
+/// Marks the requests `publication` applies applied, clears their
+/// payloads, and adds the epoch's record.
+fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication) -> Result<()> {
+    let row = tx
+        .query_one("SELECT applied, accepted FROM store_state, log_state", &[])
+        .map_err(Error::backend)?;
+    let applied = epoch_of(row.get(0))?;
+    let through = publication.through.unwrap_or(applied);
+    check_through(through, applied, epoch_of(row.get(1))?)?;
+    if through > applied {
+        let cleared = tx
+            .execute(
+                "UPDATE log SET payload = NULL \
+                 WHERE seq > $1 AND seq <= $2 AND payload IS NOT NULL",
+                &[&bigint(applied)?, &bigint(through)?],
+            )
+            .map_err(Error::backend)?;
+        if cleared != through - applied {
+            return Err(Error::Invalid(format!(
+                "requests {} to {through} are not all pending",
+                applied + 1
+            )));
+        }
+        tx.execute("UPDATE store_state SET applied = $1", &[&bigint(through)?])
+            .map_err(Error::backend)?;
+    }
+    let record = EpochRecord::new(
+        epoch,
+        applied,
+        through,
+        publication.plan.is_some(),
+        publication.note,
+    );
+    let (first, last, committed, report) = epoch_columns(&record)?;
+    tx.execute(
+        "INSERT INTO epochs VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSON)",
+        &[
+            &bigint(epoch)?,
+            &first,
+            &last,
+            &record.activated,
+            &committed,
+            &report,
+        ],
+    )
+    .map_err(Error::backend)?;
+    Ok(())
+}
+
+/// The request stored under each identity, and its digest.
+fn identities_in(
+    client: &mut impl GenericClient,
+    ids: &[RequestId],
+) -> Result<Vec<Option<(Sequence, String)>>> {
+    let statement = client
+        .prepare("SELECT seq, digest FROM log WHERE source = $1 AND request_id = $2")
+        .map_err(Error::backend)?;
+    ids.iter()
+        .map(|id| {
+            match client
+                .query_opt(&statement, &[&id.source, &id.id])
+                .map_err(Error::backend)?
+            {
+                Some(r) => Ok(Some((epoch_of(r.get(0))?, r.get(1)))),
+                None => Ok(None),
+            }
+        })
+        .collect()
+}
+
 impl Store for PostgresStore {
     fn published(&self) -> Result<Epoch> {
         Ok(self.published.load(Ordering::Acquire))
@@ -1351,6 +1453,153 @@ impl Store for PostgresStore {
         let mut tx = client.transaction().map_err(Error::backend)?;
         remove_staged(&mut tx, instance)?;
         tx.commit().map_err(Error::backend)
+    }
+
+    fn accepted(&self) -> Result<Sequence> {
+        let row = self
+            .reader()?
+            .client()
+            .query_one("SELECT accepted FROM log_state", &[])
+            .map_err(Error::backend)?;
+        epoch_of(row.get(0))
+    }
+
+    fn applied(&self) -> Result<Sequence> {
+        let row = self
+            .reader()?
+            .client()
+            .query_one("SELECT applied FROM store_state", &[])
+            .map_err(Error::backend)?;
+        epoch_of(row.get(0))
+    }
+
+    fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
+        identities_in(self.reader()?.client(), ids)
+    }
+
+    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+        let encoded = entries
+            .iter()
+            .map(|e| e.request.encode())
+            .collect::<Result<Vec<_>>>()?;
+        let mut client = lock(&self.logger);
+        let mut tx = client.transaction().map_err(Error::backend)?;
+        // Taken first, so that two appends cannot number from one point.
+        let row = tx
+            .query_one(
+                "SELECT accepted, applied FROM log_state, store_state FOR UPDATE OF log_state",
+                &[],
+            )
+            .map_err(Error::backend)?;
+        let (accepted, applied): (i64, i64) = (row.get(0), row.get(1));
+        let ids: Vec<RequestId> = entries.iter().map(|e| e.id.clone()).collect();
+        let held = identities_in(&mut tx, &ids)?;
+        check_append(entries, |id| {
+            ids.iter().zip(&held).any(|(i, h)| i == id && h.is_some())
+        })?;
+        let mut sequence = accepted;
+        let insert = tx
+            .prepare("INSERT INTO log VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSON)")
+            .map_err(Error::backend)?;
+        for (e, payload) in entries.iter().zip(&encoded) {
+            sequence += 1;
+            tx.execute(
+                &insert,
+                &[
+                    &sequence,
+                    &e.id.source,
+                    &e.id.id,
+                    &e.digest,
+                    &e.request.kind(),
+                    payload,
+                ],
+            )
+            .map_err(Error::backend)?;
+        }
+        for m in modules {
+            tx.execute(
+                "INSERT INTO modules VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                &[&m.module, &m.digest, &m.bytes],
+            )
+            .map_err(Error::backend)?;
+        }
+        tx.execute(
+            "DELETE FROM log WHERE seq <= $1",
+            &[&forgotten(sequence, applied, keep)],
+        )
+        .map_err(Error::backend)?;
+        tx.execute("UPDATE log_state SET accepted = $1", &[&sequence])
+            .map_err(Error::backend)?;
+        tx.commit().map_err(Error::backend)?;
+        epoch_of(sequence)
+    }
+
+    fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {
+        let rows = self
+            .reader()?
+            .client()
+            .query(
+                "SELECT seq, payload::TEXT FROM log \
+                 WHERE seq > $1 AND payload IS NOT NULL ORDER BY seq LIMIT $2",
+                &[&bigint(after)?, &crate::limit(limit)],
+            )
+            .map_err(Error::backend)?;
+        rows.iter()
+            .map(|r| pending_row(r.get(0), r.get::<_, &str>(1)))
+            .collect()
+    }
+
+    fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        let rows = self
+            .reader()?
+            .client()
+            .query(
+                "SELECT epoch, first_request, last_request, activated, committed, report::TEXT \
+                 FROM epochs WHERE epoch > $1 ORDER BY epoch LIMIT $2",
+                &[&bigint(after)?, &crate::limit(limit)],
+            )
+            .map_err(Error::backend)?;
+        rows.iter()
+            .map(|r| epoch_row((r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5))))
+            .collect()
+    }
+
+    fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
+        let mut reader = self.reader()?;
+        let client = reader.client();
+        let statement = client
+            .prepare(
+                "SELECT epoch FROM epochs WHERE last_request >= $1 AND first_request <= $1 \
+                 ORDER BY last_request LIMIT 1",
+            )
+            .map_err(Error::backend)?;
+        sequences
+            .iter()
+            .map(|&s| {
+                let Ok(s) = i64::try_from(s) else {
+                    return Ok(None);
+                };
+                match client
+                    .query_opt(&statement, &[&s])
+                    .map_err(Error::backend)?
+                {
+                    Some(r) => Ok(Some(epoch_of(r.get(0))?)),
+                    None => Ok(None),
+                }
+            })
+            .collect()
+    }
+
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+        let found = self
+            .reader()?
+            .client()
+            .query_opt(
+                "SELECT bytes FROM modules WHERE module = $1 AND digest = $2",
+                &[&module, &digest],
+            )
+            .map_err(Error::backend)?;
+        Ok(found.map(|r| r.get(0)))
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

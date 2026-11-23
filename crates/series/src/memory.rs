@@ -4,6 +4,9 @@ use crate::batch::{
     EdgeRow, Extent, Reading, Version, edges_batch, extent_batch, readings_batch, versions_batch,
 };
 use crate::error::{Error, Result};
+use crate::log::{
+    Entry, EpochRecord, Module, Request, RequestId, Sequence, check_append, check_through, epoch_of,
+};
 use crate::maintenance::{
     Record, RecordChanges, Records, Staging, check_records, check_stage, unstaged,
 };
@@ -116,6 +119,25 @@ struct Inner {
     records: BTreeMap<InstanceId, Vec<Dated<Record>>>,
     /// Each staged refresh and its rows.
     staging: BTreeMap<InstanceId, (Staging, BTreeMap<Key, Value>)>,
+    log: Log,
+}
+
+#[derive(Debug, Default)]
+struct Log {
+    accepted: Sequence,
+    applied: Sequence,
+    /// Each request whose identity is kept, and its request until applied.
+    requests: BTreeMap<Sequence, Logged>,
+    /// Every epoch's record, in order.
+    epochs: Vec<EpochRecord>,
+    modules: BTreeMap<(String, String), Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct Logged {
+    id: RequestId,
+    digest: String,
+    request: Option<Request>,
 }
 
 impl Inner {
@@ -406,6 +428,9 @@ impl Store for MemoryStore {
             publication.plan,
             &inner.staging.keys().cloned().collect(),
         )?;
+        let (applied, accepted) = (inner.log.applied, inner.log.accepted);
+        let through = publication.through.unwrap_or(applied);
+        check_through(through, applied, accepted)?;
         if let Some((ended, added)) = &plan_rows {
             inner.plan.apply(epoch, ended, added);
         }
@@ -429,6 +454,18 @@ impl Store for MemoryStore {
                 });
             }
         }
+        for (_, logged) in inner.log.requests.range_mut(applied + 1..through + 1) {
+            logged.request = None;
+        }
+        inner.log.applied = through;
+        let record = EpochRecord::new(
+            epoch,
+            applied,
+            through,
+            publication.plan.is_some(),
+            publication.note,
+        );
+        inner.log.epochs.push(record);
         inner.published = epoch;
         Ok(())
     }
@@ -495,6 +532,95 @@ impl Store for MemoryStore {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.staging.remove(instance);
         Ok(())
+    }
+
+    fn accepted(&self) -> Result<Sequence> {
+        Ok(self.read().log.accepted)
+    }
+
+    fn applied(&self) -> Result<Sequence> {
+        Ok(self.read().log.applied)
+    }
+
+    fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
+        let inner = self.read();
+        Ok(ids
+            .iter()
+            .map(|id| {
+                inner
+                    .log
+                    .requests
+                    .iter()
+                    .find(|(_, l)| l.id == *id)
+                    .map(|(s, l)| (*s, l.digest.clone()))
+            })
+            .collect())
+    }
+
+    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let log = &mut inner.log;
+        check_append(entries, |id| log.requests.values().any(|l| l.id == *id))?;
+        for e in entries {
+            log.accepted += 1;
+            log.requests.insert(
+                log.accepted,
+                Logged {
+                    id: e.id.clone(),
+                    digest: e.digest.clone(),
+                    request: Some(e.request.clone()),
+                },
+            );
+        }
+        for m in modules {
+            log.modules
+                .entry((m.module.clone(), m.digest.clone()))
+                .or_insert_with(|| m.bytes.clone());
+        }
+        let (accepted, applied) = (log.accepted, log.applied);
+        log.requests
+            .retain(|&s, _| s > applied || accepted - s < keep);
+        Ok(accepted)
+    }
+
+    fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {
+        let inner = self.read();
+        Ok(inner
+            .log
+            .requests
+            .range(after.saturating_add(1)..)
+            .filter_map(|(s, l)| Some((*s, l.request.clone()?)))
+            .take(limit)
+            .collect())
+    }
+
+    fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        let inner = self.read();
+        Ok(inner
+            .log
+            .epochs
+            .iter()
+            .filter(|r| r.epoch > after)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
+        let inner = self.read();
+        Ok(sequences
+            .iter()
+            .map(|&s| epoch_of(&inner.log.epochs, s))
+            .collect())
+    }
+
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .read()
+            .log
+            .modules
+            .get(&(module.to_owned(), digest.to_owned()))
+            .cloned())
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

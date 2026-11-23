@@ -41,15 +41,16 @@ use escapement_series::plan::{
     BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow, Time,
 };
 use escapement_series::{
-    Changes, Epoch, Error, IntervalSet, Record, RecordError, Result, Staging, Store, StreamId,
-    StreamInfo, StreamKind, changed_from_touched, intervals_from_text,
+    Changes, Epoch, EpochNote, EpochRecord, Error, IntervalSet, Record, RecordError, Request,
+    Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, changed_from_touched,
+    intervals_from_text,
 };
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this crate writes. Opening a store with another one is
 /// refused.
-pub const LAYOUT: i32 = 3;
+pub const LAYOUT: i32 = 4;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -373,4 +374,81 @@ fn last_of_each(
     rows: &[escapement_series::Reading],
 ) -> BTreeMap<escapement_series::Key, &escapement_series::Value> {
     rows.iter().map(|r| (r.key(), &r.value)).collect()
+}
+
+/// A row of `epochs`: (epoch, first_request, last_request, activated,
+/// committed, report).
+type StoredEpoch = (
+    i64,
+    Option<i64>,
+    Option<i64>,
+    bool,
+    Option<i64>,
+    Option<String>,
+);
+
+/// An epoch's record from its row.
+fn epoch_row(row: StoredEpoch) -> Result<EpochRecord> {
+    let (epoch, first, last, activated, committed, report) = row;
+    let sequence = |s: i64| epoch_of(s);
+    let requests = match (first, last) {
+        (Some(f), Some(l)) => Some((sequence(f)?, sequence(l)?)),
+        (None, None) => None,
+        _ => {
+            return Err(Error::Invalid(
+                "a stored epoch's requests are malformed".into(),
+            ));
+        }
+    };
+    let note = match (committed, report) {
+        (Some(committed), Some(report)) => Some(EpochNote {
+            committed,
+            report: canonical(&report)?.value(),
+        }),
+        (None, None) => None,
+        _ => return Err(Error::Invalid("a stored epoch's note is malformed".into())),
+    };
+    Ok(EpochRecord {
+        epoch: epoch_of(epoch)?,
+        requests,
+        activated,
+        note,
+    })
+}
+
+/// The columns of an epoch's row after `epoch`: (first_request,
+/// last_request, committed, report).
+type EpochColumns = (Option<i64>, Option<i64>, Option<i64>, Option<String>);
+
+/// [`EpochColumns`] of `record`.
+fn epoch_columns(record: &EpochRecord) -> Result<EpochColumns> {
+    let (first, last) = match record.requests {
+        Some((f, l)) => (Some(bigint(f)?), Some(bigint(l)?)),
+        None => (None, None),
+    };
+    let (committed, report) = match &record.note {
+        Some(n) => (
+            Some(n.committed),
+            Some(Canonical::new(&n.report).as_str().to_owned()),
+        ),
+        None => (None, None),
+    };
+    Ok((first, last, committed, report))
+}
+
+/// A pending request from its row.
+fn pending_row(sequence: i64, payload: &str) -> Result<(Sequence, Request)> {
+    Ok((epoch_of(sequence)?, Request::decode(payload)?))
+}
+
+/// A row limit as a BIGINT; larger limits read everything anyway.
+fn limit(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
+}
+
+/// The last sequence whose identity an append keeps forgetting: applied
+/// requests up to it are forgotten.
+fn forgotten(accepted: i64, applied: i64, keep: u64) -> i64 {
+    let keep = i64::try_from(keep).unwrap_or(i64::MAX);
+    applied.min(accepted.saturating_sub(keep))
 }

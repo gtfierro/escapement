@@ -1,7 +1,8 @@
 //! A process that stops around a commit: aborted inside the publishing
 //! transaction, the store reopens at the epoch before; aborted just after
 //! the commit, at the new one. Either way the tables match the reference,
-//! the plan is the old one or the new one entirely, and the next epoch
+//! the plan is the old one or the new one entirely, the requests the epoch
+//! applies are all still pending or all applied, and the next epoch
 //! publishes.
 //!
 //! The parent test runs this test binary again as a child, naming the store
@@ -17,8 +18,8 @@ use common::{
 use escapement_series::contract::Fixture;
 use escapement_series::view::{apply, apply_and_publish};
 use escapement_series::{
-    Changes, Interval, MemoryStore, NewStream, Op, Publication, Result, Store, StreamId, Value,
-    plan_streams,
+    Changes, Entry, Interval, MemoryStore, NewStream, Op, Publication, Request, RequestId, Result,
+    Row, Store, StreamId, Value, plan_streams,
 };
 use escapement_store::{DuckStore, Options, PostgresStore};
 use std::process::Command;
@@ -65,6 +66,42 @@ fn third() -> Vec<Op> {
     }]
 }
 
+/// Three requests, appended after the first epoch. The second applies two.
+fn entries() -> Vec<Entry> {
+    (0..3)
+        .map(|i| Entry {
+            id: RequestId::new("writer", format!("r{i}")),
+            digest: format!("d{i}"),
+            request: Request::Write {
+                deletes: vec![],
+                rows: vec![Row {
+                    stream: "s0".into(),
+                    time: i,
+                    value: Some(Value::Number(i as f64)),
+                }],
+            },
+        })
+        .collect()
+}
+
+/// The log's frontiers, the encodings of its pending requests, its epoch
+/// records and the epoch of each request.
+fn log_of(store: &dyn Store) -> impl PartialEq + std::fmt::Debug {
+    let pending: Vec<(u64, String)> = store
+        .pending(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|(s, r)| (s, r.encode().unwrap()))
+        .collect();
+    (
+        store.accepted().unwrap(),
+        store.applied().unwrap(),
+        pending,
+        store.epochs(0, usize::MAX).unwrap(),
+        store.epochs_of(&[1, 2, 3]).unwrap(),
+    )
+}
+
 /// The child: publishes the first epoch, then stops while publishing the
 /// second.
 #[test]
@@ -95,10 +132,13 @@ fn plan_added(store: &dyn Store) -> Vec<NewStream> {
 
 fn stop(store: &dyn Store, publish_with: &PublishWith<'_>, before: bool) {
     apply_and_publish(store, &streams(2), &first()).unwrap();
+    store.append(&entries(), &[], 100).unwrap();
     let mut changes = Changes::new(1);
     apply(store, &mut changes, &second()).unwrap();
     let (plan, added) = (small_plan(), plan_added(store));
-    let publication = Publication::new(&added, &changes).activating(&plan);
+    let publication = Publication::new(&added, &changes)
+        .activating(&plan)
+        .through(2);
     publish_with(&publication, &mut || {
         if before {
             std::process::abort();
@@ -127,13 +167,15 @@ fn run_child(target: &str, schema: Option<&str>, at: &str) {
 fn check(store: &dyn Store, at: &str) {
     let reference = MemoryStore::new();
     apply_and_publish(&reference, &streams(2), &first()).unwrap();
+    reference.append(&entries(), &[], 100).unwrap();
     if at == "after" {
         let mut changes = Changes::new(1);
         apply(&reference, &mut changes, &second()).unwrap();
         let (plan, added) = (small_plan(), plan_added(&reference));
-        reference
-            .publish(2, &Publication::new(&added, &changes).activating(&plan))
-            .unwrap();
+        let publication = Publication::new(&added, &changes)
+            .activating(&plan)
+            .through(2);
+        reference.publish(2, &publication).unwrap();
     }
     let expected = if at == "after" { 2 } else { 1 };
     assert_eq!(
@@ -152,9 +194,16 @@ fn check(store: &dyn Store, at: &str) {
         Default::default()
     };
     assert_eq!(store.plan(expected).unwrap(), active);
-    apply_and_publish(store, &[], &third()).unwrap();
-    apply_and_publish(&reference, &[], &third()).unwrap();
+    assert_eq!(log_of(store), log_of(&reference));
+    for s in [store, &reference as &dyn Store] {
+        let mut changes = Changes::new(expected);
+        apply(s, &mut changes, &third()).unwrap();
+        s.publish(expected + 1, &Publication::new(&[], &changes).through(3))
+            .unwrap();
+    }
     assert_eq!(all_versions(store), all_versions(&reference));
+    assert_eq!(log_of(store), log_of(&reference));
+    assert!(store.pending(0, usize::MAX).unwrap().is_empty());
 }
 
 /// Reopens, waiting a little for a stopped session's lock to go.

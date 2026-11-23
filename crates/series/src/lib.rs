@@ -12,6 +12,8 @@
 //!   published snapshot;
 //! - [`Store`]: the interface every backend implements;
 //! - [`Record`] and [`Staging`]: maintenance records and staged refreshes;
+//! - [`Request`] and [`EpochRecord`]: the log, and what it keeps about each
+//!   epoch;
 //! - [`view`]: reads of the epoch being built, laid over any `Store`;
 //! - [`MemoryStore`]: the reference implementation, slow and obviously
 //!   right;
@@ -27,6 +29,7 @@
 pub mod batch;
 mod changes;
 mod error;
+mod log;
 mod maintenance;
 mod memory;
 mod store;
@@ -40,6 +43,10 @@ pub use batch::{EdgeRow, Extent, Reading, Version};
 pub use changes::{Change, Changes, Op};
 pub use error::{Error, Result};
 pub use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
+pub use log::{
+    Entry, EpochNote, EpochRecord, Module, Refresh, Request, RequestId, Row, Sequence,
+    check_append, check_through, epoch_of,
+};
 pub use maintenance::{
     Record, RecordChanges, RecordError, Records, Staging, check_records, check_stage,
     intervals_from_json, intervals_from_text, intervals_json, intervals_text, unstaged,

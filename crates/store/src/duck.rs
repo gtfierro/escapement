@@ -2,9 +2,10 @@
 
 use crate::sql;
 use crate::{
-    Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    instance_row, last_of_each, lock, mismatched, plan_changes, plan_moved, raced, record_row,
-    staging_row, stored_plan, template_row,
+    Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
+    changed_sets, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock,
+    mismatched, pending_row, plan_changes, plan_moved, raced, record_row, staging_row, stored_plan,
+    template_row,
 };
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
@@ -15,10 +16,11 @@ use escapement_series::batch::{
 };
 use escapement_series::plan::{InstanceId, Plan, Rows};
 use escapement_series::{
-    Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, Publication, Reading, RecordBatch,
-    Records, Result, Staging, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read,
-    check_prune, check_publish, check_read, check_records, check_stage, check_versions,
-    intervals_text, unstaged,
+    Edge, End, Entry, Epoch, EpochRecord, Error, Interval, IntervalSet, Module, NewStream,
+    Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence, Staging,
+    Store, StreamId, StreamInfo, StreamKind, check_append, check_feed, check_plan_read,
+    check_prune, check_publish, check_read, check_records, check_stage, check_through,
+    check_versions, intervals_text, unstaged,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -56,9 +58,24 @@ CREATE TABLE staging (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
 CREATE TABLE staged (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
                      stream INTEGER NOT NULL, event_time BIGINT NOT NULL, value DOUBLE,
                      text VARCHAR);
--- One row: the layout version, the published epoch and the retention point.
+-- One row: the layout version, the published epoch, the retention point and
+-- the last request applied.
 CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
-                          retention BIGINT NOT NULL);
+                          retention BIGINT NOT NULL, applied BIGINT NOT NULL);
+-- The log: each request whose identity is kept, with its encoding until an
+-- epoch applies it. Appends write it and `log_state`, publications only
+-- clear payloads, so the two never change the same row.
+CREATE TABLE log (seq BIGINT NOT NULL, source VARCHAR NOT NULL,
+                       request_id VARCHAR NOT NULL, digest VARCHAR NOT NULL,
+                       kind VARCHAR NOT NULL, payload JSON);
+-- One row: the last request appended.
+CREATE TABLE log_state (accepted BIGINT NOT NULL);
+-- One row per published epoch: the requests it applied, whether it activated
+-- a plan, and what its publisher noted.
+CREATE TABLE epochs (epoch BIGINT NOT NULL, first_request BIGINT, last_request BIGINT,
+                     activated BOOLEAN NOT NULL, committed BIGINT, report JSON);
+-- The bytes of each version of a module a plan names.
+CREATE TABLE modules (module VARCHAR NOT NULL, digest VARCHAR NOT NULL, bytes BLOB NOT NULL);
 ";
 
 /// A DuckDB file that holds an Escapement store.
@@ -70,6 +87,9 @@ pub struct DuckStore {
     path: PathBuf,
     /// The connection that publishes.
     owner: Mutex<Connection>,
+    /// The connection that appends to the log, so that appends never wait
+    /// for a publication.
+    logger: Mutex<Connection>,
     /// A connection only cloned, so that opening a reader never waits for a
     /// publication to release the owner.
     source: Mutex<Connection>,
@@ -236,7 +256,8 @@ impl DuckStore {
                 )));
             }
             conn.execute_batch(&format!(
-                "BEGIN; {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0); COMMIT;"
+                "BEGIN; {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0); \
+                 INSERT INTO log_state VALUES (0); COMMIT;"
             ))
             .map_err(Error::backend)?;
         }
@@ -262,6 +283,7 @@ impl DuckStore {
         Ok(Self {
             path: path.to_owned(),
             source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
+            logger: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             owner: Mutex::new(conn),
             pool: Mutex::new(Vec::new()),
             published: AtomicU64::new(published as u64),
@@ -370,6 +392,7 @@ impl DuckStore {
         if taken != 1 {
             return Err(raced());
         }
+        apply_requests(&tx, epoch, publication)?;
         add_streams(&tx, streams)?;
         if let Some(plan) = publication.plan {
             write_plan(&tx, epoch, plan)?;
@@ -461,6 +484,80 @@ impl DuckStore {
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
+}
+
+/// Marks the requests `publication` applies applied, clears their
+/// payloads, and adds the epoch's record.
+fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> Result<()> {
+    let (applied, accepted): (i64, i64) = tx
+        .query_row(
+            "SELECT applied, accepted FROM store_state, log_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(Error::backend)?;
+    let applied = epoch_of(applied)?;
+    let through = publication.through.unwrap_or(applied);
+    check_through(through, applied, epoch_of(accepted)?)?;
+    if through > applied {
+        let cleared = tx
+            .execute(
+                "UPDATE log SET payload = NULL \
+                 WHERE seq > ? AND seq <= ? AND payload IS NOT NULL",
+                params![bigint(applied)?, bigint(through)?],
+            )
+            .map_err(Error::backend)?;
+        if cleared as u64 != through - applied {
+            return Err(Error::Invalid(format!(
+                "requests {} to {through} are not all pending",
+                applied + 1
+            )));
+        }
+        tx.execute("UPDATE store_state SET applied = ?", [bigint(through)?])
+            .map_err(Error::backend)?;
+    }
+    let record = EpochRecord::new(
+        epoch,
+        applied,
+        through,
+        publication.plan.is_some(),
+        publication.note,
+    );
+    let (first, last, committed, report) = epoch_columns(&record)?;
+    tx.execute(
+        "INSERT INTO epochs VALUES (?, ?, ?, ?, ?, ?)",
+        params![
+            bigint(epoch)?,
+            first,
+            last,
+            record.activated,
+            committed,
+            report
+        ],
+    )
+    .map_err(Error::backend)?;
+    Ok(())
+}
+
+/// The request stored under each identity, and its digest.
+fn identities_in(conn: &Connection, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
+    let mut statement = conn
+        .prepare("SELECT seq, digest FROM log WHERE source = ? AND request_id = ?")
+        .map_err(Error::backend)?;
+    ids.iter()
+        .map(|id| {
+            let mut found = statement
+                .query(params![id.source, id.id])
+                .map_err(Error::backend)?;
+            match found.next().map_err(Error::backend)? {
+                Some(r) => Ok(Some((
+                    epoch_of(r.get(0).map_err(Error::backend)?)?,
+                    r.get(1).map_err(Error::backend)?,
+                ))),
+                None => Ok(None),
+            }
+        })
+        .collect()
 }
 
 /// Every stream, by name and id.
@@ -1128,6 +1225,155 @@ impl Store for DuckStore {
         let tx = conn.transaction().map_err(Error::backend)?;
         remove_staged(&tx, instance)?;
         tx.commit().map_err(Error::backend)
+    }
+
+    fn accepted(&self) -> Result<Sequence> {
+        epoch_of(count(&*self.reader()?, "SELECT accepted FROM log_state")?)
+    }
+
+    fn applied(&self) -> Result<Sequence> {
+        epoch_of(count(&*self.reader()?, "SELECT applied FROM store_state")?)
+    }
+
+    fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
+        identities_in(&*self.reader()?, ids)
+    }
+
+    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+        let encoded = entries
+            .iter()
+            .map(|e| e.request.encode())
+            .collect::<Result<Vec<_>>>()?;
+        let mut conn = lock(&self.logger);
+        let tx = conn.transaction().map_err(Error::backend)?;
+        let (accepted, applied): (i64, i64) = tx
+            .query_row(
+                "SELECT accepted, applied FROM log_state, store_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Error::backend)?;
+        let ids: Vec<RequestId> = entries.iter().map(|e| e.id.clone()).collect();
+        let held = identities_in(&tx, &ids)?;
+        check_append(entries, |id| {
+            ids.iter().zip(&held).any(|(i, h)| i == id && h.is_some())
+        })?;
+        let mut sequence = accepted;
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO log VALUES (?, ?, ?, ?, ?, ?)")
+                .map_err(Error::backend)?;
+            for (e, payload) in entries.iter().zip(&encoded) {
+                sequence += 1;
+                insert
+                    .execute(params![
+                        sequence,
+                        e.id.source,
+                        e.id.id,
+                        e.digest,
+                        e.request.kind(),
+                        payload
+                    ])
+                    .map_err(Error::backend)?;
+            }
+            let mut add = tx
+                .prepare(
+                    "INSERT INTO modules SELECT ?, ?, ? WHERE NOT EXISTS \
+                     (SELECT 1 FROM modules WHERE module = ? AND digest = ?)",
+                )
+                .map_err(Error::backend)?;
+            for m in modules {
+                add.execute(params![m.module, m.digest, m.bytes, m.module, m.digest])
+                    .map_err(Error::backend)?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM log WHERE seq <= ?",
+            [forgotten(sequence, applied, keep)],
+        )
+        .map_err(Error::backend)?;
+        tx.execute("UPDATE log_state SET accepted = ?", [sequence])
+            .map_err(Error::backend)?;
+        tx.commit().map_err(Error::backend)?;
+        epoch_of(sequence)
+    }
+
+    fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT seq, payload::VARCHAR FROM log \
+                 WHERE seq > ? AND payload IS NOT NULL ORDER BY seq LIMIT ?",
+            )
+            .map_err(Error::backend)?;
+        let rows = statement
+            .query_map(params![bigint(after)?, crate::limit(limit)], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(Error::backend)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Error::backend)?;
+        rows.iter().map(|(s, p)| pending_row(*s, p)).collect()
+    }
+
+    fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT epoch, first_request, last_request, activated, committed, \
+                        report::VARCHAR \
+                 FROM epochs WHERE epoch > ? ORDER BY epoch LIMIT ?",
+            )
+            .map_err(Error::backend)?;
+        let rows = statement
+            .query_map(params![bigint(after)?, crate::limit(limit)], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(Error::backend)?
+            .collect::<std::result::Result<Vec<StoredEpoch>, _>>()
+            .map_err(Error::backend)?;
+        rows.into_iter().map(epoch_row).collect()
+    }
+
+    fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare("SELECT epoch FROM epochs WHERE first_request <= ? AND last_request >= ?")
+            .map_err(Error::backend)?;
+        sequences
+            .iter()
+            .map(|&s| {
+                let Ok(s) = i64::try_from(s) else {
+                    return Ok(None);
+                };
+                let mut found = statement.query(params![s, s]).map_err(Error::backend)?;
+                match found.next().map_err(Error::backend)? {
+                    Some(r) => Ok(Some(epoch_of(r.get(0).map_err(Error::backend)?)?)),
+                    None => Ok(None),
+                }
+            })
+            .collect()
+    }
+
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare("SELECT bytes FROM modules WHERE module = ? AND digest = ?")
+            .map_err(Error::backend)?;
+        let mut found = statement
+            .query(params![module, digest])
+            .map_err(Error::backend)?;
+        match found.next().map_err(Error::backend)? {
+            Some(r) => Ok(Some(r.get(0).map_err(Error::backend)?)),
+            None => Ok(None),
+        }
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

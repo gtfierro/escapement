@@ -3,6 +3,7 @@
 use crate::batch::Reading;
 use crate::changes::Changes;
 use crate::error::{Error, Result};
+use crate::log::{Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence};
 use crate::maintenance::{RecordChanges, Records, Staging};
 use crate::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
 use arrow_array::RecordBatch;
@@ -99,6 +100,11 @@ pub struct Publication<'a> {
     /// rows are already in `changes`; the store removes the staged
     /// refreshes.
     pub applied: &'a [InstanceId],
+    /// The last request the epoch applies; it applies every pending one up
+    /// to it. `None` applies none.
+    pub through: Option<Sequence>,
+    /// What the publisher notes in the epoch's record.
+    pub note: Option<&'a EpochNote>,
 }
 
 static NO_RECORDS: RecordChanges = BTreeMap::new();
@@ -112,6 +118,8 @@ impl<'a> Publication<'a> {
             plan: None,
             records: &NO_RECORDS,
             applied: &[],
+            through: None,
+            note: None,
         }
     }
 
@@ -132,6 +140,23 @@ impl<'a> Publication<'a> {
     /// `applied`, whose rows `changes` holds.
     pub const fn applying(self, applied: &'a [InstanceId]) -> Self {
         Self { applied, ..self }
+    }
+
+    /// The same publication, also applying the pending requests through
+    /// `through`.
+    pub const fn through(self, through: Sequence) -> Self {
+        Self {
+            through: Some(through),
+            ..self
+        }
+    }
+
+    /// The same publication, also noting `note` in the epoch's record.
+    pub const fn noting(self, note: &'a EpochNote) -> Self {
+        Self {
+            note: Some(note),
+            ..self
+        }
     }
 }
 
@@ -201,14 +226,17 @@ pub trait Store: Send + Sync {
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published
     /// versions its changes list, begins their new ones, activates its
-    /// plan, sets and clears its records, and removes the staged refreshes
-    /// it applies and those of every instance its plan removes. An epoch
-    /// with no changes still publishes. Refuses changes worked out against
-    /// another snapshot, a plan [`check_plan`] refuses against the streams
-    /// as they would be, records [`check_records`] refuses, and an applied
-    /// refresh that is not staged.
+    /// plan, sets and clears its records, removes the staged refreshes it
+    /// applies and those of every instance its plan removes, marks the
+    /// requests it applies applied and deletes their payloads, and adds the
+    /// epoch's [`EpochRecord`]. An epoch with no changes still publishes.
+    /// Refuses changes worked out against another snapshot, a plan
+    /// [`check_plan`] refuses against the streams as they would be, records
+    /// [`check_records`] refuses, an applied refresh that is not staged, and
+    /// requests [`check_through`] refuses.
     ///
     /// [`check_records`]: crate::check_records
+    /// [`check_through`]: crate::check_through
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()>;
 
     /// The plan active at `epoch`: the empty plan at epoch 0. Any published
@@ -245,6 +273,41 @@ pub trait Store: Send + Sync {
 
     /// Removes the staged refresh of `instance`, if it has one.
     fn discard(&self, instance: &InstanceId) -> Result<()>;
+
+    // The log
+
+    /// The last request appended, 0 for none.
+    fn accepted(&self) -> Result<Sequence>;
+
+    /// The last request a published epoch applied, 0 for none.
+    fn applied(&self) -> Result<Sequence>;
+
+    /// For each identity, the sequence of the request the store holds under
+    /// it, and that request's digest.
+    fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>>;
+
+    /// Appends `entries` in one transaction, numbered in order from the last
+    /// accepted sequence plus one, with `modules`. A module already held is
+    /// kept as it is. Then forgets the identities of applied requests more
+    /// than `keep` sequences before the last accepted one. Refuses what
+    /// [`check_append`] refuses, and appends nothing then. Returns the last
+    /// accepted sequence.
+    ///
+    /// [`check_append`]: crate::check_append
+    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence>;
+
+    /// The requests after `after` that no epoch has applied, at most
+    /// `limit`, in order.
+    fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>>;
+
+    /// The records of the epochs after `after`, at most `limit`, in order.
+    fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>>;
+
+    /// The epoch that applied each request, or `None` for one not applied.
+    fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>>;
+
+    /// The bytes of `module` at `digest`, if the store holds them.
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Vec<u8>>>;
 }
 
 /// Refuses a read as of `epoch` that is not published, or is before the

@@ -105,31 +105,8 @@ pub struct Epoch<'a> {
 }
 
 /// What [`refresh`] asks an epoch to do with an asynchronous instance's
-/// refresh.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Refresh {
-    /// Install the instance's complete staged refresh, with the
-    /// synchronous instances that read it, or none of it.
-    Apply(InstanceId),
-    /// Record that its refresh, pinned at `pinned`, failed.
-    Failed {
-        /// The instance.
-        instance: InstanceId,
-        /// The epoch the refresh read.
-        pinned: Number,
-        /// What failed: always [`RecordError::Failed`].
-        error: RecordError,
-    },
-}
-
-impl Refresh {
-    /// The instance refreshed.
-    pub fn instance(&self) -> &InstanceId {
-        match self {
-            Self::Apply(id) | Self::Failed { instance: id, .. } => id,
-        }
-    }
-}
+/// refresh, as the log carries it.
+pub use escapement_series::Refresh;
 
 impl<'a> Epoch<'a> {
     /// An epoch of source changes alone.
