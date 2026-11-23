@@ -18,13 +18,12 @@
 #![forbid(unsafe_code)]
 
 use escapement_exec::reference::{PerWindow, Raise, Reference};
-use escapement_exec::{Context, Executor, InputRow, Pool, Run, WindowRef};
+use escapement_exec::{Executor, Pool, Run};
 use escapement_geometry::{Interval, Window};
 use escapement_plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use escapement_repair::{Built, Epoch, Refresh, Settings, Timings, build_timed, publish, refresh};
-use escapement_series::batch::readings_rows;
 use escapement_series::view;
 use escapement_series::{Changes, Op, Publication, Store, StreamId, StreamInfo, StreamKind, Value};
 use escapement_store::{DAY, DuckStore, Options};
@@ -243,6 +242,20 @@ fn median(mut times: Vec<Duration>) -> Duration {
     times[times.len() / 2]
 }
 
+/// An executor that counts the runs it evaluates.
+struct Calls<'a> {
+    inner: &'a dyn Executor,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Executor for Calls<'_> {
+    fn evaluate(&self, run: &Run) -> escapement_exec::Result<escapement_exec::Attempt> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.evaluate(run)
+    }
+}
+
 /// One epoch's figures.
 struct Figures {
     time: Duration,
@@ -273,7 +286,6 @@ struct Bench {
     plan: Plan,
     /// The next live minute.
     now: i64,
-    runs: usize,
     rows: Vec<(String, String)>,
     notes: Vec<String>,
 }
@@ -570,82 +582,6 @@ fn times(figures: &[Figures]) -> Vec<Duration> {
     figures.iter().map(|f| f.time).collect()
 }
 
-/// The windows of `app0`'s instances at the newest bucket, and their rows,
-/// as one run would hold them.
-fn app0_run(bench: &Bench) -> Result<(Context, Vec<WindowRef>, Vec<InputRow>)> {
-    let context = Context::new(&bench.plan, "app0")?;
-    let anchor = T0 + (bench.now - T0 - MINUTE) / (15 * MINUTE) * (15 * MINUTE);
-    let n = bench.store.published()?;
-    let (mut windows, mut rows) = (Vec::new(), Vec::new());
-    for (id, _) in bench
-        .plan
-        .instances
-        .iter()
-        .filter(|(id, _)| id.template == "app0")
-    {
-        windows.push(WindowRef::new(&id.key, anchor));
-        let streams: Vec<String> = bench
-            .plan
-            .bindings_of(id)
-            .map(|b| b.stream.clone())
-            .collect();
-        let refs: Vec<&str> = streams.iter().map(String::as_str).collect();
-        let ids = bench.store.stream_ids(&refs)?;
-        let requests: Vec<(StreamId, Interval)> = ids
-            .iter()
-            .flatten()
-            .map(|s| (*s, Interval::new(anchor, anchor + 15 * MINUTE)))
-            .collect();
-        for r in readings_rows(&bench.store.range(n, &requests)?)? {
-            let k = ids
-                .iter()
-                .position(|s| *s == Some(r.stream))
-                .expect("a bound stream");
-            rows.push(InputRow {
-                instance: id.key.clone(),
-                role: "x".into(),
-                stream: streams[k].clone(),
-                time: r.time,
-                value: match r.value {
-                    Value::Number(x) => escapement_exec::Value::Number(x),
-                    Value::Text(t) => escapement_exec::Value::Text(t),
-                },
-            });
-        }
-    }
-    Ok((context, windows, rows))
-}
-
-/// One run of `app0`'s 30 windows against 30 runs of one each.
-fn sharing(bench: &mut Bench, executor: &dyn Executor, name: &str) -> Result<()> {
-    let (context, windows, rows) = app0_run(bench)?;
-    let mut shared = Vec::new();
-    let mut alone = Vec::new();
-    for k in 0..=bench.runs {
-        let started = Instant::now();
-        escapement_exec::run(executor, &Run::new(&context, windows.clone(), &rows, &[]))?;
-        let one = started.elapsed();
-        let started = Instant::now();
-        for w in &windows {
-            let mine: Vec<InputRow> = rows
-                .iter()
-                .filter(|r| r.instance == w.instance)
-                .cloned()
-                .collect();
-            escapement_exec::run(executor, &Run::new(&context, vec![w.clone()], &mine, &[]))?;
-        }
-        if k > 0 {
-            shared.push(one);
-            alone.push(started.elapsed());
-        }
-    }
-    bench.put(
-        &format!("30 windows of one template, {name}: one run, or 30"),
-        format!("{} / {}", show(median(shared)), show(median(alone))),
-    );
-    Ok(())
-}
-
 /// One `range` call with every interval of a read against one call a
 /// stream, for 3 streams over `span`.
 fn range_plans(bench: &mut Bench, label: &str, span: Interval) -> Result<()> {
@@ -690,7 +626,6 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
         reference: Reference::new().per_window(MODULE, "mean", mean()),
         settings,
         plan: Plan::default(),
-        runs,
         rows: Vec::new(),
         notes: Vec::new(),
     };
@@ -725,21 +660,37 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
     let live = bench.live(&reference, false, runs.max(10), &settings)?;
     bench.put("A live epoch: 224 new readings", summary(times(&live)));
     bench.put("  its parts, summed over threads (medians)", parts(&live));
-    bench.put(
-        "  windows and runs",
-        format!("{} windows, {} runs", live[0].windows, live[0].runs),
-    );
     {
         let ops = bench.live_ops(false);
         let counting = Counting::new(&bench.store);
+        let calls = Calls {
+            inner: &reference,
+            calls: Default::default(),
+        };
         let mut changes = Changes::new(counting.published()?);
         view::apply(&counting, &mut changes, &ops)?;
-        let built =
-            escapement_repair::build(&counting, &reference, &settings, Epoch::new(changes))?;
-        let calls = counting.summary();
+        let built = escapement_repair::build(&counting, &calls, &settings, Epoch::new(changes))?;
+        let store_calls = counting.summary();
         publish(&bench.store, &built, None)?;
-        bench.put("  its store calls", calls);
+        let windows: usize = built
+            .report
+            .instances
+            .values()
+            .map(|r| r.evaluated.len())
+            .sum();
+        bench.put(
+            "  windows, and runs evaluated",
+            format!("{windows} windows, {} runs", calls.calls.into_inner()),
+        );
+        bench.put("  its store calls", store_calls);
     }
+    let unshared = Settings {
+        share_runs: false,
+        ..settings
+    };
+    let alone = bench.live(&reference, false, runs.max(10), &unshared)?;
+    bench.put("  with runs not shared", summary(times(&alone)));
+    bench.put("  its parts, summed over threads (medians)", parts(&alone));
     let revised = bench.live(&reference, true, runs.max(10), &settings)?;
     bench.put(
         "A live epoch with half of them revisions",
@@ -941,7 +892,6 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
         Interval::new(end - 15 * MINUTE, end),
     )?;
     range_plans(&mut bench, "90 days", Interval::new(T0, end))?;
-    sharing(&mut bench, &reference, "reference")?;
 
     // The live epoch through Python.
     if let Some((pool, _)) = &pool {
@@ -951,7 +901,9 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
             summary(times(&live)),
         );
         bench.put("  its parts, summed over threads (medians)", parts(&live));
-        sharing(&mut bench, pool, "Python pool")?;
+        let alone = bench.live(pool, false, runs.max(10), &unshared)?;
+        bench.put("  with runs not shared", summary(times(&alone)));
+        bench.put("  its parts, summed over threads (medians)", parts(&alone));
     }
     Ok(bench)
 }

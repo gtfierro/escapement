@@ -9,7 +9,7 @@ use escapement_plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use escapement_repair::testing::{
-    Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
+    Counting, Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
 };
 use escapement_repair::{Built, Epoch, Limits, Refresh, Refreshed, Settings, Status, refresh};
 use escapement_series::{MemoryStore, Record, RecordError, Store, Value};
@@ -657,4 +657,108 @@ fn a_failure_overtaken_by_a_change_is_tried_again() {
     case.apply(request);
     assert_eq!(case.record(&avg).unwrap().error, None);
     case.maintained();
+}
+
+/// `avg/a`, `avg/b` and `avg/c` read `src:0`, `src:1` and `src:2`, and
+/// `alarm/a` reads `avg/a`'s output.
+fn three() -> (Plan, [InstanceId; 3]) {
+    let (mut plan, a, _) = chain();
+    let b = add(&mut plan, "avg", "b", &["src:1"]);
+    let c = add(&mut plan, "avg", "c", &["src:2"]);
+    plan.validate().unwrap();
+    (plan, [a, b, c])
+}
+
+/// The same history built with runs shared and not: what each built, and
+/// how many runs each executor was asked to evaluate.
+fn shared_and_not(
+    function: PerWindow,
+    plan: &Plan,
+    history: &[Vec<Write>],
+) -> [(Vec<Built>, usize); 2] {
+    [true, false].map(|share| {
+        let store = MemoryStore::new();
+        sources(&store);
+        let functions = Reference::new().per_window(MODULE, "mean", function.clone());
+        let executor = Counting::new(&functions);
+        let settings = Settings {
+            share_runs: share,
+            ..Settings::default()
+        };
+        let builts = history
+            .iter()
+            .enumerate()
+            .map(|(k, writes)| {
+                let mut e = Epoch::new(changes(&store, writes));
+                if k == 0 {
+                    e = e.activating(plan);
+                }
+                epoch(&store, &executor, &settings, e).unwrap().0
+            })
+            .collect();
+        (builts, executor.calls())
+    })
+}
+
+/// Instances of one template at one depth of the DAG share a run when
+/// each needs one, and build what they build alone, work included.
+#[test]
+fn instances_of_a_template_share_runs() {
+    let (plan, _) = three();
+    let history = [
+        every_five(&[0, 1, 2]),
+        vec![
+            Write::Put(0, 5, Value::Number(2.0)),
+            Write::Put(1, 5, Value::Number(2.0)),
+            Write::Put(2, 5, Value::Number(2.0)),
+        ],
+    ];
+    let [(shared, shared_calls), (alone, alone_calls)] = shared_and_not(mean(), &plan, &history);
+    assert_eq!(shared, alone);
+    // Each epoch: one run of `avg`'s three instances and one of `alarm`'s,
+    // against one run each.
+    assert_eq!((shared_calls, alone_calls), (4, 8));
+}
+
+/// In a shared run, a raise is its instance's, and a crash is pinned on
+/// its instance and tried again alone: each comes to what it would alone.
+#[test]
+fn a_failure_in_a_shared_run_is_only_its_instance_s() {
+    let (plan, [a, b, c]) = three();
+    let plan = with(&plan, &b, "raise_in", Some(Json::from([20, 40])));
+    let plan = with(&plan, &c, "crash", Some(Json::from(true)));
+    let crashing: PerWindow = {
+        let mean = mean();
+        Arc::new(move |call| {
+            if call.parameters.contains_key("crash") {
+                return Err(Raise::Run(Failure::new(FailureKind::Crashed, "crashed")));
+            }
+            mean(call)
+        })
+    };
+    let history = [
+        every_five(&[0, 1, 2]),
+        vec![Write::Put(0, 5, Value::Number(2.0))],
+    ];
+    let [(shared, _), (alone, _)] = shared_and_not(crashing, &plan, &history);
+    assert_eq!(shared, alone);
+    let first = &shared[0];
+    assert_eq!(status(first, &a), Status::Evaluated);
+    assert_eq!(status(first, &b), Status::Failed);
+    assert_eq!(
+        (status(first, &c), first.report.instances[&c].runs),
+        (Status::Failed, 2)
+    );
+    match &first.records[&b].as_ref().unwrap().error {
+        Some(RecordError::Failed { kind, windows, .. }) => {
+            assert_eq!(kind, "raised");
+            assert_eq!(
+                windows,
+                &[Interval::point(20), Interval::point(30)]
+                    .into_iter()
+                    .collect()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }

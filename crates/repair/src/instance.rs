@@ -140,13 +140,14 @@ impl Shared<'_> {
 }
 
 /// `id`'s turn in the epoch: `held` when a synchronous instance it reads
-/// has a record, `changes` the epoch so far on the streams it touches.
-pub(crate) fn visit(
-    shared: &Shared,
-    id: &InstanceId,
+/// has a record, `changes` the epoch so far on the streams it touches. It
+/// may stop at its one run, for the scheduler to share.
+pub(crate) fn begin<'a>(
+    shared: &'a Shared<'a>,
+    id: &'a InstanceId,
     held: bool,
     changes: Changes,
-) -> Result<Visited> {
+) -> Result<Begun<'a>> {
     let template = &shared.plan.templates[&id.template];
     let record = shared.records.get(id);
     let (reflects, definition) = shared.cut(id);
@@ -158,7 +159,7 @@ pub(crate) fn visit(
     };
     if template.freshness == Freshness::Asynchronous {
         let work = Work::new(shared, id, template, changes, reflects, definition)?;
-        return work.asynchronous(record);
+        return Ok(Begun::Done(work.asynchronous(record)?));
     }
     if held {
         let record = record.cloned().unwrap_or(Record {
@@ -166,10 +167,10 @@ pub(crate) fn visit(
             reflects,
             error: None,
         });
-        return Ok(Visited {
+        return Ok(Begun::Done(Visited {
             record: Some(record),
             ..unchanged(Status::Held)
-        });
+        }));
     }
     let work = Work::new(shared, id, template, changes, reflects, definition)?;
     if let Some(Record {
@@ -178,7 +179,7 @@ pub(crate) fn visit(
     }) = record
         && !work.due(windows, shared.base)?
     {
-        return Ok(unchanged(Status::Kept));
+        return Ok(Begun::Done(unchanged(Status::Kept)));
     }
     work.bring()
 }
@@ -974,13 +975,9 @@ impl<'a> Work<'a> {
         (end, input)
     }
 
-    /// Evaluates one run, retrying a crash or a timeout once. The anchors
-    /// evaluated, and the output rows; or why the instance stops.
-    fn evaluate(
-        &mut self,
-        windows: Vec<WindowRef>,
-        rows: &[InputRow],
-    ) -> Result<Stopped<(Vec<Time>, Vec<OutputRow>)>> {
+    /// Evaluates one run alone, retrying a crash or a timeout once. The
+    /// anchors evaluated, and the output rows; or why the instance stops.
+    fn evaluate(&mut self, windows: Vec<WindowRef>, rows: &[InputRow]) -> Result<Step> {
         let stored = if self.own.is_empty() {
             Vec::new()
         } else {
@@ -992,48 +989,60 @@ impl<'a> Work<'a> {
             let result = escapement_exec::run(self.shared.executor, &run);
             self.shared.clock.add(Part::Executor, started);
             let result = result?;
-            self.report.runs += 1;
-            self.report.input_rows += rows.len() as u64;
-            match result.instances.get(&self.id.key) {
-                Some(Outcome::Done { evaluated }) => {
-                    let output = result.rows();
-                    self.report.output_rows += output.len() as u64;
-                    return Ok(Ok((evaluated.clone(), output)));
-                }
-                Some(Outcome::Failed {
-                    failure,
-                    windows: failed,
-                }) => {
-                    let retry =
-                        matches!(failure.kind, FailureKind::Crashed | FailureKind::TimedOut);
-                    if retry && !self.retried {
-                        self.retried = true;
-                        continue;
-                    }
-                    // Only a per-window function's raise or invalid output
-                    // names its windows; a vectorized call's names the run.
-                    let per_window = self.context.template().function.mode
-                        == escapement_plan::Mode::PerWindow
-                        && matches!(failure.kind, FailureKind::Raised | FailureKind::Invalid);
-                    let windows = if per_window && !failed.is_empty() {
-                        anchors::points(failed.iter().copied())
-                    } else {
-                        self.range.into()
-                    };
-                    return Ok(Err(Stop {
-                        kind: kind_name(failure.kind),
-                        message: failure.message.clone(),
-                        windows,
-                        named: per_window,
-                    }));
-                }
-                None => {
-                    return Err(Error::Invalid(format!(
-                        "the run's result has no outcome for {}",
-                        self.id
-                    )));
-                }
+            let outcome = result.instances.get(&self.id.key);
+            if let Some(step) = self.answer(outcome, result.rows(), rows.len())? {
+                return Ok(step);
             }
+        }
+    }
+
+    /// What a run's `outcome` for the instance, with its `output` rows,
+    /// comes to: the anchors evaluated and the output, or why the instance
+    /// stops; `None` for a crash or a timeout to try again, once. `rows` is
+    /// how many input rows the run had of the instance's.
+    fn answer(
+        &mut self,
+        outcome: Option<&Outcome>,
+        output: Vec<OutputRow>,
+        rows: usize,
+    ) -> Result<Option<Step>> {
+        self.report.runs += 1;
+        self.report.input_rows += rows as u64;
+        match outcome {
+            Some(Outcome::Done { evaluated }) => {
+                self.report.output_rows += output.len() as u64;
+                Ok(Some(Ok((evaluated.clone(), output))))
+            }
+            Some(Outcome::Failed {
+                failure,
+                windows: failed,
+            }) => {
+                let retry = matches!(failure.kind, FailureKind::Crashed | FailureKind::TimedOut);
+                if retry && !self.retried {
+                    self.retried = true;
+                    return Ok(None);
+                }
+                // Only a per-window function's raise or invalid output
+                // names its windows; a vectorized call's names the run.
+                let per_window = self.context.template().function.mode
+                    == escapement_plan::Mode::PerWindow
+                    && matches!(failure.kind, FailureKind::Raised | FailureKind::Invalid);
+                let windows = if per_window && !failed.is_empty() {
+                    anchors::points(failed.iter().copied())
+                } else {
+                    self.range.into()
+                };
+                Ok(Some(Err(Stop {
+                    kind: kind_name(failure.kind),
+                    message: failure.message.clone(),
+                    windows,
+                    named: per_window,
+                })))
+            }
+            None => Err(Error::Invalid(format!(
+                "the run's result has no outcome for {}",
+                self.id
+            ))),
         }
     }
 
@@ -1046,21 +1055,59 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Brings the instance from its cut to the epoch being built.
-    fn bring(mut self) -> Result<Visited> {
-        let record = self.shared.records.get(self.id).cloned();
+    /// Brings the instance from its cut to the epoch being built, or, when
+    /// its dirty windows fit in one run, as far as that run, for the
+    /// scheduler to share with others of its template.
+    fn bring(mut self) -> Result<Begun<'a>> {
         let dirty = self.dirty(self.reflects)?;
         let whole = dirty.is_none();
         let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
         if dirty.is_empty() {
-            return Ok(Visited {
+            return Ok(Begun::Done(Visited {
                 changes: None,
                 owned: BTreeSet::new(),
                 record: None,
                 report: InstanceReport::new(Status::Current),
-            });
+            }));
         }
-        match self.evaluate_dirty(whole, &dirty)? {
+        let prepared = match self.prepare(whole, &dirty)? {
+            Ok(p) => p,
+            Err(stop) => return Ok(Begun::Done(self.finish(Err(stop), dirty)?)),
+        };
+        let first = prepared.next(prepared.start);
+        let first = match first {
+            Some(start) => {
+                let (end, input) = self.take(&prepared.exists, start, &prepared.rows);
+                if prepared.next(end).is_none() {
+                    let windows = self.windows(&prepared.exists[start..end], &prepared.pending);
+                    let stored = if self.own.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.stored(&windows)?
+                    };
+                    return Ok(Begun::Run(Pending {
+                        work: self,
+                        rows: input.len(),
+                        input,
+                        stored,
+                        windows,
+                        prepared,
+                        start,
+                        end,
+                        dirty,
+                    }));
+                }
+                Some((start, end, input))
+            }
+            None => None,
+        };
+        let stopped = self.runs(prepared, first)?;
+        Ok(Begun::Done(self.finish(stopped, dirty)?))
+    }
+
+    /// The instance's turn, from how its work stopped, if it did.
+    fn finish(mut self, stopped: Stopped<()>, dirty: IntervalSet) -> Result<Visited> {
+        match stopped {
             Ok(()) => {
                 let owned = self.shared.owned(self.id)?;
                 let changes = self.changes.restrict(&owned);
@@ -1074,7 +1121,7 @@ impl<'a> Work<'a> {
             }
             Err(stop) => {
                 let error = stop.error(dirty);
-                let record = match record {
+                let record = match self.shared.records.get(self.id).cloned() {
                     Some(r) => Record {
                         error: Some(error),
                         ..r
@@ -1138,6 +1185,16 @@ impl<'a> Work<'a> {
     }
 
     fn evaluate_dirty(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<()>> {
+        match self.prepare(whole, dirty)? {
+            Ok(prepared) => self.runs(prepared, None),
+            Err(stop) => Ok(Err(stop)),
+        }
+    }
+
+    /// Everything before the runs: the windows that exist and the rows
+    /// they read, the limits that can be checked before any call, and the
+    /// retraction of what no longer exists.
+    fn prepare(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<Prepared>> {
         let own = !self.own.is_empty();
         // An instance that reads its own output sends every window from its
         // first dirty one, so that its runs carry changes forward.
@@ -1223,78 +1280,141 @@ impl<'a> Work<'a> {
         if own && !whole {
             pending = pending.union(&self.carry(UNBOUNDED_START)?);
         }
+        Ok(Ok(Prepared {
+            exists,
+            rows,
+            start,
+            pending,
+        }))
+    }
 
-        // After a window raises, an instance that does not read its own
-        // output goes on through its runs, discarding their output, so that
-        // the record names every window that raises however the runs fall.
-        let mut raised: Option<Stop> = None;
-        let mut i = start;
+    /// The run of the windows at `anchors`.
+    fn windows(&self, anchors: &[Time], pending: &IntervalSet) -> Vec<WindowRef> {
+        let own = !self.own.is_empty();
+        anchors
+            .iter()
+            .map(|&t| WindowRef {
+                direct: !own || pending.contains(t),
+                ..WindowRef::new(&self.id.key, t)
+            })
+            .collect()
+    }
+
+    /// Every run, one after another, from `prepared`'s start; `first`, the
+    /// first run's (start, end, input rows), when already taken.
+    fn runs(
+        &mut self,
+        prepared: Prepared,
+        first: Option<(usize, usize, Vec<InputRow>)>,
+    ) -> Result<Stopped<()>> {
+        let Prepared {
+            exists,
+            rows,
+            start,
+            mut pending,
+        } = prepared;
+        self.runs_from(&exists, &rows, start, &mut pending, None, first)
+    }
+
+    /// The runs from window `i` of `exists`, after a raise if `raised`.
+    fn runs_from(
+        &mut self,
+        exists: &[Time],
+        rows: &Rows,
+        mut i: usize,
+        pending: &mut IntervalSet,
+        mut raised: Option<Stop>,
+        mut first: Option<(usize, usize, Vec<InputRow>)>,
+    ) -> Result<Stopped<()>> {
         while let Some(start) = (i..exists.len()).find(|&j| pending.contains(exists[j])) {
-            let (end, input) = self.take(&exists, start, &rows);
-            let windows: Vec<WindowRef> = exists[start..end]
-                .iter()
-                .map(|&t| WindowRef {
-                    direct: !own || pending.contains(t),
-                    ..WindowRef::new(&self.id.key, t)
-                })
-                .collect();
-            let (evaluated, output) = match (self.evaluate(windows, &input)?, &mut raised) {
-                (Ok(_), Some(_)) => {
-                    i = end;
-                    continue;
-                }
-                (Ok(done), None) => done,
-                (Err(stop), raised) if stop.named && !own => {
-                    match raised {
-                        Some(first) => first.windows = first.windows.union(&stop.windows),
-                        None => *raised = Some(stop),
-                    }
-                    i = end;
-                    continue;
-                }
-                (Err(stop), _) => return Ok(Err(stop)),
+            let (end, input) = match first.take() {
+                Some((s, end, input)) if s == start => (end, input),
+                _ => self.take(exists, start, rows),
             };
-            let mut ops = Vec::new();
-            let mut bodies = IntervalSet::new();
-            for &t in &evaluated {
-                let body = self.window.body(t);
-                bodies.insert(body);
-                for stream in self.output_streams() {
-                    ops.push(Op::Delete {
-                        stream,
-                        interval: body,
-                    });
-                }
-            }
-            let rows: Vec<Reading> = output
-                .into_iter()
-                .map(|row| Reading {
-                    stream: self.outputs[&row.port],
-                    time: row.time,
-                    value: to_series(row.value),
-                })
-                .collect();
-            ops.extend(rows.iter().map(|r| Op::Put {
-                stream: r.stream,
-                time: r.time,
-                value: r.value.clone(),
-            }));
-            self.apply(&ops)?;
-            if let Some(stage) = &mut self.stage {
-                stage.region = stage.region.union(&bodies);
-                stage.finished = exists[end - 1].saturating_add(1);
-                self.staged(&rows)?;
-            }
-            self.report.evaluated.extend(evaluated);
-            if own {
-                let last = exists[end - 1];
-                pending = pending.union(&self.carry(last)?);
+            let windows = self.windows(&exists[start..end], pending);
+            let step = self.evaluate(windows, &input)?;
+            if let Some(stop) = self.absorb(exists, end, step, &mut raised, pending)? {
+                return Ok(Err(stop));
             }
             i = end;
         }
+        self.conclude(raised)
+    }
+
+    /// Takes the step of the run of `exists[..end]`'s last windows into the
+    /// epoch: its output applied, and staged when refreshing. `Some` when
+    /// the instance stops now.
+    ///
+    /// After a window raises, an instance that does not read its own output
+    /// goes on through its runs, discarding their output, so that the
+    /// record names every window that raises however the runs fall.
+    fn absorb(
+        &mut self,
+        exists: &[Time],
+        end: usize,
+        step: Step,
+        raised: &mut Option<Stop>,
+        pending: &mut IntervalSet,
+    ) -> Result<Option<Stop>> {
+        let own = !self.own.is_empty();
+        let (evaluated, output) = match (step, &mut *raised) {
+            (Ok(_), Some(_)) => return Ok(None),
+            (Ok(done), None) => done,
+            (Err(stop), raised) if stop.named && !own => {
+                match raised {
+                    Some(first) => first.windows = first.windows.union(&stop.windows),
+                    None => *raised = Some(stop),
+                }
+                return Ok(None);
+            }
+            (Err(stop), _) => return Ok(Some(stop)),
+        };
+        let mut ops = Vec::new();
+        let mut bodies = IntervalSet::new();
+        for &t in &evaluated {
+            let body = self.window.body(t);
+            bodies.insert(body);
+            for stream in self.output_streams() {
+                ops.push(Op::Delete {
+                    stream,
+                    interval: body,
+                });
+            }
+        }
+        let rows: Vec<Reading> = output
+            .into_iter()
+            .map(|row| Reading {
+                stream: self.outputs[&row.port],
+                time: row.time,
+                value: to_series(row.value),
+            })
+            .collect();
+        ops.extend(rows.iter().map(|r| Op::Put {
+            stream: r.stream,
+            time: r.time,
+            value: r.value.clone(),
+        }));
+        self.apply(&ops)?;
+        if let Some(stage) = &mut self.stage {
+            stage.region = stage.region.union(&bodies);
+            stage.finished = exists[end - 1].saturating_add(1);
+            self.staged(&rows)?;
+        }
+        self.report.evaluated.extend(evaluated);
+        if own {
+            let last = exists[end - 1];
+            *pending = pending.union(&self.carry(last)?);
+        }
+        Ok(None)
+    }
+
+    /// After the last run: the first raise, the output limit, and a
+    /// refresh's progress staged as finished.
+    fn conclude(&mut self, raised: Option<Stop>) -> Result<Stopped<()>> {
         if let Some(stop) = raised {
             return Ok(Err(stop));
         }
+        let limits = self.shared.settings.limits;
         if self.report.output_rows > limits.output_rows {
             return Ok(Err(self.limit("output_rows", limits.output_rows)));
         }
@@ -1303,6 +1423,115 @@ impl<'a> Work<'a> {
             self.staged(&[])?;
         }
         Ok(Ok(()))
+    }
+}
+
+/// One run's step for an instance: the anchors evaluated and the output
+/// rows, or why the instance stops.
+type Step = Stopped<(Vec<Time>, Vec<OutputRow>)>;
+
+/// An instance's windows that exist and the rows they read, ready for its
+/// runs: those from `start` of the windows in `pending`.
+struct Prepared {
+    exists: Vec<Time>,
+    rows: Rows,
+    start: usize,
+    pending: IntervalSet,
+}
+
+impl Prepared {
+    /// The first window at or after `i` that a run evaluates.
+    fn next(&self, i: usize) -> Option<usize> {
+        (i..self.exists.len()).find(|&j| self.pending.contains(self.exists[j]))
+    }
+}
+
+/// How far an instance's turn got.
+// Each lives only until its group's runs are made.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Begun<'a> {
+    Done(Visited),
+    /// Waiting for its one run, which the scheduler may share.
+    Run(Pending<'a>),
+}
+
+/// An instance waiting for its one run.
+pub(crate) struct Pending<'a> {
+    work: Work<'a>,
+    prepared: Prepared,
+    start: usize,
+    end: usize,
+    windows: Vec<WindowRef>,
+    input: Vec<InputRow>,
+    /// For an instance that reads its own output, the stored rows the run
+    /// needs of it.
+    stored: Vec<OutputRow>,
+    /// How many input rows the run has of the instance's.
+    rows: usize,
+    dirty: IntervalSet,
+}
+
+impl<'a> Pending<'a> {
+    pub fn context(&self) -> &'a Context {
+        self.work.context
+    }
+
+    pub fn key(&self) -> &str {
+        &self.work.id.key
+    }
+
+    /// How many input rows the run has of the instance's.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn windows(&self) -> &[WindowRef] {
+        &self.windows
+    }
+
+    /// The run's input rows and stored rows of the instance's, which are
+    /// left out of it.
+    pub fn take_input(&mut self) -> (Vec<InputRow>, Vec<OutputRow>) {
+        (
+            std::mem::take(&mut self.input),
+            std::mem::take(&mut self.stored),
+        )
+    }
+
+    /// The instance's turn, from the `outcome` of the run it was in and its
+    /// `output` rows. A crash or a timeout is tried again in a run alone,
+    /// and an instance that reads its own output and carries a change past
+    /// the run's windows goes on alone.
+    pub fn finish(self, outcome: Option<&Outcome>, output: Vec<OutputRow>) -> Result<Visited> {
+        let Self {
+            mut work,
+            prepared,
+            start,
+            end,
+            windows,
+            rows,
+            dirty,
+            ..
+        } = self;
+        let step = match work.answer(outcome, output, rows)? {
+            Some(step) => step,
+            None => {
+                let (_, input) = work.take(&prepared.exists, start, &prepared.rows);
+                work.evaluate(windows, &input)?
+            }
+        };
+        let Prepared {
+            exists,
+            rows,
+            mut pending,
+            ..
+        } = prepared;
+        let mut raised = None;
+        let stopped = match work.absorb(&exists, end, step, &mut raised, &mut pending)? {
+            Some(stop) => Err(stop),
+            None => work.runs_from(&exists, &rows, end, &mut pending, raised, None)?,
+        };
+        work.finish(stopped, dirty)
     }
 }
 

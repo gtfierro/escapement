@@ -70,15 +70,21 @@ pub struct Settings {
     pub row_budget: usize,
     /// Threads building runs, reading and comparing.
     pub threads: usize,
+    /// Whether instances of one template at the same depth of the DAG
+    /// share runs: those whose dirty windows fit in one run. Sharing changes the work an epoch takes, never what it
+    /// builds.
+    pub share_runs: bool,
 }
 
 impl Default for Settings {
-    /// No limits, runs of up to 100,000 rows, and a thread for each core.
+    /// No limits, runs of up to 100,000 rows, shared, and a thread for
+    /// each core.
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             row_budget: 100_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
+            share_runs: true,
         }
     }
 }
