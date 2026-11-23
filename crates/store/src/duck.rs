@@ -2,8 +2,9 @@
 
 use crate::sql;
 use crate::{
-    Gate, LAYOUT, Names, Options, StoredBinding, active_at, binding_row, changed_sets,
-    instance_row, lock, mismatched, plan_changes, plan_moved, raced, stored_plan, template_row,
+    Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
+    instance_row, last_of_each, lock, mismatched, plan_changes, plan_moved, raced, record_row,
+    staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
@@ -12,13 +13,14 @@ use duckdb::{Connection, params};
 use escapement_series::batch::{
     EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, readings_schema, versions_schema,
 };
-use escapement_series::plan::{Plan, Rows};
+use escapement_series::plan::{InstanceId, Plan, Rows};
 use escapement_series::{
-    Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, Publication, RecordBatch, Result,
-    Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read, check_prune,
-    check_publish, check_read, check_versions,
+    Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, Publication, Reading, RecordBatch,
+    Records, Result, Staging, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read,
+    check_prune, check_publish, check_read, check_records, check_stage, check_versions,
+    intervals_text, unstaged,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +44,18 @@ CREATE TABLE bindings (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
                        role VARCHAR NOT NULL, stream INTEGER NOT NULL, valid_from BIGINT,
                        valid_to BIGINT, context VARCHAR NOT NULL, since BIGINT NOT NULL,
                        until BIGINT);
+-- Maintenance records, each row with the epoch that set it and the one that
+-- ended it. `error` is NULL for an instance that is only behind.
+CREATE TABLE maintenance (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
+                          definition VARCHAR NOT NULL, reflects BIGINT NOT NULL, error JSON,
+                          since BIGINT NOT NULL, until BIGINT);
+-- Staged refreshes: one row of progress per instance, and its rows.
+CREATE TABLE staging (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
+                      pinned BIGINT NOT NULL, definition VARCHAR NOT NULL,
+                      finished JSON NOT NULL, region JSON NOT NULL);
+CREATE TABLE staged (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
+                     stream INTEGER NOT NULL, event_time BIGINT NOT NULL, value DOUBLE,
+                     text VARCHAR);
 -- One row: the layout version, the published epoch and the retention point.
 CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
                           retention BIGINT NOT NULL);
@@ -304,6 +318,31 @@ impl DuckStore {
         f(&*self.reader()?)
     }
 
+    /// The progress of the staged refresh of `instance`, if any.
+    fn staging_of(&self, conn: &Connection, instance: &InstanceId) -> Result<Option<Staging>> {
+        let mut statement = conn
+            .prepare(
+                "SELECT pinned, definition, finished::VARCHAR, region::VARCHAR FROM staging \
+                 WHERE template = ? AND instance = ?",
+            )
+            .map_err(Error::backend)?;
+        let mut found = statement
+            .query(params![instance.template, instance.key])
+            .map_err(Error::backend)?;
+        match found.next().map_err(Error::backend)? {
+            Some(r) => {
+                let get = |i| r.get::<_, String>(i).map_err(Error::backend);
+                Ok(Some(staging_row(
+                    r.get(0).map_err(Error::backend)?,
+                    get(1)?,
+                    &get(2)?,
+                    &get(3)?,
+                )?))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// [`Store::publish`], calling `before_commit` inside the transaction
     /// just before it commits. An error from it aborts the publication.
     pub fn publish_with(
@@ -335,6 +374,7 @@ impl DuckStore {
         if let Some(plan) = publication.plan {
             write_plan(&tx, epoch, plan)?;
         }
+        write_records(&tx, epoch, publication)?;
         let altered = changes.streams();
         if !altered.is_empty() {
             let mut found = tx
@@ -598,6 +638,120 @@ fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// The records active at `epoch`.
+fn load_records(conn: &Connection, epoch: Epoch) -> Result<Records> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT template, instance, definition, reflects, error::VARCHAR FROM maintenance \
+             WHERE {}",
+            active_at(epoch)
+        ))
+        .map_err(Error::backend)?;
+    let mut found = statement.query([]).map_err(Error::backend)?;
+    let mut records = Records::new();
+    while let Some(r) = found.next().map_err(Error::backend)? {
+        let get = |i| r.get::<_, String>(i).map_err(Error::backend);
+        let error: Option<String> = r.get(4).map_err(Error::backend)?;
+        records.insert(
+            InstanceId::new(get(0)?, get(1)?),
+            record_row(get(2)?, r.get(3).map_err(Error::backend)?, error.as_deref())?,
+        );
+    }
+    Ok(records)
+}
+
+/// The instances with a staged refresh.
+fn staged_instances(conn: &Connection) -> Result<BTreeSet<InstanceId>> {
+    let mut statement = conn
+        .prepare("SELECT template, instance FROM staging")
+        .map_err(Error::backend)?;
+    let rows = statement
+        .query_map([], |r| {
+            Ok(InstanceId::new(
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+            ))
+        })
+        .map_err(Error::backend)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Error::backend)
+}
+
+/// Removes the staged refresh of `id`.
+fn remove_staged(conn: &Connection, id: &InstanceId) -> Result<()> {
+    for table in ["staging", "staged"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE template = ? AND instance = ?"),
+            params![id.template, id.key],
+        )
+        .map_err(Error::backend)?;
+    }
+    Ok(())
+}
+
+/// Sets and clears the publication's records at `epoch`, and removes the
+/// staged refreshes it applies or its plan's removals end. Runs after the
+/// plan is written.
+fn write_records(tx: &Connection, epoch: Epoch, publication: &Publication) -> Result<()> {
+    let e = bigint(epoch)?;
+    if !publication.records.is_empty() || publication.plan.is_some() {
+        let loaded;
+        let after = match publication.plan {
+            Some(plan) => plan,
+            None => {
+                loaded = load_plan(tx, epoch - 1, &names(tx)?)?;
+                &loaded
+            }
+        };
+        let before = load_records(tx, epoch - 1)?;
+        let changes = check_records(epoch, after, &before, publication.records)?;
+        let mut end = tx
+            .prepare(
+                "UPDATE maintenance SET until = ? WHERE template = ? AND instance = ? \
+                 AND until IS NULL",
+            )
+            .map_err(Error::backend)?;
+        for id in changes.keys().filter(|id| before.contains_key(*id)) {
+            match end
+                .execute(params![e, id.template, id.key])
+                .map_err(Error::backend)?
+            {
+                1 => {}
+                _ => return Err(plan_moved("maintenance")),
+            }
+        }
+        let none: Option<i64> = None;
+        let mut add = tx.appender("maintenance").map_err(Error::backend)?;
+        for (id, record) in changes
+            .iter()
+            .filter_map(|(id, change)| Some((id, change.as_ref()?)))
+        {
+            add.append_row(params![
+                id.template,
+                id.key,
+                record.definition,
+                bigint(record.reflects)?,
+                record.error.as_ref().map(|e| e.to_text()),
+                e,
+                none
+            ])
+            .map_err(Error::backend)?;
+        }
+        add.flush().map_err(Error::backend)?;
+    }
+    if !publication.applied.is_empty() || publication.plan.is_some() {
+        let removed = unstaged(
+            publication.applied,
+            publication.plan,
+            &staged_instances(tx)?,
+        )?;
+        for id in &removed {
+            remove_staged(tx, id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Adds `streams`, refusing an id or name already taken.
 fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
     if streams.is_empty() {
@@ -840,6 +994,140 @@ impl Store for DuckStore {
         check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
         let conn = self.reader()?;
         load_plan(&conn, epoch, &names(&conn)?)
+    }
+
+    fn maintenance(&self, epoch: Epoch) -> Result<Records> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        load_records(&*self.reader()?, epoch)
+    }
+
+    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT template, instance, pinned, definition, finished::VARCHAR, \
+                 region::VARCHAR FROM staging",
+            )
+            .map_err(Error::backend)?;
+        let mut found = statement.query([]).map_err(Error::backend)?;
+        let mut out = BTreeMap::new();
+        while let Some(r) = found.next().map_err(Error::backend)? {
+            let get = |i| r.get::<_, String>(i).map_err(Error::backend);
+            out.insert(
+                InstanceId::new(get(0)?, get(1)?),
+                staging_row(
+                    r.get(2).map_err(Error::backend)?,
+                    get(3)?,
+                    &get(4)?,
+                    &get(5)?,
+                )?,
+            );
+        }
+        Ok(out)
+    }
+
+    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT stream::UINTEGER, event_time, value, text FROM staged \
+                 WHERE template = ? AND instance = ? ORDER BY stream, event_time",
+            )
+            .map_err(Error::backend)?;
+        let batches: Vec<RecordBatch> = statement
+            .query_arrow(params![instance.template, instance.key])
+            .map_err(Error::backend)?
+            .collect();
+        let schema = readings_schema();
+        let Some(first) = batches.first() else {
+            return Ok(RecordBatch::new_empty(schema));
+        };
+        let whole = concat_batches(&first.schema(), &batches).map_err(Error::backend)?;
+        RecordBatch::try_new(schema, whole.columns().to_vec()).map_err(|e| {
+            Error::Invalid(format!("DuckDB returned columns of unexpected types: {e}"))
+        })
+    }
+
+    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
+        let mut conn = lock(&self.owner);
+        let published = self.published.load(Ordering::Acquire);
+        let tx = conn.transaction().map_err(Error::backend)?;
+        let names = names(&tx)?;
+        let plan = load_plan(&tx, published, &names)?;
+        let existing = self.staging_of(&tx, instance)?;
+        check_stage(
+            instance,
+            staging,
+            rows,
+            &plan,
+            published,
+            existing.as_ref(),
+            |name| names.stream_id(name),
+        )?;
+        let (finished, region) = (
+            intervals_text(&staging.finished),
+            intervals_text(&staging.region),
+        );
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE staging SET finished = ?, region = ? WHERE template = ? AND instance = ?",
+                params![finished, region, instance.template, instance.key],
+            )
+            .map_err(Error::backend)?;
+        } else {
+            tx.execute(
+                "INSERT INTO staging VALUES (?, ?, ?, ?, ?, ?)",
+                params![
+                    instance.template,
+                    instance.key,
+                    bigint(staging.pinned)?,
+                    staging.definition,
+                    finished,
+                    region
+                ],
+            )
+            .map_err(Error::backend)?;
+        }
+        if !rows.is_empty() {
+            tx.execute_batch("DELETE FROM began")
+                .map_err(Error::backend)?;
+            {
+                let mut began = tx
+                    .appender_to_catalog_and_db("began", "temp", "main")
+                    .map_err(Error::backend)?;
+                for (key, value) in last_of_each(rows) {
+                    began
+                        .append_row(params![
+                            key.stream.0,
+                            key.time,
+                            value.as_number(),
+                            value.as_text()
+                        ])
+                        .map_err(Error::backend)?;
+                }
+                began.flush().map_err(Error::backend)?;
+            }
+            tx.execute(
+                "DELETE FROM staged USING began b WHERE staged.template = ? \
+                 AND staged.instance = ? AND staged.stream = b.stream \
+                 AND staged.event_time = b.event_time",
+                params![instance.template, instance.key],
+            )
+            .map_err(Error::backend)?;
+            tx.execute(
+                "INSERT INTO staged SELECT ?, ?, stream, event_time, value, text FROM began",
+                params![instance.template, instance.key],
+            )
+            .map_err(Error::backend)?;
+        }
+        tx.commit().map_err(Error::backend)
+    }
+
+    fn discard(&self, instance: &InstanceId) -> Result<()> {
+        let mut conn = lock(&self.owner);
+        let tx = conn.transaction().map_err(Error::backend)?;
+        remove_staged(&tx, instance)?;
+        tx.commit().map_err(Error::backend)
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

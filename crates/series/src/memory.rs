@@ -4,6 +4,9 @@ use crate::batch::{
     EdgeRow, Extent, Reading, Version, edges_batch, extent_batch, readings_batch, versions_batch,
 };
 use crate::error::{Error, Result};
+use crate::maintenance::{
+    Record, RecordChanges, Records, Staging, check_records, check_stage, unstaged,
+};
 use crate::store::{
     Edge, End, Publication, Store, changed_from_touched, check_feed, check_plan, check_plan_read,
     check_prune, check_publish, check_read, check_versions,
@@ -11,7 +14,7 @@ use crate::store::{
 use crate::types::{Epoch, Key, StreamId, StreamInfo, Value};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet};
-use escapement_plan::{BindingRow, InstanceRow, Plan, Rows, TemplateRow, compare};
+use escapement_plan::{BindingRow, InstanceId, InstanceRow, Plan, Rows, TemplateRow, compare};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
@@ -109,6 +112,10 @@ struct Inner {
     /// Each key's versions, oldest first.
     versions: BTreeMap<Key, Vec<Held>>,
     plan: PlanHistory,
+    /// Each instance's records, oldest first.
+    records: BTreeMap<InstanceId, Vec<Dated<Record>>>,
+    /// Each staged refresh and its rows.
+    staging: BTreeMap<InstanceId, (Staging, BTreeMap<Key, Value>)>,
 }
 
 impl Inner {
@@ -140,6 +147,22 @@ impl Inner {
                 })
             })
             .collect()
+    }
+
+    fn records_at(&self, epoch: Epoch) -> Records {
+        self.records
+            .iter()
+            .filter_map(|(id, held)| {
+                let r = held
+                    .iter()
+                    .find(|r| r.since <= epoch && r.until.is_none_or(|u| u > epoch))?;
+                Some((id.clone(), r.row.clone()))
+            })
+            .collect()
+    }
+
+    fn stream_id(&self, name: &str) -> Option<StreamId> {
+        self.streams.values().find(|s| s.name == name).map(|s| s.id)
     }
 
     fn all_streams(&self) -> BTreeSet<StreamId> {
@@ -356,6 +379,7 @@ impl Store for MemoryStore {
                 )));
             }
         }
+        let active = inner.plan_at(inner.published)?;
         let plan_rows = match publication.plan {
             Some(plan) => {
                 let kinds: BTreeMap<&str, crate::StreamKind> = inner
@@ -365,13 +389,29 @@ impl Store for MemoryStore {
                     .map(|s| (s.name.as_str(), s.kind))
                     .collect();
                 check_plan(plan, |name| kinds.get(name).copied())?;
-                let c = compare(&inner.plan_at(inner.published)?, plan);
+                let c = compare(&active, plan);
                 Some((c.ended, c.added))
             }
             None => None,
         };
+        let after = publication.plan.unwrap_or(&active);
+        let records = check_records(
+            epoch,
+            after,
+            &inner.records_at(inner.published),
+            publication.records,
+        )?;
+        let removed = unstaged(
+            publication.applied,
+            publication.plan,
+            &inner.staging.keys().cloned().collect(),
+        )?;
         if let Some((ended, added)) = &plan_rows {
             inner.plan.apply(epoch, ended, added);
+        }
+        apply_records(&mut inner.records, epoch, &records);
+        for id in &removed {
+            inner.staging.remove(id);
         }
         for s in streams {
             inner.streams.insert(s.id, s.clone());
@@ -399,6 +439,64 @@ impl Store for MemoryStore {
         inner.plan_at(epoch)
     }
 
+    fn maintenance(&self, epoch: Epoch) -> Result<Records> {
+        let inner = self.read();
+        check_plan_read(epoch, inner.published)?;
+        Ok(inner.records_at(epoch))
+    }
+
+    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>> {
+        Ok(self
+            .read()
+            .staging
+            .iter()
+            .map(|(id, (staging, _))| (id.clone(), staging.clone()))
+            .collect())
+    }
+
+    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch> {
+        let inner = self.read();
+        let rows: Vec<Reading> = inner
+            .staging
+            .get(instance)
+            .map(|(_, rows)| {
+                rows.iter()
+                    .map(|(k, v)| Reading::new(*k, v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(readings_batch(&rows))
+    }
+
+    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let plan = inner.plan_at(inner.published)?;
+        check_stage(
+            instance,
+            staging,
+            rows,
+            &plan,
+            inner.published,
+            inner.staging.get(instance).map(|(s, _)| s),
+            |name| inner.stream_id(name),
+        )?;
+        let entry = inner
+            .staging
+            .entry(instance.clone())
+            .or_insert_with(|| (staging.clone(), BTreeMap::new()));
+        entry.0 = staging.clone();
+        for r in rows {
+            entry.1.insert(r.key(), r.value.clone());
+        }
+        Ok(())
+    }
+
+    fn discard(&self, instance: &InstanceId) -> Result<()> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.staging.remove(instance);
+        Ok(())
+    }
+
     fn prune(&self, before: Epoch) -> Result<()> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if !check_prune(before, inner.published, inner.retention)? {
@@ -410,5 +508,27 @@ impl Store for MemoryStore {
         inner.versions.retain(|_, held| !held.is_empty());
         inner.retention = before;
         Ok(())
+    }
+}
+
+/// Ends the current record of each instance `changes` alter and adds its new
+/// one, at `epoch`.
+fn apply_records(
+    records: &mut BTreeMap<InstanceId, Vec<Dated<Record>>>,
+    epoch: Epoch,
+    changes: &RecordChanges,
+) {
+    for (id, change) in changes {
+        let held = records.entry(id.clone()).or_default();
+        if let Some(current) = held.iter_mut().find(|r| r.until.is_none()) {
+            current.until = Some(epoch);
+        }
+        if let Some(record) = change {
+            held.push(Dated {
+                row: record.clone(),
+                since: epoch,
+                until: None,
+            });
+        }
     }
 }

@@ -1,11 +1,13 @@
 //! The storage interface every backend implements.
 
+use crate::batch::Reading;
 use crate::changes::Changes;
 use crate::error::{Error, Result};
+use crate::maintenance::{RecordChanges, Records, Staging};
 use crate::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use escapement_plan::Plan;
+use escapement_plan::{InstanceId, Plan};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Up to this many touched keys, [`Store::changed`] returns them exactly.
@@ -91,7 +93,15 @@ pub struct Publication<'a> {
     /// at the published epoch and stores the rows that differ. `None` keeps
     /// the active plan.
     pub plan: Option<&'a Plan>,
+    /// The maintenance records the epoch sets and clears.
+    pub records: &'a RecordChanges,
+    /// The instances whose staged refreshes the epoch publishes. Their
+    /// rows are already in `changes`; the store removes the staged
+    /// refreshes.
+    pub applied: &'a [InstanceId],
 }
+
+static NO_RECORDS: RecordChanges = BTreeMap::new();
 
 impl<'a> Publication<'a> {
     /// Adds `streams` and publishes `changes`, keeping the active plan.
@@ -100,6 +110,8 @@ impl<'a> Publication<'a> {
             streams,
             changes,
             plan: None,
+            records: &NO_RECORDS,
+            applied: &[],
         }
     }
 
@@ -109,6 +121,17 @@ impl<'a> Publication<'a> {
             plan: Some(plan),
             ..self
         }
+    }
+
+    /// The same publication, also setting and clearing `records`.
+    pub const fn recording(self, records: &'a RecordChanges) -> Self {
+        Self { records, ..self }
+    }
+
+    /// The same publication, also removing the staged refreshes of
+    /// `applied`, whose rows `changes` holds.
+    pub const fn applying(self, applied: &'a [InstanceId]) -> Self {
+        Self { applied, ..self }
     }
 }
 
@@ -177,10 +200,15 @@ pub trait Store: Send + Sync {
 
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published
-    /// versions its changes list, begins their new ones, and activates its
-    /// plan. An epoch with no changes still publishes. Refuses changes
-    /// worked out against another snapshot, and a plan [`check_plan`]
-    /// refuses against the streams as they would be.
+    /// versions its changes list, begins their new ones, activates its
+    /// plan, sets and clears its records, and removes the staged refreshes
+    /// it applies and those of every instance its plan removes. An epoch
+    /// with no changes still publishes. Refuses changes worked out against
+    /// another snapshot, a plan [`check_plan`] refuses against the streams
+    /// as they would be, records [`check_records`] refuses, and an applied
+    /// refresh that is not staged.
+    ///
+    /// [`check_records`]: crate::check_records
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()>;
 
     /// The plan active at `epoch`: the empty plan at epoch 0. Any published
@@ -189,9 +217,34 @@ pub trait Store: Send + Sync {
     fn plan(&self, epoch: Epoch) -> Result<Plan>;
 
     /// Deletes the versions that ended at or before `before`, and makes it
-    /// the retention point. Current values are untouched. A point earlier
-    /// than the present one changes nothing.
+    /// the retention point. Current values are untouched, and so are the
+    /// plan, the records and staged refreshes. A point earlier than the
+    /// present one changes nothing.
     fn prune(&self, before: Epoch) -> Result<()>;
+
+    /// The maintenance records as of `epoch`. Any published epoch can be
+    /// read, even before the retention point, because pruning removes no
+    /// records.
+    fn maintenance(&self, epoch: Epoch) -> Result<Records>;
+
+    /// The progress of every staged refresh.
+    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>>;
+
+    /// The rows staged for `instance`, a readings batch: empty when it has
+    /// no staged refresh.
+    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch>;
+
+    /// Adds `rows` to the staged refresh of `instance`, replacing any staged
+    /// row with the same key, and sets its progress to `staging`, in one
+    /// transaction. Starts a staged refresh if there is none. Refuses what
+    /// [`check_stage`] refuses against the plan active at the published
+    /// epoch.
+    ///
+    /// [`check_stage`]: crate::check_stage
+    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()>;
+
+    /// Removes the staged refresh of `instance`, if it has one.
+    fn discard(&self, instance: &InstanceId) -> Result<()>;
 }
 
 /// Refuses a read as of `epoch` that is not published, or is before the

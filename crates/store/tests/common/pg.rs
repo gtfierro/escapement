@@ -216,6 +216,30 @@ impl Store for Compressed {
     fn prune(&self, before: Epoch) -> R<()> {
         self.0.pg().prune(before)
     }
+    fn maintenance(&self, epoch: Epoch) -> R<escapement_series::Records> {
+        self.0.pg().maintenance(epoch)
+    }
+    fn staging(
+        &self,
+    ) -> R<
+        std::collections::BTreeMap<escapement_series::plan::InstanceId, escapement_series::Staging>,
+    > {
+        self.0.pg().staging()
+    }
+    fn staged(&self, instance: &escapement_series::plan::InstanceId) -> R<RecordBatch> {
+        self.0.pg().staged(instance)
+    }
+    fn stage(
+        &self,
+        instance: &escapement_series::plan::InstanceId,
+        staging: &escapement_series::Staging,
+        rows: &[escapement_series::Reading],
+    ) -> R<()> {
+        self.0.pg().stage(instance, staging, rows)
+    }
+    fn discard(&self, instance: &escapement_series::plan::InstanceId) -> R<()> {
+        self.0.pg().discard(instance)
+    }
 }
 
 impl Fixture for Compressed {

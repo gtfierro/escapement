@@ -15,6 +15,11 @@
 //! Their JSON columns hold the plan crate's canonical text, which both
 //! databases keep exactly.
 //!
+//! Maintenance records live in `maintenance`, versioned by `since` and
+//! `until` like the plan. Staged refreshes live in `staging`, one row per
+//! instance with its progress, and `staged`, their rows; neither is
+//! versioned, and no read of readings looks at them.
+//!
 //! All SQL in the engine lives in this crate. The meaning of every call is
 //! [`escapement_series::Store`]'s; the contract suite in that crate checks
 //! both implementations against the reference store.
@@ -35,15 +40,15 @@ use escapement_series::plan::{
     BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow, Time,
 };
 use escapement_series::{
-    Changes, Error, IntervalSet, Result, Store, StreamId, StreamInfo, StreamKind,
-    changed_from_touched,
+    Changes, Epoch, Error, IntervalSet, Record, RecordError, Result, Staging, Store, StreamId,
+    StreamInfo, StreamKind, changed_from_touched, intervals_from_text,
 };
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this crate writes. Opening a store with another one is
 /// refused.
-pub const LAYOUT: i32 = 2;
+pub const LAYOUT: i32 = 3;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -193,6 +198,10 @@ impl Names {
         }
     }
 
+    fn stream_id(&self, name: &str) -> Option<StreamId> {
+        self.ids.get(name).map(|(id, _)| *id)
+    }
+
     fn kind(&self, name: &str) -> Option<StreamKind> {
         self.ids.get(name).map(|(_, kind)| *kind)
     }
@@ -324,4 +333,43 @@ fn plan_moved(table: &str) -> Error {
 /// The condition selecting the plan rows active at `epoch`.
 fn active_at(epoch: escapement_series::Epoch) -> String {
     format!("since <= {epoch} AND (until IS NULL OR until > {epoch})")
+}
+
+/// A stored record: its definition, the epoch it reflects, and its error's
+/// JSON text, if any.
+fn record_row(definition: String, reflects: i64, error: Option<&str>) -> Result<Record> {
+    Ok(Record {
+        definition,
+        reflects: epoch_of(reflects)?,
+        error: error.map(RecordError::from_text).transpose()?,
+    })
+}
+
+/// A stored staging row: the pinned epoch, the definition, and the JSON
+/// text of the finished anchors and the region.
+fn staging_row(pinned: i64, definition: String, finished: &str, region: &str) -> Result<Staging> {
+    Ok(Staging {
+        pinned: epoch_of(pinned)?,
+        definition,
+        finished: intervals_from_text(finished)?,
+        region: intervals_from_text(region)?,
+    })
+}
+
+/// A stored epoch, refused if negative.
+fn epoch_of(stored: i64) -> Result<Epoch> {
+    Epoch::try_from(stored).map_err(|_| Error::Invalid(format!("stored epoch {stored}")))
+}
+
+/// An epoch as a BIGINT.
+fn bigint(epoch: Epoch) -> Result<i64> {
+    i64::try_from(epoch).map_err(|_| Error::Invalid("epoch exceeds BIGINT".to_owned()))
+}
+
+/// Staged rows by key, a later row for a key winning, as the reference
+/// store applies them.
+fn last_of_each(
+    rows: &[escapement_series::Reading],
+) -> BTreeMap<escapement_series::Key, &escapement_series::Value> {
+    rows.iter().map(|r| (r.key(), &r.value)).collect()
 }

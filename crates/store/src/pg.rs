@@ -3,27 +3,30 @@
 
 use crate::sql;
 use crate::{
-    Gate, LAYOUT, Names, Options, StoredBinding, active_at, binding_row, changed_sets,
-    instance_row, lock, mismatched, plan_changes, plan_moved, raced, stored_plan, template_row,
+    Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
+    instance_row, last_of_each, lock, mismatched, plan_changes, plan_moved, raced, record_row,
+    staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::{
     ArrayRef, Float64Builder, Int64Builder, StringBuilder, UInt32Builder, UInt64Builder,
 };
 use duckdb::arrow::datatypes::SchemaRef;
 use escapement_series::batch::{
-    Extent, edges_schema, extent_batch, readings_schema, versions_schema,
+    Extent, edges_schema, extent_batch, readings_batch, readings_schema, versions_schema,
 };
-use escapement_series::plan::{Plan, Rows};
+use escapement_series::plan::{InstanceId, Plan, Rows};
 use escapement_series::{
-    Changes, Edge, End, Epoch, Error, Interval, IntervalSet, NewStream, Publication, RecordBatch,
-    Result, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read, check_prune,
-    check_publish, check_read, check_versions,
+    Changes, Edge, End, Epoch, Error, Interval, IntervalSet, Key, NewStream, Publication, Reading,
+    RecordBatch, Records, Result, Staging, Store, StreamId, StreamInfo, StreamKind, Value,
+    check_feed, check_plan_read, check_prune, check_publish, check_read, check_records,
+    check_stage, check_versions, intervals_text, unstaged,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Type;
 use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -136,7 +139,22 @@ fn tables(timescale: bool, options: &Options) -> String {
                                 instance TEXT COLLATE \"C\" NOT NULL,
                                 role TEXT COLLATE \"C\" NOT NULL, stream INTEGER NOT NULL,
                                 valid_from BIGINT, valid_to BIGINT, context TEXT NOT NULL,
-                                since BIGINT NOT NULL, until BIGINT);",
+                                since BIGINT NOT NULL, until BIGINT);
+         -- Maintenance records, versioned like the plan. `error` is NULL for
+         -- an instance that is only behind.
+         CREATE TABLE maintenance (template TEXT COLLATE \"C\" NOT NULL,
+                                   instance TEXT COLLATE \"C\" NOT NULL,
+                                   definition TEXT NOT NULL, reflects BIGINT NOT NULL,
+                                   error JSON, since BIGINT NOT NULL, until BIGINT);
+         -- Staged refreshes: one row of progress per instance, and its rows.
+         CREATE TABLE staging (template TEXT COLLATE \"C\" NOT NULL,
+                               instance TEXT COLLATE \"C\" NOT NULL, pinned BIGINT NOT NULL,
+                               definition TEXT NOT NULL, finished JSON NOT NULL,
+                               region JSON NOT NULL, PRIMARY KEY (template, instance));
+         CREATE TABLE staged (template TEXT COLLATE \"C\" NOT NULL,
+                              instance TEXT COLLATE \"C\" NOT NULL, stream INTEGER NOT NULL,
+                              event_time BIGINT NOT NULL, value DOUBLE PRECISION, text TEXT,
+                              PRIMARY KEY (template, instance, stream, event_time));",
     );
     if timescale {
         let chunk = options.chunk_interval;
@@ -465,6 +483,7 @@ impl PostgresStore {
         if let Some(plan) = publication.plan {
             write_plan(&mut tx, epoch, plan)?;
         }
+        write_records(&mut tx, epoch, publication)?;
         let altered: Vec<i32> = changes.streams().iter().map(|s| s.0 as i32).collect();
         if !altered.is_empty() {
             let present: Vec<i32> = tx
@@ -764,6 +783,130 @@ fn write_plan(tx: &mut Transaction<'_>, epoch: Epoch, plan: &Plan) -> Result<()>
             ],
         )
         .map_err(Error::backend)?;
+    }
+    Ok(())
+}
+
+/// The records active at `epoch`.
+fn load_records(client: &mut impl GenericClient, epoch: Epoch) -> Result<Records> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT template, instance, definition, reflects, error::text FROM maintenance \
+                 WHERE {}",
+                active_at(epoch)
+            ),
+            &[],
+        )
+        .map_err(Error::backend)?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                InstanceId::new(r.get::<_, String>(0), r.get::<_, String>(1)),
+                record_row(r.get(2), r.get(3), r.get::<_, Option<&str>>(4))?,
+            ))
+        })
+        .collect()
+}
+
+/// The progress of each staged refresh, or of `instance`'s alone.
+fn load_staging(
+    client: &mut impl GenericClient,
+    instance: Option<&InstanceId>,
+) -> Result<BTreeMap<InstanceId, Staging>> {
+    let columns = "template, instance, pinned, definition, finished::text, region::text";
+    let rows = match instance {
+        Some(id) => client.query(
+            &format!("SELECT {columns} FROM staging WHERE template = $1 AND instance = $2"),
+            &[&id.template, &id.key],
+        ),
+        None => client.query(&format!("SELECT {columns} FROM staging"), &[]),
+    }
+    .map_err(Error::backend)?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                InstanceId::new(r.get::<_, String>(0), r.get::<_, String>(1)),
+                staging_row(r.get(2), r.get(3), r.get(4), r.get(5))?,
+            ))
+        })
+        .collect()
+}
+
+/// Removes the staged refresh of `id`.
+fn remove_staged(client: &mut impl GenericClient, id: &InstanceId) -> Result<()> {
+    for table in ["staging", "staged"] {
+        client
+            .execute(
+                &format!("DELETE FROM {table} WHERE template = $1 AND instance = $2"),
+                &[&id.template, &id.key],
+            )
+            .map_err(Error::backend)?;
+    }
+    Ok(())
+}
+
+/// Sets and clears the publication's records at `epoch`, and removes the
+/// staged refreshes it applies or its plan's removals end. Runs after the
+/// plan is written.
+fn write_records(tx: &mut Transaction<'_>, epoch: Epoch, publication: &Publication) -> Result<()> {
+    let e = bigint(epoch)?;
+    if !publication.records.is_empty() || publication.plan.is_some() {
+        let loaded;
+        let after = match publication.plan {
+            Some(plan) => plan,
+            None => {
+                let names = names(tx)?;
+                loaded = load_plan(tx, epoch - 1, &names)?;
+                &loaded
+            }
+        };
+        let before = load_records(tx, epoch - 1)?;
+        let changes = check_records(epoch, after, &before, publication.records)?;
+        let end = tx
+            .prepare(
+                "UPDATE maintenance SET until = $1 WHERE template = $2 AND instance = $3 \
+                 AND until IS NULL",
+            )
+            .map_err(Error::backend)?;
+        for id in changes.keys().filter(|id| before.contains_key(*id)) {
+            match tx
+                .execute(&end, &[&e, &id.template, &id.key])
+                .map_err(Error::backend)?
+            {
+                1 => {}
+                _ => return Err(plan_moved("maintenance")),
+            }
+        }
+        let add = tx
+            .prepare(
+                "INSERT INTO maintenance VALUES ($1, $2, $3, $4, CAST($5::text AS json), $6, NULL)",
+            )
+            .map_err(Error::backend)?;
+        for (id, record) in changes
+            .iter()
+            .filter_map(|(id, change)| Some((id, change.as_ref()?)))
+        {
+            let error = record.error.as_ref().map(|e| e.to_text());
+            tx.execute(
+                &add,
+                &[
+                    &id.template,
+                    &id.key,
+                    &record.definition,
+                    &bigint(record.reflects)?,
+                    &error,
+                    &e,
+                ],
+            )
+            .map_err(Error::backend)?;
+        }
+    }
+    if !publication.applied.is_empty() || publication.plan.is_some() {
+        let staged: BTreeSet<InstanceId> = load_staging(tx, None)?.into_keys().collect();
+        for id in &unstaged(publication.applied, publication.plan, &staged)? {
+            remove_staged(tx, id)?;
+        }
     }
     Ok(())
 }
@@ -1101,6 +1244,113 @@ impl Store for PostgresStore {
             let names = names(client)?;
             load_plan(client, epoch, &names)
         })
+    }
+
+    /// Reads rows no later publication changes, as [`Store::plan`] does.
+    fn maintenance(&self, epoch: Epoch) -> Result<Records> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        load_records(self.reader()?.client(), epoch)
+    }
+
+    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>> {
+        load_staging(self.reader()?.client(), None)
+    }
+
+    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch> {
+        let rows = self
+            .reader()?
+            .client()
+            .query(
+                "SELECT stream, event_time, value, text FROM staged \
+                 WHERE template = $1 AND instance = $2 ORDER BY stream, event_time",
+                &[&instance.template, &instance.key],
+            )
+            .map_err(Error::backend)?;
+        let rows: Vec<Reading> = rows
+            .iter()
+            .map(|r| {
+                let key = Key::new(StreamId(r.get::<_, i32>(0) as u32), r.get(1));
+                let value = match (r.get::<_, Option<f64>>(2), r.get::<_, Option<String>>(3)) {
+                    (Some(x), None) => Value::number(x)?,
+                    (None, Some(t)) => Value::Text(t),
+                    _ => return Err(Error::Invalid("a staged row holds no value".into())),
+                };
+                Ok(Reading::new(key, value))
+            })
+            .collect::<Result<_>>()?;
+        Ok(readings_batch(&rows))
+    }
+
+    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
+        let mut client = lock(&self.owner);
+        let published = self.published.load(Ordering::Acquire);
+        let mut tx = client.transaction().map_err(Error::backend)?;
+        let names = names(&mut tx)?;
+        let plan = load_plan(&mut tx, published, &names)?;
+        let existing = load_staging(&mut tx, Some(instance))?.remove(instance);
+        check_stage(
+            instance,
+            staging,
+            rows,
+            &plan,
+            published,
+            existing.as_ref(),
+            |name| names.stream_id(name),
+        )?;
+        let (finished, region) = (
+            intervals_text(&staging.finished),
+            intervals_text(&staging.region),
+        );
+        tx.execute(
+            "INSERT INTO staging VALUES ($1, $2, $3, $4, CAST($5::text AS json), \
+               CAST($6::text AS json)) \
+             ON CONFLICT (template, instance) DO UPDATE \
+               SET finished = EXCLUDED.finished, region = EXCLUDED.region",
+            &[
+                &instance.template,
+                &instance.key,
+                &bigint(staging.pinned)?,
+                &staging.definition,
+                &finished,
+                &region,
+            ],
+        )
+        .map_err(Error::backend)?;
+        if !rows.is_empty() {
+            let writer = tx
+                .copy_in("COPY began FROM STDIN BINARY")
+                .map_err(Error::backend)?;
+            let mut began = BinaryCopyInWriter::new(
+                writer,
+                &[Type::INT4, Type::INT8, Type::FLOAT8, Type::TEXT],
+            );
+            for (key, value) in last_of_each(rows) {
+                began
+                    .write(&[
+                        &(key.stream.0 as i32),
+                        &key.time,
+                        &value.as_number(),
+                        &value.as_text(),
+                    ])
+                    .map_err(Error::backend)?;
+            }
+            began.finish().map_err(Error::backend)?;
+            tx.execute(
+                "INSERT INTO staged SELECT $1, $2, stream, event_time, value, text FROM began \
+                 ON CONFLICT (template, instance, stream, event_time) DO UPDATE \
+                   SET value = EXCLUDED.value, text = EXCLUDED.text",
+                &[&instance.template, &instance.key],
+            )
+            .map_err(Error::backend)?;
+        }
+        tx.commit().map_err(Error::backend)
+    }
+
+    fn discard(&self, instance: &InstanceId) -> Result<()> {
+        let mut client = lock(&self.owner);
+        let mut tx = client.transaction().map_err(Error::backend)?;
+        remove_staged(&mut tx, instance)?;
+        tx.commit().map_err(Error::backend)
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {
