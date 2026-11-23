@@ -248,7 +248,12 @@ pub fn changed(
     streams: &[StreamId],
     after: Epoch,
 ) -> Result<Vec<IntervalSet>> {
-    let mut sets = store.changed(streams, after, view.epoch)?;
+    // Nothing published changes after the view's own epoch.
+    let mut sets = if after == view.epoch {
+        vec![IntervalSet::new(); streams.len()]
+    } else {
+        store.changed(streams, after, view.epoch)?
+    };
     if let Some(changes) = view.overlay()? {
         for (set, stream) in sets.iter_mut().zip(streams) {
             *set = set.union(&changes.changed(*stream));

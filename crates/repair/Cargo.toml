@@ -20,13 +20,32 @@ thiserror = "2"
 rayon = "1"
 # Only for the oracle and the generators, which other crates' tests use.
 proptest = { version = "1", optional = true }
+# Only for the benchmark, which runs on DuckDB.
+escapement-store = { path = "../store", optional = true }
+tempfile = { version = "3", optional = true }
 
 [features]
+default = ["postgres"]
 # `testing`: the full-recomputation oracle and random histories.
 testing = ["dep:proptest", "escapement-exec/testing", "escapement-plan/testing"]
+# Only for the tests: the laws on PostgreSQL, as the store's tests gate them.
+postgres = []
+# The benchmark, `escapement-repair-bench`.
+# The reference executor runs its functions.
+bench = ["dep:escapement-store", "dep:tempfile", "escapement-exec/testing"]
 
 [dev-dependencies]
 proptest = "1"
 escapement-repair = { path = ".", features = ["testing"] }
+escapement-series = { path = "../series", features = ["contract"] }
 escapement-store = { path = "../store" }
 tempfile = "3"
+# The backend tests share the store's test servers and fixtures: the
+# PostgreSQL client and the embedded server, as the store pins them.
+postgres = "0.19"
+postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
+
+[[bin]]
+name = "escapement-repair-bench"
+path = "src/bin/bench.rs"
+required-features = ["bench"]

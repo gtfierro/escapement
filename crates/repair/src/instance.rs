@@ -2,7 +2,7 @@
 //! rule, its runs, and the comparison of their results with storage.
 
 use crate::anchors;
-use crate::{Error, InstanceReport, Number, Result, Settings, Status, building};
+use crate::{Clock, Error, InstanceReport, Number, Part, Result, Settings, Status, building};
 use escapement_exec::{
     Context, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, WindowRef,
 };
@@ -13,9 +13,10 @@ use escapement_plan::{Class, Comparison, Dag, Freshness, InstanceId, Plan, Reads
 use escapement_series::batch::{edges_rows, extent_rows, readings_rows};
 use escapement_series::view;
 use escapement_series::{
-    Changes, Edge, End, Op, Record, RecordError, Records, Store, StreamId, Value,
+    Changes, Edge, End, Op, Reading, Record, RecordError, Records, Staging, Store, StreamId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 /// What every instance's task in an epoch shares.
 pub(crate) struct Shared<'a> {
@@ -39,6 +40,36 @@ pub(crate) struct Shared<'a> {
     pub plans: &'a BTreeMap<Number, Plan>,
     /// How the plan built differs from each of `plans`.
     pub comparisons: &'a BTreeMap<Number, Comparison>,
+    /// What the epoch does with an asynchronous instance's refresh.
+    pub applying: Option<&'a Applying>,
+    /// Where the time goes.
+    pub clock: &'a Clock,
+}
+
+/// What an epoch does with an asynchronous instance's refresh, pinned at
+/// `pinned`, whose plan is among [`Shared::plans`].
+pub(crate) enum Applying {
+    /// Replaces the instance's output in `region` with the staged `rows`.
+    Rows {
+        id: InstanceId,
+        pinned: Number,
+        region: IntervalSet,
+        rows: Vec<Reading>,
+    },
+    /// Records the refresh's failure.
+    Failed {
+        id: InstanceId,
+        pinned: Number,
+        error: RecordError,
+    },
+}
+
+impl Applying {
+    pub fn pinned(&self) -> Number {
+        match self {
+            Self::Rows { pinned, .. } | Self::Failed { pinned, .. } => *pinned,
+        }
+    }
 }
 
 /// What one instance's turn produced.
@@ -67,17 +98,20 @@ impl Shared<'_> {
         for stream in self.plan.instances[id].outputs.values() {
             owned.insert(self.id_of(stream)?);
         }
-        for stream in self.orphaned(id) {
+        for stream in self.orphaned(id, self.base_plan) {
             owned.insert(self.id_of(stream)?);
         }
         Ok(owned)
     }
 
-    /// The streams `id` output at the base that no instance outputs now.
-    fn orphaned<'p>(&'p self, id: &InstanceId) -> impl Iterator<Item = &'p str> + 'p {
+    /// The streams `id` output in `then` that no instance outputs now.
+    fn orphaned<'p>(
+        &'p self,
+        id: &InstanceId,
+        then: &'p Plan,
+    ) -> impl Iterator<Item = &'p str> + 'p {
         let outputs: BTreeSet<&str> = self.plan.outputs().map(|(s, _, _)| s).collect();
-        self.base_plan
-            .instances
+        then.instances
             .get(id)
             .into_iter()
             .flat_map(|i| i.outputs.values())
@@ -123,7 +157,8 @@ pub(crate) fn visit(
         report: InstanceReport::new(status),
     };
     if template.freshness == Freshness::Asynchronous {
-        return Ok(unchanged(Status::Skipped));
+        let work = Work::new(shared, id, template, changes, reflects, definition)?;
+        return work.asynchronous(record);
     }
     if held {
         let record = record.cloned().unwrap_or(Record {
@@ -141,7 +176,7 @@ pub(crate) fn visit(
         error: Some(RecordError::Failed { windows, .. }),
         ..
     }) = record
-        && !work.due(windows)?
+        && !work.due(windows, shared.base)?
     {
         return Ok(unchanged(Status::Kept));
     }
@@ -180,7 +215,22 @@ struct Stop {
     named: bool,
 }
 
-struct Work<'a> {
+impl Stop {
+    /// The error to record, over `dirty` if it names no window.
+    fn error(self, dirty: IntervalSet) -> RecordError {
+        RecordError::Failed {
+            kind: self.kind.into(),
+            message: self.message.replace('\0', "\u{FFFD}"),
+            windows: if self.windows.is_empty() {
+                dirty
+            } else {
+                self.windows
+            },
+        }
+    }
+}
+
+pub(crate) struct Work<'a> {
     shared: &'a Shared<'a>,
     id: &'a InstanceId,
     context: &'a Context,
@@ -199,6 +249,19 @@ struct Work<'a> {
     /// every one from its first dirty anchor. A failure that names no
     /// window is recorded over their range, whatever the runs.
     range: Interval,
+    /// When refreshing: the staged refresh so far.
+    stage: Option<Stage>,
+}
+
+/// A refresh's progress, staged after each run.
+pub(crate) struct Stage {
+    pub pinned: Number,
+    pub definition: String,
+    /// Every window before this anchor is finished.
+    pub finished: Time,
+    pub region: IntervalSet,
+    /// A staged refresh to resume: its region and rows.
+    pub resume: Option<(IntervalSet, Vec<Reading>)>,
 }
 
 fn kind_name(kind: FailureKind) -> &'static str {
@@ -233,7 +296,7 @@ fn interval(start: i128, end: i128) -> Interval {
 }
 
 impl<'a> Work<'a> {
-    fn new(
+    pub fn new(
         shared: &'a Shared<'a>,
         id: &'a InstanceId,
         template: &'a Template,
@@ -260,7 +323,7 @@ impl<'a> Work<'a> {
             .map(|(p, s)| Ok((p.clone(), shared.id_of(s)?)))
             .collect::<Result<_>>()?;
         let orphaned = shared
-            .orphaned(id)
+            .orphaned(id, shared.base_plan)
             .map(|s| shared.id_of(s))
             .collect::<Result<_>>()?;
         let mut own = Vec::new();
@@ -291,6 +354,7 @@ impl<'a> Work<'a> {
             report: InstanceReport::new(Status::Evaluated),
             retried: false,
             range: Interval::EMPTY,
+            stage: None,
         })
     }
 
@@ -303,6 +367,13 @@ impl<'a> Work<'a> {
     /// otherwise the readers of each binding's changed times and of each
     /// rebound span.
     fn dirty(&self, after: Number) -> Result<Option<IntervalSet>> {
+        let started = Instant::now();
+        let out = self.dirty_untimed(after);
+        self.shared.clock.add(Part::Dirty, started);
+        out
+    }
+
+    fn dirty_untimed(&self, after: Number) -> Result<Option<IntervalSet>> {
         let then = &self.shared.plans[&after];
         if then.digest(self.id) != self.shared.plan.digest(self.id) {
             return Ok(None);
@@ -323,20 +394,16 @@ impl<'a> Work<'a> {
     }
 
     /// Whether a failed instance is retried (decision 8): on request; when
-    /// the plan activated changes it; or when this epoch's own changes
-    /// dirty one of its failed windows, or for an instance that reads its
-    /// own output, an anchor at or before the last of them.
-    fn due(&self, failed: &IntervalSet) -> Result<bool> {
-        if self.shared.retry.contains(self.id) {
+    /// a plan activated after `since` changes it; or when what changed
+    /// after `since` dirties one of its failed windows, or for an instance
+    /// that reads its own output, an anchor at or before the last of them.
+    /// `since` is the base, but for a refresh's failure, which is recorded
+    /// as of the epoch it was pinned at.
+    fn due(&self, failed: &IntervalSet, since: Number) -> Result<bool> {
+        if self.shared.retry.contains(self.id) || self.changed_by_plan(self.id, since) {
             return Ok(true);
         }
-        let class = self.shared.comparisons[&self.shared.base]
-            .instances
-            .get(self.id);
-        if matches!(class, Some(Class::Redefined | Class::Rebound | Class::New)) {
-            return Ok(true);
-        }
-        let Some(dirty) = self.dirty(self.shared.base)? else {
+        let Some(dirty) = self.dirty(since)? else {
             return Ok(true);
         };
         if self.own.is_empty() {
@@ -346,6 +413,141 @@ impl<'a> Work<'a> {
             return Ok(false);
         };
         Ok(dirty.meets(&Interval::new(UNBOUNDED_START, hull.end)))
+    }
+
+    /// Whether a plan activated after `since` redefines, rebinds, adds or
+    /// removes `id`.
+    fn changed_by_plan(&self, id: &InstanceId, since: Number) -> bool {
+        let class = self.shared.comparisons[&since].instances.get(id);
+        matches!(
+            class,
+            Some(Class::Redefined | Class::Rebound | Class::New | Class::Removed)
+        )
+    }
+
+    /// Whether a refresh that `reader` rejected is tried again: on request,
+    /// when the plan activated changes the instance or the reader, or when
+    /// this epoch's changes dirty the instance.
+    fn rejection_due(&self, reader: &InstanceId) -> Result<bool> {
+        let base = self.shared.base;
+        if self.shared.retry.contains(self.id)
+            || self.changed_by_plan(self.id, base)
+            || self.changed_by_plan(reader, base)
+        {
+            return Ok(true);
+        }
+        Ok(self.dirty(base)?.is_none_or(|d| !d.is_empty()))
+    }
+
+    /// An asynchronous instance's turn: it is not evaluated in epochs. It
+    /// installs its refresh if the epoch applies one. Otherwise it keeps its
+    /// record; one with an error loses it when it is due for a retry, so
+    /// that the refresher tries again; and one with none gets one, at its
+    /// cut, when the epoch dirties it.
+    fn asynchronous(self, record: Option<&Record>) -> Result<Visited> {
+        let skipped = |record: Option<Record>, status| Visited {
+            changes: None,
+            owned: BTreeSet::new(),
+            record,
+            report: InstanceReport::new(status),
+        };
+        let base = self.shared.base;
+        match self.shared.applying {
+            Some(Applying::Rows {
+                id,
+                pinned,
+                region,
+                rows,
+            }) if id == self.id => return self.install(*pinned, region, rows),
+            Some(Applying::Failed { id, pinned, error }) if id == self.id => {
+                let record = record.expect("a refresh's instance is behind");
+                let due = match error {
+                    RecordError::Failed { windows, .. } => self.due(windows, *pinned)?,
+                    RecordError::Rejected { .. } => false,
+                };
+                let failed = Record {
+                    error: Some(error.clone()),
+                    ..record.clone()
+                };
+                return Ok(skipped(
+                    Some(if due { record.clone() } else { failed }),
+                    Status::Failed,
+                ));
+            }
+            _ => {}
+        }
+        let plain = Record {
+            definition: self.definition.clone(),
+            reflects: self.reflects,
+            error: None,
+        };
+        let record = match record {
+            Some(r) => {
+                let due = match &r.error {
+                    None => false,
+                    Some(RecordError::Failed { windows, .. }) => self.due(windows, base)?,
+                    Some(RecordError::Rejected { reader, .. }) => self.rejection_due(reader)?,
+                };
+                Some(if due { plain } else { r.clone() })
+            }
+            None => match self.dirty(base)? {
+                Some(dirty) if dirty.is_empty() => None,
+                _ => Some(plain),
+            },
+        };
+        Ok(skipped(record, Status::Skipped))
+    }
+
+    /// Installs a refresh pinned at `pinned`: the output in `region` is
+    /// replaced by `rows`, and what the instance output under the
+    /// definition at its cut that no instance outputs now is retracted. The
+    /// instance reflects `pinned`, or the epoch when nothing it reads has
+    /// changed since.
+    fn install(
+        mut self,
+        pinned: Number,
+        region: &IntervalSet,
+        rows: &[Reading],
+    ) -> Result<Visited> {
+        let then = &self.shared.plans[&self.reflects];
+        let orphaned: Vec<StreamId> = self
+            .shared
+            .orphaned(self.id, then)
+            .map(|s| self.shared.id_of(s))
+            .collect::<Result<_>>()?;
+        let mut ops: Vec<Op> = Vec::new();
+        for stream in self.output_streams() {
+            ops.extend(
+                region
+                    .iter()
+                    .map(|&interval| Op::Delete { stream, interval }),
+            );
+        }
+        ops.extend(orphaned.iter().map(|&stream| Op::Delete {
+            stream,
+            interval: Interval::ALL,
+        }));
+        ops.extend(rows.iter().map(|r| Op::Put {
+            stream: r.stream,
+            time: r.time,
+            value: r.value.clone(),
+        }));
+        self.apply(&ops)?;
+        let behind = self.dirty(pinned)?.is_none_or(|d| !d.is_empty());
+        let record = behind.then(|| Record {
+            definition: self.shared.plan.digest(self.id).unwrap_or_default(),
+            reflects: pinned,
+            error: None,
+        });
+        let mut owned = self.shared.owned(self.id)?;
+        owned.extend(orphaned);
+        let changes = self.changes.restrict(&owned);
+        Ok(Visited {
+            changes: Some(changes),
+            owned,
+            record,
+            report: InstanceReport::new(Status::Applied),
+        })
     }
 
     /// For a grid, the anchors whose windows may exist: the readers of each
@@ -373,8 +575,25 @@ impl<'a> Work<'a> {
     /// The anchors to consider within `scope`: for a grid, those in the
     /// hull; for instant anchors, the times of driving readings.
     fn candidates(&self, scope: &IntervalSet) -> Result<Vec<Time>> {
-        if let Some(hull) = self.hull()? {
-            return Ok(anchors::grid(&self.window, &scope.intersect(&hull)).expect("a grid"));
+        let started = Instant::now();
+        let out = self.candidates_untimed(scope);
+        self.shared.clock.add(Part::Dirty, started);
+        out
+    }
+
+    fn candidates_untimed(&self, scope: &IntervalSet) -> Result<Vec<Time>> {
+        if !matches!(self.window.anchors(), Anchors::Instant) {
+            // A bounded scope is enumerated as it is: `existing` drops the
+            // windows that do not exist. An unbounded one, when computed
+            // whole or carried to the end, is bounded by the readings.
+            let bounded = scope
+                .hull()
+                .is_none_or(|h| h.start > UNBOUNDED_START && h.end < UNBOUNDED_END);
+            let scope = match bounded {
+                true => scope.clone(),
+                false => scope.intersect(&self.hull()?.expect("a grid")),
+            };
+            return Ok(anchors::grid(&self.window, &scope).expect("a grid"));
         }
         let mut requests = Vec::new();
         for b in self.bound.iter().filter(|b| b.geometry.driving) {
@@ -411,6 +630,13 @@ impl<'a> Work<'a> {
     /// The readings `anchors` read, by binding: every reading a `Span`
     /// binding covers, and the latest each window's `Latest` binding covers.
     fn read(&self, anchors: &[Time]) -> Result<Rows> {
+        let started = Instant::now();
+        let out = self.read_untimed(anchors);
+        self.shared.clock.add(Part::Reads, started);
+        out
+    }
+
+    fn read_untimed(&self, anchors: &[Time]) -> Result<Rows> {
         let mut rows: Rows = vec![BTreeMap::new(); self.bound.len()];
         if anchors.is_empty() {
             return Ok(rows);
@@ -475,6 +701,13 @@ impl<'a> Work<'a> {
 
     /// Of `anchors`, those whose windows exist, by `exec`'s rule.
     fn existing(&self, anchors: &[Time], rows: &Rows) -> Result<Vec<Time>> {
+        let started = Instant::now();
+        let out = self.existing_untimed(anchors, rows);
+        self.shared.clock.add(Part::Dirty, started);
+        out
+    }
+
+    fn existing_untimed(&self, anchors: &[Time], rows: &Rows) -> Result<Vec<Time>> {
         let windows: Vec<WindowRef> = anchors
             .iter()
             .map(|t| WindowRef::new(&self.id.key, *t))
@@ -490,6 +723,13 @@ impl<'a> Work<'a> {
     }
 
     fn apply(&mut self, ops: &[Op]) -> Result<()> {
+        let started = Instant::now();
+        let out = self.apply_untimed(ops);
+        self.shared.clock.add(Part::Comparison, started);
+        out
+    }
+
+    fn apply_untimed(&mut self, ops: &[Op]) -> Result<()> {
         view::apply(self.store(), &mut self.changes, ops)?;
         Ok(())
     }
@@ -516,6 +756,13 @@ impl<'a> Work<'a> {
     /// at the base: for a `Span`, the readers of every changed time; for a
     /// `Latest`, the anchors whose latest row is one that changed.
     fn carry(&self, after: Time) -> Result<IntervalSet> {
+        let started = Instant::now();
+        let out = self.carry_untimed(after);
+        self.shared.clock.add(Part::Dirty, started);
+        out
+    }
+
+    fn carry_untimed(&self, after: Time) -> Result<IntervalSet> {
         let mut carried = IntervalSet::new();
         for own in &self.own {
             for (_, stream) in &own.ports {
@@ -579,6 +826,13 @@ impl<'a> Work<'a> {
     /// keeps a published value that a new row equals. Elsewhere it is the
     /// epoch so far, with what no longer exists retracted.
     fn stored(&self, windows: &[WindowRef]) -> Result<Vec<OutputRow>> {
+        let started = Instant::now();
+        let out = self.stored_untimed(windows);
+        self.shared.clock.add(Part::Reads, started);
+        out
+    }
+
+    fn stored_untimed(&self, windows: &[WindowRef]) -> Result<Vec<OutputRow>> {
         let (first, last) = (windows[0].anchor, windows[windows.len() - 1].anchor);
         let view = building(&self.changes);
         let end = self.window.body(last).end;
@@ -657,6 +911,13 @@ impl<'a> Work<'a> {
     /// they read: windows are added until the rows would pass the budget,
     /// and a run has at least one.
     fn take(&self, exists: &[Time], start: usize, rows: &Rows) -> (usize, Vec<InputRow>) {
+        let started = Instant::now();
+        let out = self.take_untimed(exists, start, rows);
+        self.shared.clock.add(Part::Reads, started);
+        out
+    }
+
+    fn take_untimed(&self, exists: &[Time], start: usize, rows: &Rows) -> (usize, Vec<InputRow>) {
         let budget = self.shared.settings.row_budget;
         let mut covered: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
         let mut latest: BTreeSet<(usize, Time)> = BTreeSet::new();
@@ -727,7 +988,10 @@ impl<'a> Work<'a> {
         };
         loop {
             let run = Run::new(self.context, windows.clone(), rows, &stored);
-            let result = escapement_exec::run(self.shared.executor, &run)?;
+            let started = Instant::now();
+            let result = escapement_exec::run(self.shared.executor, &run);
+            self.shared.clock.add(Part::Executor, started);
+            let result = result?;
             self.report.runs += 1;
             self.report.input_rows += rows.len() as u64;
             match result.instances.get(&self.id.key) {
@@ -808,15 +1072,8 @@ impl<'a> Work<'a> {
                     report: self.report,
                 })
             }
-            Err(mut stop) => {
-                if stop.windows.is_empty() {
-                    stop.windows = dirty;
-                }
-                let error = RecordError::Failed {
-                    kind: stop.kind.into(),
-                    message: stop.message.replace('\0', "\u{FFFD}"),
-                    windows: stop.windows,
-                };
+            Err(stop) => {
+                let error = stop.error(dirty);
                 let record = match record {
                     Some(r) => Record {
                         error: Some(error),
@@ -839,6 +1096,45 @@ impl<'a> Work<'a> {
                 })
             }
         }
+    }
+
+    /// Computes the refresh `stage` begins, or resumes, staging each run's
+    /// output as it finishes: the error to record if the function fails.
+    pub fn refresh(mut self, stage: Stage) -> Result<(InstanceReport, Option<RecordError>)> {
+        self.stage = Some(stage);
+        let dirty = self.dirty(self.reflects)?;
+        let whole = dirty.is_none();
+        let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
+        let error = if dirty.is_empty() {
+            if let Some(stage) = &mut self.stage {
+                stage.finished = UNBOUNDED_END;
+            }
+            self.staged(&[])?;
+            None
+        } else {
+            self.evaluate_dirty(whole, &dirty)?
+                .err()
+                .map(|stop| stop.error(dirty))
+        };
+        self.report.evaluated.sort_unstable();
+        if error.is_some() {
+            self.report.status = Status::Failed;
+            self.report.evaluated.clear();
+        }
+        Ok((self.report, error))
+    }
+
+    /// Stages `rows`, with the progress so far.
+    fn staged(&self, rows: &[Reading]) -> Result<()> {
+        let stage = self.stage.as_ref().expect("a refresh");
+        let staging = Staging {
+            pinned: stage.pinned,
+            definition: stage.definition.clone(),
+            finished: Interval::new(UNBOUNDED_START, stage.finished).into(),
+            region: stage.region.clone(),
+        };
+        self.store().stage(self.id, &staging, rows)?;
+        Ok(())
     }
 
     fn evaluate_dirty(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<()>> {
@@ -874,6 +1170,17 @@ impl<'a> Work<'a> {
 
         // What no longer exists is retracted: everything, when computed
         // whole.
+        let mut start = 0;
+        if let Some(stage) = &mut self.stage {
+            let retracted = if whole {
+                Interval::ALL.into()
+            } else {
+                let existing =
+                    anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
+                anchors::bodies(&self.window, &dirty.subtract(&existing))
+            };
+            stage.region = stage.region.union(&retracted);
+        }
         if whole {
             let ops: Vec<Op> = self
                 .output_streams()
@@ -888,6 +1195,30 @@ impl<'a> Work<'a> {
             let existing = anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
             self.retract(&dirty.subtract(&existing))?;
         }
+        let resume = self.stage.as_mut().and_then(|stage| {
+            let resume = stage.resume.take()?;
+            stage.region = stage.region.union(&resume.0);
+            Some((stage.finished, stage.region.clone(), resume.1))
+        });
+        if let Some((finished, region, rows)) = resume {
+            // Resumed: the staged rows replace the output in their region,
+            // as they did when they were staged.
+            start = exists.partition_point(|t| *t < finished);
+            let mut ops: Vec<Op> = Vec::new();
+            for stream in self.output_streams() {
+                ops.extend(
+                    region
+                        .iter()
+                        .map(|&interval| Op::Delete { stream, interval }),
+                );
+            }
+            ops.extend(rows.into_iter().map(|r| Op::Put {
+                stream: r.stream,
+                time: r.time,
+                value: r.value,
+            }));
+            self.apply(&ops)?;
+        }
         let mut pending = dirty.clone();
         if own && !whole {
             pending = pending.union(&self.carry(UNBOUNDED_START)?);
@@ -897,7 +1228,7 @@ impl<'a> Work<'a> {
         // output goes on through its runs, discarding their output, so that
         // the record names every window that raises however the runs fall.
         let mut raised: Option<Stop> = None;
-        let mut i = 0;
+        let mut i = start;
         while let Some(start) = (i..exists.len()).find(|&j| pending.contains(exists[j])) {
             let (end, input) = self.take(&exists, start, &rows);
             let windows: Vec<WindowRef> = exists[start..end]
@@ -924,8 +1255,10 @@ impl<'a> Work<'a> {
                 (Err(stop), _) => return Ok(Err(stop)),
             };
             let mut ops = Vec::new();
+            let mut bodies = IntervalSet::new();
             for &t in &evaluated {
                 let body = self.window.body(t);
+                bodies.insert(body);
                 for stream in self.output_streams() {
                     ops.push(Op::Delete {
                         stream,
@@ -933,14 +1266,25 @@ impl<'a> Work<'a> {
                     });
                 }
             }
-            for row in output {
-                ops.push(Op::Put {
+            let rows: Vec<Reading> = output
+                .into_iter()
+                .map(|row| Reading {
                     stream: self.outputs[&row.port],
                     time: row.time,
                     value: to_series(row.value),
-                });
-            }
+                })
+                .collect();
+            ops.extend(rows.iter().map(|r| Op::Put {
+                stream: r.stream,
+                time: r.time,
+                value: r.value.clone(),
+            }));
             self.apply(&ops)?;
+            if let Some(stage) = &mut self.stage {
+                stage.region = stage.region.union(&bodies);
+                stage.finished = exists[end - 1].saturating_add(1);
+                self.staged(&rows)?;
+            }
             self.report.evaluated.extend(evaluated);
             if own {
                 let last = exists[end - 1];
@@ -953,6 +1297,10 @@ impl<'a> Work<'a> {
         }
         if self.report.output_rows > limits.output_rows {
             return Ok(Err(self.limit("output_rows", limits.output_rows)));
+        }
+        if let Some(stage) = &mut self.stage {
+            stage.finished = UNBOUNDED_END;
+            self.staged(&[])?;
         }
         Ok(Ok(()))
     }

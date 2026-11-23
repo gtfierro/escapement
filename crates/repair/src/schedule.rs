@@ -20,7 +20,7 @@ pub(crate) struct Board {
     /// The epoch so far.
     pub changes: Changes,
     /// Each finished instance's record once its turn was over.
-    after: BTreeMap<InstanceId, Option<Record>>,
+    pub after: BTreeMap<InstanceId, Option<Record>>,
     /// The records that change.
     pub records: RecordChanges,
     pub report: BTreeMap<InstanceId, InstanceReport>,
@@ -130,12 +130,14 @@ impl Job<'_> {
                 return;
             }
         };
+        let started = std::time::Instant::now();
         if let Some(changes) = &visited.changes
             && let Err(e) = board.changes.replace(&visited.owned, changes)
         {
             board.error.get_or_insert(e.into());
             return;
         }
+        shared.clock.add(crate::Part::Comparison, started);
         if shared.records.get(id) != visited.record.as_ref() {
             board.records.insert(id.clone(), visited.record.clone());
         }

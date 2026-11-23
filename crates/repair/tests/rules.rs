@@ -1,5 +1,5 @@
 //! Fixed cases: which windows an epoch evaluates, when a failed instance
-//! is retried, limits and removal.
+//! is retried, limits, removal, and asynchronous refresh.
 
 use escapement_exec::reference::{PerWindow, Raise, Reference};
 use escapement_exec::testing::MODULE;
@@ -8,9 +8,11 @@ use escapement_geometry::{Interval, Window};
 use escapement_plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
-use escapement_repair::testing::{Series, Write, changes, epoch, recompute, sources, stored};
-use escapement_repair::{Built, Epoch, Limits, Settings, Status};
-use escapement_series::{MemoryStore, RecordError, Store, Value};
+use escapement_repair::testing::{
+    Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
+};
+use escapement_repair::{Built, Epoch, Limits, Refresh, Refreshed, Settings, Status, refresh};
+use escapement_series::{MemoryStore, Record, RecordError, Store, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -159,6 +161,43 @@ impl Case {
         epoch(&self.store, &self.functions, &self.settings, e)
             .unwrap()
             .0
+    }
+
+    /// Refreshes `id` pinned at the published epoch, without applying it.
+    fn refresh_only(&self, id: &InstanceId) -> Refreshed {
+        let n = self.store.published().unwrap();
+        refresh(&self.store, &self.functions, &self.settings, id, n).unwrap()
+    }
+
+    /// Applies `request` in an epoch of its own.
+    fn apply(&self, request: Refresh) -> Built {
+        let n = self.store.published().unwrap();
+        epoch(
+            &self.store,
+            &self.functions,
+            &self.settings,
+            Epoch::refreshing(n, request),
+        )
+        .unwrap()
+        .0
+    }
+
+    /// Refreshes `id` and applies what the refresh asks for.
+    fn refresh(&self, id: &InstanceId) -> (Refreshed, Built) {
+        let refreshed = self.refresh_only(id);
+        let request = refreshed.request.clone().expect("a request");
+        (refreshed, self.apply(request))
+    }
+
+    fn record(&self, id: &InstanceId) -> Option<Record> {
+        let n = self.store.published().unwrap();
+        self.store.maintenance(n).unwrap().get(id).cloned()
+    }
+
+    /// The maintenance law at the published epoch.
+    fn maintained(&self) {
+        let n = self.store.published().unwrap();
+        check_maintenance(&self.store, &self.functions, n).unwrap();
     }
 
     fn output(&self, id: &InstanceId) -> Series {
@@ -438,4 +477,184 @@ fn a_removed_instance_is_retracted() {
     let n = case.store.published().unwrap();
     assert!(stored(&case.store, n, &out(&alarm)).is_empty());
     assert!(!stored(&case.store, n - 1, &out(&alarm)).is_empty());
+}
+
+/// `chain()` with `avg` asynchronous.
+fn asynchronous_chain() -> (Plan, InstanceId, InstanceId) {
+    let (mut plan, avg, alarm) = chain();
+    plan.templates.get_mut("avg").unwrap().freshness = Freshness::Asynchronous;
+    (plan, avg, alarm)
+}
+
+/// An asynchronous instance is behind until a refresh is staged and an
+/// epoch of its own installs it, with its readers. Staged rows are never
+/// read.
+#[test]
+fn a_refresh_is_staged_then_installed_with_its_readers() {
+    let (plan, avg, alarm) = asynchronous_chain();
+    let case = Case::new(plan, &every_five(&[0]));
+    let record = case
+        .record(&avg)
+        .expect("a new asynchronous instance is behind");
+    assert_eq!((record.definition.as_str(), record.error), ("", None));
+    assert!(case.output(&avg).is_empty());
+    case.maintained();
+
+    let refreshed = case.refresh_only(&avg);
+    assert_eq!(refreshed.report.status, Status::Evaluated);
+    assert_eq!(refreshed.request, Some(Refresh::Apply(avg.clone())));
+    let staging = case.store.staging().unwrap();
+    assert_eq!(staging[&avg].finished, Interval::ALL.into());
+    assert!(case.output(&avg).is_empty(), "staged rows are never read");
+
+    let built = case.apply(Refresh::Apply(avg.clone()));
+    assert_eq!(status(&built, &avg), Status::Applied);
+    assert_eq!(status(&built, &alarm), Status::Evaluated);
+    assert_eq!(built.applied, std::slice::from_ref(&avg));
+    assert!(case.store.staging().unwrap().is_empty());
+    assert_eq!(case.record(&avg), None);
+    case.agrees();
+
+    // A write behind it again: a record at its cut, with no error.
+    let built = case.write(&[Write::Put(0, 15, Value::Number(3.0))]);
+    assert_eq!(status(&built, &avg), Status::Skipped);
+    let n = case.store.published().unwrap();
+    assert_eq!(case.record(&avg).unwrap().reflects, n - 1);
+    case.maintained();
+    case.refresh(&avg);
+    assert_eq!(case.record(&avg), None);
+    case.agrees();
+}
+
+/// A reader of an asynchronous instance that is behind is not held: it
+/// evaluates on the output that is published.
+#[test]
+fn readers_of_an_asynchronous_instance_are_never_held_by_it() {
+    let (mut plan, avg, alarm) = asynchronous_chain();
+    plan.bindings
+        .insert(Binding::new(alarm.clone(), "x", "src:1"));
+    let case = Case::new(plan, &every_five(&[0, 1]));
+    assert!(case.record(&avg).is_some());
+    let built = case.write(&[Write::Put(1, 15, Value::Number(3.0))]);
+    assert_eq!(status(&built, &alarm), Status::Evaluated);
+    assert_eq!(evaluated(&built, &alarm), [10]);
+    assert_eq!(case.record(&alarm), None);
+    case.maintained();
+}
+
+/// A healthy reader that fails on a refresh rejects it: the epoch publishes
+/// nothing but the refreshing instance's record. The refresh is tried again
+/// on request, and when the reader is changed.
+#[test]
+fn a_reader_that_fails_rejects_the_refresh() {
+    let (plan, avg, alarm) = asynchronous_chain();
+    let raising = with(&plan, &alarm, "raise_in", Some(Json::from(vec![0, 100])));
+    let mut case = Case::new(raising, &every_five(&[0]));
+    let (_, built) = case.refresh(&avg);
+    assert_eq!(status(&built, &avg), Status::Rejected);
+    assert!(built.changes.is_empty());
+    assert_eq!(built.applied, std::slice::from_ref(&avg));
+    match case.record(&avg).unwrap().error {
+        Some(RecordError::Rejected { reader, message }) => {
+            assert_eq!(reader, alarm);
+            assert_eq!(message, "raised at 0");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(case.record(&alarm), None);
+    assert!(case.output(&avg).is_empty());
+    assert!(case.store.staging().unwrap().is_empty());
+    case.maintained();
+
+    // Not tried again on an unrelated epoch, nor by a refresh.
+    case.write(&[Write::Put(1, 5, Value::Number(1.0))]);
+    assert!(case.record(&avg).unwrap().error.is_some());
+    assert_eq!(case.refresh_only(&avg).report.status, Status::Kept);
+
+    // On request.
+    case.retry(&[&avg]);
+    assert_eq!(case.record(&avg).unwrap().error, None);
+    let (_, built) = case.refresh(&avg);
+    assert_eq!(status(&built, &avg), Status::Rejected);
+
+    // When the reader is changed.
+    case.activate(plan, &[]);
+    assert_eq!(case.record(&avg).unwrap().error, None);
+    case.refresh(&avg);
+    assert_eq!(case.record(&avg), None);
+    case.agrees();
+}
+
+/// A refresh staged before its instance is redefined is discarded when an
+/// epoch applies it.
+#[test]
+fn a_redefinition_between_refresh_and_application_discards_it() {
+    let (plan, avg, _) = asynchronous_chain();
+    let mut case = Case::new(plan.clone(), &every_five(&[0]));
+    let request = case.refresh_only(&avg).request.unwrap();
+    let mut redefined = plan;
+    redefined.templates.get_mut("avg").unwrap().function.digest = "1".into();
+    case.activate(redefined, &[]);
+    let built = case.apply(request);
+    assert_eq!(status(&built, &avg), Status::Skipped);
+    assert_eq!(built.applied, std::slice::from_ref(&avg));
+    assert!(built.changes.is_empty());
+    assert!(case.store.staging().unwrap().is_empty());
+    assert!(case.output(&avg).is_empty());
+    case.maintained();
+    case.refresh(&avg);
+    case.agrees();
+}
+
+/// A refresh that fails records the failure in an epoch of its own, and is
+/// tried again as a synchronous instance would be: when a failed window's
+/// input changes, or on request.
+#[test]
+fn a_failed_refresh_is_recorded_and_tried_again_by_the_rule() {
+    let (plan, avg, _) = asynchronous_chain();
+    let raising = with(&plan, &avg, "raise_in", Some(Json::from(vec![10, 20])));
+    let case = Case::new(raising, &every_five(&[0]));
+    let (refreshed, built) = case.refresh(&avg);
+    assert_eq!(refreshed.report.status, Status::Failed);
+    assert_eq!(status(&built, &avg), Status::Failed);
+    assert!(case.store.staging().unwrap().is_empty());
+    match case.record(&avg).unwrap().error {
+        Some(RecordError::Failed { windows, .. }) => {
+            assert_eq!(windows, Interval::new(10, 11).into());
+        }
+        other => panic!("{other:?}"),
+    }
+    case.maintained();
+
+    case.write(&[Write::Put(0, 55, Value::Number(2.0))]);
+    assert!(
+        case.record(&avg).unwrap().error.is_some(),
+        "an unrelated change"
+    );
+    case.write(&[Write::Put(0, 15, Value::Number(2.0))]);
+    assert_eq!(
+        case.record(&avg).unwrap().error,
+        None,
+        "a failed window's input"
+    );
+    case.refresh(&avg);
+    assert!(case.record(&avg).unwrap().error.is_some());
+    case.retry(&[&avg]);
+    assert_eq!(case.record(&avg).unwrap().error, None, "on request");
+    case.maintained();
+}
+
+/// A refresh's failure that reaches an epoch after a failed window's input
+/// has changed is not recorded: the refresh is tried again.
+#[test]
+fn a_failure_overtaken_by_a_change_is_tried_again() {
+    let (plan, avg, _) = asynchronous_chain();
+    let raising = with(&plan, &avg, "raise_in", Some(Json::from(vec![10, 20])));
+    let case = Case::new(raising, &every_five(&[0]));
+    let request = case.refresh_only(&avg).request.unwrap();
+    assert!(matches!(request, Refresh::Failed { .. }));
+    case.write(&[Write::Put(0, 15, Value::Number(2.0))]);
+    case.apply(request);
+    assert_eq!(case.record(&avg).unwrap().error, None);
+    case.maintained();
 }

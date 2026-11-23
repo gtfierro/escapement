@@ -1,4 +1,4 @@
-.PHONY: test test-engine bench-store lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
+.PHONY: test test-engine bench-store bench-repair lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
 
 PYTHON_TESTS = python.test_bindings python.test_client python.test_benchmarks \
 	python.test_live_example python.test_provenance_graph
@@ -26,6 +26,12 @@ bench-store:
 	cargo run --locked --release -p escapement-store --bin escapement-store-bench -- --duckdb \
 		$(if $(BENCH_TIMESCALE),--timescale $(BENCH_TIMESCALE)) \
 		$(if $(BENCH_POSTGRES),--postgres $(BENCH_POSTGRES))
+
+# The repair benchmark on the full fixture, on DuckDB, with the Python pool
+# of the environment uv sync builds.
+bench-repair:
+	uv sync --locked
+	cargo run --locked --release -p escapement-repair --features bench --bin escapement-repair-bench
 
 # The CI lint job.
 lint:

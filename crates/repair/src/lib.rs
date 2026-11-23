@@ -17,7 +17,10 @@
 
 mod anchors;
 mod instance;
+mod refresh;
 mod schedule;
+
+pub use refresh::{Refreshed, refresh};
 
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -27,7 +30,8 @@ use escapement_geometry::Time;
 use escapement_plan::{InstanceId, Plan};
 use escapement_series::view::{self, View};
 use escapement_series::{
-    Changes, NewStream, Op, Publication, RecordChanges, Store, StreamId, StreamKind, plan_streams,
+    Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Store, StreamId,
+    StreamKind, plan_streams,
 };
 
 /// A published epoch's number.
@@ -86,10 +90,39 @@ pub struct Epoch<'a> {
     pub changes: Changes,
     /// A plan to activate with this epoch, whole.
     pub activate: Option<&'a Plan>,
-    /// Failed instances to retry on request.
+    /// Failed instances to retry on request, and asynchronous instances
+    /// whose refresh failed or was rejected, to refresh again.
     pub retry: BTreeSet<InstanceId>,
-    /// An instance whose staged refresh to apply. Not yet supported.
-    pub refresh: Option<InstanceId>,
+    /// A refresh to apply, which [`refresh`] asked for. An epoch that
+    /// applies one has no source changes and activates no plan.
+    pub refresh: Option<Refresh>,
+}
+
+/// What [`refresh`] asks an epoch to do with an asynchronous instance's
+/// refresh.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refresh {
+    /// Install the instance's complete staged refresh, with the
+    /// synchronous instances that read it, or none of it.
+    Apply(InstanceId),
+    /// Record that its refresh, pinned at `pinned`, failed.
+    Failed {
+        /// The instance.
+        instance: InstanceId,
+        /// The epoch the refresh read.
+        pinned: Number,
+        /// What failed: always [`RecordError::Failed`].
+        error: RecordError,
+    },
+}
+
+impl Refresh {
+    /// The instance refreshed.
+    pub fn instance(&self) -> &InstanceId {
+        match self {
+            Self::Apply(id) | Self::Failed { instance: id, .. } => id,
+        }
+    }
 }
 
 impl<'a> Epoch<'a> {
@@ -118,6 +151,14 @@ impl<'a> Epoch<'a> {
             ..self
         }
     }
+
+    /// An epoch of its own that applies `refresh`.
+    pub fn refreshing(base: Number, refresh: Refresh) -> Self {
+        Self {
+            refresh: Some(refresh),
+            ..Self::new(Changes::new(base))
+        }
+    }
 }
 
 /// What one instance did in an epoch.
@@ -135,6 +176,12 @@ pub enum Status {
     Kept,
     /// Asynchronous: refreshed apart from epochs.
     Skipped,
+    /// Asynchronous: its refresh is installed.
+    Applied,
+    /// Asynchronous: a reader failed on its refresh, so the epoch publishes
+    /// nothing but its record. The other reports say what the instances
+    /// did, none of which is published.
+    Rejected,
     /// Removed by the plan activated: its output is retracted.
     Removed,
 }
@@ -184,6 +231,9 @@ pub struct Built {
     pub changes: Changes,
     /// The records the epoch sets and clears.
     pub records: RecordChanges,
+    /// The instances whose staged refreshes the epoch removes: installed,
+    /// rejected, or out of date.
+    pub applied: Vec<InstanceId>,
     /// What each instance did.
     pub report: Report,
 }
@@ -206,6 +256,54 @@ pub enum Error {
 /// What this crate returns.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Where an epoch's time went, summed over its threads, so the parts can
+/// add up to more than the epoch took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timings {
+    /// Working out dirty windows: changes, existence, own-ports carry.
+    pub dirty: std::time::Duration,
+    /// Reading the rows of runs and building their input.
+    pub reads: std::time::Duration,
+    /// Evaluating runs.
+    pub executor: std::time::Duration,
+    /// Comparing results with storage.
+    pub comparison: std::time::Duration,
+}
+
+/// The parts of [`Timings`].
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    Dirty,
+    Reads,
+    Executor,
+    Comparison,
+}
+
+/// [`Timings`] as threads add to them, in nanoseconds.
+#[derive(Default)]
+pub(crate) struct Clock([std::sync::atomic::AtomicU64; 4]);
+
+impl Clock {
+    pub fn add(&self, part: Part, started: std::time::Instant) {
+        let nanos = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.0[part as usize].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn timings(&self) -> Timings {
+        let get = |part: Part| {
+            std::time::Duration::from_nanos(
+                self.0[part as usize].load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        Timings {
+            dirty: get(Part::Dirty),
+            reads: get(Part::Reads),
+            executor: get(Part::Executor),
+            comparison: get(Part::Comparison),
+        }
+    }
+}
+
 /// Builds the next epoch from `epoch`'s source changes, on top of the
 /// published epoch, activating its plan if it has one.
 pub fn build(
@@ -214,6 +312,28 @@ pub fn build(
     settings: &Settings,
     epoch: Epoch,
 ) -> Result<Built> {
+    Ok(build_timed(store, executor, settings, epoch)?.0)
+}
+
+/// [`build`], with where its time went.
+pub fn build_timed(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    epoch: Epoch,
+) -> Result<(Built, Timings)> {
+    let clock = Clock::default();
+    let built = build_on(store, executor, settings, epoch, &clock)?;
+    Ok((built, clock.timings()))
+}
+
+fn build_on(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    epoch: Epoch,
+    clock: &Clock,
+) -> Result<Built> {
     let base = store.published()?;
     if epoch.changes.base() != base {
         return Err(Error::Invalid(format!(
@@ -221,13 +341,17 @@ pub fn build(
             epoch.changes.base()
         )));
     }
-    if epoch.refresh.is_some() {
+    if epoch.refresh.is_some() && (!epoch.changes.is_empty() || epoch.activate.is_some()) {
         return Err(Error::Invalid(
-            "applying a staged refresh is not supported yet".into(),
+            "an epoch that applies a refresh has no source changes and activates no plan".into(),
         ));
     }
     let base_plan = store.plan(base)?;
     let records = store.maintenance(base)?;
+    let (applying, applied) = match &epoch.refresh {
+        Some(r) => refresh::applying(store, base, &base_plan, &records, r)?,
+        None => (None, Vec::new()),
+    };
     let plan = epoch.activate.unwrap_or(&base_plan);
     let dag = plan
         .validate()
@@ -291,6 +415,7 @@ pub fn build(
     for reflects in records
         .values()
         .map(|r| r.reflects)
+        .chain(applying.as_ref().map(|a| a.pinned()))
         .chain(std::iter::once(base))
     {
         if let std::collections::btree_map::Entry::Vacant(e) = plans.entry(reflects) {
@@ -324,18 +449,80 @@ pub fn build(
         contexts: &contexts,
         plans: &plans,
         comparisons: &comparisons,
+        applying: applying.as_ref(),
+        clock,
     };
+    let base_changes = changes.clone();
     let board = schedule::run(&shared, changes)?;
+    report.instances.extend(board.report);
+    if let Some(instance::Applying::Rows { id, .. }) = &applying
+        && let Some(rejected) = rejection(id, &records, &board.records, &board.after)
+    {
+        report
+            .instances
+            .get_mut(id)
+            .expect("the refreshed instance's report")
+            .status = Status::Rejected;
+        return Ok(Built {
+            streams,
+            changes: base_changes,
+            records: rejected,
+            applied,
+            report,
+        });
+    }
     for (id, change) in board.records {
         record_changes.insert(id, change);
     }
-    report.instances.extend(board.report);
     Ok(Built {
         streams,
         changes: board.changes,
         records: record_changes,
+        applied,
         report,
     })
+}
+
+/// When an instance that had no record at the base fails in an epoch that
+/// installs `id`'s refresh, the refresh is rejected: the records that
+/// epoch publishes instead. The instance keeps its cut. Its record names
+/// the first instance that failed, unless what it reads has changed since
+/// its refresh was pinned, which tries it again (`after` holds its record
+/// as installed, which says so).
+fn rejection(
+    id: &InstanceId,
+    records: &escapement_series::Records,
+    changed: &RecordChanges,
+    after: &BTreeMap<InstanceId, Option<Record>>,
+) -> Option<RecordChanges> {
+    let (reader, message) = changed.iter().find_map(|(reader, record)| {
+        let Some(Record {
+            error: Some(RecordError::Failed { message, .. }),
+            ..
+        }) = record
+        else {
+            return None;
+        };
+        (!records.contains_key(reader)).then(|| (reader.clone(), message.clone()))
+    })?;
+    let before = records[id].clone();
+    let behind_since = matches!(after.get(id), Some(Some(_)));
+    let record = if behind_since {
+        Record {
+            error: None,
+            ..before.clone()
+        }
+    } else {
+        Record {
+            error: Some(RecordError::Rejected { reader, message }),
+            ..before.clone()
+        }
+    };
+    let mut out = RecordChanges::new();
+    if record != before {
+        out.insert(id.clone(), Some(record));
+    }
+    Some(out)
 }
 
 /// Publishes `built` as the next epoch, activating `plan`, which must be
@@ -343,8 +530,9 @@ pub fn build(
 /// epoch published.
 pub fn publish(store: &dyn Store, built: &Built, plan: Option<&Plan>) -> Result<Number> {
     let epoch = built.changes.base() + 1;
-    let mut publication =
-        Publication::new(&built.streams, &built.changes).recording(&built.records);
+    let mut publication = Publication::new(&built.streams, &built.changes)
+        .recording(&built.records)
+        .applying(&built.applied);
     if let Some(plan) = plan {
         publication = publication.activating(plan);
     }

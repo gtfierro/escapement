@@ -803,6 +803,8 @@ dependencies = [
  "escapement-repair",
  "escapement-series",
  "escapement-store",
+ "postgres",
+ "postgresql_embedded",
  "proptest",
  "rayon",
  "tempfile",
