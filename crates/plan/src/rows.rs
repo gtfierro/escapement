@@ -1,7 +1,7 @@
 //! The plan as rows of the three plan tables, and its definitions.
 
 use crate::json::{self, Canonical, DecodeError, Decoded};
-use crate::model::{Binding, Instance, InstanceId, Plan};
+use crate::model::{Binding, Instance, InstanceId, Plan, Template};
 use crate::{Interval, Json, Time, UNBOUNDED_END, UNBOUNDED_START};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -149,6 +149,14 @@ impl Rows {
     }
 }
 
+impl Template {
+    /// The template row's `definition`: its function, window, roles, ports
+    /// and freshness, but not its annotations.
+    pub fn definition(&self) -> Canonical {
+        Canonical::new(&json::template(self))
+    }
+}
+
 impl Plan {
     /// The plan as rows of the three tables.
     pub fn rows(&self) -> Rows {
@@ -158,7 +166,7 @@ impl Plan {
                 .iter()
                 .map(|(id, t)| TemplateRow {
                     id: id.clone(),
-                    definition: Canonical::new(&json::template(t)),
+                    definition: t.definition(),
                     annotations: Canonical::new(&t.annotations),
                 })
                 .collect(),

@@ -746,6 +746,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapement-exec"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "escapement-exec",
+ "escapement-geometry",
+ "escapement-plan",
+ "proptest",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "escapement-geometry"
 version = "0.1.0"
 dependencies = [

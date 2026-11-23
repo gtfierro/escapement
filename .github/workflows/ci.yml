@@ -75,7 +75,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --locked -p escapement-core -- --include-ignored
-      - name: Engine crates (geometry, plan, series, store)
+      - name: Engine crates (geometry, plan, series, store, exec)
         # Release: the store's tests run the bundled DuckDB, which is many
         # times slower unoptimised. uv sync has already built it in release.
         # The TimescaleDB tests are skipped here and run in their own job.
@@ -83,7 +83,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           cargo test --locked --release --all-features
-          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store
+          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec
       - name: Python binding tests
         run: >-
           uv run --locked python -m unittest -v

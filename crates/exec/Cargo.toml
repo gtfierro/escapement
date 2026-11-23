@@ -1,0 +1,31 @@
+[package]
+name = "escapement-exec"
+description = "Runs for the Escapement engine: what a function's windows receive, output checks, failure isolation, and the Python workers that evaluate them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+escapement-geometry = { path = "../geometry" }
+escapement-plan = { path = "../plan" }
+# The version DuckDB uses, so record batches pass to and from the store.
+arrow-array = "=60.1.0"
+arrow-schema = "=60.1.0"
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+# Only for random runs and the reference executor, which other crates'
+# tests use.
+proptest = { version = "1", optional = true }
+
+[features]
+# `testing`: the reference executor, test functions and random runs.
+testing = ["dep:proptest"]
+
+[dev-dependencies]
+proptest = "1"
+escapement-exec = { path = ".", features = ["testing"] }
