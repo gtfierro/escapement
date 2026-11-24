@@ -5,6 +5,7 @@ use crate::changes::Changes;
 use crate::error::{Error, Result};
 use crate::log::{Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence};
 use crate::maintenance::{RecordChanges, Records, Staging};
+use crate::memory::PlanHistory;
 use crate::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
 use arrow_array::RecordBatch;
 use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
@@ -244,6 +245,12 @@ pub trait Store: Send + Sync {
     /// removes no plan rows.
     fn plan(&self, epoch: Epoch) -> Result<Plan>;
 
+    /// Every row the plan tables have held that the snapshot at `through`
+    /// can see, with its epochs; a row that ends after `through` has no
+    /// `until`. With `after`, only the rows that began or ended in
+    /// `(after, through]`: the plan's change feed. Each table sorted.
+    fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory>;
+
     /// Deletes the versions that ended at or before `before`, and makes it
     /// the retention point. Current values are untouched, and so are the
     /// plan, the records and staged refreshes. A point earlier than the
@@ -365,6 +372,18 @@ pub fn check_prune(before: Epoch, published: Epoch, retention: Epoch) -> Result<
         });
     }
     Ok(before > retention)
+}
+
+/// [`Store::plan_versions`]'s check: refuses `through` not yet published,
+/// or `after` after it. Plan rows are never pruned.
+pub fn check_plan_versions(through: Epoch, after: Option<Epoch>, published: Epoch) -> Result<()> {
+    check_plan_read(through, published)?;
+    match after {
+        Some(a) if a > through => Err(Error::Invalid(format!(
+            "plan versions after epoch {a}, which is after {through}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// [`Store::plan`]'s check: refuses an epoch not yet published.

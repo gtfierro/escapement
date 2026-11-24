@@ -54,8 +54,8 @@ pub use maintenance::{
 pub use memory::{Dated, MemoryStore, PlanHistory};
 pub use store::{
     CHANGED_POINTS, Edge, End, LatestRequest, Publication, Store, by_stream, changed_from_touched,
-    check_feed, check_plan, check_plan_read, check_prune, check_publish, check_read,
-    check_versions, plan_streams,
+    check_feed, check_plan, check_plan_read, check_plan_versions, check_prune, check_publish,
+    check_read, check_versions, plan_streams,
 };
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
 

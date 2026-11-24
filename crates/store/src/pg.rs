@@ -4,9 +4,9 @@
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock, mismatched,
-    pending_row, plan_changes, plan_moved, raced, record_row, staging_row, stored_plan,
-    template_row,
+    dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock,
+    mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
+    staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::{
     ArrayRef, Float64Builder, Int64Builder, StringBuilder, UInt32Builder, UInt64Builder,
@@ -15,13 +15,13 @@ use duckdb::arrow::datatypes::SchemaRef;
 use escapement_series::batch::{
     Extent, edges_schema, extent_batch, readings_batch, readings_schema, versions_schema,
 };
-use escapement_series::plan::{InstanceId, Plan, Rows};
+use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
     Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Interval, IntervalSet, Key, Module,
-    NewStream, Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence,
-    Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_append, check_feed,
-    check_plan_read, check_prune, check_publish, check_read, check_records, check_stage,
-    check_through, check_versions, intervals_text, unstaged,
+    NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result,
+    Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_append, check_feed,
+    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
+    check_stage, check_through, check_versions, intervals_text, unstaged,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -664,37 +664,49 @@ fn names(client: &mut impl GenericClient) -> Result<Names> {
 
 /// The plan active at `epoch`, read from the plan tables.
 fn load_plan(client: &mut impl GenericClient, epoch: Epoch, names: &Names) -> Result<Plan> {
-    let active = active_at(epoch);
-    let mut rows = Rows::default();
+    stored_plan(&load_history(client, &active_at(epoch), epoch, names)?.at(epoch))
+}
+
+/// The plan rows that satisfy `filter`, as seen through `through`.
+fn load_history(
+    client: &mut impl GenericClient,
+    filter: &str,
+    through: Epoch,
+    names: &Names,
+) -> Result<PlanHistory> {
+    let mut history = PlanHistory::default();
     let query = |client: &mut _, sql: String| -> Result<Vec<postgres::Row>> {
         GenericClient::query(client, &sql, &[]).map_err(Error::backend)
     };
     for r in query(
         client,
-        format!("SELECT id, definition::text, annotations::text FROM templates WHERE {active}"),
-    )? {
-        rows.templates
-            .insert(template_row(r.get(0), r.get(1), r.get(2))?);
-    }
-    for r in query(
-        client,
         format!(
-            "SELECT template, key, parameters::text, outputs::text, annotations::text \
-             FROM instances WHERE {active}"
+            "SELECT id, definition::text, annotations::text, since, until \
+             FROM templates WHERE {filter}"
         ),
     )? {
-        rows.instances.insert(instance_row(
-            names,
-            r.get(0),
-            r.get(1),
-            [r.get(2), r.get(3), r.get(4)],
-        )?);
+        let row = template_row(r.get(0), r.get(1), r.get(2))?;
+        history
+            .templates
+            .push(dated(row, r.get(3), r.get(4), through));
     }
     for r in query(
         client,
         format!(
-            "SELECT template, instance, role, stream, valid_from, valid_to, context \
-             FROM bindings WHERE {active}"
+            "SELECT template, key, parameters::text, outputs::text, annotations::text, \
+             since, until FROM instances WHERE {filter}"
+        ),
+    )? {
+        let row = instance_row(names, r.get(0), r.get(1), [r.get(2), r.get(3), r.get(4)])?;
+        history
+            .instances
+            .push(dated(row, r.get(5), r.get(6), through));
+    }
+    for r in query(
+        client,
+        format!(
+            "SELECT template, instance, role, stream, valid_from, valid_to, context, since, until \
+             FROM bindings WHERE {filter}"
         ),
     )? {
         let stored: StoredBinding = (
@@ -706,9 +718,12 @@ fn load_plan(client: &mut impl GenericClient, epoch: Epoch, names: &Names) -> Re
             r.get(5),
             r.get(6),
         );
-        rows.bindings.insert(binding_row(names, stored)?);
+        let row = binding_row(names, stored)?;
+        history
+            .bindings
+            .push(dated(row, r.get(7), r.get(8), through));
     }
-    stored_plan(&rows)
+    Ok(history.sorted())
 }
 
 /// Ends the active plan rows `plan` lacks and adds the rows it has that the
@@ -1346,6 +1361,14 @@ impl Store for PostgresStore {
         self.snapshot(|client| {
             let names = names(client)?;
             load_plan(client, epoch, &names)
+        })
+    }
+
+    fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory> {
+        check_plan_versions(through, after, self.published.load(Ordering::Acquire))?;
+        self.snapshot(|client| {
+            let names = names(client)?;
+            load_history(client, &seen_through(through, after), through, &names)
         })
     }
 

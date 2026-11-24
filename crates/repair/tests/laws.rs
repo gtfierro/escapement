@@ -1,14 +1,14 @@
 //! The laws of an epoch, on the memory store with the reference executor.
 
 use escapement_geometry::IntervalSet;
-use escapement_plan::Plan;
 use escapement_plan::testing::plans;
+use escapement_plan::{Class, Plan, compare};
 use escapement_repair::testing::{
-    Flavor, Series, Step, Write, changes, check_maintenance, epoch, failing_steps, functions,
-    prepare_with, prepared_plans, recompute, refresh_all, refreshing_steps, run_history, sources,
-    steps, stored,
+    Flavor, History, Series, Step, Write, changes, check_maintenance, edit_with, epoch,
+    failing_steps, functions, output_of, prepare_with, prepared_plans, recompute, refresh_all,
+    refreshing_steps, run_history, sources, steps, stored,
 };
-use escapement_repair::{Built, Epoch, Settings, Status};
+use escapement_repair::{Built, Epoch, Settings, Status, preview};
 use escapement_series::{MemoryStore, Store};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -212,6 +212,48 @@ proptest! {
             derived(&all, all.published().unwrap()),
             derived(&each, each.published().unwrap())
         );
+    }
+
+    /// Preview bounds what an activation alone does, and writes nothing:
+    /// an instance it does not mark as reading a changing one evaluates at
+    /// most the windows it counts, reads at most the rows, and with neither
+    /// windows nor output rows counted keeps its output.
+    #[test]
+    fn preview_bounds_what_an_activation_evaluates(plan in prepared_plans(), steps in steps(6)) {
+        let store = MemoryStore::new();
+        let functions = functions();
+        let settings = settings();
+        let (mut history, _, _) = History::start(&store, &functions, &settings, plan, Flavor::PLAIN).unwrap();
+        for step in &steps {
+            let Step::Activate(edits, writes) = step else {
+                history.step(&store, step).unwrap();
+                continue;
+            };
+            history.step(&store, &Step::Write(writes.clone())).unwrap();
+            let active = history.plan().clone();
+            let next = edit_with(&active, edits, Flavor::PLAIN);
+            let before = store.published().unwrap();
+            let preview = preview(&store, &settings.limits, &next).unwrap();
+            prop_assert_eq!(store.published().unwrap(), before, "preview published");
+            prop_assert_eq!(preview.base, before);
+            let classes = compare(&active, &next).instances;
+            prop_assert_eq!(
+                preview.instances.iter().map(|(id, p)| (id.clone(), p.change)).collect::<BTreeMap<_, _>>(),
+                classes
+            );
+            let (built, n) = history.step(&store, &Step::Activate(edits.clone(), Vec::new())).unwrap();
+            for (id, p) in preview.instances.iter().filter(|(_, p)| !p.may_change) {
+                let Some(report) = built.report.instances.get(id) else { continue };
+                if p.change == Class::Removed {
+                    continue;
+                }
+                prop_assert!(report.evaluated.len() as u64 <= p.windows, "{} evaluated {:?}, preview {:?}", id, report.evaluated, p);
+                prop_assert!(report.input_rows <= p.input_rows, "{} read {}, preview {:?}", id, report.input_rows, p);
+                if p.windows == 0 && p.output_rows == 0 {
+                    prop_assert_eq!(output_of(&store, &next, id, n), output_of(&store, &next, id, n - 1), "{} changed", id);
+                }
+            }
+        }
     }
 }
 

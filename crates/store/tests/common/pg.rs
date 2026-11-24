@@ -214,6 +214,13 @@ impl Store for Compressed {
     fn plan(&self, epoch: Epoch) -> R<Plan> {
         self.0.pg().plan(epoch)
     }
+    fn plan_versions(
+        &self,
+        through: Epoch,
+        after: Option<Epoch>,
+    ) -> R<escapement_series::PlanHistory> {
+        self.0.pg().plan_versions(through, after)
+    }
     fn prune(&self, before: Epoch) -> R<()> {
         self.0.pg().prune(before)
     }

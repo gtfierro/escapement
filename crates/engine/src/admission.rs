@@ -383,6 +383,7 @@ impl Shared {
                 }));
                 let mut state = self.state();
                 state.status.accepted = state.status.accepted.max(last);
+                state.status.admissions += 1;
                 drop(state);
                 self.changed.notify_all();
             }

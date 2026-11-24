@@ -17,9 +17,11 @@
 
 mod anchors;
 mod instance;
+mod preview;
 mod refresh;
 mod schedule;
 
+pub use preview::{InstancePreview, Preview, preview};
 pub use refresh::{Refreshed, refresh};
 
 #[cfg(feature = "testing")]

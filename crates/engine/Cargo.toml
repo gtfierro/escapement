@@ -16,6 +16,9 @@ escapement-series = { path = "../series" }
 escapement-exec = { path = "../exec" }
 escapement-repair = { path = "../repair" }
 thiserror = "2"
+# The versions escapement-series uses: reads return its record batches.
+arrow-array = "=60.1.0"
+arrow-schema = "=60.1.0"
 
 [features]
 default = ["postgres"]

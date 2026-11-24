@@ -7,6 +7,9 @@
 #[path = "../../../store/tests/common/mod.rs"]
 pub mod store;
 
+pub mod faulty;
+pub mod fixture;
+
 use escapement_engine::{Engine, Executors, Module, RequestId, Row, Settings};
 use escapement_exec::reference::Reference;
 use escapement_plan::Plan;
@@ -262,4 +265,68 @@ pub fn eventually(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     done()
+}
+
+/// The rows of one batch a read returned: stream, time and value.
+pub fn decode(batch: &arrow_array::RecordBatch) -> Vec<(String, Time, Value)> {
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, DictionaryArray, Float64Array, StringArray, TimestampNanosecondArray,
+    };
+    let column = |i: usize| batch.column(i).as_any();
+    let stream = column(0)
+        .downcast_ref::<DictionaryArray<Int32Type>>()
+        .unwrap();
+    let names = stream
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let time = column(1)
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    let number = column(2).downcast_ref::<Float64Array>().unwrap();
+    let text = column(3).downcast_ref::<StringArray>().unwrap();
+    (0..batch.num_rows())
+        .map(|i| {
+            let value = match number.is_null(i) {
+                true => Value::Text(text.value(i).to_owned()),
+                false => Value::Number(number.value(i)),
+            };
+            let name = names.value(stream.keys().value(i) as usize).to_owned();
+            (name, time.value(i), value)
+        })
+        .collect()
+}
+
+type Version = (String, i64, Value, Epoch, Option<Epoch>);
+
+pub fn versions(
+    snapshot: &escapement_engine::Snapshot,
+    streams: Option<&[&str]>,
+    after: Option<Epoch>,
+) -> Vec<Version> {
+    use arrow_array::{Array, UInt64Array};
+    snapshot
+        .versions(streams, escapement_engine::Range::ALL, after)
+        .unwrap()
+        .flat_map(|b| {
+            let b = b.unwrap();
+            let since = b.column(4).as_any().downcast_ref::<UInt64Array>().unwrap();
+            let until = b.column(5).as_any().downcast_ref::<UInt64Array>().unwrap();
+            decode(&b)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (s, t, v))| {
+                    (
+                        s,
+                        t,
+                        v,
+                        since.value(i),
+                        until.is_valid(i).then(|| until.value(i)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }

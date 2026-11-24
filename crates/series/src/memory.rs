@@ -12,7 +12,7 @@ use crate::maintenance::{
 };
 use crate::store::{
     Edge, End, Publication, Store, changed_from_touched, check_feed, check_plan, check_plan_read,
-    check_prune, check_publish, check_read, check_versions,
+    check_plan_versions, check_prune, check_publish, check_read, check_versions,
 };
 use crate::types::{Epoch, Key, StreamId, StreamInfo, Value};
 use arrow_array::RecordBatch;
@@ -79,6 +79,37 @@ impl PlanHistory {
             instances: current(&self.instances, epoch),
             bindings: current(&self.bindings, epoch),
         }
+    }
+
+    /// The rows the snapshot at `through` can see, a row that ends after
+    /// `through` with no `until`. With `after`, only the rows that began or
+    /// ended in `(after, through]`: what [`Store::plan_versions`] returns.
+    pub fn seen(&self, through: Epoch, after: Option<Epoch>) -> Self {
+        fn seen<T: Clone>(
+            rows: &[Dated<T>],
+            through: Epoch,
+            after: Option<Epoch>,
+        ) -> Vec<Dated<T>> {
+            rows.iter()
+                .filter(|r| r.since <= through)
+                .filter(|r| {
+                    after.is_none_or(|a| {
+                        r.since > a || r.until.is_some_and(|u| u > a && u <= through)
+                    })
+                })
+                .map(|r| Dated {
+                    row: r.row.clone(),
+                    since: r.since,
+                    until: r.until.filter(|u| *u <= through),
+                })
+                .collect()
+        }
+        Self {
+            templates: seen(&self.templates, through, after),
+            instances: seen(&self.instances, through, after),
+            bindings: seen(&self.bindings, through, after),
+        }
+        .sorted()
     }
 
     /// Ends the active rows in `ended` and adds those in `added`, at `epoch`.
@@ -468,6 +499,12 @@ impl Store for MemoryStore {
         inner.log.epochs.push(record);
         inner.published = epoch;
         Ok(())
+    }
+
+    fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory> {
+        let inner = self.read();
+        check_plan_versions(through, after, inner.published)?;
+        Ok(inner.plan.seen(through, after))
     }
 
     fn plan(&self, epoch: Epoch) -> Result<Plan> {

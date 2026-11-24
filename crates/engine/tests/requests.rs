@@ -376,8 +376,8 @@ fn closing_without_draining_keeps_requests_pending() {
     let snapshot = engine.snapshot_after(w, Duration::from_secs(10)).unwrap();
     assert_eq!(engine.status().pending(), 0);
     assert_eq!(
-        stored(snapshot.store(), snapshot.epoch(), "out"),
-        [(0, Value::Number(2.0))].into()
+        common::fixture::numbers_of(&snapshot, "out"),
+        vec![(0, 2.0)]
     );
     assert!(engine.step().is_err(), "the threads build epochs");
     engine.close(true).unwrap();

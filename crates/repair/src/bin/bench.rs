@@ -420,6 +420,9 @@ impl Store for Counting<'_> {
     fn plan(&self, epoch: u64) -> R<Plan> {
         self.count("plan", || self.inner.plan(epoch))
     }
+    fn plan_versions(&self, through: u64, after: Option<u64>) -> R<escapement_series::PlanHistory> {
+        self.count("plan_versions", || self.inner.plan_versions(through, after))
+    }
     fn prune(&self, before: u64) -> R<()> {
         self.count("prune", || self.inner.prune(before))
     }

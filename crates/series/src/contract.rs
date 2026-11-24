@@ -752,6 +752,25 @@ fn compare_plans(subject: &dyn Store, reference: &dyn Store) -> Checked<()> {
         "{}",
         "a plan after the published epoch was not refused"
     );
+    for through in 0..=published {
+        for after in std::iter::once(None).chain((0..=through).map(Some)) {
+            prop_assert_eq!(
+                subject.plan_versions(through, after).map_err(fail)?,
+                reference.plan_versions(through, after).map_err(fail)?,
+                "the plan's versions through {} after {:?}",
+                through,
+                after
+            );
+        }
+    }
+    prop_assert!(
+        subject.plan_versions(published + 1, None).is_err()
+            && subject
+                .plan_versions(published, Some(published + 1))
+                .is_err(),
+        "{}",
+        "plan versions past the published epoch were not refused"
+    );
     Ok(())
 }
 

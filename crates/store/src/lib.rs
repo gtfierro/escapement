@@ -337,6 +337,33 @@ fn active_at(epoch: escapement_series::Epoch) -> String {
     format!("since <= {epoch} AND (until IS NULL OR until > {epoch})")
 }
 
+/// The SQL condition on a plan row's epochs for `Store::plan_versions`.
+fn seen_through(
+    through: escapement_series::Epoch,
+    after: Option<escapement_series::Epoch>,
+) -> String {
+    match after {
+        None => format!("since <= {through}"),
+        Some(a) => {
+            format!("since <= {through} AND (since > {a} OR (until > {a} AND until <= {through}))")
+        }
+    }
+}
+
+/// A plan row with its stored epochs, as seen through `through`.
+fn dated<T>(
+    row: T,
+    since: i64,
+    until: Option<i64>,
+    through: escapement_series::Epoch,
+) -> escapement_series::Dated<T> {
+    escapement_series::Dated {
+        row,
+        since: since as u64,
+        until: until.map(|u| u as u64).filter(|u| *u <= through),
+    }
+}
+
 /// A stored record: its definition, the epoch it reflects, and its error's
 /// JSON text, if any.
 fn record_row(definition: String, reflects: i64, error: Option<&str>) -> Result<Record> {

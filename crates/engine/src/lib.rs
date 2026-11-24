@@ -25,10 +25,16 @@
 mod admission;
 mod driver;
 mod error;
+mod query;
 mod refresher;
 
 pub use error::{Error, Result};
+pub use escapement_repair::{InstancePreview, Preview};
 pub use escapement_series::{Epoch, EpochRecord, Module, RequestId, Row, Sequence};
+pub use query::{
+    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, readings_schema,
+    versions_schema,
+};
 
 use escapement_exec::{Executor, Held, Pool, Source, Sourced};
 use escapement_plan::{InstanceId, Plan};
@@ -65,6 +71,8 @@ pub struct Settings {
     /// After a fault, the driver tries the epoch again after a pause that
     /// doubles up to this.
     pub fault_backoff: Duration,
+    /// The most rows in one batch a read returns.
+    pub batch_rows: usize,
     /// No threads: the caller drives epochs and refreshes with
     /// [`Engine::step`] and [`Engine::refresh_once`].
     pub manual: bool,
@@ -84,6 +92,7 @@ impl Default for Settings {
             identities: 100_000,
             refresh_interval: Duration::from_secs(1),
             fault_backoff: Duration::from_secs(30),
+            batch_rows: 65_536,
             manual: false,
         }
     }
@@ -165,6 +174,9 @@ pub struct Status {
     pub accepted: Sequence,
     /// The last request a published epoch applied.
     pub applied: Sequence,
+    /// The admission transactions committed since the engine opened.
+    /// Concurrent callers share them.
+    pub admissions: u64,
     /// Why the driver is paused, if it is: the last epoch's fault.
     pub fault: Option<String>,
     /// The instance being refreshed, and the epoch it reads.
@@ -185,6 +197,7 @@ impl Status {
 pub struct Snapshot {
     epoch: Epoch,
     store: Arc<dyn Store>,
+    batch_rows: usize,
 }
 
 impl Snapshot {
@@ -196,11 +209,6 @@ impl Snapshot {
     /// The plan active at the snapshot's epoch.
     pub fn plan(&self) -> Result<Plan> {
         Ok(self.store.plan(self.epoch)?)
-    }
-
-    /// The store, for reads the query interface does not have yet.
-    pub fn store(&self) -> &dyn Store {
-        &*self.store
     }
 }
 
@@ -381,7 +389,22 @@ impl Engine {
         Snapshot {
             epoch,
             store: self.shared.store.clone(),
+            batch_rows: self.shared.settings.batch_rows,
         }
+    }
+
+    /// What activating `plan` now would do to each instance, counted
+    /// without evaluating anything (decision 11). A plan admission would
+    /// refuse is refused.
+    pub fn preview(&self, plan: &Plan) -> Result<Preview> {
+        let store = &*self.shared.store;
+        escapement_series::plan_streams(plan, &store.streams()?, escapement_series::StreamId(0))
+            .map_err(|e| Error::Refused(e.to_string()))?;
+        Ok(escapement_repair::preview(
+            store,
+            &self.shared.settings.repair.limits,
+            plan,
+        )?)
     }
 
     /// What the engine is doing.

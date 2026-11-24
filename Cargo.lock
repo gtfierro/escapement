@@ -749,6 +749,8 @@ dependencies = [
 name = "escapement-engine"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "escapement-exec",
  "escapement-geometry",
  "escapement-plan",
