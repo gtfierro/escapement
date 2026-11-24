@@ -1,0 +1,81 @@
+// A running total of flow that resets each day, in hourly buckets. A correction
+// in the 22:00 hour changes its total; that total is the 23:00 window's
+// `previous` input, so 23:00 is evaluated next, and so on. Midnight ignores
+// `previous`, returns its stored total, and the chain stops.
+canvas page 1080 330
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param stop_fill: Color = #fdf3e1
+param box_w: Length = 260
+param box_h: Length = 150
+style_set bucket fill:code_fill stroke:ink stroke-width:2 corner-radius:8
+style_set quiet fill:stop_fill stroke:ink stroke-width:2 corner-radius:8
+style_set head color:ink font-size:18 font-weight:bold anchor:top padding:10
+style_set keys color:#5b6b7c font-size:15 line-height:26 align:left anchor:bottom padding:16
+style_set vals color:ink font-size:15 line-height:26 align:right anchor:bottom padding:16 font-family:monospace font-weight:bold
+style_set badge fill:paper stroke:line stroke-width:1.25 corner-radius:12 color:ink font-size:14
+style_set edit fill:state_fill stroke:line stroke-width:1.25 corner-radius:8 color:ink font-size:14 line-height:20
+style_set edge_note color:ink font-size:14
+
+define Bucket() {
+  rectangle box use:bucket
+  box.width == box_w
+  box.height == box_h
+}
+
+define Badge(under: Box, text: Text) {
+  rectangle box use:badge
+  label box text
+  box.width == 200
+  box.height == 30
+  box.center.x == under.center.x
+  box.top == under.bottom + 16
+}
+
+h22: Bucket()
+h23: Bucket()
+h00: Bucket()
+text t22 in h22.box "22:00" use:head
+text t23 in h23.box "23:00" use:head
+text t00 in h00.box "00:00 · a new day" use:head
+style h00.box use:quiet
+text k22 in h22.box "flow\nprevious\ntotal" use:keys
+text v22 in h22.box "5 → 7\nnone\n5 → 7" use:vals
+text k23 in h23.box "flow\nprevious\ntotal" use:keys
+text v23 in h23.box "7\n5 → 7\n12 → 14" use:vals
+text k00 in h00.box "flow\nprevious\ntotal" use:keys
+text v00 in h00.box "4\n14, ignored\n4 → 4" use:vals
+
+row hours {
+  items h22.box h23.box h00.box
+  gap 110
+}
+
+b22: Badge(h22.box, "changed")
+b23: Badge(h23.box, "changed")
+b00: Badge(h00.box, "unchanged · stop")
+
+rectangle fix use:edit
+label fix A flow reading at 22:30 is corrected:\nthe 22:00 hour’s flow goes from 5 to 7.
+
+edge e_fix fix.south -> h22.box.north
+edge e1 h22.box.east -> h23.box.west
+label e1 total 7\n→ previous
+label_side e1 above
+style e1 use:edge_note
+edge e2 h23.box.east -> h00.box.west
+label e2 total 14\n→ previous
+label_side e2 above
+style e2 use:edge_note
+
+constraint layout {
+  fix.width == 320
+  fix.height == 54
+  fix.left == hours.left
+  fix.top == page.top + 20
+  hours.left == page.left + 40
+  hours.top == fix.bottom + 36
+}

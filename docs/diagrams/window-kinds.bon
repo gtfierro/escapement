@@ -1,0 +1,173 @@
+// One set of readings under three window shapes. Event time runs left to
+// right; every window that reads the reading at 12 s is drawn bold.
+canvas page 1000 520
+param ink: Color = #253346
+param paper: Color = #ffffff
+param border: Color = #8d99a6
+param u: Length = 20
+param bar: Length = 28
+style_set lane_name fill:none stroke:none color:ink font-size:15 line-height:20 align:right padding:14 font-family:monospace
+style_set group fill:paper stroke:border stroke-width:1 color:ink font-size:13 font-family:monospace align:left padding:8
+style_set hit use:group stroke:ink stroke-width:3 font-weight:bold
+style_set tick_label fill:none stroke:none color:ink font-size:13 font-family:monospace
+
+// A strip is one horizontal lane; everything in it is centred on it.
+define Strip(height: Length) {
+  rectangle box fill:none stroke:none
+  box.width == 960
+  box.height == height
+}
+
+// A window reading event time [from, to] seconds, measured from `zero`,
+// anchored at `out`.
+define Window(zero: Box, strip: Box, from: Scalar, to: Scalar, out: Scalar, u: Length, h: Length) {
+  rectangle box use:group
+  rectangle mark fill:ink stroke:none
+  mark.width == 9
+  mark.height == 9
+  mark.center.x == zero.center.x + out * u
+  mark.center.y == box.bottom
+  box.left == zero.center.x + from * u
+  box.width == (to - from) * u
+  box.height == h
+  box.center.y == strip.center.y
+}
+
+define Reading(zero: Box, strip: Box, at: Scalar, text: Text, u: Length) {
+  circle dot fill:ink stroke:none
+  rectangle tag use:tick_label
+  label tag text
+  dot.diameter == 10
+  dot.center.x == zero.center.x + at * u
+  dot.center.y == strip.center.y + 8
+  tag.width == 60
+  tag.height == 18
+  tag.center.x == dot.center.x
+  tag.bottom == dot.top - 3
+}
+
+define Tick(zero: Box, line: Box, at: Scalar, text: Text, u: Length) {
+  rectangle mark fill:ink stroke:none
+  rectangle tag use:tick_label
+  label tag text
+  mark.width == 2
+  mark.height == 10
+  mark.center.x == zero.center.x + at * u
+  mark.center.y == line.center.y
+  tag.width == 50
+  tag.height == 18
+  tag.center.x == mark.center.x
+  tag.bottom == mark.top - 2
+}
+
+s_axis: Strip(44)
+s_read: Strip(46)
+s_point: Strip(40)
+s_fixed: Strip(40)
+r5: Strip(34)
+r10: Strip(34)
+r15: Strip(34)
+r20: Strip(34)
+r25: Strip(34)
+r30: Strip(34)
+
+column lanes {
+  items s_axis.box s_read.box s_point.box s_fixed.box r5.box r10.box r15.box r20.box r25.box r30.box
+  gap 6
+  align left
+}
+
+// Event time zero on the axis line.
+rectangle zero fill:none stroke:none
+rectangle axis_line fill:ink stroke:none
+rectangle axis_name use:lane_name
+label axis_name event time →
+
+rectangle name_read use:lane_name
+label name_read readings
+rectangle name_point use:lane_name
+label name_point pointwise
+rectangle name_fixed use:lane_name
+label name_fixed bucket, 10 s
+rectangle name_rolling use:lane_name
+label name_rolling rolling,\nlookback 10 s,\nevery 5 s
+
+t_m5: Tick(zero, axis_line, -5, "−5", u)
+t_0: Tick(zero, axis_line, 0, "0", u)
+t_5: Tick(zero, axis_line, 5, "5", u)
+t_10: Tick(zero, axis_line, 10, "10", u)
+t_15: Tick(zero, axis_line, 15, "15", u)
+t_20: Tick(zero, axis_line, 20, "20", u)
+t_25: Tick(zero, axis_line, 25, "25", u)
+t_30: Tick(zero, axis_line, 30, "30 s", u)
+
+x2: Reading(zero, s_read.box, 2, "2 s", u)
+x7: Reading(zero, s_read.box, 7, "7 s", u)
+x12: Reading(zero, s_read.box, 12, "12 s", u)
+x24: Reading(zero, s_read.box, 24, "24 s", u)
+
+p2: Window(zero, s_point.box, 1.5, 2.5, 2, u, bar)
+p7: Window(zero, s_point.box, 6.5, 7.5, 7, u, bar)
+p12: Window(zero, s_point.box, 11.5, 12.5, 12, u, bar)
+p24: Window(zero, s_point.box, 23.5, 24.5, 24, u, bar)
+
+f0: Window(zero, s_fixed.box, 0, 10, 0, u, bar)
+label f0.box [0, 10)
+f10: Window(zero, s_fixed.box, 10, 20, 10, u, bar)
+label f10.box [10, 20)
+f20: Window(zero, s_fixed.box, 20, 30, 20, u, bar)
+label f20.box [20, 30)
+
+g5: Window(zero, r5.box, -5, 5, 5, u, bar)
+label g5.box t = 5   [−5, 5]
+g10: Window(zero, r10.box, 0, 10, 10, u, bar)
+label g10.box t = 10  [0, 10]
+g15: Window(zero, r15.box, 5, 15, 15, u, bar)
+label g15.box t = 15  [5, 15]
+g20: Window(zero, r20.box, 10, 20, 20, u, bar)
+label g20.box t = 20  [10, 20]
+g25: Window(zero, r25.box, 15, 25, 25, u, bar)
+label g25.box t = 25  [15, 25]
+g30: Window(zero, r30.box, 20, 30, 30, u, bar)
+label g30.box t = 30  [20, 30]
+
+rectangle legend fill:none stroke:none color:ink font-size:14 align:left
+label legend ■ = the window’s anchor  ·  boxes = what it reads  ·  bold = every window that reads 12 s
+
+style p12.box use:hit
+style f10.box use:hit
+style g15.box use:hit
+style g20.box use:hit
+style x12.tag font-weight:bold
+
+constraint place {
+  lanes.left == page.left + 20
+  lanes.top == page.top + 24
+  zero.width == 1
+  zero.height == 1
+  zero.center.x == lanes.left + 340
+  zero.center.y == s_axis.box.bottom - 8
+  axis_line.height == 2
+  axis_line.center.y == zero.center.y
+  axis_line.left == zero.center.x - 5 * u
+  axis_line.width == 35 * u + 10
+  axis_name.width == 230
+  axis_name.height == 20
+  axis_name.left == lanes.left
+  axis_name.center.y == axis_line.center.y
+  same_size(name_read, name_point, name_fixed)
+  name_read.width == 230
+  name_read.height == 30
+  align(left, name_read, name_point, name_fixed, name_rolling)
+  name_read.left == lanes.left
+  name_read.center.y == s_read.box.center.y
+  name_point.center.y == s_point.box.center.y
+  name_fixed.center.y == s_fixed.box.center.y
+  name_rolling.width == 230
+  name_rolling.top == r5.box.top
+  name_rolling.bottom == r30.box.bottom
+  legend.width == 700
+  legend.height == 24
+  legend.left == zero.center.x - 5 * u
+  legend.top == r30.box.bottom + 18
+}

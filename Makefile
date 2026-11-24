@@ -1,4 +1,4 @@
-.PHONY: test test-engine bench-store bench-repair bench-engine lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
+.PHONY: test test-engine bench-store bench-repair bench-engine lint docs docs-api docs-diagrams docs-serve docs-clean slides slides-pdf
 
 PYTHON_TESTS = python.test_bindings python.test_client python.test_benchmarks \
 	python.test_live_example python.test_provenance_graph
@@ -48,6 +48,12 @@ lint:
 # Docs use their own locked environment; the engine extension is not rebuilt.
 docs:
 	uv run --project docs --locked python scripts/build_docs.py
+
+# The Python API reference, docs/api.md, from the bindings' docstrings. It is
+# committed, so the book builds without the extension; a binding test fails
+# when it is out of date.
+docs-api:
+	uv run --project crates/python --locked python scripts/python_api.py
 
 docs-diagrams:
 	uv run --project docs --locked python scripts/build_docs.py --diagrams-only

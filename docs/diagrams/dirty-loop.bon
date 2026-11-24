@@ -1,0 +1,78 @@
+// The dirty rule as a loop, with one change to a rolling mean (lookback ten
+// minutes, an anchor every minute) worked through each stage. The changes the
+// last stage keeps are changed intervals on the instance's own output, which
+// is where the next instance downstream starts.
+canvas page 1240 400
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param stage_w: Length = 200
+param stage_h: Length = 150
+style_set stage fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8
+style_set data fill:state_fill stroke:line stroke-width:1.25 corner-radius:8
+style_set head_text color:ink font-size:17 font-weight:bold anchor:top padding:10
+style_set sig color:ink font-size:13 font-family:monospace line-height:18 anchor:top padding:10 dy:34
+style_set example color:#3d5a80 font-size:14 font-style:italic anchor:bottom line-height:19 padding:10
+style_set edge_note color:ink font-size:14
+style_set caption fill:none stroke:none color:ink font-size:14 align:left
+
+define Stage(title: Text) {
+  rectangle box use:stage
+  text heading in box title use:head_text
+  box.width == stage_w
+  box.height == stage_h
+}
+
+s1: Stage("Changed intervals")
+s2: Stage("Readers")
+s3: Stage("Existence")
+s4: Stage("Run")
+s5: Stage("Compare")
+style s1.box use:data
+text sig1 in s1.box "changed(stream,\n  e0, e1)" use:sig
+text ex1 in s1.box "probe_1 differs\nat 09:00:50" use:example
+text sig2 in s2.box "readers(role,\n  interval)\nper binding" use:sig
+text ex2 in s2.box "anchors 09:01\nthrough 09:10" use:example
+text sig3 in s3.box "a driving reading\nstill in the window?" use:sig
+text ex3 in s3.box "10 evaluated\n0 removed" use:example
+text sig4 in s4.box "one Arrow batch;\nf per window" use:sig
+text ex4 in s4.box "10 windows\neach reading sent once" use:example
+text sig5 in s5.box "result vs stored\nkeep what differs" use:sig
+text ex5 in s5.box "4 rows changed" use:example
+
+row stages {
+  items s1.box s2.box s3.box s4.box s5.box
+  gap 46
+}
+
+rectangle out use:data
+text out_head in out "Changes" use:head_text
+text out_ex in out "rolling mean at\n09:01 09:02 09:05 09:06" use:example
+rectangle cap use:caption
+label cap Changes to the output stream are changed intervals for every instance that reads it.
+
+edge a1 s1.box.east -> s2.box.west
+edge a2 s2.box.east -> s3.box.west
+edge a3 s3.box.east -> s4.box.west
+edge a4 s4.box.east -> s5.box.west
+edge a5 s5.box.south -> out.north
+edge back out.west -> s1.box.south
+style back via:"124,269"
+label back input to the next instance
+label_side back above
+style back use:edge_note
+
+constraint layout {
+  stages.left == page.left + 24
+  stages.top == page.top + 24
+  out.width == stage_w + 40
+  out.height == 90
+  out.center.x == s5.box.center.x
+  out.top == s5.box.bottom + 50
+  cap.width == 640
+  cap.height == 44
+  cap.left == s2.box.left
+  cap.top == out.bottom + 18
+}

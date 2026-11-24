@@ -1,0 +1,254 @@
+// The plan for two tanks as its three relations (left) and the DAG those rows
+// describe (right). Probe 2 has two binding rows: it moves to tank B on 1 March.
+canvas page 1150 555
+param ink: Color = #253346
+param paper: Color = #ffffff
+param line: Color = #8d99a6
+param head: Color = #e5eff9
+param moved: Color = #fdf3e1
+param src: Color = #e8f2ef
+param table_width: Length = 640
+param row_h: Length = 30
+style_set title fill:none stroke:none color:ink font-size:18 font-weight:bold align:left
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:13 font-family:monospace align:left padding:8
+style_set hcell use:cell fill:head font-weight:bold font-family:sans-serif
+style_set mcell use:cell fill:moved
+style_set node fill:paper stroke:ink stroke-width:1.5 color:ink font-size:14 font-family:monospace corner-radius:8
+style_set stream fill:src stroke:line stroke-width:1 color:ink font-size:13 font-family:monospace corner-radius:14
+style_set note fill:none stroke:none color:ink font-size:13 align:left
+
+rectangle t_title use:title
+label t_title Template
+table templates {
+  columns 3 4 4 2
+  row th_id th_fn th_win th_ports
+  row t1_id t1_fn t1_win t1_ports
+  row t2_id t2_fn t2_win t2_ports
+}
+label th_id id
+label th_fn function
+label th_win window
+label th_ports ports
+label t1_id tank_mean
+label t1_fn mean_temperature
+label t1_win 1-minute bucket
+label t1_ports mean
+label t2_id high_alarm
+label t2_fn high_alarm
+label t2_win point per reading
+label t2_ports alarm
+
+rectangle i_title use:title
+label i_title Instance
+table instances {
+  columns 3 2 5
+  row ih_t ih_key ih_out
+  row i1_t i1_key i1_out
+  row i2_t i2_key i2_out
+  row i3_t i3_key i3_out
+}
+label ih_t template
+label ih_key key
+label ih_out outputs
+label i1_t tank_mean
+label i1_key tank_a
+label i1_out mean → tank_a.mean
+label i2_t tank_mean
+label i2_key tank_b
+label i2_out mean → tank_b.mean
+label i3_t high_alarm
+label i3_key tank_a
+label i3_out alarm → tank_a.alarm
+
+rectangle b_title use:title
+label b_title Binding
+table bindings {
+  columns 4 3 3 2 2
+  row bh_i bh_role bh_s bh_from bh_to
+  row b1_i b1_role b1_s b1_from b1_to
+  row b2_i b2_role b2_s b2_from b2_to
+  row b3_i b3_role b3_s b3_from b3_to
+  row b4_i b4_role b4_s b4_from b4_to
+  row b5_i b5_role b5_s b5_from b5_to
+}
+label bh_i instance
+label bh_role role
+label bh_s stream
+label bh_from from
+label bh_to to
+label b1_i tank_mean/tank_a
+label b1_role temperature
+label b1_s probe_1
+label b1_from –
+label b1_to –
+label b2_i tank_mean/tank_a
+label b2_role temperature
+label b2_s probe_2
+label b2_from –
+label b2_to 1 Mar
+label b3_i tank_mean/tank_b
+label b3_role temperature
+label b3_s probe_2
+label b3_from 1 Mar
+label b3_to –
+label b4_i tank_mean/tank_b
+label b4_role temperature
+label b4_s probe_3
+label b4_from –
+label b4_to –
+label b5_i high_alarm/tank_a
+label b5_role temperature
+label b5_s tank_a.mean
+label b5_from –
+label b5_to –
+
+column relations {
+  items t_title templates i_title instances b_title bindings
+  gap 8
+  align left
+}
+
+// The DAG the rows describe.
+rectangle g_title use:title
+label g_title Graph
+rectangle p1 use:stream
+label p1 probe_1
+rectangle p2 use:stream
+label p2 probe_2
+rectangle p3 use:stream
+label p3 probe_3
+row probes {
+  items p1 p2 p3
+  gap 16
+}
+rectangle ma use:node
+label ma tank_mean/tank_a
+rectangle mb use:node
+label mb tank_mean/tank_b
+row means {
+  items ma mb
+  gap 24
+}
+rectangle sa use:stream
+label sa tank_a.mean
+rectangle sb use:stream
+label sb tank_b.mean
+rectangle al use:node
+label al high_alarm/tank_a
+rectangle sal use:stream
+label sal tank_a.alarm
+rectangle key_note use:note
+label key_note green: streams\noutlined: instances\norange rows: probe 2 moves\non 1 March
+
+edge e1 p1.south -> ma.north(?)
+edge e2 p2.south -> ma.north(?)
+edge e3 p2.south -> mb.north(?)
+edge e4 p3.south -> mb.north(?)
+edge e5 ma.south -> sa.north
+edge e6 mb.south -> sb.north
+edge e7 sa.south -> al.north
+edge e8 al.south -> sal.north
+
+// Cell looks: headers, ordinary rows, and the two rows of the moved probe.
+style th_id use:hcell
+style th_fn use:hcell
+style th_win use:hcell
+style th_ports use:hcell
+style t1_id use:cell
+style t1_fn use:cell
+style t1_win use:cell
+style t1_ports use:cell
+style t2_id use:cell
+style t2_fn use:cell
+style t2_win use:cell
+style t2_ports use:cell
+style ih_t use:hcell
+style ih_key use:hcell
+style ih_out use:hcell
+style i1_t use:cell
+style i1_key use:cell
+style i1_out use:cell
+style i2_t use:cell
+style i2_key use:cell
+style i2_out use:cell
+style i3_t use:cell
+style i3_key use:cell
+style i3_out use:cell
+style bh_i use:hcell
+style bh_role use:hcell
+style bh_s use:hcell
+style bh_from use:hcell
+style bh_to use:hcell
+style b1_i use:cell
+style b1_role use:cell
+style b1_s use:cell
+style b1_from use:cell
+style b1_to use:cell
+style b4_i use:cell
+style b4_role use:cell
+style b4_s use:cell
+style b4_from use:cell
+style b4_to use:cell
+style b5_i use:cell
+style b5_role use:cell
+style b5_s use:cell
+style b5_from use:cell
+style b5_to use:cell
+style b2_i use:mcell
+style b2_role use:mcell
+style b2_s use:mcell
+style b2_from use:mcell
+style b2_to use:mcell
+style b3_i use:mcell
+style b3_role use:mcell
+style b3_s use:mcell
+style b3_from use:mcell
+style b3_to use:mcell
+
+constraint layout {
+  relations.left == page.left + 24
+  relations.top == page.top + 20
+  same_size(t_title, i_title, b_title)
+  t_title.width == table_width
+  t_title.height == 28
+  templates.width == table_width
+  templates.height == 3 * row_h
+  instances.width == table_width
+  instances.height == 4 * row_h
+  bindings.width == table_width
+  bindings.height == 6 * row_h
+
+  g_title.width == 300
+  g_title.height == 28
+  g_title.left == relations.right + 60
+  g_title.top == relations.top
+  same_size(p1, p2, p3)
+  p1.width == 100
+  p1.height == 30
+  probes.left == g_title.left + 30
+  probes.top == g_title.bottom + 30
+  same_size(ma, mb)
+  ma.width == 170
+  ma.height == 40
+  means.center.x == probes.center.x
+  means.top == probes.bottom + 70
+  same_size(sa, sb, sal)
+  sa.width == 120
+  sa.height == 30
+  sa.center.x == ma.center.x
+  sb.center.x == mb.center.x
+  align(top, sa, sb)
+  sa.top == ma.bottom + 40
+  al.width == 170
+  al.height == 40
+  al.center.x == sa.center.x
+  al.top == sa.bottom + 40
+  sal.center.x == al.center.x
+  sal.top == al.bottom + 40
+  key_note.width == 220
+  key_note.height == 80
+  key_note.left == sb.left
+  key_note.top == al.top
+  fan(ma.north, e1, e2, gap: 50)
+  fan(mb.north, e3, e4, gap: 50)
+}

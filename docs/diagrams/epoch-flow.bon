@@ -1,0 +1,153 @@
+// Data movement through one epoch. Clients on the left, the database in the
+// middle, the epoch driver on the right. Every arrow into the database is a
+// transaction; only admission and publication write.
+canvas page 1240 610
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param frame_fill: Color = #f7f9fb
+param step_width: Length = 330
+param table_width: Length = 250
+style_set action fill:code_fill stroke:ink stroke-width:1.4 corner-radius:8
+style_set state fill:state_fill stroke:line stroke-width:1.25 corner-radius:8
+style_set title color:ink font-size:17 font-weight:bold
+style_set body color:ink font-size:15
+style_set outside fill:paper stroke:line stroke-width:1.25 corner-radius:8
+style_set frame_title fill:none stroke:none color:ink font-size:19 font-weight:bold
+style_set disk fill:ink stroke:ink color:paper font-size:16 font-weight:bold
+style_set rows fill:paper stroke:line stroke-width:1 color:ink font-size:14 font-family:monospace line-height:20 align:left padding:10
+style_set edge_note color:ink font-size:14
+
+define Step(name: Text, purpose: Text) {
+  rectangle box
+  text heading in box name use:title anchor:top padding:6
+  text detail in box purpose use:body anchor:bottom padding:7
+  box.width == step_width
+  box.height == 54
+}
+
+define Client(name: Text, purpose: Text) {
+  rectangle box use:outside
+  text heading in box name use:title anchor:top padding:6
+  text detail in box purpose use:body anchor:bottom padding:8
+  box.width == 230
+  box.height == 64
+}
+
+define Table(name: Text, h: Length) {
+  rectangle header use:disk
+  label header name
+  rectangle body use:rows
+  column box {
+    items header body
+    gap 0
+  }
+  same_width(header, body)
+  header.width == table_width
+  header.height == 28
+  body.height == h
+}
+
+// Clients.
+writers: Client("Writers", "gateways · imports · deploys")
+admission: Client("Admission", "append to the log")
+readers: Client("Readers", "read as of an epoch")
+style admission.box use:action
+rectangle reader_note fill:none stroke:none color:ink font-size:14 align:left line-height:19
+label reader_note Readers never wait\nfor the epoch driver.
+
+// The database.
+rectangle db_frame fill:paper stroke:line stroke-width:1.25
+rectangle db_title use:frame_title
+label db_title Database
+log: Table("log", 74)
+label log.body 1  activate plan\n2  probe_1 · probe_2\n3  probe_1 09:00:50 → 33
+readings: Table("readings", 54)
+label readings.body current value of every key\nwith since
+history: Table("history", 54)
+label history.body replaced versions\nwith since and until
+records: Table("epoch records", 54)
+label records.body requests applied · work done\nmaintenance records
+column db {
+  items db_title log.box readings.box history.box records.box
+  gap 22
+}
+
+// The epoch driver.
+rectangle drv_frame fill:frame_fill stroke:line stroke-width:1.25
+rectangle drv_title use:frame_title
+label drv_title Epoch driver
+take: Step("Take requests", "a bounded prefix of the pending log")
+candidate: Step("Candidate", "published snapshot + source changes")
+dirty: Step("Dirty rule", "changed intervals → windows")
+runs: Step("Runs", "compute pool builds Arrow batches")
+python: Step("Python workers", "f(window) for each window")
+compare: Step("Compare", "keep only rows that differ")
+publish: Step("Publish", "one transaction")
+style take.box use:action
+style candidate.box use:state
+style dirty.box use:action
+style runs.box use:action
+style python.box use:action
+style compare.box use:action
+style publish.box use:action
+rectangle loop_room fill:none stroke:none
+column steps {
+  items drv_title take.box candidate.box dirty.box runs.box python.box compare.box publish.box
+  gap 18
+}
+
+edge submit writers.box.south -> admission.box.north
+label submit write()
+label_side submit right
+style submit use:edge_note
+edge append admission.box.east -> log.body.west
+edge take_log log.body.east -> take.box.west
+label take_log take
+style take_log use:edge_note
+edge s1 take.box.south -> candidate.box.north
+edge s2 candidate.box.south -> dirty.box.north
+edge s3 dirty.box.south -> runs.box.north
+edge s4 runs.box.south -> python.box.north
+edge s5 python.box.south -> compare.box.north
+edge s6 compare.box.south -> publish.box.north
+edge loop compare.box.east -> dirty.box.east
+style loop routing:orthogonal
+label loop changes feed\ndownstream\ninstances
+label_side loop right
+style loop use:edge_note
+edge w_readings publish.box.west(?) -> readings.body.east
+edge w_history publish.box.west(?) -> history.body.east
+edge w_records publish.box.west(?) -> records.body.east
+edge r_readings readers.box.east(?) -> readings.body.west
+edge r_history readers.box.east(?) -> history.body.west
+
+constraint layout {
+  pack(db_frame, db, padding: 18)
+  pack(drv_frame, steps, loop_room, padding: 16)
+  loop_room.width == 100
+  loop_room.height == 10
+  loop_room.left == steps.right
+  loop_room.top == steps.top
+  drv_title.width == step_width
+  drv_title.height == 26
+  db_title.width == table_width
+  db_title.height == 26
+  db_frame.top == page.top + 20
+  db_frame.center.x == page.center.x - 90
+  drv_frame.top == db_frame.top
+  drv_frame.left == db_frame.right + 90
+  align(left, writers.box, admission.box, readers.box)
+  writers.box.right == db_frame.left - 70
+  writers.box.top == db_frame.top
+  admission.box.center.y == log.body.center.y
+  readers.box.center.y == readings.body.bottom + 11
+  reader_note.width == 230
+  reader_note.height == 84
+  reader_note.left == readers.box.left
+  reader_note.top == readers.box.bottom + 14
+  fan(publish.box.west, w_readings, w_history, w_records, gap: 14)
+  fan(readers.box.east, r_readings, r_history, gap: 24)
+}

@@ -1,37 +1,35 @@
 # Escapement
 
-Escapement is an embedded engine for maintaining derived time series.
-Declare the streams an operator reads, how it groups readings, and what
-it computes. Escapement updates affected results as readings arrive,
-change, or are deleted. It publishes inputs and outputs together in an
-atomic epoch.
+Escapement keeps derived time series correct. Acquirium declares
+calculations over sensor streams, such as each tank's mean temperature per
+minute and an alarm on that mean. Escapement maintains them while readings
+arrive late, get corrected or deleted, sensors move between groups, and
+function code changes.
 
-A plan can compute a room's mean from two thermometers and feed that mean
-to an alarm. Correcting one thermometer repairs the affected mean and
-alarm. A reader can pin a snapshot to read both at the same epoch.
+Every such event is a changed interval of event time. The engine finds the
+windows that read it, re-runs their Python functions, keeps only the results
+that differ, and publishes the source change and every derived change
+together in one atomic epoch. Readers pin an epoch and never wait.
 
-Escapement runs as a Rust library with Python bindings and stores data in
-DuckDB or PostgreSQL.
+Escapement is a Rust library with Python bindings, and it stores readings in
+ordinary DuckDB or PostgreSQL tables.
 
 ## Try it
 
 ```sh
-uv sync --locked
-uv run --locked python examples/first_soft_sensor.py
+uv run --project crates/python python examples/tanks/main.py
 ```
 
-The example publishes a mean of 25, corrects a reading, and reads the new
-mean of 15. The pinned snapshot still shows 25.
+A late reading raises a tank's mean from 21 to 25, the alarm on that mean is
+evaluated and stays 0, and a snapshot of the earlier epoch still reads 21.
 
-Start with the [book](https://github.com/gtfierro/escapement/blob/main/docs/index.md)
-or look up a call in the [Python API](https://github.com/gtfierro/escapement/blob/main/docs/reference/api.md).
-The [operations reference](https://github.com/gtfierro/escapement/blob/main/docs/reference/operations.md)
-covers storage, limits, and status.
+Read the [book](docs/index.md) for how the engine works. It starts with
+readings and windows and builds up to how a change moves through the graph.
+Look up a call in the [Python API reference](docs/api.md).
 
 ## Develop
 
-Run `make test` for the regression suite and `make docs` to build the book.
-See the [book build instructions](https://github.com/gtfierro/escapement/blob/main/docs/how-to/build-the-book.md)
-for tools, the [benchmark guide](https://github.com/gtfierro/escapement/blob/main/benchmarks/README.md)
-for load experiments, and the [release guide](https://github.com/gtfierro/escapement/blob/main/RELEASING.md)
-for packaging.
+`make test` runs the regression suite and `make docs` builds the book, which
+needs `uv`, Node.js and the Benitoite `bon` CLI. The
+[benchmark guide](benchmarks/README.md) covers load experiments and the
+[release guide](RELEASING.md) covers packaging.

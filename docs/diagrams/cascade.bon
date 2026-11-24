@@ -1,0 +1,158 @@
+// Epoch 3 in the tank example, level by level through the DAG. Each level runs
+// the dirty rule on the changes of the level before; the alarm's unchanged
+// result stops the cascade. Tank B is never visited.
+canvas page 1170 440
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param faint: Color = #a7b1bc
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param stop_fill: Color = #fdf3e1
+param col_gap: Length = 110
+style_set level fill:none stroke:none color:#5b6b7c font-size:14 font-weight:bold align:left
+style_set stream fill:state_fill stroke:line stroke-width:1.25 corner-radius:16 color:ink font-size:14 font-family:monospace
+style_set window fill:code_fill stroke:ink stroke-width:2 corner-radius:8
+style_set idle fill:paper stroke:faint stroke-width:1.25 corner-radius:8
+style_set stop fill:stop_fill stroke:ink stroke-width:2 corner-radius:8
+style_set name color:ink font-size:15 font-weight:bold anchor:top padding:8 font-family:monospace
+style_set detail color:ink font-size:14 line-height:20 anchor:bottom padding:10
+style_set dim color:faint font-size:14 line-height:20 anchor:bottom padding:10
+style_set rows fill:paper stroke:line stroke-width:1.25 color:ink font-size:13 font-family:monospace line-height:22 align:left padding:12
+style_set edge_note color:ink font-size:13 font-family:monospace
+
+rectangle l0 use:level
+label l0 sources
+rectangle l1 use:level
+label l1 tank_mean
+rectangle l2 use:level
+label l2 high_alarm
+rectangle l3 use:level
+label l3 publication · epoch 3
+
+rectangle p1 use:stream
+label p1 probe_1  + 33.0 at 09:00:50
+rectangle p2 use:stream
+label p2 probe_2
+rectangle p3 use:stream color:faint
+label p3 probe_3
+column sources {
+  items l0 p1 p2 p3
+  gap 26
+  align left
+}
+
+rectangle ma use:window
+text ma_name in ma "tank_mean/tank_a" use:name
+text ma_detail in ma "window 09:00 reads 20.0 22.0 33.0\nreturns 25.0 · stored 21.0 → changed" use:detail
+rectangle mb use:idle
+text mb_name in mb "tank_mean/tank_b" use:name color:faint
+text mb_detail in mb "not visited\nnothing it reads changed" use:dim
+
+rectangle al use:stop
+text al_name in al "high_alarm/tank_a" use:name
+text al_detail in al "window 09:00 reads 25.0\nreturns 0 · stored 0 → unchanged\npropagation stops" use:detail
+
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:13 font-family:monospace align:left padding:7
+style_set hcell use:cell fill:code_fill font-weight:bold font-family:sans-serif
+table pub {
+  columns 1 4 3 2 3
+  row h_sign h_stream h_time h_value h_epoch
+  row r1_sign r1_stream r1_time r1_value r1_epoch
+  row r2_sign r2_stream r2_time r2_value r2_epoch
+  row r3_sign r3_stream r3_time r3_value r3_epoch
+}
+label h_stream stream
+label h_time time
+label h_value value
+label h_epoch version
+label r1_sign +
+label r1_stream probe_1
+label r1_time 09:00:50
+label r1_value 33.0
+label r1_epoch since 3
+label r2_sign +
+label r2_stream tank_a.mean
+label r2_time 09:00
+label r2_value 25.0
+label r2_epoch since 3
+label r3_sign −
+label r3_stream tank_a.mean
+label r3_time 09:00
+label r3_value 21.0
+label r3_epoch until 3
+rectangle pub_note fill:none stroke:none color:ink font-size:13 align:left
+label pub_note No alarm row: the alarm did not change.
+
+style h_sign use:hcell
+style h_stream use:hcell
+style h_time use:hcell
+style h_value use:hcell
+style h_epoch use:hcell
+style r1_sign use:cell
+style r1_stream use:cell
+style r1_time use:cell
+style r1_value use:cell
+style r1_epoch use:cell
+style r2_sign use:cell
+style r2_stream use:cell
+style r2_time use:cell
+style r2_value use:cell
+style r2_epoch use:cell
+style r3_sign use:cell
+style r3_stream use:cell
+style r3_time use:cell
+style r3_value use:cell
+style r3_epoch use:cell
+
+edge c1 p1.east -> ma.west(?)
+label c1 {09:00:50}
+label_side c1 above
+style c1 use:edge_note
+edge c2 p2.east -> ma.west(?)
+edge c3 p3.east -> mb.west
+style c3 stroke:faint
+edge c4 ma.east -> al.west
+label c4 {09:00}
+label_side c4 above
+style c4 use:edge_note
+
+constraint layout {
+  sources.left == page.left + 24
+  sources.top == page.top + 24
+  same_size(l0, l1, l2, l3)
+  l0.width == 260
+  l0.height == 24
+  p1.width == 260
+  p1.height == 34
+  same_size(p2, p3)
+  p2.width == 130
+  p2.height == 34
+
+  same_size(ma, mb, al)
+  ma.width == 300
+  ma.height == 92
+  ma.left == p1.right + col_gap
+  ma.center.y == p1.center.y + 30
+  mb.left == ma.left
+  mb.top == ma.bottom + 70
+  l1.left == ma.left
+  align(top, l0, l1, l2)
+
+  al.left == ma.right + col_gap
+  al.center.y == ma.center.y
+  l2.left == al.left
+
+  pub.width == 400
+  pub.height == 4 * 28
+  pub.right == al.right + 40
+  pub.top == mb.top + 22
+  l3.left == pub.left
+  l3.bottom == pub.top - 4
+  pub_note.width == 400
+  pub_note.height == 22
+  pub_note.left == pub.left
+  pub_note.top == pub.bottom + 6
+
+  fan(ma.west, c1, c2, gap: 30)
+}

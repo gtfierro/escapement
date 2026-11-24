@@ -59,8 +59,7 @@ are recomputed through the DAG. Invalid RDF/declarations keep the previous plan
 and print an error; another edit retries deployment.
 
 This deliberately applies each resolution from event time zero, repairing all
-retained history. Prospective changes require effective-time intervals; see
-[point-in-time graph snapshots](../../docs/design/intended-use.md#point-in-time-graph-snapshots). Function code is pinned by digest;
+retained history. Prospective changes require effective-time intervals. Function code is pinned by digest;
 live reload here applies to RDF, not Python modules.
 
 ## Persistence and finite runs
