@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v5
       - id: check
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           if [ -n "$TAG" ]; then
             version=$(python3 scripts/check_release.py --tag "$TAG" --notes release-notes.md)
@@ -63,37 +63,51 @@ jobs:
         include:
           # Native runners for each architecture: DuckDB's bundled C++ builds
           # reliably with the platform's own compiler, not a cross toolchain.
-          - name: linux-x86_64
-            runner: ubuntu-latest
+          - name: manylinux-x86_64
+            runner: ubuntu-24.04
             target: x86_64
             manylinux: "2_28"
-          - name: linux-aarch64
+          - name: manylinux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64
             manylinux: "2_28"
+          - name: musllinux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            container: quay.io/pypa/musllinux_1_2_x86_64:latest
+          - name: musllinux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            container: quay.io/pypa/musllinux_1_2_aarch64:latest
           - name: macos-arm64
             runner: macos-15
             target: aarch64-apple-darwin
-          # Apple's toolchain cross-compiles to Intel cleanly; the smoke job
-          # still runs this wheel on an Intel machine.
           - name: macos-x86_64
-            runner: macos-15
+            runner: macos-15-intel
             target: x86_64-apple-darwin
           - name: windows-x64
-            runner: windows-latest
-            target: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
+        if: runner.os != 'Linux'
         with:
           python-version: "3.11"
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
+          maturin-version: v1.16.0
           target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux || 'auto' }}
-          args: --release --locked --manifest-path crates/python/Cargo.toml --out dist
+          manylinux: ${{ matrix.manylinux }}
+          container: ${{ matrix.container }}
+          args: >-
+            --release --locked --compatibility pypi
+            --manifest-path crates/python/Cargo.toml --out dist
+            -i ${{ runner.os == 'Linux' && 'python3.11' || 'python' }}
       - uses: actions/upload-artifact@v6
         with:
           name: dist-wheel-${{ matrix.name }}
@@ -109,7 +123,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - uses: dtolnay/rust-toolchain@stable
       # uv builds the sdist, then a wheel from it, proving the sdist is complete.
-      - run: uv build crates/python --out-dir dist
+      - run: uv build --no-sources crates/python --out-dir dist
       - uses: actions/upload-artifact@v6
         with:
           name: dist-sdist
@@ -123,14 +137,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [linux-x86_64, linux-aarch64, macos-arm64, macos-x86_64, windows-x64]
+        name: [manylinux-x86_64, manylinux-aarch64, musllinux-x86_64, musllinux-aarch64, macos-arm64, macos-x86_64, windows-x64]
         python: ["3.11", "3.14"]
         include:
-          - { name: linux-x86_64, runner: ubuntu-latest }
-          - { name: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { name: manylinux-x86_64, runner: ubuntu-24.04 }
+          - { name: manylinux-aarch64, runner: ubuntu-24.04-arm }
+          - { name: musllinux-x86_64, runner: ubuntu-24.04, musl_arch: x86_64 }
+          - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, musl_arch: aarch64 }
           - { name: macos-arm64, runner: macos-15 }
           - { name: macos-x86_64, runner: macos-15-intel }
-          - { name: windows-x64, runner: windows-latest }
+          - { name: windows-x64, runner: windows-2025 }
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
     steps:
       # Only the script: the test must import the installed wheel, never the
       # source tree's crates/python/python/escapement.
@@ -139,19 +157,33 @@ jobs:
           sparse-checkout: scripts/smoke_wheel.py
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v6
+        if: matrix.musl_arch == ''
         with:
           python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@v8
         with:
           name: dist-wheel-${{ matrix.name }}
           path: dist
-      - name: Install the wheel and its dependencies
+      - name: Install and smoke-test the wheel
+        if: matrix.musl_arch == ''
         shell: bash
-        run: python -m pip install dist/*.whl
-      - name: Smoke test
+        run: |
+          python -m pip install --only-binary=:all: dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -I "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$RELEASE_VERSION"
+      - name: Install and smoke-test the wheel on musl
+        if: matrix.musl_arch != ''
         shell: bash
-        working-directory: ${{ runner.temp }}
-        run: python -I "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "${{ needs.version.outputs.version }}"
+        env:
+          IMAGE: quay.io/pypa/musllinux_1_2_${{ matrix.musl_arch }}
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          abi="cp${PYTHON_VERSION/./}"
+          docker run --rm --volume "$PWD:/work:ro" "$IMAGE" sh -ec '
+            python="/opt/python/$1-$1/bin/python"
+            "$python" -m pip install --only-binary=:all: /work/dist/*.whl
+            "$python" -I /work/scripts/smoke_wheel.py "$2"
+          ' sh "$abi" "$RELEASE_VERSION"
 
   publish-pypi:
     name: Publish to PyPI

@@ -8,6 +8,8 @@ release notes.
 
 ## Unreleased
 
+## 0.1.0
+
 The first release of `escapement-db`, the epoch engine's Python package.
 
 - Atomic epochs. Writes are admitted to a durable inbox, and each epoch
@@ -24,8 +26,9 @@ The first release of `escapement-db`, the epoch engine's Python package.
   and the plan as of their epoch, as Arrow streams. `prune` sets how far back
   history can be read.
 - Storage in DuckDB, or in PostgreSQL through a `postgres://` URL.
-- Python wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64), and Windows
-  (x64), all on the stable ABI for Python 3.11 and later.
+- Python wheels for glibc and musl Linux (x86_64, aarch64), macOS (arm64,
+  x86_64), and Windows (x64), all using the stable ABI for standard CPython
+  3.11 and later.
 
 The previous engine, the `escapement-core` crate and its Python API, was never
 released and has been removed.

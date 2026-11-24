@@ -14,11 +14,9 @@ Do these steps before the first release.
    workflow `release.yml` and environment `pypi`. No token is needed.
 2. **GitHub environment.** Create `pypi` under *Settings → Environments*.
    Requiring a reviewer makes each publish wait for a click.
-3. **Runners.** The release builds Linux aarch64 wheels on `ubuntu-24.04-arm`
-   and tests the Intel macOS wheel on `macos-15-intel`. Check that the
-   repository's plan offers both; arm64 runners are free only for public
-   repositories. Private-repository minutes on macOS cost 10× and on Windows
-   2× the Linux rate.
+3. **Runners.** The release uses `ubuntu-24.04-arm` for Linux aarch64,
+   `macos-15` for Apple Silicon, and `macos-15-intel` for Intel macOS. The
+   workflow dry run checks that these runners are available to the repository.
 
 ## Each release
 
@@ -41,11 +39,11 @@ Do these steps before the first release.
 The workflow then works through these steps:
 
 1. Rerun CI on the tagged commit.
-2. Build wheels from `crates/python`: Linux x86_64 and aarch64
-   (manylinux_2_28), macOS arm64 and x86_64 (11.0+), Windows x64, and an
-   sdist.
-3. Install each wheel on its own platform under Python 3.11 and 3.14, and run
-   `scripts/smoke_wheel.py`.
+2. Build `cp311-abi3` wheels from `crates/python` for Linux x86_64 and aarch64
+   (`manylinux_2_28` and `musllinux_1_2`), macOS arm64 and x86_64 (11.0+), and
+   Windows x64. Build the source distribution and verify that it builds a wheel.
+3. Install each wheel and its binary dependencies on the target platform under
+   CPython 3.11 and 3.14, and run `scripts/smoke_wheel.py`.
 4. Publish the wheels and sdist to PyPI, with attestations.
 5. Create a GitHub release with the changelog section and every artifact.
 
