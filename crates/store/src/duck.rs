@@ -1,5 +1,6 @@
 //! The storage interface on a DuckDB file.
 
+use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
@@ -102,6 +103,9 @@ pub struct DuckStore {
     /// Reads share it; pruning takes it alone, so that no read can pass the
     /// retention check and then lose the rows it reads.
     gate: Gate,
+    /// The active plan and the streams, between the publications that
+    /// change them.
+    current: Current,
     run_gap: i64,
     // Dropped after the connections, so a new owner opens after shutdown.
     _file: Option<FileOwner>,
@@ -420,6 +424,7 @@ impl DuckStore {
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
+            current: Current::new(published as u64),
             run_gap: options.run_gap,
             _file: file,
         })
@@ -512,24 +517,25 @@ impl DuckStore {
             return Err(Error::Invalid("epoch exceeds BIGINT".to_owned()));
         }
         let tx = conn.transaction().map_err(Error::backend)?;
-        let taken = tx
-            .execute(
-                &format!(
-                    "UPDATE store_state SET published = {epoch} WHERE published = {}",
-                    epoch - 1
-                ),
-                [],
-            )
-            .map_err(Error::backend)?;
-        if taken != 1 {
-            return Err(raced());
-        }
         apply_requests(&tx, epoch, publication)?;
         add_streams(&tx, streams)?;
         if let Some(plan) = publication.plan {
             write_plan(&tx, epoch, plan)?;
         }
-        write_records(&tx, epoch, publication)?;
+        // The plan the records are checked against: the one activated, or
+        // the active one.
+        let active;
+        let checked = match publication.plan {
+            Some(plan) => Some(plan),
+            None if publication.records.is_empty() => None,
+            None => {
+                active = self
+                    .current
+                    .plan(epoch - 1, || load_plan(&tx, epoch - 1, &names(&tx)?))?;
+                Some(&active)
+            }
+        };
+        write_records(&tx, epoch, publication, checked)?;
         let altered = changes.streams();
         if !altered.is_empty() {
             let mut found = tx
@@ -613,13 +619,15 @@ impl DuckStore {
         }
         before_commit()?;
         tx.commit().map_err(Error::backend)?;
+        self.current.published(epoch, publication);
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
 }
 
-/// Marks the requests `publication` applies applied, clears their
-/// payloads, and adds the epoch's record.
+/// Publishes `epoch` in `store_state`, unless another publisher has, marks
+/// the requests `publication` applies applied, clears their payloads, and
+/// adds the epoch's record.
 fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> Result<()> {
     let (applied, accepted): (i64, i64) = tx
         .query_row(
@@ -631,6 +639,15 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
     let applied = epoch_of(applied)?;
     let through = publication.through.unwrap_or(applied);
     check_through(through, applied, epoch_of(accepted)?)?;
+    let taken = tx
+        .execute(
+            "UPDATE store_state SET published = ?, applied = ? WHERE published = ?",
+            params![bigint(epoch)?, bigint(through)?, bigint(epoch - 1)?],
+        )
+        .map_err(Error::backend)?;
+    if taken != 1 {
+        return Err(raced());
+    }
     if through > applied {
         let cleared = tx
             .execute(
@@ -645,8 +662,6 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
                 applied + 1
             )));
         }
-        tx.execute("UPDATE store_state SET applied = ?", [bigint(through)?])
-            .map_err(Error::backend)?;
     }
     let record = EpochRecord::new(
         epoch,
@@ -934,20 +949,18 @@ fn remove_staged(conn: &Connection, id: &InstanceId) -> Result<()> {
     Ok(())
 }
 
-/// Sets and clears the publication's records at `epoch`, and removes the
-/// staged refreshes it applies or its plan's removals end. Runs after the
-/// plan is written.
-fn write_records(tx: &Connection, epoch: Epoch, publication: &Publication) -> Result<()> {
+/// Sets and clears the publication's records at `epoch`, checked against
+/// `checked`, the plan after it, which is given when the epoch activates a
+/// plan or changes records; and removes the staged refreshes it applies or
+/// its plan's removals end. Runs after the plan is written.
+fn write_records(
+    tx: &Connection,
+    epoch: Epoch,
+    publication: &Publication,
+    checked: Option<&Plan>,
+) -> Result<()> {
     let e = bigint(epoch)?;
-    if !publication.records.is_empty() || publication.plan.is_some() {
-        let loaded;
-        let after = match publication.plan {
-            Some(plan) => plan,
-            None => {
-                loaded = load_plan(tx, epoch - 1, &names(tx)?)?;
-                &loaded
-            }
-        };
+    if let Some(after) = checked {
         let before = load_records(tx, epoch - 1)?;
         let changes = check_records(epoch, after, &before, publication.records)?;
         let mut end = tx
@@ -1021,28 +1034,30 @@ impl Store for DuckStore {
     }
 
     fn streams(&self) -> Result<Vec<StreamInfo>> {
-        let conn = self.reader()?;
-        let mut statement = conn
-            .prepare("SELECT id, name, kind FROM streams ORDER BY id")
-            .map_err(Error::backend)?;
-        let rows = statement
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+        self.current.streams(|| {
+            let conn = self.reader()?;
+            let mut statement = conn
+                .prepare("SELECT id, name, kind FROM streams ORDER BY id")
+                .map_err(Error::backend)?;
+            let rows = statement
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(Error::backend)?;
+            rows.map(|row| {
+                let (id, name, kind) = row.map_err(Error::backend)?;
+                Ok(StreamInfo {
+                    id: StreamId(id),
+                    name,
+                    kind: StreamKind::parse(&kind)?,
+                })
             })
-            .map_err(Error::backend)?;
-        rows.map(|row| {
-            let (id, name, kind) = row.map_err(Error::backend)?;
-            Ok(StreamInfo {
-                id: StreamId(id),
-                name,
-                kind: StreamKind::parse(&kind)?,
-            })
+            .collect()
         })
-        .collect()
     }
 
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
@@ -1269,8 +1284,10 @@ impl Store for DuckStore {
     /// no common snapshot, and pruning cannot reach them.
     fn plan(&self, epoch: Epoch) -> Result<Plan> {
         check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
-        let conn = self.reader()?;
-        load_plan(&conn, epoch, &names(&conn)?)
+        self.current.plan(epoch, || {
+            let conn = self.reader()?;
+            load_plan(&conn, epoch, &names(&conn)?)
+        })
     }
 
     fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory> {

@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod current;
 mod duck;
 pub mod fixture;
 #[cfg(feature = "postgres")]

@@ -1,6 +1,7 @@
 //! The storage interface on PostgreSQL, with TimescaleDB where it is
 //! installed.
 
+use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
@@ -72,6 +73,9 @@ pub struct PostgresStore {
     /// Reads share it; pruning, compression and publications that write
     /// into compressed chunks take it alone. Taken after `owner`.
     gate: Gate,
+    /// The active plan and the streams, between the publications that
+    /// change them.
+    current: Current,
     run_gap: i64,
     compress_after: Option<i64>,
     /// When publication last recompressed partly compressed chunks.
@@ -301,6 +305,7 @@ impl PostgresStore {
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
+            current: Current::new(published as u64),
             run_gap: options.run_gap,
             compress_after: options.compress_after,
             recompressed: Mutex::new(None),
@@ -504,21 +509,26 @@ impl PostgresStore {
             )
             .map_err(Error::backend)?;
         }
-        let taken = tx
-            .execute(
-                "UPDATE store_state SET published = $1 WHERE published = $2",
-                &[&e, &(e - 1)],
-            )
-            .map_err(Error::backend)?;
-        if taken != 1 {
-            return Err(raced());
-        }
         apply_requests(&mut tx, epoch, publication)?;
         add_streams(&mut tx, streams)?;
         if let Some(plan) = publication.plan {
             write_plan(&mut tx, epoch, plan)?;
         }
-        write_records(&mut tx, epoch, publication)?;
+        // The plan the records are checked against: the one activated, or
+        // the active one.
+        let active;
+        let checked = match publication.plan {
+            Some(plan) => Some(plan),
+            None if publication.records.is_empty() => None,
+            None => {
+                active = self.current.plan(epoch - 1, || {
+                    let names = names(&mut tx)?;
+                    load_plan(&mut tx, epoch - 1, &names)
+                })?;
+                Some(&active)
+            }
+        };
+        write_records(&mut tx, epoch, publication, checked)?;
         let altered: Vec<i32> = changes.streams().iter().map(|s| s.0 as i32).collect();
         if !altered.is_empty() {
             let present: Vec<i32> = tx
@@ -597,6 +607,7 @@ impl PostgresStore {
         }
         before_commit()?;
         tx.commit().map_err(Error::backend)?;
+        self.current.published(epoch, publication);
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
@@ -896,21 +907,18 @@ fn remove_staged(client: &mut impl GenericClient, id: &InstanceId) -> Result<()>
     Ok(())
 }
 
-/// Sets and clears the publication's records at `epoch`, and removes the
-/// staged refreshes it applies or its plan's removals end. Runs after the
-/// plan is written.
-fn write_records(tx: &mut Transaction<'_>, epoch: Epoch, publication: &Publication) -> Result<()> {
+/// Sets and clears the publication's records at `epoch`, checked against
+/// `checked`, the plan after it, which is given when the epoch activates a
+/// plan or changes records; and removes the staged refreshes it applies or
+/// its plan's removals end. Runs after the plan is written.
+fn write_records(
+    tx: &mut Transaction<'_>,
+    epoch: Epoch,
+    publication: &Publication,
+    checked: Option<&Plan>,
+) -> Result<()> {
     let e = bigint(epoch)?;
-    if !publication.records.is_empty() || publication.plan.is_some() {
-        let loaded;
-        let after = match publication.plan {
-            Some(plan) => plan,
-            None => {
-                let names = names(tx)?;
-                loaded = load_plan(tx, epoch - 1, &names)?;
-                &loaded
-            }
-        };
+    if let Some(after) = checked {
         let before = load_records(tx, epoch - 1)?;
         let changes = check_records(epoch, after, &before, publication.records)?;
         let end = tx
@@ -1041,8 +1049,9 @@ fn readings(client: &mut Client, query: &str, schema: SchemaRef) -> Result<Recor
     Ok(RecordBatch::try_new(schema, columns.finish())?)
 }
 
-/// Marks the requests `publication` applies applied, clears their
-/// payloads, and adds the epoch's record.
+/// Publishes `epoch` in `store_state`, unless another publisher has, marks
+/// the requests `publication` applies applied, clears their payloads, and
+/// adds the epoch's record.
 fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication) -> Result<()> {
     let row = tx
         .query_one("SELECT applied, accepted FROM store_state, log_state", &[])
@@ -1050,6 +1059,15 @@ fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication)
     let applied = epoch_of(row.get(0))?;
     let through = publication.through.unwrap_or(applied);
     check_through(through, applied, epoch_of(row.get(1))?)?;
+    let taken = tx
+        .execute(
+            "UPDATE store_state SET published = $1, applied = $2 WHERE published = $3",
+            &[&bigint(epoch)?, &bigint(through)?, &bigint(epoch - 1)?],
+        )
+        .map_err(Error::backend)?;
+    if taken != 1 {
+        return Err(raced());
+    }
     if through > applied {
         let cleared = tx
             .execute(
@@ -1064,8 +1082,6 @@ fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication)
                 applied + 1
             )));
         }
-        tx.execute("UPDATE store_state SET applied = $1", &[&bigint(through)?])
-            .map_err(Error::backend)?;
     }
     let record = EpochRecord::new(
         epoch,
@@ -1121,20 +1137,22 @@ impl Store for PostgresStore {
     }
 
     fn streams(&self) -> Result<Vec<StreamInfo>> {
-        let mut pooled = self.reader()?;
-        pooled
-            .client()
-            .query("SELECT id, name, kind FROM streams ORDER BY id", &[])
-            .map_err(Error::backend)?
-            .iter()
-            .map(|r| {
-                Ok(StreamInfo {
-                    id: StreamId(r.get::<_, i32>(0) as u32),
-                    name: r.get(1),
-                    kind: StreamKind::parse(r.get(2))?,
+        self.current.streams(|| {
+            let mut pooled = self.reader()?;
+            pooled
+                .client()
+                .query("SELECT id, name, kind FROM streams ORDER BY id", &[])
+                .map_err(Error::backend)?
+                .iter()
+                .map(|r| {
+                    Ok(StreamInfo {
+                        id: StreamId(r.get::<_, i32>(0) as u32),
+                        name: r.get(1),
+                        kind: StreamKind::parse(r.get(2))?,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
@@ -1401,9 +1419,11 @@ impl Store for PostgresStore {
     /// tables are never compressed.
     fn plan(&self, epoch: Epoch) -> Result<Plan> {
         check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
-        self.snapshot(|client| {
-            let names = names(client)?;
-            load_plan(client, epoch, &names)
+        self.current.plan(epoch, || {
+            self.snapshot(|client| {
+                let names = names(client)?;
+                load_plan(client, epoch, &names)
+            })
         })
     }
 
