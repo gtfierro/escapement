@@ -6,7 +6,6 @@ __pycache__/
 *.owner.lock
 *.so
 *.pyd
-/benchmarks/results/
 /docs/.venv/
 /docs/_generated/
 /_build/

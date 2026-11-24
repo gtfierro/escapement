@@ -1,0 +1,203 @@
+// Lookback at each reading: reads [t - L, t], owns t; anchors are input readings.
+// Generated layout: a streams x time matrix. Panel a shows what window t reads
+// (outlined) and owns (solid); panel b shows a change at tau and the outputs it
+// dirties (orange). Event time runs left to right in units of `u`.
+canvas page 940 476
+param ink: Color = #243447
+param line: Color = #8595a6
+param faint: Color = #b8c2cc
+param read_fill: Color = #e5eff9
+param body_fill: Color = #9dbbe0
+param dirty_fill: Color = #f4b860
+param chain_fill: Color = #fbe3bd
+param u: Length = 70
+param row_h: Length = 46
+param label_w: Length = 180
+param matrix_w: Length = 700
+style_set row fill:#ffffff stroke:line stroke-width:1
+style_set row_name fill:none stroke:none color:ink font-size:18 align:right padding:12
+style_set panel_title fill:none stroke:none color:ink font-size:19 font-weight:bold align:left
+style_set tick_label fill:none stroke:none color:ink font-size:17 font-family:monospace
+style_set note fill:none stroke:none color:ink font-size:17 align:left font-family:monospace
+style_set legend fill:none stroke:none color:#5b6b7c font-size:15 align:left
+style_set read fill:read_fill stroke:ink stroke-width:2
+style_set body fill:body_fill stroke:ink stroke-width:2
+style_set ghost fill:none stroke:faint stroke-width:1.5
+style_set range fill:none stroke:line stroke-width:1.5
+style_set dirty fill:dirty_fill stroke:ink stroke-width:2
+style_set chain fill:chain_fill stroke:ink stroke-width:1.5
+
+define Row() {
+  rectangle box use:row
+  box.width == matrix_w
+  box.height == row_h
+}
+
+define Name(row: Box) {
+  rectangle box use:row_name
+  box.width == label_w - 10
+  box.height == 24
+  box.right == row.left - 4
+  box.center.y == row.center.y
+}
+
+// An interval of one row, inset from the row's edges.
+define Region(zero: Box, row: Box, from: Scalar, to: Scalar, u: Length) {
+  rectangle box
+  box.left == zero.center.x + from * u
+  box.width == (to - from) * u
+  box.top == row.top + 9
+  box.bottom == row.bottom - 9
+}
+
+define Dot(zero: Box, row: Box, at: Scalar, u: Length) {
+  circle dot fill:ink stroke:none
+  dot.diameter == 9
+  dot.center.x == zero.center.x + at * u
+  dot.center.y == row.center.y
+}
+
+define Ring(zero: Box, row: Box, at: Scalar, u: Length) {
+  circle ring fill:none stroke:ink stroke-width:2
+  ring.diameter == 22
+  ring.center.x == zero.center.x + at * u
+  ring.center.y == row.center.y
+}
+
+define Change(zero: Box, row: Box, at: Scalar, u: Length) {
+  diamond mark fill:dirty_fill stroke:ink stroke-width:2
+  mark.width == 18
+  mark.height == 18
+  mark.center.x == zero.center.x + at * u
+  mark.center.y == row.center.y
+}
+
+define Axis(rows: Box) {
+  rectangle line fill:ink stroke:none
+  line.height == 2
+  line.left == rows.left
+  line.width == matrix_w
+  line.top == rows.bottom + 8
+}
+
+define Tick(zero: Box, axis: Box, at: Scalar, text: Text, u: Length) {
+  rectangle mark fill:ink stroke:none
+  rectangle tag use:tick_label
+  label tag text
+  mark.width == 2
+  mark.height == 10
+  mark.center.x == zero.center.x + at * u
+  mark.top == axis.top
+  tag.width == 120
+  tag.height == 22
+  tag.center.x == mark.center.x
+  tag.top == mark.bottom + 2
+}
+
+define Bracket(zero: Box, axis: Box, from: Scalar, to: Scalar, u: Length) {
+  rectangle bar fill:dirty_fill stroke:ink stroke-width:1
+  bar.left == zero.center.x + from * u
+  bar.width == (to - from) * u
+  bar.height == 8
+  bar.top == axis.bottom + 36
+}
+
+rectangle zero fill:none stroke:none
+
+// Panel a.
+rectangle a_title use:panel_title
+label a_title Window t: what it reads and owns
+a_r0: Row()
+a_n0: Name(a_r0.box)
+label a_n0.box inputs I
+a_r1: Row()
+a_n1: Name(a_r1.box)
+label a_n1.box outputs O
+column a_rows {
+  items a_r0.box a_r1.box
+  gap 0
+}
+a_e1: Region(zero, a_r0.box, 2, 5.07, u)
+style a_e1.box use:read
+a_e2: Dot(zero, a_r0.box, 1, u)
+a_e3: Dot(zero, a_r0.box, 3.5, u)
+a_e4: Dot(zero, a_r0.box, 5, u)
+a_e5: Dot(zero, a_r0.box, 7.5, u)
+a_e6: Dot(zero, a_r0.box, 9, u)
+a_e7: Region(zero, a_r1.box, 0.9299999999999999, 1.07, u)
+style a_e7.box use:ghost
+a_e8: Region(zero, a_r1.box, 3.43, 3.57, u)
+style a_e8.box use:ghost
+a_e9: Region(zero, a_r1.box, 7.43, 7.57, u)
+style a_e9.box use:ghost
+a_e10: Region(zero, a_r1.box, 8.93, 9.07, u)
+style a_e10.box use:ghost
+a_e11: Region(zero, a_r1.box, 4.93, 5.07, u)
+style a_e11.box use:body
+a_axis: Axis(a_rows)
+a_t0: Tick(zero, a_axis.line, 2, "t − L", u)
+a_t1: Tick(zero, a_axis.line, 5, "t", u)
+
+// Panel b.
+rectangle b_title use:panel_title
+label b_title Triggered: a change at τ and the outputs it dirties
+b_r0: Row()
+b_n0: Name(b_r0.box)
+label b_n0.box inputs I
+b_r1: Row()
+b_n1: Name(b_r1.box)
+label b_n1.box outputs O
+column b_rows {
+  items b_r0.box b_r1.box
+  gap 0
+}
+b_e1: Dot(zero, b_r0.box, 1, u)
+b_e2: Dot(zero, b_r0.box, 5, u)
+b_e3: Dot(zero, b_r0.box, 7.5, u)
+b_e4: Dot(zero, b_r0.box, 9, u)
+b_e5: Change(zero, b_r0.box, 3.5, u)
+b_e6: Region(zero, b_r1.box, 0.9299999999999999, 1.07, u)
+style b_e6.box use:ghost
+b_e7: Region(zero, b_r1.box, 7.43, 7.57, u)
+style b_e7.box use:ghost
+b_e8: Region(zero, b_r1.box, 8.93, 9.07, u)
+style b_e8.box use:ghost
+b_e9: Region(zero, b_r1.box, 3.43, 3.57, u)
+style b_e9.box use:dirty
+b_e10: Region(zero, b_r1.box, 4.93, 5.07, u)
+style b_e10.box use:dirty
+b_axis: Axis(b_rows)
+b_t0: Tick(zero, b_axis.line, 3.5, "τ", u)
+b_t1: Tick(zero, b_axis.line, 6.5, "τ + L", u)
+
+br: Bracket(zero, b_axis.line, 3.5, 6.5, u)
+rectangle br_note use:note
+label br_note dirty anchors: t ∈ [τ, τ + L]
+rectangle legend use:legend
+label legend outlined: reads   ·   solid blue: owns   ·   grey outline: other windows   ·   ◆ change   ·   orange: outputs recomputed
+
+constraint layout {
+  a_title.left == page.left + 20
+  a_title.top == page.top + 16
+  same_size(a_title, b_title)
+  a_title.width == 900
+  a_title.height == 28
+  align(left, a_rows, b_rows)
+  a_rows.left == a_title.left + label_w
+  a_rows.top == a_title.bottom + 4
+  b_title.left == a_title.left
+  b_title.top == a_axis.line.bottom + 46
+  b_rows.top == b_title.bottom + 4
+  zero.width == 1
+  zero.height == 1
+  zero.center.x == a_rows.left + 0 * u
+  zero.center.y == a_rows.top
+  br_note.width == 560
+  br_note.height == 24
+  br_note.left == br.bar.left
+  br_note.top == br.bar.bottom + 4
+  legend.width == 900
+  legend.height == 22
+  legend.left == a_title.left
+  legend.top == br_note.bottom + 12
+}

@@ -1,8 +1,0 @@
-# Ten batches arrive together every half second; average offered rate is 20 Hz.
-shape = "fanout"
-streams = 8
-width = 16
-batches = 100
-batch_size = 8
-rate_hz = 20.0
-burst_batches = 10

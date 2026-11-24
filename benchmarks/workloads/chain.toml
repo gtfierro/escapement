@@ -1,7 +1,0 @@
-# A metadata-selected sum followed by dependent identity sums.
-shape = "chain"
-streams = 4
-depth = 8
-batches = 100
-batch_size = 4
-rate_hz = 20.0

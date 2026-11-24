@@ -1,0 +1,471 @@
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+from threading import Barrier, Event
+import time
+
+import polars as pl
+import pyarrow as pa
+import pytest
+
+from escapement import Capacity, Closed, Engine, Fault, NotFound, Receipt, Refused, Timeout
+
+SECOND = 1_000_000_000
+MINUTE = 60 * SECOND
+
+FUNCTIONS = '''
+import polars as pl
+
+def emit(ctx, value):
+    time = pl.Series([ctx["anchor_ns"]], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
+    return {"value": pl.DataFrame({"time": time, "value": [float(value)]})}
+
+def mean(frame, ctx):
+    return emit(ctx, frame["value"].mean())
+
+def alarm(frame, ctx):
+    return emit(ctx, frame["value"].max() > 25)
+
+def total(frame, ctx):
+    return emit(ctx, frame["value"].sum())
+'''
+
+
+def graph(module, digest, *definitions):
+    """Canonical plan rows for the test's one instance per template."""
+    plan = {"templates": [], "instances": [], "bindings": []}
+    for name, function, shape, sources in definitions:
+        extra = {}
+        if function == "total":
+            extra["prev"] = {
+                "reach": {"latest": {"max_age": None}}, "reads": {"own_ports": ["value"]},
+                "driving": False,
+            }
+        plan["templates"].append({
+            "id": name,
+            "definition": {
+                "function": {
+                    "module": module, "name": function, "digest": digest, "mode": "per_window",
+                },
+                "window": (
+                    {"anchors": {"grid": {"origin": 0, "step": shape}}, "body": "bucket"}
+                    if shape else {"anchors": {"instant": {}}, "body": "point"}
+                ),
+                "roles": {
+                    "x": {"reach": {"span": {"before": 0, "after": 0}}, "reads": "bound", "driving": True},
+                    **extra,
+                },
+                "ports": ["value"],
+                "freshness": "synchronous",
+            },
+            "annotations": None,
+        })
+        plan["instances"].append({
+            "template": name, "key": "a", "parameters": {}, "outputs": {"value": name},
+            "annotations": None,
+        })
+        plan["bindings"].extend({
+            "template": name, "instance": "a", "stream": stream, "role": "x",
+            "valid_from": None, "valid_to": None, "context": "",
+        } for stream in sources)
+    return plan
+
+
+def install(directory, code=FUNCTIONS, module="functions"):
+    path = directory / (module.replace(".", "/") + ".py")
+    path.write_text(code, encoding="utf-8")
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def rows(*readings):
+    return pa.table({
+        "stream": pa.array([r[0] for r in readings], type=pa.string()),
+        "time": pa.array([r[1] for r in readings], type=pa.int64()),
+        "number": pa.array([r[2] if isinstance(r[2], (float, int)) else None for r in readings], type=pa.float64()),
+        "text": pa.array([r[2] if isinstance(r[2], str) else None for r in readings], type=pa.string()),
+    })
+
+
+def table(batches):
+    return pa.RecordBatchReader.from_stream(batches).read_all()
+
+
+def value(snapshot, stream):
+    return table(snapshot.read([stream]))["number"][0].as_py()
+
+
+class ArrowArray(ctypes.Structure):
+    pass
+
+
+ArrowArray._fields_ = [
+    ("length", ctypes.c_int64), ("null_count", ctypes.c_int64), ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64), ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(ctypes.POINTER(ArrowArray))),
+    ("dictionary", ctypes.POINTER(ArrowArray)),
+    ("release", ctypes.c_void_p), ("private_data", ctypes.c_void_p),
+]
+
+
+class ArrowStream(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_void_p) for name in
+                ("get_schema", "get_next", "get_last_error", "release", "private_data")]
+
+
+class ObserveBuffers:
+    """Record the engine's actual C buffer addresses on their way to the consumer."""
+
+    def __init__(self, batches):
+        self.capsule = batches.__arrow_c_stream__()
+        self.addresses = []
+        capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+        capsule_pointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
+        capsule_pointer.restype = ctypes.c_void_p
+        pointer = capsule_pointer(self.capsule, b"arrow_array_stream")
+        stream = ctypes.cast(pointer, ctypes.POINTER(ArrowStream))
+        callback = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.POINTER(ArrowStream), ctypes.POINTER(ArrowArray),
+        )
+        original = callback(stream.contents.get_next)
+
+        @callback
+        def observe(state, out):
+            code = original(state, out)
+            if code == 0 and out.contents.release:
+                # Values buffers of UTC time and number.
+                self.addresses.append(tuple(
+                    out.contents.children[i].contents.buffers[1] for i in (1, 2)
+                ))
+            return code
+
+        self.observe = observe
+        stream.contents.get_next = ctypes.cast(observe, ctypes.c_void_p).value
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self.capsule
+
+
+def test_arrow_round_trip_and_buffer_ownership(tmp_path):
+    with Engine.open(tmp_path / "data.duckdb") as engine:
+        source = pl.DataFrame({
+            "stream": ["z", "a", "a"],
+            "time": pl.Series([30, 10, 20], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+            "number": [3.0, 1.0, None],
+            "text": [None, None, "offline"],
+        })
+        receipt = engine.write("probe", "polars", source)
+        # Exercise the array import without the stream method.
+        class ArrayExport:
+            def __arrow_c_array__(self, requested_schema=None):
+                return rows(("a", 40, 4.0)).to_batches()[0].__arrow_c_array__(requested_schema)
+
+        receipt = engine.write("probe", "pyarrow", ArrayExport())
+        snapshot = engine.snapshot(after=receipt)
+        observed = ObserveBuffers(snapshot.read(["z", "a", "a"]))
+        batch = pa.RecordBatchReader.from_stream(observed).read_next_batch()
+        assert batch.column(0).to_pylist() == ["a", "a", "a", "z"]
+        assert batch.column(2).to_pylist() == [1.0, None, 4.0, 3.0]
+        assert batch.column(3).to_pylist() == [None, "offline", None, None]
+        assert [observed.addresses[0][i] for i in (0, 1)] == [
+            batch.column(i).buffers()[1].address for i in (1, 2)
+        ]
+
+        # A second one-shot stream can be consumed directly by Polars.
+        observed = ObserveBuffers(snapshot.read(["z", "a"]))
+        frame = pl.from_arrow(observed, rechunk=False)
+        assert frame["number"].to_list() == [1.0, None, 4.0, 3.0]
+        assert frame["text"].to_list() == [None, "offline", None, None]
+        assert frame["time"].dtype == pl.Datetime("ns", "UTC")
+        assert frame["number"].to_arrow().buffers()[1].address == observed.addresses[0][1]
+
+        empty = table(snapshot.read(["a"], limit=0))
+        assert empty.num_rows == 0 and empty.schema == batch.schema
+        batches = snapshot.read(["z"], limit=1)
+        assert table(batches).num_rows == 1
+        with pytest.raises(Closed):
+            batches.__arrow_c_stream__()
+
+
+def test_minute_mean_alarm_late_correction_and_feeds(tmp_path):
+    digest = install(tmp_path)
+    plan = graph(
+        "functions", digest,
+        ("mean", "mean", MINUTE, ["probe1", "probe2"]),
+        ("alarm", "alarm", None, ["mean"]),
+    )
+    with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path], batch_rows=2) as engine:
+        seed = engine.write("probe", "initial", rows(("probe1", 10 * SECOND, 20), ("probe2", 40 * SECOND, 22)))
+        base = engine.snapshot(after=seed)
+        before = engine.status()
+        preview = engine.preview(plan)
+        assert preview["base"] == base.epoch
+        assert preview["instances"][("mean", "a")]["input_rows"] == 2
+        assert preview["instances"][("alarm", "a")]["may_change"]
+        assert engine.status() == before
+        activated = engine.activate("deploy", json.dumps(plan))
+        initial = engine.snapshot(after=activated)
+        assert (value(initial, "mean"), value(initial, "alarm")) == (21, 0)
+        assert initial.plan()["instances"][0]["key"] == "a"
+        assert len(initial.plan_versions()["templates"]) == 2
+
+        late = engine.write("probe", "late", rows(("probe1", 50 * SECOND, 24)))
+        second = engine.snapshot(after=late)
+        assert (value(second, "mean"), value(second, "alarm")) == (22, 0)
+        feed = table(second.versions(after=initial.epoch))
+        assert feed["stream"].to_pylist() == ["mean", "mean", "probe1"]
+        assert feed["until"].to_pylist() == [second.epoch, None, None]
+
+        corrected = engine.write("probe", "correct", rows(("probe2", 40 * SECOND, 40)))
+        final = engine.snapshot(after=corrected)
+        assert (value(final, "mean"), value(final, "alarm")) == (28, 1)
+        assert value(initial, "mean") == 21
+        assert value(engine.snapshot(second.epoch), "mean") == 22
+        assert final.changed_since(second.epoch, ["probe2"]) == {"probe2": [(40 * SECOND, 40 * SECOND + 1)]}
+        assert final.extent(["probe1"]) == [{"stream": "probe1", "count": 2, "first": 10 * SECOND, "last": 50 * SECOND}]
+        assert final.extent(["probe1", "never"]) == final.extent(["probe1"])
+        assert final.applied == corrected.sequence
+        assert engine.snapshot(second.epoch).applied == late.sequence
+
+        # The change feed agrees with the versions feed, numbered per epoch.
+        changes = table(final.changes(initial.epoch))
+        versions = table(final.versions(after=initial.epoch))
+        added = [r for r in versions.to_pylist() if r["since"] > initial.epoch]
+        ended = [r for r in versions.to_pylist() if r["until"] is not None]
+        assert changes["weight"].to_pylist().count(1) == len(added)
+        assert changes["weight"].to_pylist().count(-1) == len(ended)
+        epochs = changes["epoch"].to_pylist()
+        assert epochs == sorted(epochs) and set(epochs) == {second.epoch, final.epoch}
+        assert changes["ordinal"].to_pylist() == [
+            epochs[:i].count(epoch) for i, epoch in enumerate(epochs)
+        ]
+        resumed = table(final.changes(second.epoch - 1, skip=2, limit=2))
+        assert resumed.to_pylist() == changes.slice(2, 2).to_pylist()
+        assert final.describe(["mean"]) == [
+            {"stream": "mean", "kind": "derived", "instance": ("mean", "a"), "behind": None},
+        ]
+        assert engine.epochs_of([seed, activated, late, corrected]) == [
+            base.epoch, initial.epoch, second.epoch, final.epoch,
+        ]
+        assert [r["epoch"] for r in engine.epochs(second.epoch, 1)] == [final.epoch]
+
+
+def test_time_bounds_and_arrow_validation(tmp_path):
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    east = timezone(timedelta(hours=5, minutes=30))
+    with Engine.open(tmp_path / "data.duckdb") as engine:
+        seed = rows(("a", -1000, 1.0), ("a", 0, 2.0), ("a", 1000, "off"))
+        receipt = engine.write("probe", "initial", seed)
+        snapshot = engine.snapshot(after=receipt)
+        start = (epoch - timedelta(microseconds=1)).astimezone(east)
+        end = epoch.astimezone(east)
+        assert table(snapshot.read(["a"], start=start, end=end))["number"].to_pylist() == [1.0]
+        with pytest.raises(Refused, match="timezone-aware"):
+            snapshot.read(["a"], start=datetime(1970, 1, 1))
+        with pytest.raises(Refused, match="signed 64-bit"):
+            snapshot.read(["a"], end=2**64)
+
+        with pytest.raises(Refused, match="both"):
+            engine.write("probe", "both", seed.set_column(3, "text", pa.array(["x", None, None])))
+        with pytest.raises(Refused, match="timezone-aware"):
+            engine.write("probe", "naive", seed.set_column(1, "time", seed["time"].cast(pa.timestamp("ns"))))
+        with pytest.raises(Refused, match="finite"):
+            engine.write("probe", "nan", rows(("a", 1, float("nan"))))
+        with pytest.raises(Refused, match="missing column"):
+            engine.write("probe", "empty", pa.table({"z": []}))
+        with pytest.raises(Refused, match="integer number"):
+            engine.write("probe", "rounding", seed.set_column(2, "number", pa.array([2**53 + 1, 0, 4])))
+        assert engine.status()["accepted"] == receipt.sequence
+
+        # Range deletes run before replacement rows. A row of neither
+        # value type is a point delete.
+        deleted = engine.write("probe", "delete", rows(("a", 0, 11), ("a", 1000, None)),
+                               deletes=[("a", None, epoch + timedelta(microseconds=1))])
+        final = engine.snapshot(after=deleted)
+        assert table(final.read(["a"]))["number"].to_pylist() == [11.0]
+        assert engine.prune(final.epoch) == final.epoch
+        with pytest.raises(Refused, match="retention"):
+            snapshot.read(["a"])
+
+
+def test_concurrent_writers_share_admission(tmp_path):
+    with Engine.open(tmp_path / "data.duckdb") as engine:
+        threads = 8
+        per_thread = 16
+        ready = Barrier(threads)
+
+        def submit(i):
+            ready.wait(timeout=10)
+            return [
+                engine.write("probe", f"{i}-{j}", rows((f"s{i}", j, i + j)))
+                for j in range(per_thread)
+            ]
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            receipts = [r for group in pool.map(submit, range(threads)) for r in group]
+        assert sorted(r.sequence for r in receipts) == list(range(1, threads * per_thread + 1))
+        final = engine.snapshot(after=max(receipts, key=lambda r: r.sequence))
+        assert sum(row["count"] for row in final.extent()) == len(receipts)
+        assert engine.status()["admissions"] < len(receipts)
+
+
+def test_receipts_and_deployed_bytes_survive_reopen(tmp_path):
+    path = tmp_path / "data.duckdb"
+    digest = install(tmp_path)
+    configured = graph("functions", digest, ("mean", "mean", MINUTE, ["src"]))
+    with Engine.open(path, module_paths=[tmp_path]) as engine:
+        engine.activate("deploy", configured)
+        receipt = engine.write("probe", "initial", rows(("src", 1, 20)))
+        epoch = engine.snapshot(after=receipt).epoch
+    (tmp_path / "functions.py").unlink()
+    with Engine.open(path, module_paths=[tmp_path]) as engine:
+        snapshot = engine.snapshot(after=Receipt(receipt.sequence))
+        assert snapshot.epoch == epoch
+        assert value(snapshot, "mean") == 20
+        assert engine.write("probe", "initial", rows(("src", 1, 20))) == receipt
+        engine.activate("held", configured)  # Existing code need not have a source file now.
+        correct = engine.write("probe", "corrected", rows(("src", 1, 30)))
+        assert value(engine.snapshot(after=correct), "mean") == 30
+
+
+def test_package_resolves_source_without_importing_its_parent_in_caller(tmp_path):
+    package = tmp_path / "sensor_fixture"
+    package.mkdir()
+    (package / "__init__.py").write_text("OFFSET = 2.0\n", encoding="utf-8")
+    digest = install(tmp_path, FUNCTIONS + '''
+from . import OFFSET
+
+def offset(frame, ctx):
+    return emit(ctx, frame["value"].mean() + OFFSET)
+''', "sensor_fixture.functions")
+    configured = graph("sensor_fixture.functions", digest, ("offset", "offset", None, ["src"]))
+    with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
+        engine.activate("deploy", configured)
+        receipt = engine.write("probe", "initial", rows(("src", 2, 20)))
+        assert value(engine.snapshot(after=receipt), "offset") == 22
+        import sys
+        assert "sensor_fixture" not in sys.modules
+
+
+def test_python_function_with_own_output_repairs_later_windows(tmp_path):
+    digest = install(tmp_path)
+    plan = graph("functions", digest, ("total", "total", None, ["src"]))
+    with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
+        engine.activate("deploy", plan)
+        seed = engine.write("probe", "initial", rows(("src", 1, 2), ("src", 2, 3), ("src", 3, 4)))
+        assert table(engine.snapshot(after=seed).read(["total"]))["number"].to_pylist() == [2, 5, 9]
+        correct = engine.write("probe", "correct", rows(("src", 1, 20), ("src", 2, None)))
+        assert table(engine.snapshot(after=correct).read(["total"]))["number"].to_pylist() == [20, 24]
+
+
+def gated_plan(directory):
+    started, release = directory / "started", directory / "release"
+    digest = install(directory, FUNCTIONS + f'''
+from pathlib import Path
+import time
+
+def gated(frame, ctx):
+    Path({str(started)!r}).touch()
+    while not Path({str(release)!r}).exists():
+        time.sleep(0.005)
+    return emit(ctx, frame["value"].sum())
+''')
+    return graph("functions", digest, ("out", "gated", None, ["src"])), started, release
+
+
+def test_exceptions_and_wait_releases_the_gil(tmp_path):
+    plan, started, release = gated_plan(tmp_path)
+    engine = Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path], max_pending=1)
+    try:
+        installed = engine.activate("deploy", plan)
+        engine.snapshot(after=installed)
+        receipt = engine.write("probe", "initial", rows(("src", 1, 20)))
+        with pytest.raises(Timeout):
+            engine.snapshot(after=receipt, timeout=0)
+        with pytest.raises(Capacity):
+            engine.write("probe", "full", rows(("src", 2, 30)))
+        with pytest.raises(NotFound):
+            engine.snapshot(after=Receipt(9999))
+        with pytest.raises(NotFound, match="unknown"):
+            engine.snapshot().read(["unknown"])
+        with pytest.raises(Refused, match="either"):
+            engine.snapshot(0, after=receipt)
+        with pytest.raises(Refused, match="timeout"):
+            engine.snapshot(after=receipt, timeout=float("inf"))
+        with pytest.raises(Refused, match="plan"):
+            engine.preview({"wrong": "shape"})
+
+        waiting = Event()
+
+        def wait():
+            waiting.set()
+            return engine.snapshot(after=receipt, timeout=10)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(wait)
+            assert waiting.wait(5)
+            deadline = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert started.exists()
+            release.touch()  # Worker can finish only once a Python thread runs this.
+            assert value(future.result(timeout=10), "out") == 20
+    finally:
+        release.touch()
+        engine.close()
+    with pytest.raises(Closed):
+        engine.status()
+    with pytest.raises(Fault):
+        Engine.open(tmp_path / "absent" / "data.duckdb")
+
+
+def test_close_without_draining_wakes_a_waiter_and_keeps_the_request(tmp_path):
+    plan, started, release = gated_plan(tmp_path)
+    path = tmp_path / "data.duckdb"
+    engine = Engine.open(path, module_paths=[tmp_path], epoch_requests=1)
+    try:
+        engine.snapshot(after=engine.activate("deploy", plan))
+        first = engine.write("probe", "first", rows(("src", 1, 1.0)))
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert started.exists()
+        pending = engine.write("probe", "pending", rows(("src", 2, 2.0)))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            waiting = Event()
+
+            def wait():
+                waiting.set()
+                return engine.snapshot(after=pending, timeout=10)
+
+            waiter = pool.submit(wait)
+            assert waiting.wait(5)
+            closer = pool.submit(engine.close, drain=False)
+            try:
+                with pytest.raises(Closed):
+                    waiter.result(timeout=5)
+            finally:
+                release.touch()
+            closer.result(timeout=10)
+    finally:
+        release.touch()
+        engine.close(drain=False)
+    with Engine.open(path, module_paths=[tmp_path], epoch_requests=1) as engine:
+        prior = engine.snapshot(after=first)
+        assert table(prior.read(["out"]))["number"].to_pylist() == [1.0]
+        later = engine.snapshot(after=pending)
+        assert later.epoch > prior.epoch
+        assert table(later.read(["out"]))["number"].to_pylist() == [1.0, 2.0]
+
+
+def test_activation_rejects_the_wrong_source_digest(tmp_path):
+    install(tmp_path)
+    path = tmp_path / "data.duckdb"
+    plan = graph("functions", "0" * 64, ("out", "mean", None, ["src"]))
+    with Engine.open(path, module_paths=[tmp_path]) as engine:
+        with pytest.raises(Refused, match="digest"):
+            engine.activate("bad", plan)
+        assert engine.status()["accepted"] == 0
+        assert engine.snapshot().plan()["templates"] == []

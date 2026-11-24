@@ -1,0 +1,170 @@
+// Bindings as a streams x time matrix. Each input row is shaded by the instance
+// it is bound to; probe_2 moves from tank_a to tank_b at 14:32. Tank_a's 14:30
+// bucket reads the region outlined in bold (probe_2 only until 14:32) and owns
+// [14:30, 15:00) of tank_a.mean. Time is in minutes after 14:00.
+canvas page 1000 450
+param ink: Color = #243447
+param line: Color = #8595a6
+param a_fill: Color = #dbe8f6
+param b_fill: Color = #dcefe4
+param body_fill: Color = #9dbbe0
+param u: Length = 8
+param row_h: Length = 44
+param label_w: Length = 180
+param matrix_w: Length = 720
+style_set row fill:#ffffff stroke:line stroke-width:1
+style_set row_name fill:none stroke:none color:ink font-size:15 align:right padding:12 font-family:monospace
+style_set group fill:none stroke:none color:#5b6b7c font-size:14 font-weight:bold align:left
+style_set tick_label fill:none stroke:none color:ink font-size:14 font-family:monospace
+style_set note fill:none stroke:none color:ink font-size:14 align:left line-height:22
+style_set legend fill:none stroke:none color:#5b6b7c font-size:13 align:left
+style_set to_a fill:a_fill stroke:none
+style_set to_b fill:b_fill stroke:none
+style_set reads fill:none stroke:ink stroke-width:3
+style_set owns fill:body_fill stroke:ink stroke-width:2
+
+define Row() {
+  rectangle box use:row
+  box.width == matrix_w
+  box.height == row_h
+}
+
+define Name(row: Box) {
+  rectangle box use:row_name
+  box.width == label_w - 10
+  box.height == 24
+  box.right == row.left - 4
+  box.center.y == row.center.y
+}
+
+define Span(zero: Box, row: Box, from: Scalar, to: Scalar, u: Length, inset: Length) {
+  rectangle box
+  box.left == zero.center.x + from * u
+  box.width == (to - from) * u
+  box.top == row.top + inset
+  box.bottom == row.bottom - inset
+}
+
+define Tick(zero: Box, axis: Box, at: Scalar, u: Length) {
+  rectangle mark fill:ink stroke:none
+  rectangle tag use:tick_label
+  mark.width == 2
+  mark.height == 10
+  mark.center.x == zero.center.x + at * u
+  mark.top == axis.top
+  tag.width == 70
+  tag.height == 18
+  tag.center.x == mark.center.x
+  tag.top == mark.bottom + 2
+}
+
+rectangle in_title use:group
+label in_title input streams
+rectangle out_title use:group
+label out_title output streams
+
+p1: Row()
+p2: Row()
+p3: Row()
+ma: Row()
+mb: Row()
+p1n: Name(p1.box)
+label p1n.box probe_1
+p2n: Name(p2.box)
+label p2n.box probe_2
+p3n: Name(p3.box)
+label p3n.box probe_3
+man: Name(ma.box)
+label man.box tank_a.mean
+mbn: Name(mb.box)
+label mbn.box tank_b.mean
+column inputs {
+  items p1.box p2.box p3.box
+  gap 0
+}
+column outputs {
+  items ma.box mb.box
+  gap 0
+}
+
+rectangle zero fill:none stroke:none
+
+// Which instance each input row is bound to, over time.
+b1: Span(zero, p1.box, 0, 90, u, 4)
+style b1.box use:to_a
+b2a: Span(zero, p2.box, 0, 32, u, 4)
+style b2a.box use:to_a
+b2b: Span(zero, p2.box, 32, 90, u, 4)
+style b2b.box use:to_b
+b3: Span(zero, p3.box, 0, 90, u, 4)
+style b3.box use:to_b
+
+// Tank_a's 14:30 bucket.
+r1: Span(zero, p1.box, 30, 60, u, 9)
+style r1.box use:reads
+r2: Span(zero, p2.box, 30, 32, u, 9)
+style r2.box use:reads
+o1: Span(zero, ma.box, 30, 60, u, 9)
+style o1.box use:owns
+
+rectangle move fill:ink stroke:none
+
+rectangle axis fill:ink stroke:none
+t0: Tick(zero, axis, 0, u)
+label t0.tag 14:00
+t30: Tick(zero, axis, 30, u)
+label t30.tag 14:30
+t60: Tick(zero, axis, 60, u)
+label t60.tag 15:00
+t90: Tick(zero, axis, 90, u)
+label t90.tag 15:30
+rectangle move_tag use:tick_label font-weight:bold
+label move_tag 14:32
+
+rectangle before use:note
+label before before 14:32   ·   I(tank_a) = { probe_1, probe_2 }   ·   I(tank_b) = { probe_3 }
+rectangle after use:note
+label after from 14:32   ·   I(tank_a) = { probe_1 }   ·   I(tank_b) = { probe_2, probe_3 }
+rectangle legend use:legend
+label legend blue: bound to tank_a   ·   green: bound to tank_b   ·   bold outline: what tank_a’s 14:30 bucket reads   ·   solid: what it owns
+
+constraint layout {
+  in_title.left == page.left + 20
+  in_title.top == page.top + 16
+  same_size(in_title, out_title)
+  in_title.width == 300
+  in_title.height == 22
+  inputs.left == in_title.left + label_w
+  inputs.top == in_title.bottom + 6
+  out_title.left == in_title.left
+  out_title.top == inputs.bottom + 14
+  outputs.left == inputs.left
+  outputs.top == out_title.bottom + 6
+  zero.width == 1
+  zero.height == 1
+  zero.center.x == inputs.left
+  zero.center.y == inputs.top
+  move.width == 2
+  move.center.x == zero.center.x + 32 * u
+  move.top == inputs.top - 8
+  move.bottom == outputs.bottom
+  axis.height == 2
+  axis.left == inputs.left
+  axis.width == matrix_w
+  axis.top == outputs.bottom + 8
+  move_tag.width == 60
+  move_tag.height == 18
+  move_tag.center.x == move.center.x
+  move_tag.bottom == move.top - 2
+  same_size(before, after)
+  before.width == 900
+  before.height == 22
+  before.left == in_title.left
+  before.top == axis.bottom + 40
+  after.left == before.left
+  after.top == before.bottom + 2
+  legend.width == 940
+  legend.height == 20
+  legend.left == in_title.left
+  legend.top == after.bottom + 16
+}

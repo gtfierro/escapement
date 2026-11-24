@@ -1,17 +1,14 @@
 # Push a tag vX.Y.Z to release: CI runs on the tagged commit, every wheel is
-# built and installed on its own platform, then the crate goes to crates.io,
-# the wheels and sdist to PyPI, and everything to a GitHub release.
+# built and installed on its own platform, then the wheels and sdist go to
+# PyPI as escapement-db, and everything to a GitHub release. The Rust crates
+# are not published.
 #
 # Run it by hand (workflow_dispatch) for a dry run: it builds and smoke-tests
 # every artifact and publishes nothing.
 #
-# Publishing uses trusted publishing (OIDC), so no long-lived tokens:
-#   PyPI:      add a (pending) trusted publisher for escapement-db,
-#              workflow release.yml, environment "pypi".
-#   crates.io: trusted publishing only works for a crate that already exists,
-#              so the very first release sets a CARGO_REGISTRY_TOKEN secret on
-#              the "crates-io" environment. After it, add a trusted publisher
-#              (workflow release.yml, environment "crates-io") and delete it.
+# Publishing uses trusted publishing (OIDC), so no long-lived token: add a
+# (pending) trusted publisher for escapement-db on PyPI, workflow
+# release.yml, environment "pypi".
 name: Release
 
 on:
@@ -96,7 +93,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
-          args: --release --locked --out dist
+          args: --release --locked --manifest-path crates/python/Cargo.toml --out dist
       - uses: actions/upload-artifact@v6
         with:
           name: dist-wheel-${{ matrix.name }}
@@ -112,7 +109,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - uses: dtolnay/rust-toolchain@stable
       # uv builds the sdist, then a wheel from it, proving the sdist is complete.
-      - run: uv build --out-dir dist
+      - run: uv build crates/python --out-dir dist
       - uses: actions/upload-artifact@v6
         with:
           name: dist-sdist
@@ -136,7 +133,7 @@ jobs:
           - { name: windows-x64, runner: windows-latest }
     steps:
       # Only the script: the test must import the installed wheel, never the
-      # source tree's python/escapement.
+      # source tree's crates/python/python/escapement.
       - uses: actions/checkout@v5
         with:
           sparse-checkout: scripts/smoke_wheel.py
@@ -155,32 +152,6 @@ jobs:
         shell: bash
         working-directory: ${{ runner.temp }}
         run: python -I "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "${{ needs.version.outputs.version }}"
-
-  publish-crate:
-    name: Publish to crates.io
-    needs: [version, ci, wheels, sdist, smoke]
-    if: needs.version.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    environment:
-      name: crates-io
-      url: https://crates.io/crates/escapement-core
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      # Set only for the first release; secrets cannot appear in `if`, env can.
-      BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Trusted publishing token
-        id: auth
-        if: env.BOOTSTRAP_TOKEN == ''
-        uses: rust-lang/crates-io-auth-action@v1
-      - name: cargo publish
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.BOOTSTRAP_TOKEN }}
-        run: cargo publish --locked -p escapement-core
 
   publish-pypi:
     name: Publish to PyPI
@@ -205,7 +176,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [version, publish-crate, publish-pypi]
+    needs: [version, publish-pypi]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

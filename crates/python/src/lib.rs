@@ -1,0 +1,776 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod arrow;
+mod rows;
+
+use engine::{Error, InstanceId, Module, Plan, Range, RequestId, StoreError};
+use escapement_engine as engine;
+use pyo3::create_exception;
+use pyo3::exceptions::PyException;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyInt, PyList};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+create_exception!(
+    _native,
+    EscapementError,
+    PyException,
+    "The base of every error the engine raises."
+);
+create_exception!(
+    _native,
+    Refused,
+    EscapementError,
+    "The request is invalid and nothing was done: malformed rows or plan JSON, a time \
+     outside the signed 64-bit range, a plan that does not fit the streams, an epoch \
+     before the retention point, or arguments that contradict each other."
+);
+create_exception!(
+    _native,
+    Capacity,
+    EscapementError,
+    "The inbox holds `max_pending` requests already. Retry once epochs have applied some."
+);
+create_exception!(
+    _native,
+    Closed,
+    EscapementError,
+    "The engine is closed, or an Arrow stream has already been consumed."
+);
+create_exception!(
+    _native,
+    Timeout,
+    EscapementError,
+    "A wait for a request ended before an epoch applied it. The request is still pending."
+);
+create_exception!(
+    _native,
+    NotFound,
+    EscapementError,
+    "No stream has the name, the epoch is not published, or the request was not accepted."
+);
+create_exception!(
+    _native,
+    Fault,
+    EscapementError,
+    "The engine or its storage failed. The epoch driver retries after a pause; \
+     `Engine.status()` reports the last fault."
+);
+
+fn error(error: Error) -> PyErr {
+    let message = error.to_string();
+    match error {
+        Error::Refused(_) | Error::Store(StoreError::Invalid(_) | StoreError::NotFinite) => {
+            Refused::new_err(message)
+        }
+        Error::Capacity { .. } => Capacity::new_err(message),
+        Error::Closed => Closed::new_err(message),
+        Error::Timeout => Timeout::new_err(message),
+        Error::NotFound(_)
+        | Error::Store(StoreError::UnknownStream(_) | StoreError::NotPublished { .. }) => {
+            NotFound::new_err(message)
+        }
+        Error::Store(StoreError::BeforeRetention { .. }) => Refused::new_err(message),
+        _ => Fault::new_err(message),
+    }
+}
+
+fn plan(text: &str) -> PyResult<Plan> {
+    engine::plan_from_text(text).map_err(|e| Refused::new_err(e.to_string()))
+}
+
+fn duration(seconds: f64, name: &str) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| Refused::new_err(format!("{name} must be a finite nonnegative duration")))
+}
+
+fn ns(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+    const INVALID: &str =
+        "time must be an integer nanosecond timestamp or a timezone-aware datetime";
+    if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+        return value
+            .extract()
+            .map_err(|_| Refused::new_err("time is outside the signed 64-bit range"));
+    }
+    let datetime = value.py().import("datetime")?;
+    let class = datetime.getattr("datetime")?;
+    if !value.is_instance(&class)? || value.call_method0("utcoffset")?.is_none() {
+        return Err(Refused::new_err(INVALID));
+    }
+    let utc = datetime.getattr("timezone")?.getattr("utc")?;
+    let origin = class.call_method1("fromtimestamp", (0, utc))?;
+    let delta = value.call_method1("__sub__", (origin,))?;
+    let days: i128 = delta.getattr("days")?.extract::<i64>()?.into();
+    let seconds: i128 = delta.getattr("seconds")?.extract::<i64>()?.into();
+    let micros: i128 = delta.getattr("microseconds")?.extract::<i64>()?.into();
+    i64::try_from((days * 86_400 + seconds) * 1_000_000_000 + micros * 1_000)
+        .map_err(|_| Refused::new_err("time is outside the signed 64-bit range"))
+}
+
+fn range(start: Option<&Bound<'_, PyAny>>, end: Option<&Bound<'_, PyAny>>) -> PyResult<Range> {
+    Ok(Range::new(
+        start.map(ns).transpose()?,
+        end.map(ns).transpose()?,
+    ))
+}
+
+fn json<'py>(py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+/// Proof that a request is durable and will be applied: its place in the
+/// log.
+///
+/// `Engine.write`, `activate` and `retry` return one. Keep its `sequence` to
+/// rebuild it with `Receipt(sequence)` after reopening the store.
+#[derive(Clone)]
+#[pyclass(frozen, from_py_object, module = "escapement")]
+struct Receipt {
+    /// The request's sequence in the log, counted from 1.
+    #[pyo3(get)]
+    sequence: u64,
+}
+
+impl From<engine::Receipt> for Receipt {
+    fn from(receipt: engine::Receipt) -> Self {
+        Self {
+            sequence: receipt.sequence,
+        }
+    }
+}
+
+impl From<Receipt> for engine::Receipt {
+    fn from(receipt: Receipt) -> Self {
+        Self {
+            sequence: receipt.sequence,
+        }
+    }
+}
+
+#[pymethods]
+impl Receipt {
+    #[new]
+    fn new(sequence: u64) -> Self {
+        Self { sequence }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Receipt(sequence={})", self.sequence)
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.sequence == other.sequence
+    }
+
+    fn __hash__(&self) -> u64 {
+        self.sequence
+    }
+}
+
+#[pyclass(frozen, module = "escapement._native")]
+struct NativeEngine {
+    inner: Mutex<Option<Arc<engine::Engine>>>,
+    max_request_rows: usize,
+}
+
+impl NativeEngine {
+    fn engine(&self) -> PyResult<Arc<engine::Engine>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| Closed::new_err("the engine is closed"))
+    }
+}
+
+impl Drop for NativeEngine {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Python can destroy the last handle without an explicit close.
+        // Keep the interpreter available while the engine stops its workers.
+        Python::try_attach(|py| py.detach(|| drop(inner.take())));
+    }
+}
+
+type Delete<'py> = (String, Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>);
+type Captured = (String, String, String, bool, Vec<u8>);
+type Span = (Option<i64>, Option<i64>);
+
+#[pymethods]
+impl NativeEngine {
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval))]
+    fn open(
+        py: Python<'_>,
+        target: &str,
+        schema: Option<String>,
+        python: PathBuf,
+        paths: Vec<PathBuf>,
+        workers: usize,
+        refresh_workers: usize,
+        epoch_requests: usize,
+        max_pending: u64,
+        max_request_rows: usize,
+        batch_rows: usize,
+        refresh_interval: f64,
+    ) -> PyResult<Self> {
+        if workers == 0 || refresh_workers == 0 || batch_rows == 0 {
+            return Err(Refused::new_err(
+                "worker counts and batch_rows must be positive",
+            ));
+        }
+        let mut epochs = engine::PythonSettings::new(python);
+        epochs.path = paths;
+        epochs.workers = workers;
+        let mut refresh = epochs.clone();
+        refresh.workers = refresh_workers;
+        let settings = engine::Settings {
+            epoch_requests,
+            max_pending,
+            max_request_rows,
+            batch_rows,
+            refresh_interval: duration(refresh_interval, "refresh_interval")?,
+            ..engine::Settings::default()
+        };
+        let store = engine::StoreOptions {
+            schema,
+            ..engine::StoreOptions::default()
+        };
+        let inner = py
+            .detach(|| engine::Engine::open_python(target, &store, epochs, refresh, settings))
+            .map_err(error)?;
+        Ok(Self {
+            inner: Mutex::new(Some(Arc::new(inner))),
+            max_request_rows,
+        })
+    }
+
+    #[pyo3(signature = (source, request_id, rows=None, *, deletes=None))]
+    fn write(
+        &self,
+        py: Python<'_>,
+        source: String,
+        request_id: String,
+        rows: Option<&Bound<'_, PyAny>>,
+        deletes: Option<Vec<Delete<'_>>>,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        let deletes = deletes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, start, end)| Ok((name, range(start.as_ref(), end.as_ref())?.interval())))
+            .collect::<PyResult<Vec<_>>>()?;
+        let room = self
+            .max_request_rows
+            .checked_sub(deletes.len())
+            .ok_or_else(|| Refused::new_err("too many range deletes in one write"))?;
+        let rows = match rows {
+            Some(rows) => arrow::import(rows, room)?,
+            None => Vec::new(),
+        };
+        py.detach(|| inner.write(RequestId::new(source, request_id), deletes, rows))
+            .map(Into::into)
+            .map_err(error)
+    }
+
+    fn missing_modules(&self, py: Python<'_>, text: &str) -> PyResult<Vec<(String, String)>> {
+        let inner = self.engine()?;
+        py.detach(|| inner.missing_modules(&plan(text)?).map_err(error))
+    }
+
+    fn activate(
+        &self,
+        py: Python<'_>,
+        source: String,
+        request_id: String,
+        text: &str,
+        modules: Vec<Captured>,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        py.detach(|| {
+            let modules = modules
+                .into_iter()
+                .map(|(module, digest, file, package, bytes)| Module {
+                    module,
+                    digest,
+                    file,
+                    package,
+                    bytes,
+                })
+                .collect();
+            inner
+                .activate(RequestId::new(source, request_id), plan(text)?, modules)
+                .map(Into::into)
+                .map_err(error)
+        })
+    }
+
+    #[pyo3(signature = (request_id, instances=None, *, source="admin"))]
+    fn retry(
+        &self,
+        py: Python<'_>,
+        request_id: String,
+        instances: Option<Vec<(String, String)>>,
+        source: &str,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        let instances = instances
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(template, key)| InstanceId::new(template, key))
+            .collect();
+        py.detach(|| inner.retry(RequestId::new(source, request_id), instances))
+            .map(Into::into)
+            .map_err(error)
+    }
+
+    #[pyo3(signature = (epoch=None, *, after=None, timeout=30.0))]
+    fn snapshot(
+        &self,
+        py: Python<'_>,
+        epoch: Option<u64>,
+        after: Option<Receipt>,
+        timeout: f64,
+    ) -> PyResult<Snapshot> {
+        let inner = self.engine()?;
+        let timeout = duration(timeout, "timeout")?;
+        py.detach(|| match (epoch, after) {
+            (Some(_), Some(_)) => Err(Error::Refused(
+                "snapshot takes either epoch or after".into(),
+            )),
+            (Some(epoch), None) => inner.snapshot_at(epoch),
+            (None, Some(receipt)) => inner.snapshot_after(receipt.into(), timeout),
+            (None, None) => Ok(inner.snapshot()),
+        })
+        .map(|inner| Snapshot { inner })
+        .map_err(error)
+    }
+
+    fn preview<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let preview = py.detach(|| inner.preview(&plan(text)?).map_err(error))?;
+        let result = PyDict::new(py);
+        result.set_item("base", preview.base)?;
+        let instances = PyDict::new(py);
+        for (id, info) in preview.instances {
+            let row = PyDict::new(py);
+            row.set_item("change", format!("{:?}", info.change).to_lowercase())?;
+            row.set_item("windows", info.windows)?;
+            row.set_item("input_rows", info.input_rows)?;
+            row.set_item("output_rows", info.output_rows)?;
+            row.set_item("may_change", info.may_change)?;
+            row.set_item("within_limits", info.within_limits)?;
+            instances.set_item((id.template, id.key), row)?;
+        }
+        result.set_item("instances", instances)?;
+        Ok(result)
+    }
+
+    fn status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let status = py.detach(|| inner.status());
+        let result = PyDict::new(py);
+        result.set_item("published", status.published)?;
+        result.set_item("retention", status.retention)?;
+        result.set_item("accepted", status.accepted)?;
+        result.set_item("applied", status.applied)?;
+        result.set_item("pending", status.pending())?;
+        result.set_item("admissions", status.admissions)?;
+        result.set_item("fault", status.fault)?;
+        result.set_item(
+            "refreshing",
+            status
+                .refreshing
+                .map(|(id, epoch)| ((id.template, id.key), epoch)),
+        )?;
+        result.set_item("refresh_fault", status.refresh_fault)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (after=0, limit=1000))]
+    fn epochs<'py>(
+        &self,
+        py: Python<'py>,
+        after: u64,
+        limit: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let inner = self.engine()?;
+        let epochs = py.detach(|| inner.epochs(after, limit)).map_err(error)?;
+        let result = PyList::empty(py);
+        for epoch in epochs {
+            let row = PyDict::new(py);
+            row.set_item("epoch", epoch.epoch)?;
+            row.set_item("requests", epoch.requests)?;
+            row.set_item("activated", epoch.activated)?;
+            let (committed, report) = match epoch.note {
+                Some(note) => (
+                    Some(note.committed),
+                    Some(json(py, note.report.to_string())?),
+                ),
+                None => (None, None),
+            };
+            row.set_item("committed", committed)?;
+            row.set_item("report", report)?;
+            result.append(row)?;
+        }
+        Ok(result)
+    }
+
+    fn epochs_of(&self, py: Python<'_>, receipts: Vec<Receipt>) -> PyResult<Vec<Option<u64>>> {
+        let inner = self.engine()?;
+        let receipts: Vec<_> = receipts.into_iter().map(Into::into).collect();
+        py.detach(|| inner.epochs_of(&receipts)).map_err(error)
+    }
+
+    fn prune(&self, py: Python<'_>, before: u64) -> PyResult<u64> {
+        let inner = self.engine()?;
+        py.detach(|| inner.prune(before)).map_err(error)
+    }
+
+    #[pyo3(signature = (*, drain=true))]
+    fn close(&self, py: Python<'_>, drain: bool) -> PyResult<()> {
+        py.detach(|| {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match inner {
+                Some(inner) => inner.shutdown(drain).map_err(error),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+/// A published epoch to read as of.
+///
+/// Every read on a snapshot sees its epoch, however many are published
+/// meanwhile, and no read waits for an epoch being built. Times are UTC
+/// nanoseconds. A `start` or `end` is an integer or a timezone-aware
+/// `datetime`; the start is included, the end excluded, and `None` leaves
+/// that side open.
+///
+/// Methods that return readings return `Batches`, an Arrow stream read from
+/// storage as it is consumed. A snapshot and its streams keep the store
+/// open until they are released.
+#[pyclass(frozen, module = "escapement")]
+struct Snapshot {
+    inner: engine::Snapshot,
+}
+
+fn names(streams: &[String]) -> Vec<&str> {
+    streams.iter().map(String::as_str).collect()
+}
+
+#[pymethods]
+impl Snapshot {
+    /// The epoch every read on the snapshot is as of.
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
+    /// The sequence of the last request the snapshot reflects, 0 for none.
+    /// It reflects that request and every one before it, including the
+    /// requests refreshes submit.
+    #[getter]
+    fn applied(&self) -> u64 {
+        self.inner.applied()
+    }
+
+    /// The readings of each named stream in the range.
+    ///
+    /// Returns `Batches` with columns `stream` (dictionary-encoded), `time`
+    /// (UTC nanosecond timestamps), `number` and `text`; each row sets one of
+    /// the last two. Rows are ordered by stream name, then time. With
+    /// `newest_first`, each stream's readings run newest first. With
+    /// `limit`, each stream gives at most that many: its first, or with
+    /// `newest_first` its last.
+    ///
+    /// Raises `NotFound` for a name no stream has.
+    #[pyo3(signature = (streams, *, start=None, end=None, limit=None, newest_first=false))]
+    fn read(
+        &self,
+        py: Python<'_>,
+        streams: Vec<String>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        limit: Option<usize>,
+        newest_first: bool,
+    ) -> PyResult<arrow::Batches> {
+        let range = range(start, end)?;
+        py.detach(|| {
+            self.inner.read(&engine::Read {
+                streams: &names(&streams),
+                range,
+                limit,
+                newest_first,
+            })
+        })
+        .map(arrow::Batches::new)
+        .map_err(error)
+    }
+
+    /// How much of each stream lies in the range.
+    ///
+    /// Returns a list of dictionaries with `stream`, `count`, and the times
+    /// of the `first` and `last` readings, in name order, for the streams
+    /// with a reading in the range. `streams=None` asks about every stream.
+    /// Names no stream has are left out, as they have no readings.
+    #[pyo3(signature = (streams=None, *, start=None, end=None))]
+    fn extent<'py>(
+        &self,
+        py: Python<'py>,
+        streams: Option<Vec<String>>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let range = range(start, end)?;
+        let named = streams.as_deref().map(names);
+        let extents = py
+            .detach(|| self.inner.extent(named.as_deref(), range))
+            .map_err(error)?;
+        let result = PyList::empty(py);
+        for extent in extents {
+            let row = PyDict::new(py);
+            row.set_item("stream", extent.stream)?;
+            row.set_item("count", extent.count)?;
+            row.set_item("first", extent.first)?;
+            row.set_item("last", extent.last)?;
+            result.append(row)?;
+        }
+        Ok(result)
+    }
+
+    /// What each stream is, and for a derived one, how current.
+    ///
+    /// Returns a list of dictionaries in name order, for every stream when
+    /// `streams` is `None`:
+    ///
+    /// - `stream`: the name;
+    /// - `kind`: `"source"` or `"derived"`;
+    /// - `instance`: the `(template, key)` that outputs a derived stream at
+    ///   the snapshot, or `None`;
+    /// - `behind`: `None` when the stream reflects the snapshot. Otherwise a
+    ///   dictionary with `reflects`, the epoch its stored output reflects,
+    ///   and `reason`: `"failed"` (with `kind`, `message` and the failed
+    ///   `windows`), `"rejected"` (with the `reader` that rejected it and a
+    ///   `message`), `"held"` (with `by`, the failed instances upstream), or
+    ///   `"refreshing"` for an asynchronous instance whose refresh has not
+    ///   been applied.
+    ///
+    /// Raises `NotFound` for a name no stream has.
+    #[pyo3(signature = (streams=None))]
+    fn describe<'py>(
+        &self,
+        py: Python<'py>,
+        streams: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let named = streams.as_deref().map(names);
+        let descriptions = py
+            .detach(|| self.inner.describe(named.as_deref()))
+            .map_err(error)?;
+        let result = PyList::empty(py);
+        for description in descriptions {
+            let row = PyDict::new(py);
+            row.set_item("stream", description.stream)?;
+            row.set_item("kind", description.kind.as_str())?;
+            row.set_item(
+                "instance",
+                description.instance.map(|id| (id.template, id.key)),
+            )?;
+            let behind = description
+                .behind
+                .map(|behind| describe_behind(py, behind))
+                .transpose()?;
+            row.set_item("behind", behind)?;
+            result.append(row)?;
+        }
+        Ok(result)
+    }
+
+    /// The plan active at the snapshot, as plan JSON: a dictionary of
+    /// `templates`, `instances` and `bindings`.
+    fn plan<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        json(
+            py,
+            py.detach(|| {
+                self.inner
+                    .plan()
+                    .map(|plan| engine::plan_json(&plan).to_string())
+            })
+            .map_err(error)?,
+        )
+    }
+
+    /// Where each stream may differ between epoch `epoch` and the
+    /// snapshot.
+    ///
+    /// Returns a dictionary from stream name to a list of `(start, end)`
+    /// spans, `None` marking an open side, that holds every reading that
+    /// differs. It is exact for a few changes, and otherwise a few intervals
+    /// that cover them. Streams that did not change are left out.
+    /// `streams=None` asks about every stream.
+    #[pyo3(signature = (epoch, streams=None))]
+    fn changed_since<'py>(
+        &self,
+        py: Python<'py>,
+        epoch: u64,
+        streams: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let named = streams.as_deref().map(names);
+        let changed = py
+            .detach(|| self.inner.changed_since(epoch, named.as_deref()))
+            .map_err(error)?;
+        let result = PyDict::new(py);
+        for (stream, intervals) in changed {
+            result.set_item(
+                stream,
+                intervals.iter().map(|i| span(*i)).collect::<Vec<_>>(),
+            )?;
+        }
+        Ok(result)
+    }
+
+    /// Every version of each stream in the range that the snapshot can
+    /// see.
+    ///
+    /// Returns `Batches` with the columns of `read`, then `since`, the epoch
+    /// that wrote the version, and `until`, the epoch that ended it, null
+    /// for a version current at the snapshot. Rows are ordered by stream
+    /// name, time and `since`. With `after`, only the versions that began
+    /// or ended after that epoch: applied to a copy that holds every version
+    /// through `after`, they bring it to the snapshot. `streams=None` reads
+    /// every stream.
+    #[pyo3(signature = (streams=None, *, start=None, end=None, after=None))]
+    fn versions(
+        &self,
+        py: Python<'_>,
+        streams: Option<Vec<String>>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        after: Option<u64>,
+    ) -> PyResult<arrow::Batches> {
+        let range = range(start, end)?;
+        let named = streams.as_deref().map(names);
+        py.detach(|| self.inner.versions(named.as_deref(), range, after))
+            .map(arrow::Batches::new)
+            .map_err(error)
+    }
+
+    /// The change feed from epoch `after` through the snapshot.
+    ///
+    /// Returns `Batches` with the columns of `read`, then `since`, the epoch
+    /// that wrote the version, `epoch`, the epoch the change was published
+    /// in, `ordinal`, its place among that epoch's changes from 0, and
+    /// `weight`: 1 for a version that began, -1 for one that ended. Rows are
+    /// ordered by `epoch` and `ordinal`. Within an epoch they run by stream,
+    /// in the order the streams were created, then by time, with a key's
+    /// old value before its new one.
+    ///
+    /// `skip` passes over that many of epoch `after + 1`'s changes, so
+    /// `changes(e - 1, skip=k + 1)` resumes after change `k` of epoch `e`.
+    /// `limit` returns at most that many rows. The stream reads storage a
+    /// page at a time, so taking only the first rows reads only those.
+    ///
+    /// Raises `Refused` when `after` is after the snapshot or before the
+    /// retention point.
+    #[pyo3(signature = (after, *, skip=0, limit=None))]
+    fn changes(
+        &self,
+        py: Python<'_>,
+        after: u64,
+        skip: u64,
+        limit: Option<u64>,
+    ) -> PyResult<arrow::Batches> {
+        py.detach(|| self.inner.changes(after, skip, limit))
+            .map(arrow::Batches::new)
+            .map_err(error)
+    }
+
+    /// The rows the plan tables have held that the snapshot can see.
+    ///
+    /// Returns a dictionary of `templates`, `instances` and `bindings`, each
+    /// row with the fields of plan JSON plus `since` and `until` epochs,
+    /// `until` being `None` for a row active at the snapshot. With `after`,
+    /// only the rows that began or ended after that epoch.
+    #[pyo3(signature = (after=None))]
+    fn plan_versions<'py>(
+        &self,
+        py: Python<'py>,
+        after: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        json(
+            py,
+            py.detach(|| {
+                self.inner
+                    .plan_versions(after)
+                    .map(|rows| rows.json().to_string())
+            })
+            .map_err(error)?,
+        )
+    }
+}
+
+fn span(interval: engine::Interval) -> Span {
+    (
+        (interval.start != i64::MIN).then_some(interval.start),
+        (interval.end != i64::MAX).then_some(interval.end),
+    )
+}
+
+fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_, PyDict>> {
+    let row = PyDict::new(py);
+    row.set_item("reflects", behind.reflects)?;
+    match behind.reason {
+        engine::Reason::Refreshing => row.set_item("reason", "refreshing")?,
+        engine::Reason::Held { by } => {
+            row.set_item("reason", "held")?;
+            row.set_item(
+                "by",
+                by.into_iter()
+                    .map(|id| (id.template, id.key))
+                    .collect::<Vec<_>>(),
+            )?;
+        }
+        engine::Reason::Error(engine::RecordError::Failed {
+            kind,
+            message,
+            windows,
+        }) => {
+            row.set_item("reason", "failed")?;
+            row.set_item("kind", kind)?;
+            row.set_item("message", message)?;
+            row.set_item(
+                "windows",
+                windows.iter().map(|i| span(*i)).collect::<Vec<_>>(),
+            )?;
+        }
+        engine::Reason::Error(engine::RecordError::Rejected { reader, message }) => {
+            row.set_item("reason", "rejected")?;
+            row.set_item("reader", (reader.template, reader.key))?;
+            row.set_item("message", message)?;
+        }
+    }
+    Ok(row)
+}
+
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<NativeEngine>()?;
+    module.add_class::<Receipt>()?;
+    module.add_class::<Snapshot>()?;
+    module.add_class::<arrow::Batches>()?;
+    let py = module.py();
+    module.add("EscapementError", py.get_type::<EscapementError>())?;
+    module.add("Refused", py.get_type::<Refused>())?;
+    module.add("Capacity", py.get_type::<Capacity>())?;
+    module.add("Closed", py.get_type::<Closed>())?;
+    module.add("Timeout", py.get_type::<Timeout>())?;
+    module.add("NotFound", py.get_type::<NotFound>())?;
+    module.add("Fault", py.get_type::<Fault>())?;
+    // The workspace version; a release tag's must match it.
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}

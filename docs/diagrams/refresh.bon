@@ -1,0 +1,92 @@
+// A background refresh of an asynchronous trainer. Live epochs keep
+// publishing while it computes against pinned epoch 10; epoch 14 applies its
+// publication request and re-evaluates the synchronous scorer that reads it.
+canvas page 1120 380
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param code_fill: Color = #e5eff9
+param state_fill: Color = #e8f2ef
+param apply_fill: Color = #fdf3e1
+param epoch_w: Length = 160
+style_set lane fill:none stroke:none color:#5b6b7c font-size:15 font-weight:bold align:right padding:12 line-height:20
+style_set epoch fill:paper stroke:line stroke-width:1.25 corner-radius:8 color:ink font-size:14 line-height:20
+style_set applying fill:apply_fill stroke:ink stroke-width:2 corner-radius:8 color:ink font-size:14 line-height:20
+style_set work fill:code_fill stroke:ink stroke-width:1.5 corner-radius:8 color:ink font-size:14 line-height:20
+style_set seen fill:state_fill stroke:line stroke-width:1.25 corner-radius:8 color:ink font-size:14
+style_set edge_note color:ink font-size:13
+
+define Epoch(name: Text) {
+  rectangle box use:epoch
+  label box name
+  box.width == epoch_w
+  box.height == 64
+}
+
+e10: Epoch("epoch 10\nlive writes")
+e11: Epoch("epoch 11\nlive writes")
+e12: Epoch("epoch 12\nlive writes")
+e13: Epoch("epoch 13\nlive writes")
+e14: Epoch("epoch 14\npublish the refresh")
+style e14.box use:applying
+row epochs {
+  items e10.box e11.box e12.box e13.box e14.box
+  gap 14
+}
+
+rectangle n_epochs use:lane
+label n_epochs epoch driver
+rectangle n_refresh use:lane
+label n_refresh refresher
+rectangle n_readers use:lane
+label n_readers readers
+
+rectangle pin use:work
+label pin pin epoch 10 · find dirty windows · evaluate · stage rows
+rectangle apply_note fill:none stroke:none color:ink font-size:13 align:left line-height:19
+label apply_note in one transaction:\ninstall staged rows\nset reflects = 10\nre-evaluate the scorer
+
+rectangle old use:seen
+label old the last published model and its scores
+rectangle new use:seen
+label new new model + scores
+
+edge request pin.east -> e14.box.south
+style request via:"946,180"
+label request publication request
+label_side request right
+style request use:edge_note
+edge pinned e10.box.south -> pin.north(?)
+label pinned reads as of 10
+label_side pinned right
+style pinned use:edge_note
+
+constraint layout {
+  epochs.left == page.left + 170
+  epochs.top == page.top + 30
+  same_size(n_epochs, n_refresh, n_readers)
+  n_epochs.width == 150
+  n_epochs.height == 44
+  align(left, n_epochs, n_refresh, n_readers)
+  n_epochs.right == epochs.left - 6
+  n_epochs.center.y == epochs.center.y
+  pin.left == e10.box.left
+  pin.right == e13.box.right
+  pin.height == 52
+  pin.top == epochs.bottom + 60
+  n_refresh.center.y == pin.center.y
+  pinned.start.x == pinned.end.x
+  apply_note.width == epoch_w
+  apply_note.height == 80
+  apply_note.left == e14.box.left + 14
+  apply_note.top == pin.bottom + 10
+  old.left == e10.box.left
+  old.right == e13.box.right
+  old.height == 36
+  old.top == apply_note.bottom + 24
+  new.width == epoch_w
+  new.left == e14.box.left
+  new.height == 36
+  new.top == old.top
+  n_readers.center.y == old.center.y
+}

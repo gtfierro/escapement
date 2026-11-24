@@ -1,0 +1,41 @@
+{
+  "status": "interrupted",
+  "error": null,
+  "target_rows": 86400000,
+  "submitted_rows": 5486200,
+  "publication": {
+    "count": 54862,
+    "p99_ms_bucket": 62,
+    "p99_bucket_width_ms": 1,
+    "p99_overflow": false,
+    "p99_under_500_ms": true,
+    "max_ms": 5571.04595
+  },
+  "scheduled_publication": {
+    "count": 54862,
+    "p99_ms_bucket": 64,
+    "p99_bucket_width_ms": 1,
+    "p99_overflow": false,
+    "p99_under_500_ms": true,
+    "max_ms": 5571.291965
+  },
+  "peak_sampled_rss_bytes": 1208983552,
+  "last_sample": {
+    "phase": "drained",
+    "elapsed_s": 5486.168935779,
+    "accepted_rows": 5486200,
+    "published_rows": 5486200,
+    "published_rows_per_s": 1008.328,
+    "pending_requests": 0,
+    "oldest_pending_ms": null,
+    "publication_p99_ms_bucket": 62,
+    "max_schedule_slip_ms": 5451.849581,
+    "rss_bytes": 1163800576,
+    "sealed_through": 47412,
+    "unsealed_bytes": 249404131,
+    "foreground_read_syscalls": 8,
+    "foreground_physical_read_bytes": 8192,
+    "sealer_read_syscalls": 80000,
+    "sealer_physical_read_bytes": 0
+  }
+}

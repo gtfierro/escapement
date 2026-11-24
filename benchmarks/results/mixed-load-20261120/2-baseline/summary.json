@@ -1,0 +1,39 @@
+{
+  "origin_ns": 365897489,
+  "seconds": 18,
+  "offered_rows_per_s": 1000,
+  "live_writes": {
+    "write_to_publication_ms": {
+      "count": 180,
+      "p50": 26.379621,
+      "p95": 43.02755135,
+      "p99": 50.16653756000005,
+      "max": 72.682314
+    },
+    "receipt_to_publication_ms": {
+      "count": 180,
+      "p50": 16.4852545,
+      "p95": 33.01551699999999,
+      "p99": 40.50003840000005,
+      "max": 62.664664
+    },
+    "scheduled_to_publication_ms": {
+      "count": 180,
+      "p50": 26.5881405,
+      "p95": 43.298701599999994,
+      "p99": 50.437374090000056,
+      "max": 72.940683
+    },
+    "schedule_slip_ms": {
+      "count": 180,
+      "p50": 0.2584365,
+      "p95": 0.6431524499999999,
+      "p99": 1.3009596400000012,
+      "max": 5.700128
+    }
+  },
+  "peak_sampled_rss_bytes": 230998016,
+  "max_sampled_oldest_pending_ms": 9,
+  "refresh": null,
+  "correct": true
+}

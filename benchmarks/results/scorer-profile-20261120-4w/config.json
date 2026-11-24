@@ -1,0 +1,62 @@
+{
+  "seconds": 9,
+  "training_rows": 200000,
+  "score_rows": 40000,
+  "passes": 160,
+  "repetitions": 3,
+  "live": {
+    "shape": "fanout",
+    "backend": "native",
+    "streams": 1000,
+    "width": 1000,
+    "depth": 4,
+    "batches": 90,
+    "warmup_batches": 10,
+    "batch_size": 100,
+    "rate_hz": 10,
+    "burst_batches": 1,
+    "late_every": 0,
+    "late_by_ticks": 100,
+    "correction_every": 0,
+    "seed": 42,
+    "workers": 4,
+    "epoch_requests": 128,
+    "max_pending_requests": 10000,
+    "report_capacity": 4096,
+    "interval": 0.005,
+    "sample_interval": 0.02,
+    "drain_timeout": 120.0
+  },
+  "profile_scorer": true,
+  "native_build": {
+    "arch": "x86_64",
+    "debug_assertions": false,
+    "os": "linux",
+    "version": "0.1.0"
+  },
+  "platform": "Linux-7.2.6-76070206-generic-x86_64-with-glibc2.39",
+  "git": {
+    "head": "cd0753750275938022acb777b0ca8041ed7a2219",
+    "dirty": true
+  },
+  "source_sha256": "61aa9de44e8e181fc86f274b468593dba5155950969a6dfd127d9d5961b3e607",
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "polars_max_threads": 1
+}

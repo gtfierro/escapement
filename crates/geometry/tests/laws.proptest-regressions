@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4d5f557b2efd10d1451687b32a54ef078e9999d971e91aeefdd7bbca74689fe4 # shrinks to w = Window { anchors: Instant, body: Point }, role = Role { reach: Span { before: 12, after: 0 }, driving: false, source: OwnPorts }, t = 0, offset = -13
+cc ac7694c2e9aeaec3c4322f8ad22537f1a9b927e6f2b84a61c17c4d2a45bc796c # shrinks to w = Window { anchors: Instant, body: Point }, role = Role { reach: Span { before: 9223372036854775806, after: 0 }, driving: false, source: OwnPorts }, t = 0, s = -9223372036854775807

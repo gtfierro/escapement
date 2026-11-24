@@ -1,0 +1,215 @@
+// The readings and history tables after epoch 2 and after epoch 3 of the tank
+// example. Epoch 3 inserts the late reading and the new mean, and moves the
+// replaced mean to history with its until. Generated cells are plain labels.
+canvas page 1220 430
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param head: Color = #e5eff9
+param fresh: Color = #e8f2ef
+param ended: Color = #fdf3e1
+param row_h: Length = 28
+param table_w: Length = 470
+style_set title fill:none stroke:none color:ink font-size:19 font-weight:bold align:left
+style_set tname fill:none stroke:none color:ink font-size:15 font-weight:bold align:left font-family:monospace
+style_set cell fill:paper stroke:line stroke-width:1 color:ink font-size:13 font-family:monospace align:left padding:7
+style_set hcell use:cell fill:head font-weight:bold font-family:sans-serif
+style_set ncell use:cell fill:fresh font-weight:bold
+style_set ecell use:cell fill:ended font-weight:bold
+style_set empty fill:paper stroke:line stroke-width:1 color:#8595a6 font-size:13 font-style:italic
+style_set note fill:none stroke:none color:ink font-size:14 align:left line-height:20
+style_set edge_note color:ink font-size:13
+
+rectangle t2 use:title
+label t2 After epoch 2
+rectangle t3 use:title
+label t3 After epoch 3
+rectangle r2_name use:tname
+label r2_name readings
+rectangle h2_name use:tname
+label h2_name history
+rectangle r3_name use:tname
+label r3_name readings
+rectangle h3_name use:tname
+label h3_name history
+table ra {
+  columns 4 3 2 2
+  row ra_0_0 ra_0_1 ra_0_2 ra_0_3
+  row ra_1_0 ra_1_1 ra_1_2 ra_1_3
+  row ra_2_0 ra_2_1 ra_2_2 ra_2_3
+  row ra_3_0 ra_3_1 ra_3_2 ra_3_3
+  row ra_4_0 ra_4_1 ra_4_2 ra_4_3
+}
+label ra_0_0 stream
+style ra_0_0 use:hcell
+label ra_0_1 time
+style ra_0_1 use:hcell
+label ra_0_2 value
+style ra_0_2 use:hcell
+label ra_0_3 since
+style ra_0_3 use:hcell
+label ra_1_0 probe_1
+style ra_1_0 use:cell
+label ra_1_1 09:00:10
+style ra_1_1 use:cell
+label ra_1_2 20.0
+style ra_1_2 use:cell
+label ra_1_3 2
+style ra_1_3 use:cell
+label ra_2_0 probe_2
+style ra_2_0 use:cell
+label ra_2_1 09:00:40
+style ra_2_1 use:cell
+label ra_2_2 22.0
+style ra_2_2 use:cell
+label ra_2_3 2
+style ra_2_3 use:cell
+label ra_3_0 tank_a.mean
+style ra_3_0 use:cell
+label ra_3_1 09:00
+style ra_3_1 use:cell
+label ra_3_2 21.0
+style ra_3_2 use:cell
+label ra_3_3 2
+style ra_3_3 use:cell
+label ra_4_0 tank_a.alarm
+style ra_4_0 use:cell
+label ra_4_1 09:00
+style ra_4_1 use:cell
+label ra_4_2 0.0
+style ra_4_2 use:cell
+label ra_4_3 2
+style ra_4_3 use:cell
+rectangle ha use:empty
+label ha empty: nothing has been replaced yet
+table rb {
+  columns 4 3 2 2
+  row rb_0_0 rb_0_1 rb_0_2 rb_0_3
+  row rb_1_0 rb_1_1 rb_1_2 rb_1_3
+  row rb_2_0 rb_2_1 rb_2_2 rb_2_3
+  row rb_3_0 rb_3_1 rb_3_2 rb_3_3
+  row rb_4_0 rb_4_1 rb_4_2 rb_4_3
+  row rb_5_0 rb_5_1 rb_5_2 rb_5_3
+}
+label rb_0_0 stream
+style rb_0_0 use:hcell
+label rb_0_1 time
+style rb_0_1 use:hcell
+label rb_0_2 value
+style rb_0_2 use:hcell
+label rb_0_3 since
+style rb_0_3 use:hcell
+label rb_1_0 probe_1
+style rb_1_0 use:cell
+label rb_1_1 09:00:10
+style rb_1_1 use:cell
+label rb_1_2 20.0
+style rb_1_2 use:cell
+label rb_1_3 2
+style rb_1_3 use:cell
+label rb_2_0 probe_1
+style rb_2_0 use:ncell
+label rb_2_1 09:00:50
+style rb_2_1 use:ncell
+label rb_2_2 33.0
+style rb_2_2 use:ncell
+label rb_2_3 3
+style rb_2_3 use:ncell
+label rb_3_0 probe_2
+style rb_3_0 use:cell
+label rb_3_1 09:00:40
+style rb_3_1 use:cell
+label rb_3_2 22.0
+style rb_3_2 use:cell
+label rb_3_3 2
+style rb_3_3 use:cell
+label rb_4_0 tank_a.mean
+style rb_4_0 use:ncell
+label rb_4_1 09:00
+style rb_4_1 use:ncell
+label rb_4_2 25.0
+style rb_4_2 use:ncell
+label rb_4_3 3
+style rb_4_3 use:ncell
+label rb_5_0 tank_a.alarm
+style rb_5_0 use:cell
+label rb_5_1 09:00
+style rb_5_1 use:cell
+label rb_5_2 0.0
+style rb_5_2 use:cell
+label rb_5_3 2
+style rb_5_3 use:cell
+table hb {
+  columns 4 3 2 2 2
+  row hb_0_0 hb_0_1 hb_0_2 hb_0_3 hb_0_4
+  row hb_1_0 hb_1_1 hb_1_2 hb_1_3 hb_1_4
+}
+label hb_0_0 stream
+style hb_0_0 use:hcell
+label hb_0_1 time
+style hb_0_1 use:hcell
+label hb_0_2 value
+style hb_0_2 use:hcell
+label hb_0_3 since
+style hb_0_3 use:hcell
+label hb_0_4 until
+style hb_0_4 use:hcell
+label hb_1_0 tank_a.mean
+style hb_1_0 use:ecell
+label hb_1_1 09:00
+style hb_1_1 use:ecell
+label hb_1_2 21.0
+style hb_1_2 use:ecell
+label hb_1_3 2
+style hb_1_3 use:ecell
+label hb_1_4 3
+style hb_1_4 use:ecell
+
+column left {
+  items t2 r2_name ra h2_name ha
+  gap 8
+  align left
+}
+column right {
+  items t3 r3_name rb h3_name hb
+  gap 8
+  align left
+}
+rectangle note2 use:note
+label note2 A snapshot at epoch 2 reads readings with since ≤ 2\nand history with since ≤ 2 < until. The mean is 21.0.
+rectangle note3 use:note
+label note3 A snapshot at epoch 3 reads 25.0.\nGreen: inserted by epoch 3. Orange: moved to history by epoch 3.
+
+edge moved ra_3_3.east -> hb_1_0.west
+label moved moved, until = 3
+label_side moved above
+style moved use:edge_note
+
+constraint layout {
+  left.left == page.left + 24
+  left.top == page.top + 20
+  right.left == left.right + 140
+  align(top, left, right)
+  same_size(t2, t3)
+  t2.width == table_w
+  t2.height == 28
+  same_size(r2_name, h2_name, r3_name, h3_name)
+  r2_name.width == 200
+  r2_name.height == 22
+  ra.width == table_w
+  ra.height == 5 * row_h
+  ha.width == table_w
+  ha.height == row_h * 2
+  rb.width == table_w
+  rb.height == 6 * row_h
+  hb.width == table_w + 60
+  hb.height == 2 * row_h
+  note2.width == table_w
+  note2.height == 64
+  note2.left == left.left
+  note2.top == left.bottom + 20
+  note3.width == table_w + 60
+  note3.height == 44
+  note3.left == right.left
+  note3.top == right.bottom + 20
+}

@@ -1,0 +1,411 @@
+//! Admission: every check that could make a request fail when applied,
+//! then one append for a group of callers.
+//!
+//! Callers queue their requests. Whoever finds no admission running leads
+//! one: it takes what is queued, up to the settings' limits, checks each
+//! request in order against what the requests accepted before it settled,
+//! appends those that pass in one transaction, and hands every caller its
+//! answer. What a request settles (the kinds of the streams it names, the
+//! plan it activates) is kept in a book, read again from the store when an
+//! append fails.
+
+use crate::{Error, Receipt, Result, Shared};
+use escapement_plan::{Plan, sha256_hex};
+use escapement_series::{
+    Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind, plan_streams,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+/// The admission queue, and what accepted requests settled.
+pub(crate) struct Admission {
+    queue: Mutex<Queue>,
+    answered: Condvar,
+    /// `None` after an append failed, until the next admission reads it
+    /// from the store again.
+    book: Mutex<Option<Book>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    next: u64,
+    waiting: VecDeque<Waiting>,
+    leading: bool,
+    answers: HashMap<u64, Result<Receipt>>,
+}
+
+struct Waiting {
+    ticket: u64,
+    entry: Entry,
+    bytes: usize,
+    modules: Vec<Module>,
+}
+
+type Answers = Vec<(u64, Result<Receipt>)>;
+
+/// What the requests accepted so far settled.
+struct Book {
+    /// Every stream name a request has settled, with its kind.
+    kinds: BTreeMap<String, StreamKind>,
+    /// The plan the last accepted activation activates, or the published
+    /// one.
+    plan: Plan,
+}
+
+impl Book {
+    /// What the store's streams, its published plan and its pending
+    /// requests settle.
+    fn load(store: &dyn Store) -> Result<Self> {
+        let mut book = Self {
+            kinds: store
+                .streams()?
+                .into_iter()
+                .map(|s| (s.name, s.kind))
+                .collect(),
+            plan: store.plan(store.published()?)?,
+        };
+        for (seq, request) in store.pending(store.applied()?, usize::MAX)? {
+            // Accepted requests passed these checks; module bytes were
+            // stored with them.
+            book.settle(store, false, &request, &[])
+                .map_err(|e| Error::Fault(format!("pending request {seq}: {e}")))?;
+        }
+        Ok(book)
+    }
+
+    /// Settles what `request` names, or says why it would fail and settles
+    /// nothing. The modules to store with it.
+    fn settle(
+        &mut self,
+        store: &dyn Store,
+        loads_modules: bool,
+        request: &Request,
+        given: &[Module],
+    ) -> std::result::Result<Vec<Module>, String> {
+        match request {
+            Request::Write { rows, .. } => {
+                for stream in request.streams_written() {
+                    if self.kinds.get(stream) == Some(&StreamKind::Derived) {
+                        return Err(format!(
+                            "{stream:?} is a derived stream: only its instance writes it"
+                        ));
+                    }
+                }
+                if let Some(row) = rows.iter().find(|r| !Key::valid_time(r.time)) {
+                    return Err(format!(
+                        "a row of {:?} is at an unbounded end, {}",
+                        row.stream, row.time
+                    ));
+                }
+                // Puts create source streams; deletes never create one.
+                for row in rows.iter().filter(|r| r.value.is_some()) {
+                    if !self.kinds.contains_key(&row.stream) {
+                        self.kinds.insert(row.stream.clone(), StreamKind::Source);
+                    }
+                }
+                Ok(Vec::new())
+            }
+            Request::Activate(plan) => {
+                // Ids do not matter to the check: only names and kinds.
+                let known: Vec<StreamInfo> = self
+                    .kinds
+                    .iter()
+                    .map(|(name, kind)| StreamInfo {
+                        id: StreamId(0),
+                        name: name.clone(),
+                        kind: *kind,
+                    })
+                    .collect();
+                let new = plan_streams(plan, &known, StreamId(1)).map_err(|e| e.to_string())?;
+                let modules = if loads_modules {
+                    modules_of(store, plan, given)?
+                } else {
+                    Vec::new()
+                };
+                for s in new {
+                    self.kinds.insert(s.name, s.kind);
+                }
+                self.plan = plan.clone();
+                Ok(modules)
+            }
+            Request::Retry(instances) => {
+                if let Some(id) = instances
+                    .iter()
+                    .find(|id| !self.plan.instances.contains_key(id))
+                {
+                    return Err(format!(
+                        "{id} is not an instance of the plan it would be retried under"
+                    ));
+                }
+                Ok(Vec::new())
+            }
+            Request::Refresh(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The modules of `plan` to store: each must be given, with bytes of its
+/// digest, or held by the store already.
+fn modules_of(
+    store: &dyn Store,
+    plan: &Plan,
+    given: &[Module],
+) -> std::result::Result<Vec<Module>, String> {
+    let mut out = Vec::new();
+    for (module, digest) in named(plan) {
+        if let Some(m) = given
+            .iter()
+            .find(|m| m.module == module && m.digest == digest)
+        {
+            if sha256_hex(&m.bytes) != digest {
+                return Err(format!(
+                    "the bytes given for {module} are not at digest {digest}"
+                ));
+            }
+            out.push(m.clone());
+        } else if store
+            .module(module, digest)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "the plan names {module} at digest {digest}, and its bytes are neither \
+                 given nor stored"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The module versions `plan`'s functions name.
+pub(crate) fn named(plan: &Plan) -> BTreeSet<(&str, &str)> {
+    plan.templates
+        .values()
+        .map(|t| (t.function.module.as_str(), t.function.digest.as_str()))
+        .collect()
+}
+
+/// `error` for every ticket of `tickets`.
+fn fail(tickets: impl IntoIterator<Item = u64>, error: impl Fn() -> Error) -> Answers {
+    tickets.into_iter().map(|t| (t, Err(error()))).collect()
+}
+
+fn reused(id: &RequestId) -> Error {
+    Error::Refused(format!(
+        "request {:?} from {:?} was accepted with another payload",
+        id.id, id.source
+    ))
+}
+
+impl Admission {
+    /// What `store` settled.
+    pub fn open(store: &dyn Store) -> Result<Self> {
+        Ok(Self {
+            queue: Mutex::new(Queue::default()),
+            answered: Condvar::new(),
+            book: Mutex::new(Some(Book::load(store)?)),
+        })
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Shared {
+    /// Waits for an admission transaction to finish before closing the log.
+    pub(crate) fn stop_admitting(&self, drain: bool) {
+        let _book = self
+            .admission
+            .book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.state().closing.get_or_insert(drain);
+    }
+
+    /// Admits `request` under `id`, with the module bytes an activation
+    /// needs: its receipt once it is durable.
+    pub fn submit(&self, id: RequestId, request: Request, modules: Vec<Module>) -> Result<Receipt> {
+        let settings = &self.settings;
+        if let Request::Write { deletes, rows } = &request
+            && deletes.len() + rows.len() > settings.max_request_rows
+        {
+            return Err(Error::Refused(format!(
+                "a write of {} rows and deletes, and the most is {}",
+                deletes.len() + rows.len(),
+                settings.max_request_rows
+            )));
+        }
+        let encoded = request
+            .encode()
+            .map_err(|e| Error::Refused(e.to_string()))?;
+        if encoded.len() > settings.max_request_bytes {
+            return Err(Error::Refused(format!(
+                "a request of {} bytes, and the most is {}",
+                encoded.len(),
+                settings.max_request_bytes
+            )));
+        }
+        let bytes = encoded.len() + modules.iter().map(|m| m.bytes.len()).sum::<usize>();
+        let entry = Entry {
+            id,
+            digest: sha256_hex(encoded.as_bytes()),
+            request,
+        };
+        let ticket = {
+            let mut queue = self.admission.queue();
+            let ticket = queue.next;
+            queue.next += 1;
+            queue.waiting.push_back(Waiting {
+                ticket,
+                entry,
+                bytes,
+                modules,
+            });
+            ticket
+        };
+        loop {
+            let mut queue = self.admission.queue();
+            if let Some(answer) = queue.answers.remove(&ticket) {
+                return answer;
+            }
+            if queue.leading {
+                drop(
+                    self.admission
+                        .answered
+                        .wait(queue)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                continue;
+            }
+            queue.leading = true;
+            let mut group = Vec::new();
+            let mut total = 0;
+            while let Some(w) = queue.waiting.front() {
+                let full = group.len() == settings.admission_requests
+                    || (!group.is_empty() && total + w.bytes > settings.admission_bytes);
+                if full {
+                    break;
+                }
+                total += w.bytes;
+                group.push(queue.waiting.pop_front().expect("a waiting request"));
+            }
+            drop(queue);
+            let answers = self.admit(group);
+            let mut queue = self.admission.queue();
+            queue.answers.extend(answers);
+            queue.leading = false;
+            self.admission.answered.notify_all();
+        }
+    }
+
+    /// Checks and appends `group`, in order.
+    fn admit(&self, group: Vec<Waiting>) -> Answers {
+        let store = &*self.store;
+        // Closing takes the same lock before reading the accepted frontier.
+        let mut slot = self
+            .admission
+            .book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (closing, accepted, applied) = {
+            let state = self.state();
+            let s = &state.status;
+            (state.closing.is_some(), s.accepted, s.applied)
+        };
+        let tickets = || group.iter().map(|w| w.ticket).collect::<Vec<_>>();
+        if closing {
+            return fail(tickets(), || Error::Closed);
+        }
+        let ids: Vec<RequestId> = group.iter().map(|w| w.entry.id.clone()).collect();
+        // Only a leader takes the book, so it and `accepted` stay as read.
+        let looked_up = store
+            .identities(&ids)
+            .map_err(Error::from)
+            .and_then(|known| {
+                if slot.is_none() {
+                    *slot = Some(Book::load(store)?);
+                }
+                Ok(known)
+            });
+        let known = match looked_up {
+            Ok(known) => known,
+            Err(e) => {
+                let message = e.to_string();
+                return fail(tickets(), || Error::Fault(message.clone()));
+            }
+        };
+        let book = slot.as_mut().expect("loaded");
+        let mut answers = Answers::new();
+        // Requests this group appends, by identity: their index in
+        // `entries`.
+        let mut fresh: BTreeMap<RequestId, usize> = BTreeMap::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut modules: Vec<Module> = Vec::new();
+        // Tickets answered by the append: the index of their entry.
+        let mut by_append: Vec<(u64, usize)> = Vec::new();
+        for (w, known) in group.into_iter().zip(known) {
+            if let Some((seq, digest)) = known {
+                let answer = if digest == w.entry.digest {
+                    Ok(Receipt { sequence: seq })
+                } else {
+                    Err(reused(&w.entry.id))
+                };
+                answers.push((w.ticket, answer));
+                continue;
+            }
+            if let Some(&index) = fresh.get(&w.entry.id) {
+                if entries[index].digest == w.entry.digest {
+                    by_append.push((w.ticket, index));
+                } else {
+                    answers.push((w.ticket, Err(reused(&w.entry.id))));
+                }
+                continue;
+            }
+            // The refresher's requests are the engine's own, one at a time:
+            // a full inbox does not refuse them.
+            let pending = accepted - applied + entries.len() as u64;
+            let refresh = matches!(w.entry.request, Request::Refresh(_));
+            if !refresh && pending >= self.settings.max_pending {
+                answers.push((w.ticket, Err(Error::Capacity { pending })));
+                continue;
+            }
+            let loads = self.executors.loads_modules;
+            match book.settle(store, loads, &w.entry.request, &w.modules) {
+                Ok(stored) => {
+                    modules.extend(stored);
+                    fresh.insert(w.entry.id.clone(), entries.len());
+                    by_append.push((w.ticket, entries.len()));
+                    entries.push(w.entry);
+                }
+                Err(why) => answers.push((w.ticket, Err(Error::Refused(why)))),
+            }
+        }
+        if entries.is_empty() {
+            return answers;
+        }
+        match store.append(&entries, &modules, self.settings.identities) {
+            Ok(last) => {
+                let first = last + 1 - entries.len() as u64;
+                answers.extend(by_append.into_iter().map(|(ticket, index)| {
+                    let sequence = first + index as u64;
+                    (ticket, Ok(Receipt { sequence }))
+                }));
+                let mut state = self.state();
+                state.status.accepted = state.status.accepted.max(last);
+                state.status.admissions += 1;
+                drop(state);
+                self.changed.notify_all();
+            }
+            Err(e) => {
+                // The book settled what was not appended: read it again.
+                *slot = None;
+                let message = e.to_string();
+                answers.extend(fail(by_append.into_iter().map(|(t, _)| t), || {
+                    Error::Fault(message.clone())
+                }));
+            }
+        }
+        answers
+    }
+}

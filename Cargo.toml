@@ -1,26 +1,9 @@
-[package]
-name = "escapement-core"
-description = "An atomic-epoch materialized view engine for contextual time series"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-authors.workspace = true
-readme = "README.md"
-keywords = ["time-series", "materialized-view", "incremental", "duckdb", "sensors"]
-categories = ["database-implementations", "science"]
-# The crate is the engine; docs, benchmarks, slides and Python sources stay in
-# the repository. worker.py is embedded by src/ with include_str!.
-include = ["/src/**", "/python/worker.py", "/README.md", "/LICENSE", "/CHANGELOG.md"]
-
 [workspace]
-members = ["bindings/python"]
-default-members = ["."]
+members = ["crates/geometry", "crates/plan", "crates/series", "crates/store", "crates/exec", "crates/repair", "crates/engine", "crates/python"]
 resolver = "3"
 
-# One version for the crate and the Python wheel; pyproject.toml reads it from
-# bindings/python/Cargo.toml.
+# One version for every crate and the Python wheel; maturin reads it from
+# crates/python/Cargo.toml.
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -28,33 +11,6 @@ rust-version = "1.89"
 license = "BSD-3-Clause"
 repository = "https://github.com/gtfierro/escapement"
 authors = ["Gabe Fierro"]
-
-[dependencies]
-libc = "0.2"
-duckdb = { version = "=1.20000.2", features = ["bundled"] }
-arrow-ipc = "=60.1.0"
-serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
-sha2 = "0.10"
-thiserror = "2"
-tempfile = "3"
-imbl = "6"
-postgres = { version = "0.19", optional = true }
-
-[features]
-default = ["postgres"]
-# A PostgreSQL store, opened with a postgres:// URL in place of a database path.
-# On by default so a URL works the same from Rust as from the Python wheel;
-# `default-features = false` builds the DuckDB store alone.
-postgres = ["dep:postgres"]
-
-[dev-dependencies]
-# Examples and tests resolve their RDF fixture into operator inputs; the core does not.
-oxigraph = { version = "=0.5.11", default-features = false }
-# tests/postgres.rs starts a throwaway PostgreSQL server when
-# ESCAPEMENT_TEST_POSTGRES does not name one. Binaries download once into
-# ~/.theseus; rustls avoids a system OpenSSL on every platform.
-postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
 
 [profile.dev]
 debug = 1

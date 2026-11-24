@@ -1,0 +1,13 @@
+[package]
+name = "escapement-geometry"
+description = "Window geometry for the Escapement engine: intervals, window shapes, and which windows read a time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dev-dependencies]
+proptest = "1"

@@ -2,29 +2,64 @@
 
     python scripts/smoke_wheel.py [EXPECTED_VERSION]
 
-A native mean and a Python function over the same inputs, one correction, and a
-reopen: the extension loads, DuckDB persists, and the worker pool starts with
-this interpreter on this platform.
+A Python mean over two streams, one correction, and a reopen: the extension
+loads, DuckDB persists, and the worker pool starts with this interpreter on
+this platform.
 """
 
+from hashlib import sha256
 import pathlib
 import sys
 import tempfile
 
+import pyarrow as pa
+
 import escapement
-from escapement import Engine, FixedBucket, Input, Mutation, Operator, Plan, PythonFunction
+from escapement import Engine
 
 SECOND = 1_000_000_000
-A, B = "urn:smoke:a", "urn:smoke:b"
-NATIVE, PYTHON = "urn:smoke:native-mean", "urn:smoke:python-max"
+A, B, MEAN = "urn:smoke:a", "urn:smoke:b", "urn:smoke:mean"
 
-FUNCTION = '''
-from escapement import emit
+FUNCTION = b'''
+import polars as pl
 
 
-def maximum(frame, context):
-    return {"max": emit(context, frame["value"].max())}
+def mean(frame, context):
+    time = pl.Series([context["anchor_ns"]], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
+    return {"mean": pl.DataFrame({"time": time, "value": [frame["value"].mean()]})}
 '''
+
+
+def plan():
+    return {
+        "templates": [{"id": "mean", "annotations": None, "definition": {
+            "function": {"module": "smoke_function", "name": "mean",
+                         "digest": sha256(FUNCTION).hexdigest(), "mode": "per_window"},
+            "window": {"anchors": {"grid": {"origin": 0, "step": 10 * SECOND}}, "body": "bucket"},
+            "roles": {"temperature": {"reach": {"span": {"before": 0, "after": 0}},
+                                      "reads": "bound", "driving": True}},
+            "ports": ["mean"],
+            "freshness": "synchronous",
+        }}],
+        "instances": [{"template": "mean", "key": "both", "parameters": {}, "annotations": None,
+                       "outputs": {"mean": MEAN}}],
+        "bindings": [{"template": "mean", "instance": "both", "role": "temperature", "stream": stream,
+                      "valid_from": None, "valid_to": None, "context": ""} for stream in (A, B)],
+    }
+
+
+def readings(*rows):
+    return pa.table({
+        "stream": [row[0] for row in rows],
+        "time": pa.array([row[1] for row in rows], type=pa.int64()),
+        "number": pa.array([row[2] for row in rows], type=pa.float64()),
+        "text": pa.nulls(len(rows), type=pa.string()),
+    })
+
+
+def mean(snapshot):
+    table = pa.RecordBatchReader.from_stream(snapshot.read([MEAN])).read_all()
+    return table["number"].to_pylist()
 
 
 def main():
@@ -34,37 +69,18 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="escapement-smoke-") as directory:
         directory = pathlib.Path(directory)
-        module = directory / "function.py"
-        module.write_text(FUNCTION)
-        inputs = [Input(A, "temperature"), Input(B, "temperature")]
-        window = FixedBucket(width_ns=10 * SECOND)
-        plan = Plan(id="smoke", operators=[
-            Operator(id="native", inputs=inputs, outputs={"mean": NATIVE}, window=window,
-                     function={"kind": "mean", "port": "mean", "per_stream": False}),
-            Operator(id="python", inputs=inputs, outputs={"max": PYTHON}, window=window,
-                     function=PythonFunction.from_file(module, "maximum")),
-        ])
-        database = directory / "smoke.duckdb"
+        (directory / "smoke_function.py").write_bytes(FUNCTION)
+        database = str(directory / "smoke.duckdb")
 
-        with Engine(database) as engine:
-            engine.activate("deploy", plan)
-            engine.ingest("gateway", "initial", [
-                Mutation.put(A, 1 * SECOND, 20.0), Mutation.put(B, 2 * SECOND, 30.0),
-            ])
-            engine.step()
-            snapshot = engine.snapshot()
-            assert snapshot.value(NATIVE, 0) == 25.0, snapshot.value(NATIVE, 0)
-            assert snapshot.value(PYTHON, 0) == 30.0, snapshot.value(PYTHON, 0)
+        with Engine.open(database, module_paths=[str(directory)]) as engine:
+            engine.activate("deploy", plan())
+            first = engine.write("gateway", "initial", readings((A, 1 * SECOND, 20.0), (B, 2 * SECOND, 30.0)))
+            assert mean(engine.snapshot(after=first, timeout=60)) == [25.0]
+            corrected = engine.write("gateway", "correct", readings((B, 2 * SECOND, 10.0)))
+            assert mean(engine.snapshot(after=corrected, timeout=60)) == [15.0]
 
-            receipt = engine.ingest("gateway", "correct", [Mutation.put(B, 2 * SECOND, 10.0)])
-            engine.step()
-            corrected = engine.read_after(receipt)
-            assert corrected.value(NATIVE, 0) == 15.0
-            assert corrected.value(PYTHON, 0) == 20.0
-
-        with Engine(database) as reopened:
-            assert reopened.snapshot().value(NATIVE, 0) == 15.0
-            assert reopened.snapshot().value(PYTHON, 0) == 20.0
+        with Engine.open(database, module_paths=[str(directory)]) as reopened:
+            assert mean(reopened.snapshot()) == [15.0]
     print("smoke test passed")
 
 
