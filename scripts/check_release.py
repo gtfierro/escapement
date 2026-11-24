@@ -53,6 +53,8 @@ def main():
             fail(f"{manifest.relative_to(ROOT)} must use version.workspace = true")
     if load("crates/python/pyproject.toml")["project"].get("dynamic") != ["version"]:
         fail("crates/python/pyproject.toml must take its version from Cargo (dynamic = ['version'])")
+    if (ROOT / "LICENSE").read_text() != (ROOT / "crates/python/LICENSE").read_text():
+        fail("crates/python/LICENSE must match the repository LICENSE")
     lock = (ROOT / "Cargo.lock").read_text()
     if f'name = "escapement-bindings"\nversion = "{version}"' not in lock:
         fail("Cargo.lock is stale; run cargo update -w")
