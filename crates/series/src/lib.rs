@@ -45,7 +45,7 @@ pub use error::{Error, Result};
 pub use escapement_geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 pub use log::{
     Entry, EpochNote, EpochRecord, Module, Refresh, Request, RequestId, Row, Sequence,
-    check_append, check_through, epoch_of,
+    check_append, check_through, epoch_of, plan_from_text, plan_json,
 };
 pub use maintenance::{
     Record, RecordChanges, RecordError, Records, Staging, check_records, check_stage,

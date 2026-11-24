@@ -28,16 +28,23 @@ mod error;
 mod query;
 mod refresher;
 
+pub use arrow_schema as schema;
 pub use error::{Error, Result};
+pub use escapement_exec::Settings as PythonSettings;
+pub use escapement_plan::{InstanceId, Plan};
 pub use escapement_repair::{InstancePreview, Preview};
-pub use escapement_series::{Epoch, EpochRecord, Module, RequestId, Row, Sequence};
+pub use escapement_series::Error as StoreError;
+pub use escapement_series::{
+    Epoch, EpochRecord, Interval, Module, RecordError, RequestId, Row, Sequence, Value,
+    plan_from_text, plan_json,
+};
+pub use escapement_store::Options as StoreOptions;
 pub use query::{
     Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, readings_schema,
     versions_schema,
 };
 
 use escapement_exec::{Executor, Held, Pool, Source, Sourced};
-use escapement_plan::{InstanceId, Plan};
 use escapement_series::{Request, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -232,6 +239,8 @@ pub(crate) struct State {
     pub status: Status,
     /// `Some(drain)` once the engine closes.
     pub closing: Option<bool>,
+    /// Both workers have stopped and any drain has finished.
+    pub closed: bool,
     /// When each instance's last refresh was applied.
     pub refreshed: BTreeMap<InstanceId, Instant>,
     /// Instances a refresh found nothing to do for, and the epoch it read.
@@ -275,10 +284,23 @@ impl Shared {
 /// The engine, open on one store.
 pub struct Engine {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Engine {
+    /// Opens a DuckDB file or PostgreSQL database with two Python pools.
+    pub fn open_python(
+        target: &str,
+        options: &StoreOptions,
+        epochs: PythonSettings,
+        refresh: PythonSettings,
+        settings: Settings,
+    ) -> Result<Self> {
+        let store = Arc::from(escapement_store::open(target, options)?);
+        let executors = Executors::python(Arc::clone(&store), epochs, refresh)?;
+        Self::open(store, executors, settings)
+    }
+
     /// Opens the engine on `store`, and starts the driver and the
     /// refresher unless `settings.manual`.
     pub fn open(store: Arc<dyn Store>, executors: Executors, settings: Settings) -> Result<Self> {
@@ -307,13 +329,17 @@ impl Engine {
             changed: Condvar::new(),
             stepping: Mutex::new(()),
         });
-        let mut threads = Vec::new();
-        if !shared.settings.manual {
+        let mut engine = Self {
+            shared,
+            threads: Mutex::new(Vec::new()),
+        };
+        if !engine.shared.settings.manual {
+            let threads = engine.threads.get_mut().expect("new engine");
             for (name, run) in [
                 ("escapement-epochs", driver::run as fn(&Shared)),
                 ("escapement-refresher", refresher::run as fn(&Shared)),
             ] {
-                let shared = shared.clone();
+                let shared = engine.shared.clone();
                 let thread = std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || run(&shared))
@@ -321,7 +347,7 @@ impl Engine {
                 threads.push(thread);
             }
         }
-        Ok(Self { shared, threads })
+        Ok(engine)
     }
 
     /// Admits a write: the range deletes first, then the rows in order.
@@ -339,6 +365,17 @@ impl Engine {
     /// names that the store does not hold.
     pub fn activate(&self, id: RequestId, plan: Plan, modules: Vec<Module>) -> Result<Receipt> {
         self.shared.submit(id, Request::Activate(plan), modules)
+    }
+
+    /// Names and digests of the plan's module versions absent from storage.
+    pub fn missing_modules(&self, plan: &Plan) -> Result<Vec<(String, String)>> {
+        let mut missing = Vec::new();
+        for (module, digest) in admission::named(plan) {
+            if self.shared.store.module(module, digest)?.is_none() {
+                missing.push((module.to_owned(), digest.to_owned()));
+            }
+        }
+        Ok(missing)
     }
 
     /// Admits a retry of failed instances, or of every one when empty.
@@ -372,14 +409,19 @@ impl Engine {
                 "request {seq} has not been accepted"
             )));
         }
-        let deadline = Instant::now() + timeout;
-        let applied = self
-            .shared
-            .wait_until(Some(deadline), |s| s.status.applied >= seq)
-            .1;
-        if !applied {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
+        let (state, _) = self.shared.wait_until(Some(deadline), |s| {
+            s.status.applied >= seq || s.closed || s.closing == Some(false)
+        });
+        if state.status.applied < seq {
+            if state.closed || state.closing == Some(false) {
+                return Err(Error::Closed);
+            }
             return Err(Error::Timeout);
         }
+        drop(state);
         let epoch = self.shared.store.epochs_of(&[receipt.sequence])?[0]
             .ok_or_else(|| Error::Fault(format!("request {} has no epoch", receipt.sequence)))?;
         Ok(self.snapshot_of(epoch))
@@ -482,29 +524,45 @@ impl Engine {
     /// applied, and otherwise after the epoch being built. A refresh stops
     /// at its next run, and resumes from what it staged when the store is
     /// next opened. Requests not applied stay pending.
-    pub fn close(mut self, drain: bool) -> Result<()> {
-        self.stop(drain);
-        if drain && self.shared.settings.manual {
-            while driver::step(&self.shared)?.is_some() {}
-        }
-        match self.shared.state().status.fault.clone() {
-            Some(fault) if drain => Err(Error::Fault(fault)),
-            _ => Ok(()),
-        }
+    pub fn close(self, drain: bool) -> Result<()> {
+        self.shutdown(drain)
     }
 
-    fn stop(&mut self, drain: bool) {
-        self.shared.state().closing.get_or_insert(drain);
+    /// Stops the engine through a shared handle, with the semantics of
+    /// [`Self::close`]. Snapshots keep their own store handles.
+    pub fn shutdown(&self, drain: bool) -> Result<()> {
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shared.state().closed {
+            return Ok(());
+        }
+        self.shared.stop_admitting(drain);
         self.shared.changed.notify_all();
-        for thread in self.threads.drain(..) {
+        for thread in threads.drain(..) {
             let _ = thread.join();
+        }
+        let result = if drain && self.shared.settings.manual {
+            (|| {
+                while driver::step(&self.shared)?.is_some() {}
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+        let mut state = self.shared.state();
+        state.closed = true;
+        let fault = state.status.fault.clone();
+        drop(state);
+        self.shared.changed.notify_all();
+        match (result, fault) {
+            (Ok(()), Some(fault)) if drain => Err(Error::Fault(fault)),
+            (result, _) => result,
         }
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop(false);
+        let _ = self.shutdown(false);
     }
 }
 

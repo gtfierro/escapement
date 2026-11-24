@@ -178,7 +178,7 @@ fn modules_of(
 }
 
 /// The module versions `plan`'s functions name.
-fn named(plan: &Plan) -> BTreeSet<(&str, &str)> {
+pub(crate) fn named(plan: &Plan) -> BTreeSet<(&str, &str)> {
     plan.templates
         .values()
         .map(|t| (t.function.module.as_str(), t.function.digest.as_str()))
@@ -213,6 +213,16 @@ impl Admission {
 }
 
 impl Shared {
+    /// Waits for an admission transaction to finish before closing the log.
+    pub(crate) fn stop_admitting(&self, drain: bool) {
+        let _book = self
+            .admission
+            .book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.state().closing.get_or_insert(drain);
+    }
+
     /// Admits `request` under `id`, with the module bytes an activation
     /// needs: its receipt once it is durable.
     pub fn submit(&self, id: RequestId, request: Request, modules: Vec<Module>) -> Result<Receipt> {
@@ -292,6 +302,12 @@ impl Shared {
     /// Checks and appends `group`, in order.
     fn admit(&self, group: Vec<Waiting>) -> Answers {
         let store = &*self.store;
+        // Closing takes the same lock before reading the accepted frontier.
+        let mut slot = self
+            .admission
+            .book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (closing, accepted, applied) = {
             let state = self.state();
             let s = &state.status;
@@ -303,11 +319,6 @@ impl Shared {
         }
         let ids: Vec<RequestId> = group.iter().map(|w| w.entry.id.clone()).collect();
         // Only a leader takes the book, so it and `accepted` stay as read.
-        let mut slot = self
-            .admission
-            .book
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let looked_up = store
             .identities(&ids)
             .map_err(Error::from)
@@ -375,7 +386,6 @@ impl Shared {
         }
         match store.append(&entries, &modules, self.settings.identities) {
             Ok(last) => {
-                drop(slot);
                 let first = last + 1 - entries.len() as u64;
                 answers.extend(by_append.into_iter().map(|(ticket, index)| {
                     let sequence = first + index as u64;

@@ -241,63 +241,65 @@ fn value_json(value: &Option<Value>) -> Result<Json> {
     }
 }
 
-fn plan_json(plan: &Plan) -> Json {
+/// The canonical JSON representation of a plan's three tables.
+pub fn plan_json(plan: &Plan) -> Json {
     let rows = plan.rows();
     object([
         (
             "templates",
-            rows.templates
-                .iter()
-                .map(|t| {
-                    object([
-                        ("id", Json::from(t.id.as_str())),
-                        ("definition", t.definition.value()),
-                        ("annotations", t.annotations.value()),
-                    ])
-                })
-                .collect(),
+            rows.templates.iter().map(template_row_json).collect(),
         ),
         (
             "instances",
-            rows.instances
-                .iter()
-                .map(|i| {
-                    object([
-                        ("template", Json::from(i.template.as_str())),
-                        ("key", Json::from(i.key.as_str())),
-                        ("parameters", i.parameters.value()),
-                        (
-                            "outputs",
-                            Json::Object(
-                                i.outputs
-                                    .iter()
-                                    .map(|(p, s)| (p.clone(), Json::from(s.as_str())))
-                                    .collect(),
-                            ),
-                        ),
-                        ("annotations", i.annotations.value()),
-                    ])
-                })
-                .collect(),
+            rows.instances.iter().map(instance_row_json).collect(),
         ),
         (
             "bindings",
-            rows.bindings
-                .iter()
-                .map(|b| {
-                    object([
-                        ("template", Json::from(b.template.as_str())),
-                        ("instance", Json::from(b.instance.as_str())),
-                        ("role", Json::from(b.role.as_str())),
-                        ("stream", Json::from(b.stream.as_str())),
-                        ("valid_from", b.valid_from.map_or(Json::Null, Json::from)),
-                        ("valid_to", b.valid_to.map_or(Json::Null, Json::from)),
-                        ("context", Json::from(b.context.as_str())),
-                    ])
-                })
-                .collect(),
+            rows.bindings.iter().map(binding_row_json).collect(),
         ),
     ])
+}
+
+pub(crate) fn template_row_json(t: &TemplateRow) -> Json {
+    object([
+        ("id", Json::from(t.id.as_str())),
+        ("definition", t.definition.value()),
+        ("annotations", t.annotations.value()),
+    ])
+}
+
+pub(crate) fn instance_row_json(i: &InstanceRow) -> Json {
+    object([
+        ("template", Json::from(i.template.as_str())),
+        ("key", Json::from(i.key.as_str())),
+        ("parameters", i.parameters.value()),
+        (
+            "outputs",
+            i.outputs
+                .iter()
+                .map(|(p, s)| (p.clone(), Json::from(s.as_str())))
+                .collect(),
+        ),
+        ("annotations", i.annotations.value()),
+    ])
+}
+
+pub(crate) fn binding_row_json(b: &BindingRow) -> Json {
+    object([
+        ("template", Json::from(b.template.as_str())),
+        ("instance", Json::from(b.instance.as_str())),
+        ("role", Json::from(b.role.as_str())),
+        ("stream", Json::from(b.stream.as_str())),
+        ("valid_from", b.valid_from.map_or(Json::Null, Json::from)),
+        ("valid_to", b.valid_to.map_or(Json::Null, Json::from)),
+        ("context", Json::from(b.context.as_str())),
+    ])
+}
+
+/// Decodes a plan's JSON rows. Plan validation remains an admission check.
+pub fn plan_from_text(text: &str) -> Result<Plan> {
+    let json = Canonical::parse(text).map_err(|e| Error::Invalid(e.to_string()))?;
+    plan_from_json(&json.value())
 }
 
 /// Reads JSON written by this module.

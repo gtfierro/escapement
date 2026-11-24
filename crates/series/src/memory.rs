@@ -58,6 +58,39 @@ pub struct PlanHistory {
 }
 
 impl PlanHistory {
+    /// Plan rows using the same JSON fields as a plan, with each row's
+    /// `since` and `until` epochs added.
+    pub fn json(&self) -> crate::plan::Json {
+        use crate::log::{binding_row_json, instance_row_json, template_row_json};
+        use crate::plan::Json;
+
+        fn dated<T>(rows: &[Dated<T>], encode: fn(&T) -> Json) -> Json {
+            rows.iter()
+                .map(|dated| {
+                    let mut row = encode(&dated.row);
+                    row["since"] = Json::from(dated.since);
+                    row["until"] = Json::from(dated.until);
+                    row
+                })
+                .collect()
+        }
+        Json::Object(
+            [
+                (
+                    "templates".into(),
+                    dated(&self.templates, template_row_json),
+                ),
+                (
+                    "instances".into(),
+                    dated(&self.instances, instance_row_json),
+                ),
+                ("bindings".into(), dated(&self.bindings, binding_row_json)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+
     /// The same rows, each table sorted, for comparing histories.
     pub fn sorted(mut self) -> Self {
         self.templates.sort();

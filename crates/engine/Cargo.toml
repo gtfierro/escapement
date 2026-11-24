@@ -15,6 +15,7 @@ escapement-plan = { path = "../plan" }
 escapement-series = { path = "../series" }
 escapement-exec = { path = "../exec" }
 escapement-repair = { path = "../repair" }
+escapement-store = { path = "../store", default-features = false }
 thiserror = "2"
 # The versions escapement-series uses: reads return its record batches.
 arrow-array = "=60.1.0"
@@ -22,8 +23,7 @@ arrow-schema = "=60.1.0"
 
 [features]
 default = ["postgres"]
-# Only for the tests: the laws on PostgreSQL, as the store's tests gate them.
-postgres = []
+postgres = ["escapement-store/postgres"]
 
 [dev-dependencies]
 proptest = "1"
@@ -31,8 +31,11 @@ escapement-repair = { path = "../repair", features = ["testing"] }
 escapement-exec = { path = "../exec", features = ["testing"] }
 escapement-plan = { path = "../plan", features = ["testing"] }
 escapement-series = { path = "../series", features = ["contract"] }
-escapement-store = { path = "../store" }
 tempfile = "3"
 # The backend tests share the store's test servers, as repair's do.
 postgres = "0.19"
 postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
+
+[[bin]]
+name = "escapement-engine-bench"
+path = "src/bin/bench.rs"

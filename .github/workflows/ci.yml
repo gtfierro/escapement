@@ -75,7 +75,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --locked -p escapement-core -- --include-ignored
-      - name: Engine crates (geometry, plan, series, store, exec)
+      - name: Engine crates
         # Release: the store's tests run the bundled DuckDB, which is many
         # times slower unoptimised. uv sync has already built it in release.
         # The TimescaleDB tests are skipped here and run in their own job.
@@ -83,7 +83,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           cargo test --locked --release --all-features
-          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair -p escapement-engine
+          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair -p escapement-engine -p escapement-bindings
+      - name: Escapement Next bindings
+        run: uv run --project crates/python --locked pytest crates/python/tests
       - name: Python binding tests
         run: >-
           uv run --locked python -m unittest -v
@@ -153,6 +155,7 @@ jobs:
       - run: uv run --locked python -m unittest python.test_bindings python.test_client
         env:
           ESCAPEMENT_BIN: target/release/escapement
+      - run: uv run --project crates/python --locked --python ${{ matrix.python }} pytest crates/python/tests
 
   msrv:
     name: Rust 1.89 (MSRV)

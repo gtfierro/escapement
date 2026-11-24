@@ -15,7 +15,7 @@ categories = ["database-implementations", "science"]
 include = ["/src/**", "/python/worker.py", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [workspace]
-members = ["bindings/python", "crates/geometry", "crates/plan", "crates/series", "crates/store", "crates/exec", "crates/repair", "crates/engine"]
+members = ["bindings/python", "crates/geometry", "crates/plan", "crates/series", "crates/store", "crates/exec", "crates/repair", "crates/engine", "crates/python"]
 default-members = [".", "crates/geometry", "crates/plan", "crates/series", "crates/store", "crates/exec", "crates/repair", "crates/engine"]
 resolver = "3"
 

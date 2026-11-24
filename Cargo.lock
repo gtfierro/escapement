@@ -724,6 +724,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapement-bindings"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "escapement-engine",
+ "pyo3",
+ "pyo3-build-config",
+]
+
+[[package]]
 name = "escapement-core"
 version = "0.1.0"
 dependencies = [

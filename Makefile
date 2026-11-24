@@ -1,4 +1,4 @@
-.PHONY: test test-engine bench-store bench-repair lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
+.PHONY: test test-engine bench-store bench-repair bench-engine lint docs docs-diagrams docs-serve docs-clean slides slides-pdf
 
 PYTHON_TESTS = python.test_bindings python.test_client python.test_benchmarks \
 	python.test_live_example python.test_provenance_graph
@@ -18,7 +18,8 @@ test:
 test-engine:
 	uv sync --locked
 	cargo test --locked --release --all-features \
-		-p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair -p escapement-engine
+		-p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair -p escapement-engine -p escapement-bindings
+	uv run --project crates/python --locked pytest crates/python/tests
 
 # The store benchmark on the full fixture. Name the servers with
 # BENCH_TIMESCALE and BENCH_POSTGRES (a database without the extension).
@@ -32,6 +33,10 @@ bench-store:
 bench-repair:
 	uv sync --locked
 	cargo run --locked --release -p escapement-repair --features bench --bin escapement-repair-bench
+
+# The Python-facing benchmarks reuse the store's Benicia-scale fixture.
+bench-engine:
+	uv run --project crates/python --locked cargo run --locked --release -p escapement-engine --bin escapement-engine-bench -- --duckdb $(if $(BENCH_POSTGRES),--postgres $(BENCH_POSTGRES))
 
 # The CI lint job.
 lint:

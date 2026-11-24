@@ -1,0 +1,38 @@
+[project]
+name = "escapement-next"
+dynamic = ["version"]
+description = "Python bindings for Escapement's epoch engine"
+readme = "README.md"
+license = "BSD-3-Clause"
+requires-python = ">=3.11"
+dependencies = ["polars>=1.30,<2", "pyarrow>=20,<24"]
+
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+python-source = "python"
+module-name = "escapement_next._next"
+editable-profile = "release"
+strip = true
+locked = true
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "build.rs" },
+    { file = "src/**/*.rs" },
+    { file = "../../Cargo.lock" },
+    { file = "../../Cargo.toml" },
+    { file = "../*/Cargo.toml" },
+    { file = "../*/src/**/*.rs" },
+    { file = "../exec/python/worker.py" },
+]
