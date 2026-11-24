@@ -10,7 +10,7 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
-from escapement_next import Capacity, Closed, Engine, Fault, NotFound, Receipt, Refused, Timeout
+from escapement import Capacity, Closed, Engine, Fault, NotFound, Receipt, Refused, Timeout
 
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND

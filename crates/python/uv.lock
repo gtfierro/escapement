@@ -12,7 +12,7 @@ wheels = [
 ]
 
 [[package]]
-name = "escapement-next"
+name = "escapement-db"
 source = { editable = "." }
 dependencies = [
     { name = "polars" },

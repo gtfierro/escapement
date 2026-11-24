@@ -20,7 +20,6 @@ project:
     - .venv/**
     - docs/.venv/**
     - target/**
-    - benchmarks/results/**
 site:
   template: book-theme
   options:

@@ -1,13 +1,17 @@
-# Escapement Next
+# Escapement
 
-Escapement Next is the Python interface to the epoch engine. It uses
-DuckDB for a database path or PostgreSQL for a database URL. It runs
-on CPython 3.11 and later.
+`escapement-db` is the Python interface to Escapement's epoch engine,
+imported as `escapement`. It uses DuckDB for a database path or
+PostgreSQL for a database URL. It runs on CPython 3.11 and later.
+
+```sh
+pip install escapement-db
+```
 
 ```python
 import polars as pl
 import pyarrow as pa
-from escapement_next import Engine
+from escapement import Engine
 
 rows = pa.table({
     "stream": ["tank_1.temp"],

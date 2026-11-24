@@ -12,7 +12,7 @@
 //!
 //! Times are medians after a warm-up run, with the slowest; an epoch's
 //! time is building it and publishing it. The Python pool needs the
-//! environment `uv sync` builds, or an interpreter named by
+//! environment `uv sync --project crates/python` builds, or an interpreter named by
 //! `ESCAPEMENT_PYTHON`.
 
 #![forbid(unsafe_code)]
@@ -849,7 +849,9 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
 fn python_or_note() -> Option<PathBuf> {
     let found = python();
     if found.is_none() {
-        eprintln!("no Python: run `uv sync`, or set ESCAPEMENT_PYTHON; skipping the pool");
+        eprintln!(
+            "no Python: run `uv sync --project crates/python`, or set ESCAPEMENT_PYTHON; skipping the pool"
+        );
     }
     found
 }

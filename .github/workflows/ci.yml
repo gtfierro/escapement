@@ -24,8 +24,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
-  # Must match EMBEDDED_VERSION in tests/postgres.rs and in
-  # crates/store/tests/common/mod.rs; it keys the binary cache.
+  # Must match EMBEDDED_VERSION in crates/store/tests/common/pg.rs; it keys
+  # the binary cache.
   POSTGRES_EMBEDDED_VERSION: "18.7.0"
 
 jobs:
@@ -44,8 +44,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Clippy (workspace, all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Clippy (DuckDB store only)
-        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
+      - name: Engine with the DuckDB store only
+        run: cargo check --locked -p escapement-engine --no-default-features
 
   test:
     name: Test (${{ matrix.os }})
@@ -67,34 +67,21 @@ jobs:
         with:
           path: ~/.theseus
           key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
-      - name: Build the Python extension into .venv
-        run: uv sync --locked
-      - name: Rust, PostgreSQL and Python-executor tests
-        # The PostgreSQL tests start an embedded server; the token lifts the
-        # GitHub rate limit on its first download.
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked -p escapement-core -- --include-ignored
-      - name: Engine crates
+      - name: Build the Python package into crates/python/.venv
+        run: uv sync --project crates/python --locked
+      - name: Rust tests
         # Release: the store's tests run the bundled DuckDB, which is many
         # times slower unoptimised. uv sync has already built it in release.
-        # The TimescaleDB tests are skipped here and run in their own job.
+        # The PostgreSQL tests start an embedded server; the token lifts the
+        # GitHub rate limit on its first download. The TimescaleDB tests are
+        # skipped here and run in their own job.
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: >-
-          cargo test --locked --release --all-features
-          -p escapement-geometry -p escapement-plan -p escapement-series -p escapement-store -p escapement-exec -p escapement-repair -p escapement-engine -p escapement-bindings
-      - name: Escapement Next bindings
+        run: cargo test --locked --release --workspace --all-features
+      - name: Python package
         run: uv run --project crates/python --locked pytest crates/python/tests
-      - name: Python binding tests
-        run: >-
-          uv run --locked python -m unittest -v
-          python.test_bindings python.test_client python.test_benchmarks
-          python.test_live_example python.test_provenance_graph
-      - name: Examples
-        run: |
-          cargo run --locked --example demo
-          uv run --locked python examples/demo.py
+      - name: Example
+        run: uv run --project crates/python --locked python examples/tanks/main.py
 
   timescale:
     name: Store on TimescaleDB
@@ -148,13 +135,6 @@ jobs:
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
-      - run: uv sync --locked
-      # test_client drives the command-line driver. A release build reuses the
-      # DuckDB that uv sync just compiled; a debug one would compile it again.
-      - run: cargo build --release --locked --bin escapement
-      - run: uv run --locked python -m unittest python.test_bindings python.test_client
-        env:
-          ESCAPEMENT_BIN: target/release/escapement
       - run: uv run --project crates/python --locked --python ${{ matrix.python }} pytest crates/python/tests
 
   msrv:
@@ -164,8 +144,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
-      - name: Library builds at the declared rust-version
-        run: cargo check --locked --lib --all-features
+      - name: Libraries build at the declared rust-version
+        run: cargo check --locked --workspace --lib --all-features
 
   package:
     name: Package dry run
@@ -173,11 +153,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      # No rust-cache: both steps build from the packaged sources, which a
+      # No rust-cache: the wheel builds from the packaged sources, which a
       # restored target directory doesn't help and only adds to the disk.
       - uses: astral-sh/setup-uv@v7
-      - name: crates.io package builds from its own contents
-        run: cargo publish --dry-run --locked -p escapement-core
       - name: sdist builds a wheel from its own contents
         # Without --sdist/--wheel, uv builds the sdist and then a wheel from it.
-        run: uv build --out-dir dist
+        run: uv build crates/python --out-dir dist

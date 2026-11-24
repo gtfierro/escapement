@@ -1,0 +1,8 @@
+phase,elapsed_s,accepted_rows,published_rows,published_rows_per_s,pending_requests,oldest_pending_ms,publication_p99_ms_bucket,max_schedule_slip_ms,rss_bytes,sealed_through,unsealed_bytes,foreground_read_syscalls,foreground_physical_read_bytes,sealer_read_syscalls,sealer_physical_read_bytes
+load,1.3383e-05,0,0,0.0,0,,,0.0,116289536,0,288743,0,0,0,0
+load,5.000090324,5000,5000,999.985,0,,54,1.109463,141791232,0,1980783,0,0,0,0
+load,10.000218457,10000,10000,999.974,0,,53,1.614037,145973248,0,3672977,0,0,0,0
+load,15.009693797,15100,15000,998.109,1,0,54,1.911189,149975040,0,5367957,0,0,0,0
+load,20.059908764,20100,20100,1009.858,0,,53,1.911189,153923584,0,7099992,0,0,0,0
+load,25.100246506,25100,25100,991.997,0,,54,2.016385,156389376,0,8797564,0,0,0,0
+drained,30.000215664,30000,30000,1000.006,0,,54,2.318327,158822400,0,10458369,0,0,0,0

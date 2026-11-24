@@ -4,7 +4,7 @@
 //! escapement-exec-bench [--python PATH] [--repeats N]
 //! ```
 //!
-//! Python is `--python`, `ESCAPEMENT_PYTHON`, or the workspace's `.venv`.
+//! Python is `--python`, `ESCAPEMENT_PYTHON`, or the Python package's `.venv`.
 //! Each figure is the median and the slowest of `--repeats` runs (default
 //! 20) after one warm-up. The functions are written to a temporary
 //! directory on the workers' path.
@@ -48,9 +48,9 @@ fn python(args: &[String]) -> PathBuf {
         .position(|a| a == "--python")
         .map(|i| PathBuf::from(&args[i + 1]));
     let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join(if cfg!(windows) {
-        "../../.venv/Scripts/python.exe"
+        "../python/.venv/Scripts/python.exe"
     } else {
-        "../../.venv/bin/python"
+        "../python/.venv/bin/python"
     });
     flag.or_else(|| std::env::var_os("ESCAPEMENT_PYTHON").map(PathBuf::from))
         .unwrap_or(venv)

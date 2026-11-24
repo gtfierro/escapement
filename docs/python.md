@@ -1,6 +1,6 @@
 # Python API
 
-The `escapement_next` package wraps the engine. It runs on CPython 3.11 and
+The `escapement` package wraps the engine. It runs on CPython 3.11 and
 later. Data goes in and out as Arrow, so PyArrow and Polars objects pass
 without copies.
 
@@ -138,5 +138,5 @@ uniquely with no overflowing labels, then renders it into
 `docs/_generated/diagrams/`.
 
 The [Python API reference](api.md) is generated from the docstrings of
-`escapement_next` and committed. After changing a docstring or signature, run
+`escapement` and committed. After changing a docstring or signature, run
 `make docs-api`; the binding tests fail while `docs/api.md` is out of date.

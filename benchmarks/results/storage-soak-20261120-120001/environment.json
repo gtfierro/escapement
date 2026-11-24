@@ -1,0 +1,61 @@
+{
+  "git": {
+    "head": "92885cf832b47498aafb93ec5d1ac3ef82d5043d",
+    "dirty": true
+  },
+  "source_sha256": "5a8c3e0a7e5a9e5931a6af81cdac014d32b40361dfe8185eb2d3bde63007b101",
+  "native_build": {
+    "arch": "x86_64",
+    "debug_assertions": false,
+    "os": "linux",
+    "version": "0.1.0"
+  },
+  "native_path": "/tmp/escapement-v02-audit/python/escapement/_native.abi3.so",
+  "native_sha256": "322a43020d5e677c10a135e0145a9f276b52233c6cf10d71c4cbf50869604f57",
+  "platform": "Linux-7.2.6-76070206-generic-x86_64-with-glibc2.39",
+  "python": "3.14.2 (main, Dec 17 2025, 21:08:09) [Clang 21.1.4 ]",
+  "python_package_version": "0.1.0",
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "duration_seconds": 86400,
+  "progress_seconds": 5,
+  "workload": {
+    "shape": "fanout",
+    "backend": "native",
+    "streams": 1000,
+    "width": 1000,
+    "depth": 4,
+    "batches": 864000,
+    "warmup_batches": 0,
+    "batch_size": 100,
+    "rate_hz": 10,
+    "burst_batches": 1,
+    "late_every": 0,
+    "late_by_ticks": 100,
+    "correction_every": 0,
+    "seed": 42,
+    "workers": 4,
+    "epoch_requests": 16,
+    "max_pending_requests": 1000,
+    "report_capacity": 128,
+    "interval": 0.005,
+    "sample_interval": 5,
+    "drain_timeout": 120.0
+  }
+}

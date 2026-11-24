@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 create_exception!(
-    _next,
+    _native,
     EscapementError,
     PyException,
     "The base of every error the engine raises."
 );
 create_exception!(
-    _next,
+    _native,
     Refused,
     EscapementError,
     "The request is invalid and nothing was done: malformed rows or plan JSON, a time \
@@ -29,31 +29,31 @@ create_exception!(
      before the retention point, or arguments that contradict each other."
 );
 create_exception!(
-    _next,
+    _native,
     Capacity,
     EscapementError,
     "The inbox holds `max_pending` requests already. Retry once epochs have applied some."
 );
 create_exception!(
-    _next,
+    _native,
     Closed,
     EscapementError,
     "The engine is closed, or an Arrow stream has already been consumed."
 );
 create_exception!(
-    _next,
+    _native,
     Timeout,
     EscapementError,
     "A wait for a request ended before an epoch applied it. The request is still pending."
 );
 create_exception!(
-    _next,
+    _native,
     NotFound,
     EscapementError,
     "No stream has the name, the epoch is not published, or the request was not accepted."
 );
 create_exception!(
-    _next,
+    _native,
     Fault,
     EscapementError,
     "The engine or its storage failed. The epoch driver retries after a pause; \
@@ -127,7 +127,7 @@ fn json<'py>(py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
 /// `Engine.write`, `activate` and `retry` return one. Keep its `sequence` to
 /// rebuild it with `Receipt(sequence)` after reopening the store.
 #[derive(Clone)]
-#[pyclass(frozen, from_py_object, module = "escapement_next")]
+#[pyclass(frozen, from_py_object, module = "escapement")]
 struct Receipt {
     /// The request's sequence in the log, counted from 1.
     #[pyo3(get)]
@@ -170,7 +170,7 @@ impl Receipt {
     }
 }
 
-#[pyclass(frozen, module = "escapement_next._next")]
+#[pyclass(frozen, module = "escapement._native")]
 struct NativeEngine {
     inner: Mutex<Option<Arc<engine::Engine>>>,
     max_request_rows: usize,
@@ -454,7 +454,7 @@ impl NativeEngine {
 /// Methods that return readings return `Batches`, an Arrow stream read from
 /// storage as it is consumed. A snapshot and its streams keep the store
 /// open until they are released.
-#[pyclass(frozen, module = "escapement_next")]
+#[pyclass(frozen, module = "escapement")]
 struct Snapshot {
     inner: engine::Snapshot,
 }
@@ -757,7 +757,7 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
 }
 
 #[pymodule]
-fn _next(module: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeEngine>()?;
     module.add_class::<Receipt>()?;
     module.add_class::<Snapshot>()?;
@@ -770,5 +770,7 @@ fn _next(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("Timeout", py.get_type::<Timeout>())?;
     module.add("NotFound", py.get_type::<NotFound>())?;
     module.add("Fault", py.get_type::<Fault>())?;
+    // The workspace version; a release tag's must match it.
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

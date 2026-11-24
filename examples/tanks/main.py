@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 
 import pyarrow as pa
-from escapement_next import Engine
+from escapement import Engine
 
 HERE = Path(__file__).parent
 DIGEST = sha256((HERE / "functions.py").read_bytes()).hexdigest()

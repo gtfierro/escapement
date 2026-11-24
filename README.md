@@ -29,7 +29,7 @@ Look up a call in the [Python API reference](docs/api.md).
 
 ## Develop
 
-`make test` runs the regression suite and `make docs` builds the book, which
-needs `uv`, Node.js and the Benitoite `bon` CLI. The
-[benchmark guide](benchmarks/README.md) covers load experiments and the
+The Python package is `escapement-db`, imported as `escapement`, in
+`crates/python`. `make test` runs the regression suite and `make docs` builds
+the book, which needs `uv`, Node.js and the Benitoite `bon` CLI. The
 [release guide](RELEASING.md) covers packaging.

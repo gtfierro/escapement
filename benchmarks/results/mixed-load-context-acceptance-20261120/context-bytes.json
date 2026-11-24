@@ -1,0 +1,31 @@
+{
+  "total": 21807070,
+  "windows": 40000,
+  "unique_input_declarations": 2,
+  "fields": {
+    "job fields, delimiters and window list": 47070,
+    "window punctuation": 320000,
+    "applied_through": 800000,
+    "epoch": 400000,
+    "inputs": 15240000,
+    "plan_id": 880000,
+    "window_end_ns": 1400000,
+    "window_ns": 1240000,
+    "window_start_ns": 1480000
+  },
+  "input_fields": {
+    "context": 960000,
+    "role": 1200000,
+    "span_end_ns": 2640000,
+    "span_start_ns": 2800000,
+    "stream": 2680000,
+    "valid_from": 2640000,
+    "valid_to": 1200000
+  },
+  "attribution": {
+    "job_diagnostics": 2080000,
+    "static_input_fields": 8680000,
+    "input_spans_equal_window_bounds": 5440000,
+    "pointwise_bounds": 2880000
+  }
+}

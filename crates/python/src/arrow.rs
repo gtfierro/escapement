@@ -22,7 +22,7 @@ use std::sync::Mutex;
 /// `polars.DataFrame` and other Arrow consumers take it without a copy. It
 /// can be consumed once. An error met while reading reaches the consuming
 /// library as an Arrow error.
-#[pyclass(frozen, module = "escapement_next")]
+#[pyclass(frozen, module = "escapement")]
 pub(crate) struct Batches {
     inner: Mutex<Option<engine::Batches>>,
 }

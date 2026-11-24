@@ -12,7 +12,7 @@ from time import perf_counter, sleep
 
 import pyarrow as pa
 
-from escapement_next import Engine
+from escapement import Engine
 
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND

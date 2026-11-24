@@ -3,8 +3,9 @@
 //! pools run those bytes, after the file changes and after the engine
 //! opens again.
 //!
-//! These tests need the environment `uv sync` builds, or an interpreter
-//! named by `ESCAPEMENT_PYTHON`, with polars and pyarrow.
+//! These tests need the environment `uv sync --project crates/python`
+//! builds, or an interpreter named by `ESCAPEMENT_PYTHON`, with polars and
+//! pyarrow.
 
 mod common;
 
@@ -23,7 +24,7 @@ fn pools(store: Arc<dyn Store>, directory: &std::path::Path) -> Executors {
     let python = escapement_exec::testing::python();
     assert!(
         python.is_file(),
-        "no Python at {}: run `uv sync`, or set ESCAPEMENT_PYTHON",
+        "no Python at {}: run `uv sync --project crates/python`, or set ESCAPEMENT_PYTHON",
         python.display()
     );
     let pool = |workers| {

@@ -1,7 +1,0 @@
-# Independent metadata-selected threshold operators. Width is the sweep axis.
-shape = "fanout"
-streams = 4
-width = 8
-batches = 100
-batch_size = 4
-rate_hz = 20.0

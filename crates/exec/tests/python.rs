@@ -1,7 +1,8 @@
 //! The Python pool, held to the reference executor, and its limits.
 //!
-//! These tests need the environment `uv sync` builds, or an interpreter
-//! named by `ESCAPEMENT_PYTHON`, with polars and pyarrow.
+//! These tests need the environment `uv sync --project crates/python`
+//! builds, or an interpreter named by `ESCAPEMENT_PYTHON`, with polars and
+//! pyarrow.
 
 use escapement_exec::testing::{
     Kind, MODULE, Scenario, exact, own_scenarios, reference, scenarios, write_python_functions,
@@ -28,7 +29,7 @@ fn python() -> PathBuf {
     let path = escapement_exec::testing::python();
     assert!(
         path.is_file(),
-        "no Python at {}: run `uv sync`, or set ESCAPEMENT_PYTHON",
+        "no Python at {}: run `uv sync --project crates/python`, or set ESCAPEMENT_PYTHON",
         path.display()
     );
     path

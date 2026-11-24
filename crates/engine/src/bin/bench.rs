@@ -3,7 +3,7 @@
 //! escapement-engine-bench [--duckdb] [--postgres URL]
 //!                         [--python PATH] [--streams N] [--days N]
 //!
-//! The Python environment must contain escapement_next, Polars and PyArrow.
+//! The Python environment must contain escapement, Polars and PyArrow.
 //! The PostgreSQL run uses psql to analyze and remove its own schema.
 
 #![forbid(unsafe_code)]

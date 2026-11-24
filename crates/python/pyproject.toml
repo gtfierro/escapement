@@ -1,5 +1,5 @@
 [project]
-name = "escapement-next"
+name = "escapement-db"
 dynamic = ["version"]
 description = "Python bindings for Escapement's epoch engine"
 readme = "README.md"
@@ -13,7 +13,7 @@ build-backend = "maturin"
 
 [tool.maturin]
 python-source = "python"
-module-name = "escapement_next._next"
+module-name = "escapement._native"
 editable-profile = "release"
 strip = true
 locked = true

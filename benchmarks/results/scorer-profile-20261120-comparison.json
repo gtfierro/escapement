@@ -1,0 +1,90 @@
+{
+  "4": {
+    "source": "benchmarks/results/scorer-profile-20261120-4w/summary.json",
+    "scorer_median_ms": {
+      "window_discovery_ms": 10.630744,
+      "input_preparation_ms": 125.79989899999971,
+      "executor_ms": 683.581082,
+      "output_application_ms": 107.841339
+    },
+    "python_executor_medians": {
+      "jobs": 10,
+      "native_request_preparation_ms": 296.83322499999997,
+      "queue_wait_ms": 0.014621000000000002,
+      "worker_startup_ms": 100.952108,
+      "python_function_ms": 16.69909,
+      "worker_io_and_validation_ms": 200.40943799999997,
+      "native_response_decoding_ms": 12.848265999999995
+    },
+    "epoch_medians": {
+      "publication_epoch_ms": 1076.801035,
+      "publication_commit_ms": 47.127480999999996,
+      "synchronous_scorer_ms": 958.571954,
+      "compute_and_stage_ms": 1363.681506,
+      "synchronous_score_windows": 40000
+    },
+    "publication_epoch_range_ms": [
+      846.510614,
+      1229.128535
+    ],
+    "live_write_to_publication_ms": {
+      "count": 270,
+      "p50": 33.1756805,
+      "p95": 668.043103599999,
+      "p99": 1107.28542824,
+      "max": 1296.218206
+    },
+    "overlap_publication_ms": {
+      "count": 32,
+      "p50": 613.6363285,
+      "p95": 1160.70203735,
+      "p99": 1265.1470275200002,
+      "max": 1296.218206
+    },
+    "peak_sampled_rss_bytes": 1126670336
+  },
+  "1": {
+    "source": "benchmarks/results/scorer-profile-20261120-1w/summary.json",
+    "scorer_median_ms": {
+      "window_discovery_ms": 12.509421999999999,
+      "input_preparation_ms": 69.37810400000004,
+      "executor_ms": 523.026487,
+      "output_application_ms": 73.979138
+    },
+    "python_executor_medians": {
+      "jobs": 10,
+      "native_request_preparation_ms": 223.99850400000003,
+      "queue_wait_ms": 0.012053000000000001,
+      "worker_startup_ms": 91.23268800000001,
+      "python_function_ms": 15.240948000000001,
+      "worker_io_and_validation_ms": 150.43880299999998,
+      "native_response_decoding_ms": 8.320839000000063
+    },
+    "epoch_medians": {
+      "publication_epoch_ms": 776.7816429999999,
+      "publication_commit_ms": 42.870711,
+      "synchronous_scorer_ms": 691.087001,
+      "compute_and_stage_ms": 1255.406211,
+      "synchronous_score_windows": 40000
+    },
+    "publication_epoch_range_ms": [
+      772.2153659999999,
+      811.979428
+    ],
+    "live_write_to_publication_ms": {
+      "count": 270,
+      "p50": 30.195691,
+      "p95": 360.4811728999995,
+      "p99": 715.40973312,
+      "max": 802.587215
+    },
+    "overlap_publication_ms": {
+      "count": 24,
+      "p50": 423.236354,
+      "p95": 769.5653525999999,
+      "p99": 796.03187851,
+      "max": 802.587215
+    },
+    "peak_sampled_rss_bytes": 1123438592
+  }
+}
