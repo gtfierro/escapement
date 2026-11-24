@@ -12,11 +12,12 @@ use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};
 use duckdb::{Connection, params, params_from_iter};
 use escapement_series::batch::{
-    EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, readings_schema, versions_schema,
+    EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, feed_schema, readings_schema,
+    versions_schema,
 };
 use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
-    Edge, End, Entry, Epoch, EpochRecord, Error, Interval, IntervalSet, Module, NewStream,
+    Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module, NewStream,
     PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence,
     Staging, Store, StreamId, StreamInfo, StreamKind, check_append, check_feed, check_plan_read,
     check_plan_versions, check_prune, check_publish, check_read, check_records, check_stage,
@@ -1238,6 +1239,27 @@ impl Store for DuckStore {
         )
     }
 
+    fn feed(
+        &self,
+        after: Epoch,
+        through: Epoch,
+        from: Option<FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> Result<RecordBatch> {
+        self.read(
+            |p, r| check_feed(after, through, p, r),
+            |conn| {
+                let inner = sql::feed(after, through, from, skip, limit);
+                let query = format!(
+                    "SELECT epoch::UBIGINT, stream::UINTEGER, event_time, value, text, \
+                        since::UBIGINT, began FROM ({inner}) x ORDER BY epoch, stream, event_time, began"
+                );
+                batch(conn, &query, feed_schema())
+            },
+        )
+    }
+
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         self.publish_with(epoch, publication, &mut || Ok(()))
     }
@@ -1511,6 +1533,19 @@ impl Store for DuckStore {
             .collect::<std::result::Result<Vec<StoredEpoch>, _>>()
             .map_err(Error::backend)?;
         rows.into_iter().map(epoch_row).collect()
+    }
+
+    fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        let conn = self.reader()?;
+        let found: Option<i64> = conn
+            .query_row(&sql::applied_at(epoch), [], |r| r.get(0))
+            .map(Some)
+            .or_else(|e| match e {
+                duckdb::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(Error::backend(e)),
+            })?;
+        epoch_of(found.unwrap_or(0))
     }
 
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {

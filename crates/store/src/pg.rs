@@ -9,19 +9,21 @@ use crate::{
     staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::{
-    ArrayRef, Float64Builder, Int64Builder, StringBuilder, UInt32Builder, UInt64Builder,
+    ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
+    UInt64Builder,
 };
 use duckdb::arrow::datatypes::SchemaRef;
 use escapement_series::batch::{
-    Extent, edges_schema, extent_batch, readings_batch, readings_schema, versions_schema,
+    Extent, edges_schema, extent_batch, feed_schema, readings_batch, readings_schema,
+    versions_schema,
 };
 use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
-    Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Interval, IntervalSet, Key, Module,
-    NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result,
-    Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_append, check_feed,
-    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
-    check_stage, check_through, check_versions, intervals_text, unstaged,
+    Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Key,
+    Module, NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId,
+    Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_append,
+    check_feed, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
+    check_records, check_stage, check_through, check_versions, intervals_text, unstaged,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -1350,6 +1352,47 @@ impl Store for PostgresStore {
         Ok(RecordBatch::try_new(versions_schema(), all)?)
     }
 
+    fn feed(
+        &self,
+        after: Epoch,
+        through: Epoch,
+        from: Option<FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> Result<RecordBatch> {
+        let query = sql::feed(after, through, from, skip, limit);
+        let mut epoch = UInt64Builder::new();
+        let mut columns = ReadingColumns::default();
+        let mut since = UInt64Builder::new();
+        let mut began = BooleanBuilder::new();
+        let types = [
+            Type::INT8,
+            Type::INT4,
+            Type::INT8,
+            Type::FLOAT8,
+            Type::TEXT,
+            Type::INT8,
+            Type::BOOL,
+        ];
+        self.read(
+            |p, r| check_feed(after, through, p, r),
+            |client| {
+                copy_out(client, &query, &types, |row| {
+                    epoch.append_value(row.try_get::<i64>(0).map_err(Error::backend)? as u64);
+                    columns.push(row, 1)?;
+                    since.append_value(row.try_get::<i64>(5).map_err(Error::backend)? as u64);
+                    began.append_value(row.try_get(6).map_err(Error::backend)?);
+                    Ok(())
+                })
+            },
+        )?;
+        let mut all: Vec<ArrayRef> = vec![Arc::new(epoch.finish())];
+        all.extend(columns.finish());
+        all.push(Arc::new(since.finish()));
+        all.push(Arc::new(began.finish()));
+        Ok(RecordBatch::try_new(feed_schema(), all)?)
+    }
+
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         self.publish_with(epoch, publication, &mut || Ok(()))
     }
@@ -1586,6 +1629,16 @@ impl Store for PostgresStore {
         rows.iter()
             .map(|r| epoch_row((r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5))))
             .collect()
+    }
+
+    fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        let found = self
+            .reader()?
+            .client()
+            .query_opt(&sql::applied_at(epoch), &[])
+            .map_err(Error::backend)?;
+        epoch_of(found.map_or(0, |r| r.get(0)))
     }
 
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {

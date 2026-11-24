@@ -6,15 +6,18 @@
 //! | Versions | the same, then `since` UInt64, `until` UInt64 or null | stream, time, since |
 //! | Edges | `request` UInt32, then the readings columns | request, then from the requested end |
 //! | Extent | `stream` UInt32, `count` UInt64, `first` Int64, `last` Int64 | stream |
+//! | Feed | `epoch` UInt64, then the readings columns, then `since` UInt64, `began` Boolean | [`FeedKey`] |
 //!
 //! In every batch exactly one of `value` and `text` is set, and a key
-//! appears once (once per request, in an edges batch).
+//! appears once (once per request, in an edges batch; in a feed batch, once
+//! per epoch for each of a version ending and one beginning).
 
 use crate::error::{Error, Result};
-use crate::store::{Edge, End};
+use crate::store::{Edge, End, FeedKey};
 use crate::types::{Epoch, Key, StreamId, Value};
 use arrow_array::{
-    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use escapement_geometry::Time;
@@ -66,6 +69,36 @@ impl Version {
     /// The version's key.
     pub const fn key(&self) -> Key {
         Key::new(self.stream, self.time)
+    }
+}
+
+/// One row of the change feed: a version that began or ended in `epoch`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedRow {
+    /// The epoch the version began or ended in.
+    pub epoch: Epoch,
+    /// The stream.
+    pub stream: StreamId,
+    /// The event time.
+    pub time: Time,
+    /// The version's value.
+    pub value: Value,
+    /// The epoch that wrote the version: `epoch` when it began then, and
+    /// an earlier one when it ended then.
+    pub since: Epoch,
+    /// Whether the version began in `epoch`, rather than ended.
+    pub began: bool,
+}
+
+impl FeedRow {
+    /// The row's place in the feed.
+    pub const fn key(&self) -> FeedKey {
+        FeedKey {
+            epoch: self.epoch,
+            stream: self.stream,
+            time: self.time,
+            began: self.began,
+        }
     }
 }
 
@@ -148,6 +181,20 @@ pub fn extent_schema() -> SchemaRef {
         .clone()
 }
 
+/// The schema of a feed batch.
+pub fn feed_schema() -> SchemaRef {
+    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let mut fields = vec![Field::new("epoch", DataType::UInt64, false)];
+            fields.extend(reading_fields());
+            fields.push(Field::new("since", DataType::UInt64, false));
+            fields.push(Field::new("began", DataType::Boolean, false));
+            Arc::new(Schema::new(fields))
+        })
+        .clone()
+}
+
 fn value_columns<'a>(values: impl Iterator<Item = &'a Value> + Clone) -> [ArrayRef; 2] {
     let numbers: Float64Array = values.clone().map(Value::as_number).collect();
     let text: StringArray = values.map(Value::as_text).collect();
@@ -204,6 +251,29 @@ pub fn edges_batch(rows: &[EdgeRow]) -> RecordBatch {
         ],
     )
     .expect("columns match the edges schema")
+}
+
+/// A feed batch holding `rows`, in the order given.
+pub fn feed_batch(rows: &[FeedRow]) -> RecordBatch {
+    let epoch: UInt64Array = rows.iter().map(|r| r.epoch).collect();
+    let stream: UInt32Array = rows.iter().map(|r| r.stream.0).collect();
+    let time: Int64Array = rows.iter().map(|r| r.time).collect();
+    let [value, text] = value_columns(rows.iter().map(|r| &r.value));
+    let since: UInt64Array = rows.iter().map(|r| r.since).collect();
+    let began: BooleanArray = rows.iter().map(|r| Some(r.began)).collect();
+    RecordBatch::try_new(
+        feed_schema(),
+        vec![
+            Arc::new(epoch),
+            Arc::new(stream),
+            Arc::new(time),
+            value,
+            text,
+            Arc::new(since),
+            Arc::new(began),
+        ],
+    )
+    .expect("columns match the feed schema")
 }
 
 /// An extent batch holding `rows`, in the order given.
@@ -310,6 +380,46 @@ pub fn versions_rows(batch: &RecordBatch) -> Result<Vec<Version>> {
     }
     if rows.iter().any(|v| v.until.is_some_and(|u| u <= v.since)) {
         return Err(invalid("a version must end after it began"));
+    }
+    Ok(rows)
+}
+
+/// The rows of a feed batch, after checking its schema, its values and its
+/// order: strictly increasing by [`FeedKey`]. A version that began in its
+/// row's epoch was written then; one that ended was written before.
+pub fn feed_rows(batch: &RecordBatch) -> Result<Vec<FeedRow>> {
+    check_schema(batch, &feed_schema(), "feed")?;
+    let epoch: &UInt64Array = column(batch, 0);
+    let since: &UInt64Array = column(batch, 5);
+    let began: &BooleanArray = column(batch, 6);
+    let rows: Vec<FeedRow> = readings_at(batch, 1)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| FeedRow {
+            epoch: epoch.value(i),
+            stream: r.stream,
+            time: r.time,
+            value: r.value,
+            since: since.value(i),
+            began: began.value(i),
+        })
+        .collect();
+    if !rows.windows(2).all(|w| w[0].key() < w[1].key()) {
+        return Err(invalid(
+            "a feed batch must be ordered by epoch, stream, time and an ending before a \
+             beginning, with each once",
+        ));
+    }
+    if rows.iter().any(|r| {
+        if r.began {
+            r.since != r.epoch
+        } else {
+            r.since >= r.epoch
+        }
+    }) {
+        return Err(invalid(
+            "a feed row's version must begin in its epoch, or end after it began",
+        ));
     }
     Ok(rows)
 }

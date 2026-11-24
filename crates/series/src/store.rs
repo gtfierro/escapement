@@ -84,6 +84,22 @@ impl LatestRequest {
     }
 }
 
+/// A row's place in the change feed, [`Store::feed`]. The feed is ordered
+/// by these fields in turn: by epoch, then stream, then time, and a version
+/// ending before one beginning. Within an epoch a key has at most one of
+/// each, so a key names one row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FeedKey {
+    /// The epoch the version began or ended in.
+    pub epoch: Epoch,
+    /// The stream.
+    pub stream: StreamId,
+    /// The event time.
+    pub time: Time,
+    /// Whether the version began then, rather than ended.
+    pub began: bool,
+}
+
 /// What one epoch publishes.
 #[derive(Clone, Copy, Debug)]
 pub struct Publication<'a> {
@@ -224,6 +240,21 @@ pub trait Store: Send + Sync {
         after: Option<Epoch>,
     ) -> Result<RecordBatch>;
 
+    /// The change feed of the epochs `(after, through]`: a row for each
+    /// version that began in them and one for each that ended in them, so
+    /// that a version that did both has two. Ordered by [`FeedKey`]. With
+    /// `from`, only the rows after it; then `skip` rows are passed over,
+    /// and at most `limit` returned. A feed batch. Refuses what
+    /// [`check_feed`] refuses.
+    fn feed(
+        &self,
+        after: Epoch,
+        through: Epoch,
+        from: Option<FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> Result<RecordBatch>;
+
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published
     /// versions its changes list, begins their new ones, activates its
@@ -309,6 +340,11 @@ pub trait Store: Send + Sync {
 
     /// The records of the epochs after `after`, at most `limit`, in order.
     fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>>;
+
+    /// The last request that epoch `epoch` or an earlier one applied, 0 for
+    /// none. Any published epoch can be read, even before the retention
+    /// point, because pruning removes no epoch records.
+    fn applied_at(&self, epoch: Epoch) -> Result<Sequence>;
 
     /// The epoch that applied each request, or `None` for one not applied.
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>>;

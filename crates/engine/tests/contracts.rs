@@ -730,3 +730,46 @@ fn a_range_delete_cannot_touch_a_derived_stream() {
         Err(Error::Refused(_))
     ));
 }
+
+#[test]
+fn extent_leaves_out_unknown_streams_and_snapshots_know_what_they_applied() {
+    let engine = manual();
+    assert_eq!(engine.snapshot().applied(), 0);
+    assert!(
+        engine
+            .snapshot()
+            .extent(Some(&["never"]), Range::ALL)
+            .unwrap()
+            .is_empty()
+    );
+    write(&engine, "first", vec![put("a", 1, 1.0), put("a", 3, 2.0)]);
+    write(&engine, "second", vec![put("b", 2, 0.0)]);
+    let one = engine.step().unwrap().unwrap();
+    write(&engine, "third", vec![put("a", 5, 3.0)]);
+    let two = engine.step().unwrap().unwrap();
+    let snapshot = engine.snapshot();
+    let extent = snapshot
+        .extent(Some(&["never", "a", "also-never", "a"]), Range::ALL)
+        .unwrap();
+    assert_eq!(
+        extent
+            .iter()
+            .map(|e| (e.stream.as_str(), e.count, e.first, e.last))
+            .collect::<Vec<_>>(),
+        [("a", 3, 1, 5)]
+    );
+    // Other reads still refuse a name no stream has.
+    assert!(matches!(
+        snapshot.read(&Read {
+            streams: &["never"],
+            range: Range::ALL,
+            limit: None,
+            newest_first: false,
+        }),
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(snapshot.applied(), 3);
+    assert_eq!(engine.snapshot_at(two).unwrap().applied(), 3);
+    assert_eq!(engine.snapshot_at(one).unwrap().applied(), 2);
+    assert_eq!(engine.snapshot_at(0).unwrap().applied(), 0);
+}

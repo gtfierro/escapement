@@ -7,7 +7,8 @@
 //! literal in either dialect, and neither end is a valid reading time.
 
 use escapement_series::{
-    Edge, Epoch, Interval, IntervalSet, Key, StreamId, UNBOUNDED_END, UNBOUNDED_START, by_stream,
+    Edge, Epoch, FeedKey, Interval, IntervalSet, Key, StreamId, UNBOUNDED_END, UNBOUNDED_START,
+    by_stream,
 };
 use std::collections::BTreeMap;
 
@@ -175,6 +176,51 @@ pub fn versions(through: Epoch, predicate: &str, after: Option<Epoch>) -> String
          SELECT stream, event_time, value, text, since, \
                 CASE WHEN until <= {through} THEN until END AS until FROM history \
            WHERE ({predicate}) AND since <= {through} {ended}"
+    )
+}
+
+/// The change feed of the epochs `(after, through]`, after `from`, with
+/// `skip` rows passed over and at most `limit` returned, in feed order.
+/// Columns: epoch, stream, event_time, value, text, since, began.
+pub fn feed(after: Epoch, through: Epoch, from: Option<FeedKey>, skip: u64, limit: u64) -> String {
+    let within = |column: &str| format!("{column} > {after} AND {column} <= {through}");
+    let (began, ended) = (within("since"), within("until"));
+    // Written out rather than as a row comparison, which the two dialects
+    // do not share.
+    let after_key = match from {
+        None => "TRUE".to_owned(),
+        Some(k) => format!(
+            "epoch > {e} OR (epoch = {e} AND (stream > {s} OR (stream = {s} AND \
+             (event_time > {t} OR (event_time = {t} AND began > {b})))))",
+            e = k.epoch,
+            s = k.stream,
+            t = k.time,
+            b = if k.began { "TRUE" } else { "FALSE" },
+        ),
+    };
+    let int = |n: u64| n.min(i64::MAX as u64);
+    format!(
+        "SELECT * FROM (\
+           SELECT since AS epoch, stream, event_time, value, text, since, TRUE AS began \
+             FROM readings WHERE {began} \
+           UNION ALL \
+           SELECT since AS epoch, stream, event_time, value, text, since, TRUE AS began \
+             FROM history WHERE {began} \
+           UNION ALL \
+           SELECT until AS epoch, stream, event_time, value, text, since, FALSE AS began \
+             FROM history WHERE {ended}\
+         ) x WHERE {after_key} \
+         ORDER BY epoch, stream, event_time, began LIMIT {} OFFSET {}",
+        int(limit),
+        int(skip),
+    )
+}
+
+/// The last request epoch `epoch` or an earlier one applied, or no row.
+pub fn applied_at(epoch: Epoch) -> String {
+    format!(
+        "SELECT last_request FROM epochs WHERE epoch <= {epoch} AND last_request IS NOT NULL \
+         ORDER BY epoch DESC LIMIT 1"
     )
 }
 

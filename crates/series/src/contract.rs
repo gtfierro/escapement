@@ -17,8 +17,8 @@
 //! (default 32).
 
 use crate::batch::{
-    EdgeRow, Extent, Reading, Version, edges_rows, extent_rows, readings_batch, readings_rows,
-    versions_rows,
+    EdgeRow, Extent, FeedRow, Reading, Version, edges_rows, extent_rows, feed_rows, readings_batch,
+    readings_rows, versions_rows,
 };
 use crate::changes::{Changes, Op};
 use crate::error::Error;
@@ -26,7 +26,7 @@ use crate::log::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Seq
 use crate::maintenance::{Record, RecordChanges, RecordError, Staging};
 use crate::memory::MemoryStore;
 use crate::store::{
-    CHANGED_POINTS, Edge, End, LatestRequest, Publication, Store, changed_from_touched,
+    CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, Store, changed_from_touched,
     plan_streams,
 };
 use crate::types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
@@ -67,6 +67,7 @@ macro_rules! store_contract {
             equal_writes_make_no_version,
             changed_is_sound_and_tight,
             feed_rebuilds_the_store,
+            feed_pages_the_versions,
             view_equals_the_next_epoch,
             publication_is_atomic,
             epochs_are_in_order,
@@ -411,6 +412,9 @@ enum Probe {
     /// Epochs are reduced modulo the epoch read, plus one.
     Changed(Vec<StreamId>, u64),
     Versions(Option<Vec<StreamId>>, Interval, Option<u64>),
+    /// The feed after an epoch, from a key whose epoch is reduced like
+    /// the others, skipping and limited.
+    Feed(u64, Option<FeedKey>, u64, u64),
 }
 
 fn probe() -> impl Strategy<Value = Probe> {
@@ -447,6 +451,20 @@ fn probe() -> impl Strategy<Value = Probe> {
             prop::option::of(any::<u64>())
         )
             .prop_map(|(s, i, a)| Probe::Versions(s, i, a)),
+        (
+            any::<u64>(),
+            prop::option::of((any::<u64>(), 0..PROBED, time(), any::<bool>()).prop_map(
+                |(epoch, stream, time, began)| FeedKey {
+                    epoch,
+                    stream: StreamId(stream),
+                    time,
+                    began,
+                }
+            )),
+            prop_oneof![3 => Just(0u64), 1 => 1u64..4],
+            prop_oneof![1 => 0u64..4, 1 => Just(u64::MAX)],
+        )
+            .prop_map(|(a, from, skip, limit)| Probe::Feed(a, from, skip, limit)),
     ]
 }
 
@@ -466,6 +484,7 @@ enum Outcome {
     Extents(Vec<Extent>),
     Changed(Vec<IntervalSet>),
     Versions(Vec<Version>),
+    Feed(Vec<FeedRow>),
     Refused(&'static str),
 }
 
@@ -514,6 +533,12 @@ impl PartialEq for Outcome {
                             && x.since == y.since
                             && x.until == y.until
                             && x.value.same_bits(&y.value)
+                    })
+            }
+            (Feed(a), Feed(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| {
+                        x.key() == y.key() && x.since == y.since && x.value.same_bits(&y.value)
                     })
             }
             (Refused(a), Refused(b)) => a == b,
@@ -566,6 +591,15 @@ fn run_view(store: &dyn Store, view: &View, probe: &Probe, epoch: Epoch) -> Chec
         Probe::Versions(streams, interval, after) => store
             .versions(epoch, streams.as_deref(), *interval, after.map(pick))
             .map(|b| versions_rows(&b).map(Outcome::Versions)),
+        Probe::Feed(after, from, skip, limit) => {
+            let from = from.map(|k| FeedKey {
+                epoch: pick(k.epoch),
+                ..k
+            });
+            store
+                .feed(pick(*after), epoch, from, *skip, *limit)
+                .map(|b| feed_rows(&b).map(Outcome::Feed))
+        }
     };
     match result {
         Ok(Ok(outcome)) => Ok(outcome),
@@ -668,6 +702,14 @@ fn compare_log(subject: &dyn Store, reference: &dyn Store) -> Checked<()> {
         prop_assert_eq!(
             subject.epochs(after, limit).map_err(fail)?,
             reference.epochs(after, limit).map_err(fail)?
+        );
+    }
+    for epoch in 0..=published + 1 {
+        prop_assert_eq!(
+            subject.applied_at(epoch).map_err(|e| refusal(&e)),
+            reference.applied_at(epoch).map_err(|e| refusal(&e)),
+            "the last request applied by epoch {}",
+            epoch
         );
     }
     let sequences: Vec<Sequence> = (0..=accepted + 1).collect();
@@ -1138,6 +1180,99 @@ pub fn feed_rebuilds_the_store(fresh: &Fresh) {
     );
 }
 
+/// The feed of `(after, through]` holds a row for each version that began
+/// in those epochs and one for each that ended in them, the same as the
+/// versions feed, and reading it in pages by key, or by skipping, gives the
+/// same rows as reading it whole.
+pub fn feed_pages_the_versions(fresh: &Fresh) {
+    check(
+        "feed_pages_the_versions",
+        fresh,
+        cases(),
+        (history(1..10), 1u64..4),
+        |fixture, (history, page)| {
+            let store = fixture.store();
+            for (i, step) in history.iter().enumerate() {
+                publish_step(store, i, step).map_err(fail)?;
+            }
+            let published = store.published().map_err(fail)?;
+            for through in 0..=published {
+                for after in 0..=through {
+                    let versions = versions_rows(
+                        &store
+                            .versions(through, None, Interval::ALL, Some(after))
+                            .map_err(fail)?,
+                    )
+                    .map_err(malformed)?;
+                    let mut expected = Vec::new();
+                    for v in versions {
+                        let row = |epoch, began| FeedRow {
+                            epoch,
+                            stream: v.stream,
+                            time: v.time,
+                            value: v.value.clone(),
+                            since: v.since,
+                            began,
+                        };
+                        if v.since > after {
+                            expected.push(row(v.since, true));
+                        }
+                        if let Some(until) = v.until.filter(|&u| u > after) {
+                            expected.push(row(until, false));
+                        }
+                    }
+                    expected.sort_by_key(FeedRow::key);
+                    let feed = |from, skip, limit| -> Checked<Vec<FeedRow>> {
+                        feed_rows(
+                            &store
+                                .feed(after, through, from, skip, limit)
+                                .map_err(fail)?,
+                        )
+                        .map_err(malformed)
+                    };
+                    let whole = feed(None, 0, u64::MAX)?;
+                    prop_assert_eq!(
+                        Outcome::Feed(whole.clone()),
+                        Outcome::Feed(expected),
+                        "the feed of ({}, {}]",
+                        after,
+                        through
+                    );
+                    let (mut keyed, mut skipped) = (Vec::new(), Vec::new());
+                    let mut from = None;
+                    loop {
+                        let rows = feed(from, 0, page)?;
+                        prop_assert!(rows.len() as u64 <= page);
+                        from = rows.last().map(FeedRow::key);
+                        let done = (rows.len() as u64) < page;
+                        keyed.extend(rows);
+                        if done {
+                            break;
+                        }
+                    }
+                    loop {
+                        let rows = feed(None, skipped.len() as u64, page)?;
+                        let done = (rows.len() as u64) < page;
+                        skipped.extend(rows);
+                        if done {
+                            break;
+                        }
+                    }
+                    prop_assert_eq!(Outcome::Feed(keyed), Outcome::Feed(whole.clone()));
+                    prop_assert_eq!(Outcome::Feed(skipped), Outcome::Feed(whole));
+                }
+            }
+            prop_assert_eq!(
+                store
+                    .feed(published, published + 1, None, 0, 1)
+                    .map_err(|e| refusal(&e)),
+                Err("not published")
+            );
+            Ok(())
+        },
+    );
+}
+
 /// Every read through the epoch being built equals the same read of the
 /// next epoch once it is published.
 pub fn view_equals_the_next_epoch(fresh: &Fresh) {
@@ -1160,7 +1295,7 @@ pub fn view_equals_the_next_epoch(fresh: &Fresh) {
             }
             let readable: Vec<Probe> = probes
                 .into_iter()
-                .filter(|p| !matches!(p, Probe::Versions(..)))
+                .filter(|p| !matches!(p, Probe::Versions(..) | Probe::Feed(..)))
                 .chain([everything()])
                 .collect();
             let view = View::building(&changes);

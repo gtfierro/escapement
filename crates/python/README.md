@@ -42,9 +42,25 @@ them before reopening the same DuckDB file. Each Arrow stream is
 consumed once. To read the same snapshot again, call `snapshot.read` again.
 
 Snapshot methods include `extent`, `describe`, `plan`, `changed_since`,
-`versions`, and `plan_versions`. The version feeds accept an epoch cursor
-and give each row its `since` and `until` epochs. The engine also exposes
-`preview`, `retry`, `status`, `epochs`, `epochs_of`, and `prune`.
+`versions`, `changes`, and `plan_versions`. The version feeds accept an
+epoch cursor and give each row its `since` and `until` epochs. `extent`
+leaves out names no stream has rather than refusing them. A snapshot's
+`applied` is the sequence of the last request it reflects.
+
+`snapshot.changes(after, skip=0, limit=None)` is the change feed from
+epoch `after` through the snapshot, as one Arrow stream: a row with
+weight 1 for each version that began and -1 for each that ended, with its
+`epoch` and its `ordinal` within that epoch. To resume after the change
+numbered `k` in epoch `e`, call `changes(e - 1, skip=k + 1)`. The stream
+reads storage a page at a time, so taking only the first rows reads only
+those.
+
+The engine also exposes `preview`, `retry`, `status`, `epochs`,
+`epochs_of`, and `prune`.
+
+The [Python API reference](../../docs/api.md) documents every class, method
+and argument. It is generated from the package's docstrings by
+`make docs-api`.
 
 ## Deploying a plan
 

@@ -40,8 +40,8 @@ pub use escapement_series::{
 };
 pub use escapement_store::Options as StoreOptions;
 pub use query::{
-    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, readings_schema,
-    versions_schema,
+    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, changes_schema,
+    readings_schema, versions_schema,
 };
 
 use escapement_exec::{Executor, Held, Pool, Source, Sourced};
@@ -203,6 +203,7 @@ impl Status {
 #[derive(Clone)]
 pub struct Snapshot {
     epoch: Epoch,
+    applied: Sequence,
     store: Arc<dyn Store>,
     batch_rows: usize,
 }
@@ -211,6 +212,12 @@ impl Snapshot {
     /// The epoch every read on the snapshot is as of.
     pub fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// The last request the snapshot's epoch or an earlier one applied, 0
+    /// for none: the snapshot reflects it and every request before it.
+    pub fn applied(&self) -> Sequence {
+        self.applied
     }
 
     /// The plan active at the snapshot's epoch.
@@ -386,7 +393,12 @@ impl Engine {
 
     /// The latest published epoch.
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot_of(self.shared.state().status.published)
+        // Read together: the driver sets both at once.
+        let (published, applied) = {
+            let status = &self.shared.state().status;
+            (status.published, status.applied)
+        };
+        self.snapshot_of(published, applied)
     }
 
     /// Epoch `epoch`, refused if it is not published or is before the
@@ -397,7 +409,8 @@ impl Engine {
             (status.published, status.retention)
         };
         escapement_series::check_read(epoch, published, retention)?;
-        Ok(self.snapshot_of(epoch))
+        let applied = self.shared.store.applied_at(epoch)?;
+        Ok(self.snapshot_of(epoch, applied))
     }
 
     /// The first epoch that applies `receipt`'s request, waiting up to
@@ -424,12 +437,14 @@ impl Engine {
         drop(state);
         let epoch = self.shared.store.epochs_of(&[receipt.sequence])?[0]
             .ok_or_else(|| Error::Fault(format!("request {} has no epoch", receipt.sequence)))?;
-        Ok(self.snapshot_of(epoch))
+        let applied = self.shared.store.applied_at(epoch)?;
+        Ok(self.snapshot_of(epoch, applied))
     }
 
-    fn snapshot_of(&self, epoch: Epoch) -> Snapshot {
+    fn snapshot_of(&self, epoch: Epoch, applied: Sequence) -> Snapshot {
         Snapshot {
             epoch,
+            applied,
             store: self.shared.store.clone(),
             batch_rows: self.shared.settings.batch_rows,
         }

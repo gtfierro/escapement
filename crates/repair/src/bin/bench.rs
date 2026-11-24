@@ -414,6 +414,18 @@ impl Store for Counting<'_> {
             self.inner.versions(through, streams, interval, after)
         })
     }
+    fn feed(
+        &self,
+        after: u64,
+        through: u64,
+        from: Option<escapement_series::FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> R<escapement_series::RecordBatch> {
+        self.count("feed", || {
+            self.inner.feed(after, through, from, skip, limit)
+        })
+    }
     fn publish(&self, epoch: u64, publication: &Publication) -> R<()> {
         self.count("publish", || self.inner.publish(epoch, publication))
     }
@@ -468,6 +480,9 @@ impl Store for Counting<'_> {
     }
     fn epochs(&self, after: u64, limit: usize) -> R<Vec<escapement_series::EpochRecord>> {
         self.inner.epochs(after, limit)
+    }
+    fn applied_at(&self, epoch: u64) -> R<u64> {
+        self.inner.applied_at(epoch)
     }
     fn epochs_of(&self, sequences: &[u64]) -> R<Vec<Option<u64>>> {
         self.inner.epochs_of(sequences)

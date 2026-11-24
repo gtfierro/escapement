@@ -15,6 +15,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyTuple};
 use std::sync::Mutex;
 
+/// Arrow record batches, read from storage as they are consumed.
+///
+/// `Batches` implements the Arrow PyCapsule stream interface, so
+/// `pyarrow.RecordBatchReader.from_stream`, `pyarrow.table`,
+/// `polars.DataFrame` and other Arrow consumers take it without a copy. It
+/// can be consumed once. An error met while reading reaches the consuming
+/// library as an Arrow error.
 #[pyclass(frozen, module = "escapement_next")]
 pub(crate) struct Batches {
     inner: Mutex<Option<engine::Batches>>,
@@ -30,6 +37,8 @@ impl Batches {
 
 #[pymethods]
 impl Batches {
+    /// Exports the batches as an Arrow C stream capsule. The requested
+    /// schema is ignored: consumers can cast after import.
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__<'py>(
         &self,

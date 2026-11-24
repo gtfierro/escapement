@@ -163,8 +163,8 @@ pub struct Compressed(pub Pg);
 type R<T> = escapement_series::Result<T>;
 use escapement_series::plan::Plan;
 use escapement_series::{
-    Edge, Entry, EpochRecord, Interval, IntervalSet, Module, Publication, RecordBatch, Request,
-    RequestId, Sequence, StreamId, StreamInfo,
+    Edge, Entry, EpochRecord, FeedKey, Interval, IntervalSet, Module, Publication, RecordBatch,
+    Request, RequestId, Sequence, StreamId, StreamInfo,
 };
 
 impl Store for Compressed {
@@ -205,6 +205,16 @@ impl Store for Compressed {
         after: Option<Epoch>,
     ) -> R<RecordBatch> {
         self.0.pg().versions(through, streams, interval, after)
+    }
+    fn feed(
+        &self,
+        after: Epoch,
+        through: Epoch,
+        from: Option<FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> R<RecordBatch> {
+        self.0.pg().feed(after, through, from, skip, limit)
     }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> R<()> {
         self.0.pg().publish(epoch, publication)?;
@@ -265,6 +275,9 @@ impl Store for Compressed {
     }
     fn epochs(&self, after: Epoch, limit: usize) -> R<Vec<EpochRecord>> {
         self.0.pg().epochs(after, limit)
+    }
+    fn applied_at(&self, epoch: Epoch) -> R<Sequence> {
+        self.0.pg().applied_at(epoch)
     }
     fn epochs_of(&self, sequences: &[Sequence]) -> R<Vec<Option<Epoch>>> {
         self.0.pg().epochs_of(sequences)

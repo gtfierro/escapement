@@ -1,4 +1,9 @@
-"""Python bindings for the Escapement epoch engine."""
+"""Python bindings for the Escapement epoch engine.
+
+`Engine` admits requests and publishes them in epochs; a `Snapshot` reads as
+of one epoch. Rows go in and out as Arrow, so PyArrow and Polars objects pass
+without copies. Every error is an `EscapementError`.
+"""
 
 import json
 import os
@@ -60,7 +65,17 @@ def _capture(name, digest, paths):
 
 
 class Engine:
-    """Writers, the background epoch driver, and pinned snapshot queries."""
+    """The engine, open on one store.
+
+    Writers submit requests (`write`, `activate`, `retry`) and get a
+    `Receipt` once the request is durable. A background driver applies
+    pending requests in order, a batch to an epoch, and publishes each epoch
+    whole; a refresher keeps asynchronous instances current. Readers take a
+    `Snapshot` and never wait for an epoch.
+
+    Use `Engine.open`, ideally as a context manager: leaving the block closes
+    the engine, applying the pending requests unless the block raised.
+    """
 
     def __init__(self, inner, paths):
         self._inner = inner
@@ -82,7 +97,25 @@ class Engine:
         batch_rows=65_536,
         refresh_interval=1.0,
     ):
-        """Open a DuckDB path or PostgreSQL URL and start both workers."""
+        """Open the store at `target` and start the epoch driver and refresher.
+
+        - `target`: a DuckDB file path, created if needed, or a `postgres://`
+          URL.
+        - `python`: the interpreter that runs functions; the caller's by
+          default.
+        - `workers`, `refresh_workers`: the Python worker processes for
+          epochs and for refreshes, kept apart so refreshes never delay epochs.
+        - `schema`: the PostgreSQL schema to use, the default one if `None`.
+        - `module_paths`: where `activate` looks for function modules;
+          `sys.path` by default.
+        - `epoch_requests`: the most requests one epoch applies.
+        - `max_pending`: the most requests waiting at once. A full inbox
+          raises `Capacity`.
+        - `max_request_rows`: the most rows and range deletes in one write.
+        - `batch_rows`: the most rows in one Arrow batch a read returns.
+        - `refresh_interval`: the fewest seconds between refreshes of one
+          asynchronous instance.
+        """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
         )]
@@ -96,11 +129,32 @@ class Engine:
         return cls(inner, paths)
 
     def write(self, source, request_id, rows=None, *, deletes=None):
-        """Admit Arrow rows and optional (stream, start, end) range deletes."""
+        """Admit a write, and return its `Receipt`.
+
+        `rows` is any Arrow table, record batch or stream, such as a PyArrow
+        table or a Polars frame, with columns `stream`, `time`, `number` and
+        `text`. A row sets at most one of `number` and `text`; with both null
+        it deletes its key. `deletes` is a list of `(stream, start, end)`
+        range deletes, applied before the rows. A source stream named for the
+        first time is created.
+
+        `(source, request_id)` identifies the request. Sending it again with
+        the same contents returns the first receipt, and with other contents
+        raises `Refused`, for as long as the store keeps the identity: at
+        least the 100,000 most recent requests.
+        """
         return self._inner.write(source, request_id, rows, deletes=deletes)
 
     def activate(self, request_id, plan, *, source="admin"):
-        """Admit a plan and preserve the bytes of function modules it names."""
+        """Admit an activation of `plan`, and return its `Receipt`.
+
+        `plan` is plan JSON, as a dictionary or text, with `templates`,
+        `instances` and `bindings`. Each module a template names is found on
+        `module_paths`, checked against the template's digest, and its source
+        saved in the store, so workers run that source even if the file
+        changes later. The epoch that applies the activation evaluates what
+        the plan changes, and publishes it with the new plan.
+        """
         text = _plan_text(plan)
         modules = [
             _capture(name, digest, self._paths)
@@ -109,35 +163,91 @@ class Engine:
         return self._inner.activate(source, request_id, text, modules)
 
     def retry(self, request_id, instances=None, *, source="admin"):
-        """Admit a retry for (template, instance) pairs, or for all failures."""
+        """Admit a retry of failed instances, and return its `Receipt`.
+
+        `instances` lists `(template, key)` pairs; `None` retries every
+        instance whose function failed.
+        """
         return self._inner.retry(request_id, instances, source=source)
 
     def snapshot(self, epoch=None, *, after=None, timeout=30.0):
-        """Get the latest epoch, a particular epoch, or a receipt's epoch."""
+        """A snapshot of the latest epoch, of epoch `epoch`, or of the epoch
+        that applies the request of receipt `after`.
+
+        With `after`, waits up to `timeout` seconds for that epoch, raising
+        `Timeout` if it is not published by then. An epoch not yet published
+        raises `NotFound`; one before the retention point raises `Refused`.
+        """
         return self._inner.snapshot(epoch, after=after, timeout=timeout)
 
     def preview(self, plan):
-        """Count the direct work an activation may cause."""
+        """What activating `plan` now would do, without admitting it.
+
+        Returns a dictionary with `base`, the epoch it was measured against,
+        and `instances`, from each `(template, key)` to a dictionary of:
+
+        - `change`: how the activation changes the instance;
+        - `windows`: at most how many windows it makes dirty;
+        - `input_rows`: at most how many stored rows those windows read;
+        - `output_rows`: how many rows of its stored output they own, which
+          is at most what the activation replaces;
+        - `may_change`: whether it reads, at any depth, an instance whose
+          output may change;
+        - `within_limits`: whether the counts fit an epoch's limits.
+
+        Nothing is evaluated and nothing is written.
+        """
         return self._inner.preview(_plan_text(plan))
 
     def status(self):
-        """Return publication, admission, and refresh status."""
+        """What the engine is doing, as a dictionary.
+
+        - `published`: the latest published epoch;
+        - `retention`: the earliest epoch that can be read;
+        - `accepted`, `applied`: the sequences of the last request accepted
+          and the last one a published epoch applied;
+        - `pending`: requests accepted and not yet applied;
+        - `admissions`: admission transactions committed since opening;
+        - `fault`: why the epoch driver is paused, or `None`;
+        - `refreshing`: the `((template, key), epoch)` being refreshed, or
+          `None`;
+        - `refresh_fault`: the refresher's last fault, or `None`.
+        """
         return self._inner.status()
 
     def epochs(self, after=0, limit=1000):
-        """Read the records of published epochs after a cursor."""
+        """The records of up to `limit` published epochs after epoch `after`.
+
+        Each is a dictionary with `epoch`, `requests` (the first and last
+        sequence it applied, or `None`), `activated` (whether it activated a
+        plan), and `committed` and `report`: when it was committed, in
+        nanoseconds, and what its builder recorded about it.
+        """
         return self._inner.epochs(after, limit)
 
     def epochs_of(self, receipts):
-        """Get the publishing epoch of each receipt, if applied."""
+        """The epoch that applied each receipt's request, `None` for one not
+        yet applied."""
         return self._inner.epochs_of(receipts)
 
     def prune(self, before):
-        """Advance retention as far as the engine safely can."""
+        """Delete the versions that ended at or before epoch `before`.
+
+        The retention point moves to `before`, or to an earlier epoch the
+        engine still needs: one a refresh reads, or one a stale instance's
+        output reflects. Snapshots before the point raise `Refused`. Returns
+        the new retention point.
+        """
         return self._inner.prune(before)
 
     def close(self, *, drain=True):
-        """Stop the background workers, optionally applying queued requests."""
+        """Stop the epoch driver and refresher.
+
+        With `drain`, first applies every pending request; otherwise stops
+        after the epoch being built, and pending requests wait for the next
+        open. Later calls raise `Closed`; snapshots taken before stay
+        readable.
+        """
         self._inner.close(drain=drain)
 
     def __enter__(self):

@@ -4,7 +4,7 @@
 
 use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
-    Edge, Entry, Epoch, EpochRecord, Error, Interval, IntervalSet, Module, PlanHistory,
+    Edge, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module, PlanHistory,
     Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence, Staging,
     Store, StreamId, StreamInfo,
 };
@@ -115,6 +115,17 @@ impl Store for Faulty {
     ) -> Result<RecordBatch> {
         self.inner.versions(through, streams, interval, after)
     }
+    fn feed(
+        &self,
+        after: Epoch,
+        through: Epoch,
+        from: Option<FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> Result<RecordBatch> {
+        self.check("feed")?;
+        self.inner.feed(after, through, from, skip, limit)
+    }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         self.check("publish")?;
         match &self.publisher {
@@ -165,6 +176,9 @@ impl Store for Faulty {
     }
     fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
         self.inner.epochs(after, limit)
+    }
+    fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {
+        self.inner.applied_at(epoch)
     }
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
         self.inner.epochs_of(sequences)

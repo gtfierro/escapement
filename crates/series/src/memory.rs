@@ -1,7 +1,8 @@
 //! The reference store: every version of every key in an ordered map.
 
 use crate::batch::{
-    EdgeRow, Extent, Reading, Version, edges_batch, extent_batch, readings_batch, versions_batch,
+    EdgeRow, Extent, FeedRow, Reading, Version, edges_batch, extent_batch, feed_batch,
+    readings_batch, versions_batch,
 };
 use crate::error::{Error, Result};
 use crate::log::{
@@ -11,8 +12,8 @@ use crate::maintenance::{
     Record, RecordChanges, Records, Staging, check_records, check_stage, unstaged,
 };
 use crate::store::{
-    Edge, End, Publication, Store, changed_from_touched, check_feed, check_plan, check_plan_read,
-    check_plan_versions, check_prune, check_publish, check_read, check_versions,
+    Edge, End, FeedKey, Publication, Store, changed_from_touched, check_feed, check_plan,
+    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_versions,
 };
 use crate::types::{Epoch, Key, StreamId, StreamInfo, Value};
 use arrow_array::RecordBatch;
@@ -436,6 +437,46 @@ impl Store for MemoryStore {
         Ok(versions_batch(&rows))
     }
 
+    fn feed(
+        &self,
+        after: Epoch,
+        through: Epoch,
+        from: Option<FeedKey>,
+        skip: u64,
+        limit: u64,
+    ) -> Result<RecordBatch> {
+        let inner = self.read();
+        check_feed(after, through, inner.published, inner.retention)?;
+        let within = |e: Epoch| after < e && e <= through;
+        let mut rows = Vec::new();
+        for (key, held) in &inner.versions {
+            for h in held {
+                let row = |epoch, began| FeedRow {
+                    epoch,
+                    stream: key.stream,
+                    time: key.time,
+                    value: h.value.clone(),
+                    since: h.since,
+                    began,
+                };
+                if within(h.since) {
+                    rows.push(row(h.since, true));
+                }
+                if let Some(until) = h.until.filter(|&u| within(u)) {
+                    rows.push(row(until, false));
+                }
+            }
+        }
+        rows.sort_by_key(FeedRow::key);
+        let rows: Vec<FeedRow> = rows
+            .into_iter()
+            .filter(|r| from.is_none_or(|f| r.key() > f))
+            .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect();
+        Ok(feed_batch(&rows))
+    }
+
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         check_publish(epoch, inner.published, publication)?;
@@ -674,6 +715,19 @@ impl Store for MemoryStore {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {
+        let inner = self.read();
+        check_plan_read(epoch, inner.published)?;
+        Ok(inner
+            .log
+            .epochs
+            .iter()
+            .rev()
+            .filter(|r| r.epoch <= epoch)
+            .find_map(|r| r.requests.map(|(_, last)| last))
+            .unwrap_or(0))
     }
 
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {

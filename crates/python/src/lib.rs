@@ -14,13 +14,51 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-create_exception!(_next, EscapementError, PyException);
-create_exception!(_next, Refused, EscapementError);
-create_exception!(_next, Capacity, EscapementError);
-create_exception!(_next, Closed, EscapementError);
-create_exception!(_next, Timeout, EscapementError);
-create_exception!(_next, NotFound, EscapementError);
-create_exception!(_next, Fault, EscapementError);
+create_exception!(
+    _next,
+    EscapementError,
+    PyException,
+    "The base of every error the engine raises."
+);
+create_exception!(
+    _next,
+    Refused,
+    EscapementError,
+    "The request is invalid and nothing was done: malformed rows or plan JSON, a time \
+     outside the signed 64-bit range, a plan that does not fit the streams, an epoch \
+     before the retention point, or arguments that contradict each other."
+);
+create_exception!(
+    _next,
+    Capacity,
+    EscapementError,
+    "The inbox holds `max_pending` requests already. Retry once epochs have applied some."
+);
+create_exception!(
+    _next,
+    Closed,
+    EscapementError,
+    "The engine is closed, or an Arrow stream has already been consumed."
+);
+create_exception!(
+    _next,
+    Timeout,
+    EscapementError,
+    "A wait for a request ended before an epoch applied it. The request is still pending."
+);
+create_exception!(
+    _next,
+    NotFound,
+    EscapementError,
+    "No stream has the name, the epoch is not published, or the request was not accepted."
+);
+create_exception!(
+    _next,
+    Fault,
+    EscapementError,
+    "The engine or its storage failed. The epoch driver retries after a pause; \
+     `Engine.status()` reports the last fault."
+);
 
 fn error(error: Error) -> PyErr {
     let message = error.to_string();
@@ -83,9 +121,15 @@ fn json<'py>(py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
     py.import("json")?.call_method1("loads", (text,))
 }
 
+/// Proof that a request is durable and will be applied: its place in the
+/// log.
+///
+/// `Engine.write`, `activate` and `retry` return one. Keep its `sequence` to
+/// rebuild it with `Receipt(sequence)` after reopening the store.
 #[derive(Clone)]
 #[pyclass(frozen, from_py_object, module = "escapement_next")]
 struct Receipt {
+    /// The request's sequence in the log, counted from 1.
     #[pyo3(get)]
     sequence: u64,
 }
@@ -399,6 +443,17 @@ impl NativeEngine {
     }
 }
 
+/// A published epoch to read as of.
+///
+/// Every read on a snapshot sees its epoch, however many are published
+/// meanwhile, and no read waits for an epoch being built. Times are UTC
+/// nanoseconds. A `start` or `end` is an integer or a timezone-aware
+/// `datetime`; the start is included, the end excluded, and `None` leaves
+/// that side open.
+///
+/// Methods that return readings return `Batches`, an Arrow stream read from
+/// storage as it is consumed. A snapshot and its streams keep the store
+/// open until they are released.
 #[pyclass(frozen, module = "escapement_next")]
 struct Snapshot {
     inner: engine::Snapshot,
@@ -410,11 +465,30 @@ fn names(streams: &[String]) -> Vec<&str> {
 
 #[pymethods]
 impl Snapshot {
+    /// The epoch every read on the snapshot is as of.
     #[getter]
     fn epoch(&self) -> u64 {
         self.inner.epoch()
     }
 
+    /// The sequence of the last request the snapshot reflects, 0 for none.
+    /// It reflects that request and every one before it, including the
+    /// requests refreshes submit.
+    #[getter]
+    fn applied(&self) -> u64 {
+        self.inner.applied()
+    }
+
+    /// The readings of each named stream in the range.
+    ///
+    /// Returns `Batches` with columns `stream` (dictionary-encoded), `time`
+    /// (UTC nanosecond timestamps), `number` and `text`; each row sets one of
+    /// the last two. Rows are ordered by stream name, then time. With
+    /// `newest_first`, each stream's readings run newest first. With
+    /// `limit`, each stream gives at most that many: its first, or with
+    /// `newest_first` its last.
+    ///
+    /// Raises `NotFound` for a name no stream has.
     #[pyo3(signature = (streams, *, start=None, end=None, limit=None, newest_first=false))]
     fn read(
         &self,
@@ -438,6 +512,12 @@ impl Snapshot {
         .map_err(error)
     }
 
+    /// How much of each stream lies in the range.
+    ///
+    /// Returns a list of dictionaries with `stream`, `count`, and the times
+    /// of the `first` and `last` readings, in name order, for the streams
+    /// with a reading in the range. `streams=None` asks about every stream.
+    /// Names no stream has are left out, as they have no readings.
     #[pyo3(signature = (streams=None, *, start=None, end=None))]
     fn extent<'py>(
         &self,
@@ -463,6 +543,24 @@ impl Snapshot {
         Ok(result)
     }
 
+    /// What each stream is, and for a derived one, how current.
+    ///
+    /// Returns a list of dictionaries in name order, for every stream when
+    /// `streams` is `None`:
+    ///
+    /// - `stream`: the name;
+    /// - `kind`: `"source"` or `"derived"`;
+    /// - `instance`: the `(template, key)` that outputs a derived stream at
+    ///   the snapshot, or `None`;
+    /// - `behind`: `None` when the stream reflects the snapshot. Otherwise a
+    ///   dictionary with `reflects`, the epoch its stored output reflects,
+    ///   and `reason`: `"failed"` (with `kind`, `message` and the failed
+    ///   `windows`), `"rejected"` (with the `reader` that rejected it and a
+    ///   `message`), `"held"` (with `by`, the failed instances upstream), or
+    ///   `"refreshing"` for an asynchronous instance whose refresh has not
+    ///   been applied.
+    ///
+    /// Raises `NotFound` for a name no stream has.
     #[pyo3(signature = (streams=None))]
     fn describe<'py>(
         &self,
@@ -492,6 +590,8 @@ impl Snapshot {
         Ok(result)
     }
 
+    /// The plan active at the snapshot, as plan JSON: a dictionary of
+    /// `templates`, `instances` and `bindings`.
     fn plan<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         json(
             py,
@@ -504,6 +604,14 @@ impl Snapshot {
         )
     }
 
+    /// Where each stream may differ between epoch `epoch` and the
+    /// snapshot.
+    ///
+    /// Returns a dictionary from stream name to a list of `(start, end)`
+    /// spans, `None` marking an open side, that holds every reading that
+    /// differs. It is exact for a few changes, and otherwise a few intervals
+    /// that cover them. Streams that did not change are left out.
+    /// `streams=None` asks about every stream.
     #[pyo3(signature = (epoch, streams=None))]
     fn changed_since<'py>(
         &self,
@@ -525,6 +633,16 @@ impl Snapshot {
         Ok(result)
     }
 
+    /// Every version of each stream in the range that the snapshot can
+    /// see.
+    ///
+    /// Returns `Batches` with the columns of `read`, then `since`, the epoch
+    /// that wrote the version, and `until`, the epoch that ended it, null
+    /// for a version current at the snapshot. Rows are ordered by stream
+    /// name, time and `since`. With `after`, only the versions that began
+    /// or ended after that epoch: applied to a copy that holds every version
+    /// through `after`, they bring it to the snapshot. `streams=None` reads
+    /// every stream.
     #[pyo3(signature = (streams=None, *, start=None, end=None, after=None))]
     fn versions(
         &self,
@@ -541,6 +659,42 @@ impl Snapshot {
             .map_err(error)
     }
 
+    /// The change feed from epoch `after` through the snapshot.
+    ///
+    /// Returns `Batches` with the columns of `read`, then `since`, the epoch
+    /// that wrote the version, `epoch`, the epoch the change was published
+    /// in, `ordinal`, its place among that epoch's changes from 0, and
+    /// `weight`: 1 for a version that began, -1 for one that ended. Rows are
+    /// ordered by `epoch` and `ordinal`. Within an epoch they run by stream,
+    /// in the order the streams were created, then by time, with a key's
+    /// old value before its new one.
+    ///
+    /// `skip` passes over that many of epoch `after + 1`'s changes, so
+    /// `changes(e - 1, skip=k + 1)` resumes after change `k` of epoch `e`.
+    /// `limit` returns at most that many rows. The stream reads storage a
+    /// page at a time, so taking only the first rows reads only those.
+    ///
+    /// Raises `Refused` when `after` is after the snapshot or before the
+    /// retention point.
+    #[pyo3(signature = (after, *, skip=0, limit=None))]
+    fn changes(
+        &self,
+        py: Python<'_>,
+        after: u64,
+        skip: u64,
+        limit: Option<u64>,
+    ) -> PyResult<arrow::Batches> {
+        py.detach(|| self.inner.changes(after, skip, limit))
+            .map(arrow::Batches::new)
+            .map_err(error)
+    }
+
+    /// The rows the plan tables have held that the snapshot can see.
+    ///
+    /// Returns a dictionary of `templates`, `instances` and `bindings`, each
+    /// row with the fields of plan JSON plus `since` and `until` epochs,
+    /// `until` being `None` for a row active at the snapshot. With `after`,
+    /// only the rows that began or ended after that epoch.
     #[pyo3(signature = (after=None))]
     fn plan_versions<'py>(
         &self,
