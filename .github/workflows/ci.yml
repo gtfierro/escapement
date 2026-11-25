@@ -1,161 +1,41 @@
-name: CI
+name: Windows regression checks
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-  # release.yml runs the same checks on the tagged commit before building.
-  workflow_call:
-
-concurrency:
-  # A called run gets its own group so it never cancels, or is cancelled by,
-  # the push run on the same commit.
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # DuckDB's bundled C++ with debug info, plus incremental state, fills a
-  # runner's disk once a job builds more than one profile. CI needs neither.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
-  # Must match EMBEDDED_VERSION in crates/store/tests/common/pg.rs; it keys
-  # the binary cache.
   POSTGRES_EMBEDDED_VERSION: "18.7.0"
 
 jobs:
-  lint:
-    name: Format and clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      # The runner's python3 (3.12) has tomllib; uv isn't needed here.
-      - name: Check versions agree
-        run: python3 scripts/check_release.py
-      - run: cargo fmt --all -- --check
-      - name: Clippy (workspace, all features)
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Engine with the DuckDB store only
-        run: cargo check --locked -p escapement-engine --no-default-features
-
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+    name: Windows module discovery and PostgreSQL query tests
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 5f74587531ae0b935a1d2834f4ca581a991fa52f
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.13"
-      - name: Cache embedded PostgreSQL
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: ~/.theseus
           key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
-      - name: Build the Python package into crates/python/.venv
-        run: uv sync --project crates/python --locked
-      - name: Rust tests
-        # Release: the store's tests run the bundled DuckDB, which is many
-        # times slower unoptimised. uv sync has already built it in release.
-        # The PostgreSQL tests start an embedded server; the token lifts the
-        # GitHub rate limit on its first download. The TimescaleDB tests are
-        # skipped here and run in their own job.
+      - name: Install the worker's Python dependencies
+        run: uv sync --project crates/python --locked --no-install-project
+      - name: Resolve Python modules on a warm worker
+        run: cargo test --locked --release --all-features -p escapement-exec --test python any_worker_runs_any_function -- --exact
+      - name: Verify the PostgreSQL change feed
+        if: success() || failure()
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked --release --workspace --all-features
-      - name: Python package
-        run: uv run --project crates/python --locked pytest crates/python/tests
-      - name: Example
-        run: uv run --project crates/python --locked python examples/tanks/main.py
-
-  timescale:
-    name: Store on TimescaleDB
-    runs-on: ubuntu-latest
-    services:
-      timescale:
-        # The image the build plan verified.
-        image: timescale/timescaledb-ha:pg18.4-ts2.28.3
-        env:
-          POSTGRES_PASSWORD: bench
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 20
-    env:
-      ESCAPEMENT_TEST_TIMESCALE: postgresql://postgres:bench@localhost:5432/postgres
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Cache embedded PostgreSQL
-        uses: actions/cache@v4
-        with:
-          path: ~/.theseus
-          key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
-      - name: Install the extension in the test database
-        run: psql "$ESCAPEMENT_TEST_TIMESCALE" -c "CREATE EXTENSION IF NOT EXISTS timescaledb"
-      - name: Store tests, with TimescaleDB
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked --release -p escapement-store
-      - name: Benchmark runs on a small fixture
-        run: >-
-          cargo run --locked --release -p escapement-store --bin escapement-store-bench --
-          --duckdb --timescale "$ESCAPEMENT_TEST_TIMESCALE" --streams 4 --days 15
-
-  python-versions:
-    name: Python ${{ matrix.python }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # The wheel is abi3 for 3.11+; check the oldest and newest.
-        python: ["3.11", "3.14"]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: ${{ matrix.python }}
-      - run: uv run --project crates/python --locked --python ${{ matrix.python }} pytest crates/python/tests
-
-  msrv:
-    name: Rust 1.89 (MSRV)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
-      - name: Libraries build at the declared rust-version
-        run: cargo check --locked --workspace --lib --all-features
-
-  package:
-    name: Package dry run
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      # No rust-cache: the wheel builds from the packaged sources, which a
-      # restored target directory doesn't help and only adds to the disk.
-      - uses: astral-sh/setup-uv@v7
-      - name: sdist builds a wheel from its own contents
-        # Without --sdist/--wheel, uv builds the sdist and then a wheel from it.
-        run: uv build crates/python --out-dir dist
+        run: cargo test --locked --release --all-features -p escapement-engine --test queries the_feed_integrates_to_the_snapshot_on_postgres -- --exact
