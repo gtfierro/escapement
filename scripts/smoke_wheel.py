@@ -7,6 +7,7 @@ loads, DuckDB persists, and the worker pool starts with this interpreter on
 this platform.
 """
 
+from datetime import timedelta
 from hashlib import sha256
 import pathlib
 import sys
@@ -59,6 +60,7 @@ def readings(*rows):
 
 def mean(snapshot):
     table = pa.RecordBatchReader.from_stream(snapshot.read([MEAN])).read_all()
+    assert table["time"][0].as_py().utcoffset() == timedelta(0)
     return table["number"].to_pylist()
 
 

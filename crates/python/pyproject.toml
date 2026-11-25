@@ -6,7 +6,11 @@ readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["polars>=1.30,<2", "pyarrow>=20,<24"]
+dependencies = [
+    "polars>=1.30,<2",
+    "pyarrow>=20,<24",
+    "tzdata",
+]
 
 [build-system]
 requires = ["maturin>=1.15,<2"]

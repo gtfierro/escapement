@@ -8,6 +8,9 @@ release notes.
 
 ## Unreleased
 
+- Include `tzdata` so PyArrow can convert UTC timestamps on systems without a time zone database.
+- Run the Windows Python suite against the release wheel while the Rust suite builds.
+
 ## 0.1.1
 
 The first published `escapement-db` release includes the epoch engine described
