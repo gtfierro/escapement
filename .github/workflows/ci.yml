@@ -1,41 +1,31 @@
-name: Windows regression checks
+name: Windows wheel test without rebuilding
 
 on: workflow_dispatch
 
 permissions:
+  actions: read
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_INCREMENTAL: "0"
-  POSTGRES_EMBEDDED_VERSION: "18.7.0"
 
 jobs:
   test:
-    name: Windows module discovery and PostgreSQL query tests
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: 5f74587531ae0b935a1d2834f4ca581a991fa52f
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          ref: v0.1.1
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-wheel-windows-x64
+          path: dist
+          run-id: 45664189115
+          github-token: ${{ github.token }}
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
           python-version: "3.13"
-      - uses: actions/cache@v4
-        with:
-          path: ~/.theseus
-          key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
-      - name: Install the worker's Python dependencies
-        run: uv sync --project crates/python --locked --no-install-project
-      - name: Resolve Python modules on a warm worker
-        run: cargo test --locked --release --all-features -p escapement-exec --test python any_worker_runs_any_function -- --exact
-      - name: Verify the PostgreSQL change feed
-        if: success() || failure()
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked --release --all-features -p escapement-engine --test queries the_feed_integrates_to_the_snapshot_on_postgres -- --exact
+      - name: Run the Windows Python suite against the release wheel
+        shell: bash
+        run: |
+          uv sync --project crates/python --locked --no-install-project
+          uv pip install --python crates/python/.venv/Scripts/python.exe --no-deps dist/*.whl
+          uv run --project crates/python --no-sync pytest crates/python/tests
+          uv run --project crates/python --no-sync python examples/tanks/main.py
