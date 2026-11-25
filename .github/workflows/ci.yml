@@ -26,6 +26,6 @@ jobs:
         shell: bash
         run: |
           uv sync --project crates/python --locked --no-install-project
-          uv pip install --python crates/python/.venv/Scripts/python.exe --no-deps dist/*.whl
+          uv pip install --python crates/python/.venv/Scripts/python.exe --no-deps dist/*.whl tzdata
           uv run --project crates/python --no-sync pytest crates/python/tests
           uv run --project crates/python --no-sync python examples/tanks/main.py
