@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-bindings"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrow-array",
  "escapement-engine",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-exec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -745,14 +745,14 @@ dependencies = [
 
 [[package]]
 name = "escapement-geometry"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "escapement-plan"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escapement-geometry",
  "escapement-plan",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-repair"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrow-array",
  "escapement-exec",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-series"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "duckdb",
  "escapement-series",
