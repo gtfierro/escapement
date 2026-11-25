@@ -5,8 +5,13 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # release.yml runs the same checks on the tagged commit before building.
+  # release.yml runs these checks alongside the tagged builds.
   workflow_call:
+    inputs:
+      test-release-artifacts:
+        description: The release workflow tests the Windows wheel and builds the source archive.
+        type: boolean
+        default: false
 
 concurrency:
   # A called run gets its own group so it never cancels, or is cancelled by,
@@ -50,6 +55,8 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      TEST_WINDOWS_WHEEL: ${{ inputs.test-release-artifacts && matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +65,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
@@ -67,11 +76,13 @@ jobs:
         with:
           path: ~/.theseus
           key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
-      - name: Build the Python package into crates/python/.venv
-        run: uv sync --project crates/python --locked
+      - name: Set up the Python test environment
+        # For a release the Rust tests only need dependencies in this venv.
+        # The parallel Windows wheel job runs the Python tests on its artifact.
+        run: uv sync --project crates/python --locked ${{ env.TEST_WINDOWS_WHEEL == 'true' && '--no-install-project' || '' }}
       - name: Rust tests
         # Release: the store's tests run the bundled DuckDB, which is many
-        # times slower unoptimised. uv sync has already built it in release.
+        # times slower unoptimised.
         # The PostgreSQL tests start an embedded server; the token lifts the
         # GitHub rate limit on its first download. The TimescaleDB tests are
         # skipped here and run in their own job.
@@ -79,8 +90,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --locked --release --workspace --all-features
       - name: Python package
+        if: env.TEST_WINDOWS_WHEEL != 'true'
         run: uv run --project crates/python --locked pytest crates/python/tests
       - name: Example
+        if: env.TEST_WINDOWS_WHEEL != 'true'
         run: uv run --project crates/python --locked python examples/tanks/main.py
 
   timescale:
@@ -149,6 +162,7 @@ jobs:
 
   package:
     name: Package dry run
+    if: ${{ !inputs.test-release-artifacts }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

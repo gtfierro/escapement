@@ -54,6 +54,8 @@ jobs:
     # A push to main already runs CI. Manual dry runs exercise the release artifacts.
     if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
+    with:
+      test-release-artifacts: true
 
   wheels:
     name: Wheel (${{ matrix.name }})
@@ -110,6 +112,18 @@ jobs:
             --release --locked --compatibility pypi
             --manifest-path crates/python/Cargo.toml --out dist
             -i ${{ runner.os == 'Linux' && 'python3.11' || 'python' }}
+      - uses: astral-sh/setup-uv@v7
+        if: matrix.name == 'windows-x64'
+        with:
+          python-version: "3.13"
+      - name: Run the Windows Python suite against the release wheel
+        if: matrix.name == 'windows-x64'
+        shell: bash
+        run: |
+          uv sync --project crates/python --locked --no-install-project
+          uv pip install --python crates/python/.venv/Scripts/python.exe --no-deps dist/*.whl
+          uv run --project crates/python --no-sync pytest crates/python/tests
+          uv run --project crates/python --no-sync python examples/tanks/main.py
       - uses: actions/upload-artifact@v6
         with:
           name: dist-wheel-${{ matrix.name }}
