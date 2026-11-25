@@ -27,6 +27,8 @@ pub struct Refreshed {
 /// pinned epoch and definition from its checkpoint, and discards any
 /// other. Returns once every dirty window is staged, or the function has
 /// failed, in which case what was staged is discarded.
+/// A refresh whose pinned definition has since been replaced can stop
+/// without submitting an epoch.
 ///
 /// Nothing is done for an instance with no record, which is current, or
 /// that is synchronous at `pinned`; one
@@ -93,6 +95,14 @@ pub fn refresh(
     }
 
     let definition = plan.digest(instance).unwrap_or_default();
+    let replaced =
+        |current| -> Result<bool> {
+            Ok(current != pinned
+                && store.plan(current)?.digest(instance).as_ref() != Some(&definition))
+        };
+    if replaced(published)? {
+        return nothing(Status::Current);
+    }
     let apply = Some(Refresh::Apply(instance.clone()));
     let stage = match staged {
         Some(s) if s.pinned == pinned && s.definition == definition => {
@@ -105,7 +115,7 @@ pub fn refresh(
             let rows = readings_rows(&store.staged(instance)?)?;
             Stage {
                 pinned,
-                definition,
+                definition: definition.clone(),
                 finished: s.finished.hull().map_or(UNBOUNDED_START, |h| h.end),
                 region: s.region,
                 resume: Some(rows),
@@ -117,7 +127,7 @@ pub fn refresh(
             }
             Stage {
                 pinned,
-                definition,
+                definition: definition.clone(),
                 finished: UNBOUNDED_START,
                 region: IntervalSet::new(),
                 resume: None,
@@ -177,7 +187,21 @@ pub fn refresh(
         record.reflects,
         record.definition.clone(),
     )?;
-    let (report, error) = work.refresh(stage)?;
+    let outcome = work.refresh(stage);
+    if let Err(Error::Store(escapement_series::Error::Invalid(_))) = &outcome
+        && replaced(store.published()?)?
+    {
+        // Activation can replace the outputs while the refresh is staging rows.
+        if store
+            .staging()?
+            .get(instance)
+            .is_some_and(|s| s.pinned == pinned && s.definition == definition)
+        {
+            store.discard(instance)?;
+        }
+        return nothing(Status::Current);
+    }
+    let (report, error) = outcome?;
     let request = match error {
         None => apply,
         Some(error) => {

@@ -606,6 +606,30 @@ fn a_redefinition_between_refresh_and_application_discards_it() {
     case.agrees();
 }
 
+#[test]
+fn a_refresh_skips_a_pinned_definition_with_replaced_outputs() {
+    let mut plan = Plan::default();
+    let mut definition = template(false);
+    definition.freshness = Freshness::Asynchronous;
+    plan.templates.insert("avg".into(), definition);
+    let avg = add(&mut plan, "avg", "renamed", &["src:0"]);
+    let mut case = Case::new(plan.clone(), &every_five(&[0]));
+    let pinned = case.store.published().unwrap();
+
+    plan.instances
+        .get_mut(&avg)
+        .unwrap()
+        .outputs
+        .insert("p".into(), "new-output".into());
+    case.activate(plan, &[]);
+    let stale = refresh(&case.store, &case.functions, &case.settings, &avg, pinned).unwrap();
+    assert!(stale.request.is_none());
+    assert!(case.store.staging().unwrap().is_empty());
+
+    case.refresh(&avg);
+    case.agrees();
+}
+
 /// A refresh that fails records the failure in an epoch of its own, and is
 /// tried again as a synchronous instance would be: when a failed window's
 /// input changes, or on request.

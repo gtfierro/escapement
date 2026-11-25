@@ -8,9 +8,18 @@ release notes.
 
 ## Unreleased
 
+## 0.1.1
+
+The first published `escapement-db` release includes the epoch engine described
+in 0.1.0 below.
+
+- Stop an asynchronous refresh when its pinned definition has been superseded.
+  Renaming an output during a refresh now lets the worker move on to the new
+  definition without staging rows for the old stream.
+
 ## 0.1.0
 
-The first release of `escapement-db`, the epoch engine's Python package.
+The initial release candidate for `escapement-db`, the epoch engine's Python package.
 
 - Atomic epochs. Writes are admitted to a durable inbox, and each epoch
   applies a prefix of them and publishes the source changes and every derived

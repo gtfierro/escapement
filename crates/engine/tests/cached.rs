@@ -111,6 +111,52 @@ fn live_writes_advance_during_refresh_and_downstream_publishes_with_it() {
 }
 
 #[test]
+fn an_output_rename_during_a_refresh_keeps_the_refresher_running() {
+    let backend = Backend::duckdb();
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let mut executors = executors(&Raising::default());
+    executors.refresh = Arc::new(Gate {
+        inner: executors.refresh,
+        first: Mutex::new(Some((entered, resume))),
+    });
+    let engine = Engine::open(backend.store(), executors, settings(true)).unwrap();
+    install(&engine);
+
+    let mut renamed = graph("sum");
+    let instance = InstanceId::new("async", "model");
+    renamed
+        .instances
+        .get_mut(&instance)
+        .unwrap()
+        .outputs
+        .insert("p".into(), "renamed".into());
+    renamed.bindings = renamed
+        .bindings
+        .into_iter()
+        .map(|mut binding| {
+            if binding.stream == "model" {
+                binding.stream = "renamed".into();
+            }
+            binding
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let refreshing = scope.spawn(|| engine.refresh_once());
+        waiting.recv_timeout(WAIT).unwrap();
+        activate(&engine, "rename", renamed);
+        engine.step().unwrap();
+        release.send(()).unwrap();
+        assert!(refreshing.join().unwrap().unwrap().is_some());
+    });
+    engine.step().unwrap();
+    assert_eq!(numbers_of(&engine.snapshot(), "renamed"), vec![(0, 10.0)]);
+    assert!(engine.status().refresh_fault.is_none());
+    assert!(numbers_of(&engine.snapshot(), "model").is_empty());
+    engine.close(true).unwrap();
+}
+
+#[test]
 fn redefinition_supersedes_a_queued_run_and_retains_the_previous_publication() {
     let mut backend = Backend::duckdb();
     let engine = open(&backend, &Raising::default());
