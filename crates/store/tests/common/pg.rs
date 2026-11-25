@@ -7,6 +7,7 @@ use postgres::{Client, NoTls};
 use postgresql_embedded::{VersionReq, blocking::PostgreSQL};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 /// The embedded server's version, exact so a cached install is used offline.
 /// The root package's tests use the same one.
@@ -42,6 +43,8 @@ pub fn postgres() -> Arc<Server> {
         Err(_) => {
             let settings = postgresql_embedded::Settings {
                 version: VersionReq::parse(EMBEDDED_VERSION).unwrap(),
+                // initdb can exceed the default five seconds on busy CI runners.
+                timeout: Some(Duration::from_secs(30)),
                 ..Default::default()
             };
             let mut server = PostgreSQL::new(settings);

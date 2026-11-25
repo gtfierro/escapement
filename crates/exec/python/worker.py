@@ -128,6 +128,8 @@ def find(name):
 
 
 def resolve(header):
+    # A new file can leave its directory's cached mtime unchanged.
+    importlib.invalidate_caches()
     entries, payloads = [], []
     for asked in header["modules"]:
         name = asked["module"]
