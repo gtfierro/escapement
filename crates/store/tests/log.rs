@@ -99,6 +99,8 @@ fn duckdb_replays_readings_and_control_requests_after_reopen() {
     let mut fixture = Duck::new();
     let entries = [new_write(), entry(2)];
     fixture.store().append(&entries, &[], KEEP).unwrap();
+    // Release the store's file lock before opening a separate connection.
+    fixture.store = None;
     {
         let conn = duckdb::Connection::open(&fixture.path).unwrap();
         let mut query = conn
