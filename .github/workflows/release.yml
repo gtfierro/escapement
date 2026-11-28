@@ -1,6 +1,5 @@
-# Push a tag vX.Y.Z after its commit passes main CI. The release workflow
-# verifies that run, builds and tests the artifacts, then publishes
-# escapement-db to PyPI and attaches the artifacts to a GitHub release.
+# Push a tag vX.Y.Z after its commit starts main CI. Artifact builds and
+# main CI can run together. Publishing waits for both to pass.
 #
 # Run it by hand (workflow_dispatch) for a dry run: it builds and smoke-tests
 # every artifact and publishes nothing.
@@ -53,8 +52,10 @@ jobs:
   main-ci:
     name: Verify main CI for the release commit
     if: github.event_name == 'push'
-    needs: version
+    # Start waiting only after the artifacts are ready.
+    needs: [version, sdist, smoke]
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       actions: read
     steps:
@@ -64,19 +65,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
         run: |
-          if ! run_url=$(gh api --method GET \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-            -f branch=main -f event=push -f "head_sha=$RELEASE_COMMIT" -f per_page=1 |
-            jq -er --arg commit "$RELEASE_COMMIT" '
-              .workflow_runs[0] | select(
-                .head_sha == $commit and .head_branch == "main" and .event == "push"
-                and .status == "completed" and .conclusion == "success"
-              ) | .html_url
-            '); then
-            echo "::error::Release commit $RELEASE_COMMIT needs a successful main push CI run."
-            exit 1
-          fi
-          echo "Verified main CI for $RELEASE_COMMIT at $run_url"
+          waiting_run=
+          while true; do
+            if ! run=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f branch=main -f event=push -f "head_sha=$RELEASE_COMMIT" -f per_page=1 |
+              jq -er --arg commit "$RELEASE_COMMIT" '
+                .workflow_runs[0] | select(
+                  .head_sha == $commit and .head_branch == "main" and .event == "push"
+                  and .status and .html_url
+                ) | [.status, (.conclusion // "-"), .html_url] | @tsv
+              '); then
+              echo "::error::Could not verify a main push CI run for release commit $RELEASE_COMMIT."
+              exit 1
+            fi
+            IFS=$'\t' read -r status conclusion run_url <<< "$run"
+            if [[ "$status" == completed ]]; then
+              if [[ "$conclusion" == success ]]; then
+                echo "Verified main CI for $RELEASE_COMMIT at $run_url"
+                break
+              fi
+              echo "::error::Main CI for $RELEASE_COMMIT concluded $conclusion at $run_url."
+              exit 1
+            fi
+            if [[ "$waiting_run" != "$run_url" ]]; then
+              echo "Waiting for main CI for $RELEASE_COMMIT at $run_url"
+              waiting_run=$run_url
+            fi
+            sleep 30
+          done
 
   wheels:
     name: Wheel (${{ matrix.name }})
