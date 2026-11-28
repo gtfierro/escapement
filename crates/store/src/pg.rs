@@ -5,9 +5,9 @@ use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock,
-    mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
-    staging_row, stored_plan, template_row,
+    dated, encode_request, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
+    last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
+    seen_through, staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::{
     ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
@@ -143,7 +143,7 @@ fn tables(timescale: bool, options: &Options) -> String {
          -- row.
          CREATE TABLE log (seq BIGINT PRIMARY KEY, source TEXT COLLATE \"C\" NOT NULL,
                            request_id TEXT COLLATE \"C\" NOT NULL, digest TEXT NOT NULL,
-                           kind TEXT NOT NULL, payload JSON);
+                           kind TEXT NOT NULL, payload BYTEA);
          CREATE INDEX log_identity ON log (source, request_id);
          -- One row: the last request appended.
          CREATE TABLE log_state (accepted BIGINT NOT NULL);
@@ -217,7 +217,7 @@ impl PostgresStore {
     /// Connects to `url` and opens the store in `options.schema`, or in the
     /// connection's current schema, creating the schema and the tables if
     /// needed. Refuses a schema another engine owns, one that holds other
-    /// tables named `readings`, or a store of another layout version.
+    /// tables named `readings`, or a store with an unsupported layout version.
     pub fn open(url: &str, options: &Options) -> Result<Self> {
         let mut client = Client::connect(url, NoTls).map_err(Error::backend)?;
         let schema = match &options.schema {
@@ -1567,7 +1567,7 @@ impl Store for PostgresStore {
     fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
         let encoded = entries
             .iter()
-            .map(|e| e.request.encode())
+            .map(|e| encode_request(&e.request))
             .collect::<Result<Vec<_>>>()?;
         let mut client = lock(&self.logger);
         let mut tx = client.transaction().map_err(Error::backend)?;
@@ -1586,7 +1586,7 @@ impl Store for PostgresStore {
         })?;
         let mut sequence = accepted;
         let insert = tx
-            .prepare("INSERT INTO log VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSON)")
+            .prepare("INSERT INTO log VALUES ($1, $2, $3, $4, $5, $6)")
             .map_err(Error::backend)?;
         for (e, payload) in entries.iter().zip(&encoded) {
             sequence += 1;
@@ -1626,13 +1626,14 @@ impl Store for PostgresStore {
             .reader()?
             .client()
             .query(
-                "SELECT seq, payload::TEXT FROM log \
-                 WHERE seq > $1 AND payload IS NOT NULL ORDER BY seq LIMIT $2",
+                "SELECT seq, kind, payload FROM log \
+                 WHERE seq > $1 AND payload IS NOT NULL \
+                 ORDER BY seq LIMIT $2",
                 &[&bigint(after)?, &crate::limit(limit)],
             )
             .map_err(Error::backend)?;
         rows.iter()
-            .map(|r| pending_row(r.get(0), r.get::<_, &str>(1)))
+            .map(|r| pending_row(r.get(0), r.get(1), r.get(2)))
             .collect()
     }
 

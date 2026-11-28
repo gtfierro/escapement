@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::fixture::{Raising, activate, delete, executors, numbers_of, put, sums, text, write};
+use common::fixture::{
+    Raising, activate, delete, executors, numbers_of, put, series, sums, text, write,
+};
 use common::{Backend, fixture, reference, settings, versions};
 use escapement_engine::{Engine, Error, Executors, RequestId, Snapshot};
 use escapement_exec::{Attempt, Executor, Run};
@@ -153,7 +155,9 @@ fn unified_log_replays_source_commands_and_derived_versions_without_execution() 
         .unwrap();
     let empty = write(&engine, "empty", vec![]);
     engine.step().unwrap();
-    let pending = write(&engine, "pending", vec![put("src", 5, 15.0)]);
+    // This reading used to land one Float64 step lower when the log replayed it.
+    let precise = f64::from_bits(0x47e2_ced3_1fff_ffff);
+    let pending = write(&engine, "pending", vec![put("src", 5, precise)]);
     let feed = versions(&engine.snapshot(), None, None);
     let epochs = engine.epochs(0, 10).unwrap();
     assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![], "{feed:?}");
@@ -170,15 +174,28 @@ fn unified_log_replays_source_commands_and_derived_versions_without_execution() 
     assert_eq!(engine.status().applied, empty.sequence);
     assert_eq!(engine.status().pending(), 1);
     assert_eq!(
-        write(&engine, "pending", vec![put("src", 5, 15.0)]),
+        write(&engine, "pending", vec![put("src", 5, precise)]),
         pending
     );
+    let lower = f64::from_bits(precise.to_bits() - 1);
+    assert!(matches!(
+        engine.write(
+            RequestId::new("probe", "pending"),
+            vec![],
+            vec![put("src", 5, lower)],
+        ),
+        Err(Error::Refused(_))
+    ));
     assert_eq!(versions(&engine.snapshot(), None, None), feed);
     assert_eq!(engine.epochs(0, 10).unwrap(), epochs);
     engine.close(false).unwrap();
     let engine = open(&backend);
     assert_eq!(engine.step().unwrap(), Some(4));
     assert_eq!(engine.epochs_of(&[pending]).unwrap(), [Some(4)]);
+    assert_eq!(
+        series(&engine.snapshot(), "src"),
+        [(4, Value::text("offline")), (5, Value::Number(precise))]
+    );
 }
 
 const PATH: &str = "ESCAPEMENT_ENGINE_RECOVERY_PATH";

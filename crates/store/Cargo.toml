@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 escapement-series = { path = "../series" }
+arrow-ipc = "=60.1.0"
 # The version the root package pins (DuckDB 2.0.0). It re-exports the Arrow
 # crate the series batches use.
 # `json`: the plan tables' JSON columns. Linked in, so DuckDB never

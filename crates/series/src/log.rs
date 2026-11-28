@@ -97,9 +97,8 @@ pub enum Request {
     Refresh(Refresh),
 }
 
-/// A request with the identity it was sent under and the digest of its
-/// [encoding](Request::encode), as [`Store::append`](crate::Store::append)
-/// takes it.
+/// A request with the identity it was sent under and its payload digest,
+/// as [`Store::append`](crate::Store::append) takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     /// Its identity.
@@ -415,10 +414,8 @@ impl Request {
         }
     }
 
-    /// The request as canonical JSON text: two requests have the same
-    /// encoding exactly when they ask for the same thing, so a digest of it
-    /// tells a resent request from another. Refuses a number that is not
-    /// finite.
+    /// The request as canonical JSON text. The inbox uses this encoding for
+    /// control requests. Refuses a number that is not finite.
     pub fn encode(&self) -> Result<String> {
         let json = match self {
             Self::Write { deletes, rows } => object([(

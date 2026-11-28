@@ -8,6 +8,11 @@ release notes.
 
 ## Unreleased
 
+- The inbox stores reading writes as Arrow IPC to preserve their Float64
+  bits. Plan and control requests use JSON with round-trip float decoding.
+- This release opens layout 5 stores. Use a fresh store and copy published raw
+  readings through the Acquirium migration command when moving from layout 4.
+
 ## 0.1.2
 
 The first published `escapement-db` release includes the epoch engine described

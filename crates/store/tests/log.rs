@@ -8,19 +8,108 @@ mod common;
 
 use common::{Duck, Pg, postgres};
 use escapement_series::contract::Fixture;
-use escapement_series::{Changes, Entry, Publication, Request, RequestId, Sequence, Store};
+use escapement_series::{
+    Changes, Entry, Interval, Publication, Request, RequestId, Row, Sequence, Store, Value,
+};
 use escapement_store::Options;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const REQUESTS: u64 = 300;
 const KEEP: u64 = 50;
+const PRECISE: f64 = f64::from_bits(0x47e2_ced3_1fff_ffff);
+
+fn new_write() -> Entry {
+    Entry {
+        id: RequestId::new("writer", "arrow"),
+        digest: "new".into(),
+        request: Request::Write {
+            deletes: vec![("s".into(), Interval::ALL)],
+            rows: vec![
+                Row {
+                    stream: "s".into(),
+                    time: 1_704_488_271_000_000_000,
+                    value: Some(Value::Number(PRECISE)),
+                },
+                Row {
+                    stream: "s".into(),
+                    time: 2,
+                    value: Some(Value::Number(-0.0)),
+                },
+                Row {
+                    stream: "s".into(),
+                    time: 1,
+                    value: Some(Value::Text("fault · offline".into())),
+                },
+                Row {
+                    stream: "s".into(),
+                    time: 1,
+                    value: None,
+                },
+            ],
+        },
+    }
+}
+
+fn replay_and_clear(store: &dyn Store) {
+    let write = new_write();
+    let control = entry(2);
+    let pending = store.pending(0, 2).unwrap();
+    assert_eq!(pending, [(1, write.request), (2, control.request)]);
+    let Request::Write { rows, .. } = &pending[0].1 else {
+        panic!("expected an Arrow write");
+    };
+    assert!(
+        rows[1]
+            .value
+            .as_ref()
+            .unwrap()
+            .same_bits(&Value::Number(-0.0))
+    );
+
+    store
+        .publish(1, &Publication::new(&[], &Changes::new(0)).through(2))
+        .unwrap();
+    assert!(store.pending(0, 2).unwrap().is_empty());
+    // Receipt lookup still works after publication clears the payloads.
+    assert_eq!(
+        store.identities(&[write.id, control.id]).unwrap(),
+        [Some((1, write.digest)), Some((2, control.digest))]
+    );
+}
+
+#[test]
+fn duckdb_replays_readings_and_control_requests_after_reopen() {
+    let mut fixture = Duck::new();
+    fixture
+        .store()
+        .append(&[new_write(), entry(2)], &[], KEEP)
+        .unwrap();
+    fixture.reopen();
+    replay_and_clear(fixture.store());
+}
+
+#[test]
+fn postgres_replays_readings_and_control_requests_after_reopen() {
+    let mut fixture = Pg::new(postgres(), Options::default());
+    fixture
+        .store()
+        .append(&[new_write(), entry(2)], &[], KEEP)
+        .unwrap();
+    fixture.reopen();
+    replay_and_clear(fixture.store());
+}
 
 fn entry(i: u64) -> Entry {
     Entry {
         id: RequestId::new(format!("writer{}", i % 3), format!("r{i}")),
         digest: format!("d{i}"),
-        request: Request::Retry(BTreeSet::new()),
+        // Exercise both payload formats while appends and publications overlap.
+        request: if i % 2 == 0 {
+            Request::Retry(BTreeSet::new())
+        } else {
+            new_write().request
+        },
     }
 }
 

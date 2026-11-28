@@ -109,7 +109,7 @@ fn admission_refuses_what_would_fail() {
     let raising = Arc::new(AtomicBool::new(false));
     let engine = manual(store.clone(), &raising, |s| {
         s.max_request_rows = 3;
-        s.max_request_bytes = 1000;
+        s.max_request_bytes = 2048;
     });
     engine.activate(id("plan"), plan("0"), Vec::new()).unwrap();
     // Settled at admission, before any epoch: `out` is derived.
@@ -137,7 +137,7 @@ fn admission_refuses_what_would_fail() {
     let rows = (0..4).map(|t| put("src", t, 1.0)).collect();
     let why = refused(engine.write(id("w6"), vec![], rows));
     assert!(why.contains("rows"), "{why}");
-    let long = "s".repeat(1000);
+    let long = "s".repeat(2048);
     let why = refused(engine.write(id("w7"), vec![], vec![put(&long, 1, 1.0)]));
     assert!(why.contains("bytes"), "{why}");
     // Nothing refused was appended; a refused identity is free to use.

@@ -14,6 +14,7 @@ use escapement_plan::{Plan, sha256_hex};
 use escapement_series::{
     Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind, plan_streams,
 };
+use escapement_store::encode_request;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -236,9 +237,8 @@ impl Shared {
                 settings.max_request_rows
             )));
         }
-        let encoded = request
-            .encode()
-            .map_err(|e| Error::Refused(e.to_string()))?;
+        // Apply the size limit and calculate the retry digest on the stored format.
+        let encoded = encode_request(&request).map_err(|e| Error::Refused(e.to_string()))?;
         if encoded.len() > settings.max_request_bytes {
             return Err(Error::Refused(format!(
                 "a request of {} bytes, and the most is {}",
@@ -249,7 +249,7 @@ impl Shared {
         let bytes = encoded.len() + modules.iter().map(|m| m.bytes.len()).sum::<usize>();
         let entry = Entry {
             id,
-            digest: sha256_hex(encoded.as_bytes()),
+            digest: sha256_hex(&encoded),
             request,
         };
         let ticket = {

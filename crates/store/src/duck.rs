@@ -4,9 +4,9 @@ use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
-    changed_sets, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each,
-    lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
-    staging_row, stored_plan, template_row,
+    changed_sets, dated, encode_request, epoch_columns, epoch_of, epoch_row, forgotten,
+    instance_row, last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
+    record_row, seen_through, staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
@@ -69,7 +69,7 @@ CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
 -- clear payloads, so the two never change the same row.
 CREATE TABLE log (seq BIGINT NOT NULL, source VARCHAR NOT NULL,
                        request_id VARCHAR NOT NULL, digest VARCHAR NOT NULL,
-                       kind VARCHAR NOT NULL, payload JSON);
+                       kind VARCHAR NOT NULL, payload BLOB);
 -- One row: the last request appended.
 CREATE TABLE log_state (accepted BIGINT NOT NULL);
 -- One row per published epoch: the requests it applied, whether it activated
@@ -362,7 +362,7 @@ fn batch(conn: &Connection, sql: &str, schema: SchemaRef) -> Result<RecordBatch>
 impl DuckStore {
     /// Opens the store in the DuckDB file at `path`, creating the file and
     /// the tables if needed. Refuses a file that holds other tables named
-    /// `readings`, or a store of another layout version.
+    /// `readings`, or a store with an unsupported layout version.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
         let conn = Connection::open(path).map_err(Error::backend)?;
         let file = (path != Path::new(":memory:"))
@@ -1450,7 +1450,7 @@ impl Store for DuckStore {
     fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
         let encoded = entries
             .iter()
-            .map(|e| e.request.encode())
+            .map(|e| encode_request(&e.request))
             .collect::<Result<Vec<_>>>()?;
         let mut conn = lock(&self.logger);
         let tx = conn.transaction().map_err(Error::backend)?;
@@ -1512,18 +1512,25 @@ impl Store for DuckStore {
         let conn = self.reader()?;
         let mut statement = conn
             .prepare(
-                "SELECT seq, payload::VARCHAR FROM log \
-                 WHERE seq > ? AND payload IS NOT NULL ORDER BY seq LIMIT ?",
+                "SELECT seq, kind, payload FROM log \
+                 WHERE seq > ? AND payload IS NOT NULL \
+                 ORDER BY seq LIMIT ?",
             )
             .map_err(Error::backend)?;
         let rows = statement
             .query_map(params![bigint(after)?, crate::limit(limit)], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
             })
             .map_err(Error::backend)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Error::backend)?;
-        rows.iter().map(|(s, p)| pending_row(*s, p)).collect()
+        rows.iter()
+            .map(|(s, kind, payload)| pending_row(*s, kind, payload))
+            .collect()
     }
 
     fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {

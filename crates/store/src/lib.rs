@@ -33,6 +33,7 @@ pub mod fixture;
 #[cfg(feature = "postgres")]
 mod pg;
 mod sql;
+mod write_ipc;
 
 pub use duck::DuckStore;
 #[cfg(feature = "postgres")]
@@ -49,9 +50,8 @@ use escapement_series::{
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The layout version this crate writes. Opening a store with another one is
-/// refused.
-pub const LAYOUT: i32 = 4;
+/// The layout version this crate reads and writes.
+pub const LAYOUT: i32 = 5;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -464,9 +464,28 @@ fn epoch_columns(record: &EpochRecord) -> Result<EpochColumns> {
     Ok((first, last, committed, report))
 }
 
-/// A pending request from its row.
-fn pending_row(sequence: i64, payload: &str) -> Result<(Sequence, Request)> {
-    Ok((epoch_of(sequence)?, Request::decode(payload)?))
+/// Encode a request as it will be stored in the inbox. The engine hashes
+/// these same bytes when deciding whether a request is a retry.
+pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
+    match request {
+        Request::Write { deletes, rows } => write_ipc::encode(deletes, rows),
+        _ => Ok(request.encode()?.into_bytes()),
+    }
+}
+
+fn pending_row(sequence: i64, kind: &str, payload: &[u8]) -> Result<(Sequence, Request)> {
+    // The request kind selects the codec for the payload.
+    let request = if kind == "write" {
+        write_ipc::decode(payload)?
+    } else {
+        Request::decode(std::str::from_utf8(payload).map_err(Error::backend)?)?
+    };
+    if request.kind() != kind {
+        return Err(Error::Invalid(format!(
+            "invalid payload for request {sequence}"
+        )));
+    }
+    Ok((epoch_of(sequence)?, request))
 }
 
 /// A row limit as a BIGINT; larger limits read everything anyway.
