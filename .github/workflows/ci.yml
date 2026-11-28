@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # release.yml runs these checks alongside the tagged builds.
+  # Reusable by workflows that test the Windows wheel separately.
   workflow_call:
     inputs:
       test-release-artifacts:
