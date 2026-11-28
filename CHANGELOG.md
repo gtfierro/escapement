@@ -8,8 +8,12 @@ release notes.
 
 ## Unreleased
 
+## 0.1.3
+
 - The inbox stores reading writes as Arrow IPC to preserve their Float64
   bits. Plan and control requests use JSON with round-trip float decoding.
+- Admission reuses the encoded payload for the size limit, retry digest,
+  and database write.
 - This release opens layout 5 stores. Use a fresh store and copy published raw
   readings through the Acquirium migration command when moving from layout 4.
 
