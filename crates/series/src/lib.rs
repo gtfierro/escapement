@@ -35,6 +35,7 @@ mod memory;
 mod store;
 mod types;
 pub mod view;
+mod write_ipc;
 
 #[cfg(feature = "contract")]
 pub mod contract;

@@ -15,6 +15,7 @@ use crate::types::{Epoch, Value};
 use escapement_geometry::{Interval, Time};
 use escapement_plan::{
     BindingRow, Canonical, InstanceId, InstanceRow, Json, Object, Plan, Rows, TemplateRow,
+    sha256_hex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,16 +98,62 @@ pub enum Request {
     Refresh(Refresh),
 }
 
-/// A request with the identity it was sent under and its payload digest,
+/// A request with the identity it was sent under and its encoded payload,
 /// as [`Store::append`](crate::Store::append) takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    /// Its identity.
-    pub id: RequestId,
-    /// The caller's digest of its encoding.
-    pub digest: String,
-    /// The request.
-    pub request: Request,
+    id: RequestId,
+    request: Request,
+    payload: Vec<u8>,
+    digest: String,
+}
+
+impl Entry {
+    /// Encode a request once, retaining the bytes and their retry digest.
+    pub fn new(id: RequestId, request: Request) -> Result<Self> {
+        let payload = match &request {
+            Request::Write { deletes, rows } => crate::write_ipc::encode(deletes, rows)?,
+            _ => request.encode()?.into_bytes(),
+        };
+        let digest = sha256_hex(&payload);
+        Ok(Self {
+            id,
+            request,
+            payload,
+            digest,
+        })
+    }
+
+    /// The identity of the request.
+    pub fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    /// The typed request for admission and the reference store.
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// The bytes stored in the inbox.
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// The SHA-256 digest of the stored bytes.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+impl Request {
+    /// Decode an inbox payload using the codec for its stored request kind.
+    pub fn decode_inbox(kind: &str, payload: &[u8]) -> Result<Self> {
+        if kind == "write" {
+            crate::write_ipc::decode(payload)
+        } else {
+            Self::decode(std::str::from_utf8(payload).map_err(Error::backend)?)
+        }
+    }
 }
 
 /// The bytes of one version of a module a plan names.

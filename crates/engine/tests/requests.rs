@@ -13,7 +13,7 @@ use escapement_plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use escapement_repair::testing::stored;
-use escapement_series::{MemoryStore, Store, Value};
+use escapement_series::{Entry, MemoryStore, Request, Store, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,6 +209,51 @@ fn a_resent_request_gets_its_receipt_while_its_identity_is_kept() {
     // Three requests later, the identity is forgotten: a new request.
     let again = engine.write(id("a"), vec![], one()).unwrap();
     assert_eq!(again, Receipt { sequence: 5 });
+}
+
+fn encoded_request_limits_and_retries(backend: Backend) {
+    let one = || vec![put("src", 1, 1.0)];
+    let bytes = Entry::new(
+        id("a"),
+        Request::Write {
+            deletes: vec![],
+            rows: one(),
+        },
+    )
+    .unwrap()
+    .payload()
+    .len();
+    let engine = backend.engine(Settings {
+        max_request_rows: 1,
+        max_request_bytes: bytes,
+        ..settings(true)
+    });
+    let first = engine.write(id("a"), vec![], one()).unwrap();
+    assert_eq!(engine.write(id("a"), vec![], one()).unwrap(), first);
+
+    let changed = f64::from_bits(1.0_f64.to_bits() + 1);
+    let why = refused(engine.write(id("a"), vec![], vec![put("src", 1, changed)]));
+    assert!(why.contains("another payload"), "{why}");
+    let why = refused(engine.write(id("rows"), vec![], vec![put("src", 1, 1.0); 2]));
+    assert!(why.contains("rows"), "{why}");
+    let why = refused(engine.write(id("bytes"), vec![], vec![put(&"s".repeat(bytes), 1, 1.0)]));
+    assert!(why.contains("bytes"), "{why}");
+    assert_eq!(engine.status().accepted, first.sequence);
+
+    engine.step().unwrap();
+    assert_eq!(engine.write(id("a"), vec![], one()).unwrap(), first);
+    engine.close(false).unwrap();
+}
+
+#[test]
+fn duckdb_enforces_encoded_request_limits_and_retry_identity() {
+    encoded_request_limits_and_retries(Backend::duckdb());
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_enforces_encoded_request_limits_and_retry_identity() {
+    encoded_request_limits_and_retries(Backend::postgres());
 }
 
 #[test]

@@ -1399,12 +1399,9 @@ pub fn publication_is_atomic(fresh: &Fresh) {
             }
             // And it applies requests.
             let entries: Vec<Entry> = (0..2)
-                .map(|i| Entry {
-                    id: identity(i),
-                    digest: format!("d{i}"),
-                    request: Request::Retry(Default::default()),
-                })
-                .collect();
+                .map(|i| Entry::new(identity(i), Request::Retry(Default::default())))
+                .collect::<crate::Result<_>>()
+                .map_err(fail)?;
             let accepted = store.append(&entries, &[], 0).map_err(fail)?;
             reference.append(&entries, &[], 0).map_err(fail)?;
             let publication = |changes| {
@@ -2147,10 +2144,6 @@ pub fn log_agrees_with_the_reference(fresh: &Fresh) {
         prop::collection::vec(log_step(), 1..12),
         |fixture, steps| {
             let reference = MemoryStore::new();
-            let digest = |r: &Request| {
-                r.encode()
-                    .map(|e| format!("{}:{}", e.len(), e.chars().take(16).collect::<String>()))
-            };
             for (n, step) in steps.iter().enumerate() {
                 let store = fixture.store();
                 match step {
@@ -2162,11 +2155,7 @@ pub fn log_agrees_with_the_reference(fresh: &Fresh) {
                         let entries: Vec<Entry> = entries
                             .iter()
                             .map(|(i, request)| {
-                                Ok(Entry {
-                                    id: identity(*i),
-                                    digest: digest(request).map_err(fail)?,
-                                    request: request.clone(),
-                                })
+                                Entry::new(identity(*i), request.clone()).map_err(fail)
                             })
                             .collect::<Checked<_>>()?;
                         let modules: Vec<Module> =

@@ -69,17 +69,19 @@ fn third() -> Vec<Op> {
 /// Three requests, appended after the first epoch. The second applies two.
 fn entries() -> Vec<Entry> {
     (0..3)
-        .map(|i| Entry {
-            id: RequestId::new("writer", format!("r{i}")),
-            digest: format!("d{i}"),
-            request: Request::Write {
-                deletes: vec![],
-                rows: vec![Row {
-                    stream: "s0".into(),
-                    time: i,
-                    value: Some(Value::Number(i as f64)),
-                }],
-            },
+        .map(|i| {
+            Entry::new(
+                RequestId::new("writer", format!("r{i}")),
+                Request::Write {
+                    deletes: vec![],
+                    rows: vec![Row {
+                        stream: "s0".into(),
+                        time: i,
+                        value: Some(Value::Number(i as f64)),
+                    }],
+                },
+            )
+            .unwrap()
         })
         .collect()
 }

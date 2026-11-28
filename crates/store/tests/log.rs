@@ -7,10 +7,10 @@
 mod common;
 
 use common::{Duck, Pg, postgres};
-use escapement_series::contract::Fixture;
 use escapement_series::{
     Changes, Entry, Interval, Publication, Request, RequestId, Row, Sequence, Store, Value,
 };
+use escapement_series::{contract::Fixture, plan::sha256_hex};
 use escapement_store::Options;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,34 +20,42 @@ const KEEP: u64 = 50;
 const PRECISE: f64 = f64::from_bits(0x47e2_ced3_1fff_ffff);
 
 fn new_write() -> Entry {
-    Entry {
-        id: RequestId::new("writer", "arrow"),
-        digest: "new".into(),
-        request: Request::Write {
-            deletes: vec![("s".into(), Interval::ALL)],
-            rows: vec![
-                Row {
-                    stream: "s".into(),
-                    time: 1_704_488_271_000_000_000,
-                    value: Some(Value::Number(PRECISE)),
-                },
-                Row {
-                    stream: "s".into(),
-                    time: 2,
-                    value: Some(Value::Number(-0.0)),
-                },
-                Row {
-                    stream: "s".into(),
-                    time: 1,
-                    value: Some(Value::Text("fault · offline".into())),
-                },
-                Row {
-                    stream: "s".into(),
-                    time: 1,
-                    value: None,
-                },
-            ],
-        },
+    Entry::new(RequestId::new("writer", "arrow"), write_request()).unwrap()
+}
+
+fn write_request() -> Request {
+    Request::Write {
+        deletes: vec![("s".into(), Interval::ALL)],
+        rows: vec![
+            Row {
+                stream: "s".into(),
+                time: 1_704_488_271_000_000_000,
+                value: Some(Value::Number(PRECISE)),
+            },
+            Row {
+                stream: "s".into(),
+                time: 2,
+                value: Some(Value::Number(-0.0)),
+            },
+            Row {
+                stream: "s".into(),
+                time: 1,
+                value: Some(Value::Text("fault · offline".into())),
+            },
+            Row {
+                stream: "s".into(),
+                time: 1,
+                value: None,
+            },
+        ],
+    }
+}
+
+fn check_stored_payloads(entries: &[Entry], stored: &[(String, Vec<u8>)]) {
+    assert_eq!(stored.len(), entries.len());
+    for (entry, (digest, payload)) in entries.iter().zip(stored) {
+        assert_eq!(payload, entry.payload());
+        assert_eq!(digest, &sha256_hex(payload));
     }
 }
 
@@ -55,7 +63,10 @@ fn replay_and_clear(store: &dyn Store) {
     let write = new_write();
     let control = entry(2);
     let pending = store.pending(0, 2).unwrap();
-    assert_eq!(pending, [(1, write.request), (2, control.request)]);
+    assert_eq!(
+        pending,
+        [(1, write.request().clone()), (2, control.request().clone())]
+    );
     let Request::Write { rows, .. } = &pending[0].1 else {
         panic!("expected an Arrow write");
     };
@@ -73,18 +84,33 @@ fn replay_and_clear(store: &dyn Store) {
     assert!(store.pending(0, 2).unwrap().is_empty());
     // Receipt lookup still works after publication clears the payloads.
     assert_eq!(
-        store.identities(&[write.id, control.id]).unwrap(),
-        [Some((1, write.digest)), Some((2, control.digest))]
+        store
+            .identities(&[write.id().clone(), control.id().clone()])
+            .unwrap(),
+        [
+            Some((1, write.digest().to_owned())),
+            Some((2, control.digest().to_owned()))
+        ]
     );
 }
 
 #[test]
 fn duckdb_replays_readings_and_control_requests_after_reopen() {
     let mut fixture = Duck::new();
-    fixture
-        .store()
-        .append(&[new_write(), entry(2)], &[], KEEP)
-        .unwrap();
+    let entries = [new_write(), entry(2)];
+    fixture.store().append(&entries, &[], KEEP).unwrap();
+    {
+        let conn = duckdb::Connection::open(&fixture.path).unwrap();
+        let mut query = conn
+            .prepare("SELECT digest, payload FROM log ORDER BY seq")
+            .unwrap();
+        let stored = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<duckdb::Result<Vec<_>>>()
+            .unwrap();
+        check_stored_payloads(&entries, &stored);
+    }
     fixture.reopen();
     replay_and_clear(fixture.store());
 }
@@ -92,25 +118,32 @@ fn duckdb_replays_readings_and_control_requests_after_reopen() {
 #[test]
 fn postgres_replays_readings_and_control_requests_after_reopen() {
     let mut fixture = Pg::new(postgres(), Options::default());
-    fixture
-        .store()
-        .append(&[new_write(), entry(2)], &[], KEEP)
-        .unwrap();
+    let entries = [new_write(), entry(2)];
+    fixture.store().append(&entries, &[], KEEP).unwrap();
+    let stored: Vec<_> = fixture
+        .client()
+        .query("SELECT digest, payload FROM log ORDER BY seq", &[])
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    check_stored_payloads(&entries, &stored);
     fixture.reopen();
     replay_and_clear(fixture.store());
 }
 
 fn entry(i: u64) -> Entry {
-    Entry {
-        id: RequestId::new(format!("writer{}", i % 3), format!("r{i}")),
-        digest: format!("d{i}"),
-        // Exercise both payload formats while appends and publications overlap.
-        request: if i % 2 == 0 {
-            Request::Retry(BTreeSet::new())
-        } else {
-            new_write().request
-        },
-    }
+    // Exercise both payload formats while appends and publications overlap.
+    let request = if i % 2 == 0 {
+        Request::Retry(BTreeSet::new())
+    } else {
+        write_request()
+    };
+    Entry::new(
+        RequestId::new(format!("writer{}", i % 3), format!("r{i}")),
+        request,
+    )
+    .unwrap()
 }
 
 fn concurrently(store: &dyn Store) {
@@ -159,7 +192,7 @@ fn concurrently(store: &dyn Store) {
     assert!(store.epochs_of(&all).unwrap().iter().all(Option::is_some));
     // The last `KEEP` identities are kept, and those forgotten are applied
     // ones more than `KEEP` back.
-    let ids: Vec<RequestId> = (0..REQUESTS).map(|i| entry(i).id).collect();
+    let ids: Vec<RequestId> = (0..REQUESTS).map(|i| entry(i).id().clone()).collect();
     let held = store.identities(&ids).unwrap();
     for (i, h) in held.iter().enumerate() {
         let sequence = i as u64 + 1;

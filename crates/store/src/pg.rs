@@ -5,9 +5,9 @@ use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    dated, encode_request, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
-    last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
-    seen_through, staging_row, stored_plan, template_row,
+    dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock,
+    mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
+    staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::{
     ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
@@ -1565,10 +1565,6 @@ impl Store for PostgresStore {
     }
 
     fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
-        let encoded = entries
-            .iter()
-            .map(|e| encode_request(&e.request))
-            .collect::<Result<Vec<_>>>()?;
         let mut client = lock(&self.logger);
         let mut tx = client.transaction().map_err(Error::backend)?;
         // Taken first, so that two appends cannot number from one point.
@@ -1579,7 +1575,7 @@ impl Store for PostgresStore {
             )
             .map_err(Error::backend)?;
         let (accepted, applied): (i64, i64) = (row.get(0), row.get(1));
-        let ids: Vec<RequestId> = entries.iter().map(|e| e.id.clone()).collect();
+        let ids: Vec<RequestId> = entries.iter().map(|e| e.id().clone()).collect();
         let held = identities_in(&mut tx, &ids)?;
         check_append(entries, |id| {
             ids.iter().zip(&held).any(|(i, h)| i == id && h.is_some())
@@ -1588,17 +1584,17 @@ impl Store for PostgresStore {
         let insert = tx
             .prepare("INSERT INTO log VALUES ($1, $2, $3, $4, $5, $6)")
             .map_err(Error::backend)?;
-        for (e, payload) in entries.iter().zip(&encoded) {
+        for e in entries {
             sequence += 1;
             tx.execute(
                 &insert,
                 &[
                     &sequence,
-                    &e.id.source,
-                    &e.id.id,
-                    &e.digest,
-                    &e.request.kind(),
-                    payload,
+                    &e.id().source,
+                    &e.id().id,
+                    &e.digest(),
+                    &e.request().kind(),
+                    &e.payload(),
                 ],
             )
             .map_err(Error::backend)?;

@@ -4,9 +4,9 @@ use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
-    changed_sets, dated, encode_request, epoch_columns, epoch_of, epoch_row, forgotten,
-    instance_row, last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
-    record_row, seen_through, staging_row, stored_plan, template_row,
+    changed_sets, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each,
+    lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
+    staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
@@ -1448,10 +1448,6 @@ impl Store for DuckStore {
     }
 
     fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
-        let encoded = entries
-            .iter()
-            .map(|e| encode_request(&e.request))
-            .collect::<Result<Vec<_>>>()?;
         let mut conn = lock(&self.logger);
         let tx = conn.transaction().map_err(Error::backend)?;
         let (accepted, applied): (i64, i64) = tx
@@ -1461,7 +1457,7 @@ impl Store for DuckStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(Error::backend)?;
-        let ids: Vec<RequestId> = entries.iter().map(|e| e.id.clone()).collect();
+        let ids: Vec<RequestId> = entries.iter().map(|e| e.id().clone()).collect();
         let held = identities_in(&tx, &ids)?;
         check_append(entries, |id| {
             ids.iter().zip(&held).any(|(i, h)| i == id && h.is_some())
@@ -1471,16 +1467,16 @@ impl Store for DuckStore {
             let mut insert = tx
                 .prepare("INSERT INTO log VALUES (?, ?, ?, ?, ?, ?)")
                 .map_err(Error::backend)?;
-            for (e, payload) in entries.iter().zip(&encoded) {
+            for e in entries {
                 sequence += 1;
                 insert
                     .execute(params![
                         sequence,
-                        e.id.source,
-                        e.id.id,
-                        e.digest,
-                        e.request.kind(),
-                        payload
+                        e.id().source,
+                        e.id().id,
+                        e.digest(),
+                        e.request().kind(),
+                        e.payload()
                     ])
                     .map_err(Error::backend)?;
             }

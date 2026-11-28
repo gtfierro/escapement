@@ -33,7 +33,6 @@ pub mod fixture;
 #[cfg(feature = "postgres")]
 mod pg;
 mod sql;
-mod write_ipc;
 
 pub use duck::DuckStore;
 #[cfg(feature = "postgres")]
@@ -464,22 +463,8 @@ fn epoch_columns(record: &EpochRecord) -> Result<EpochColumns> {
     Ok((first, last, committed, report))
 }
 
-/// Encode a request as it will be stored in the inbox. The engine hashes
-/// these same bytes when deciding whether a request is a retry.
-pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
-    match request {
-        Request::Write { deletes, rows } => write_ipc::encode(deletes, rows),
-        _ => Ok(request.encode()?.into_bytes()),
-    }
-}
-
 fn pending_row(sequence: i64, kind: &str, payload: &[u8]) -> Result<(Sequence, Request)> {
-    // The request kind selects the codec for the payload.
-    let request = if kind == "write" {
-        write_ipc::decode(payload)?
-    } else {
-        Request::decode(std::str::from_utf8(payload).map_err(Error::backend)?)?
-    };
+    let request = Request::decode_inbox(kind, payload)?;
     if request.kind() != kind {
         return Err(Error::Invalid(format!(
             "invalid payload for request {sequence}"

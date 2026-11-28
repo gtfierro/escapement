@@ -677,9 +677,9 @@ impl Store for MemoryStore {
             log.requests.insert(
                 log.accepted,
                 Logged {
-                    id: e.id.clone(),
-                    digest: e.digest.clone(),
-                    request: Some(e.request.clone()),
+                    id: e.id().clone(),
+                    digest: e.digest().to_owned(),
+                    request: Some(e.request().clone()),
                 },
             );
         }

@@ -325,7 +325,8 @@ pub trait Store: Send + Sync {
     fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>>;
 
     /// Appends `entries` in one transaction, numbered in order from the last
-    /// accepted sequence plus one, with `modules`. A module already held is
+    /// accepted sequence plus one, with `modules`. Uses each entry's
+    /// encoded payload and digest. A module already held is
     /// kept as it is. Then forgets the identities of applied requests more
     /// than `keep` sequences before the last accepted one. Refuses what
     /// [`check_append`] refuses, and appends nothing then. Returns the last

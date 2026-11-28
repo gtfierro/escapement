@@ -1,10 +1,11 @@
 //! Layout 5's Arrow IPC payload for a pending write.
 
+use crate::{Error, Interval, Request, Result, Row, Value};
+use arrow_array::builder::{Float64Builder, Int64Builder, StringBuilder};
+use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::{Array, RecordBatch, cast::AsArray};
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
-use duckdb::arrow::array::builder::{Float64Builder, Int64Builder, StringBuilder};
-use duckdb::arrow::array::{Array, AsArray};
-use duckdb::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
-use escapement_series::{Error, Interval, RecordBatch, Request, Result, Row, Value};
+use arrow_schema::{DataType, Field, Schema};
 use std::sync::Arc;
 
 fn schema() -> Schema {

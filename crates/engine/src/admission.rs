@@ -14,7 +14,6 @@ use escapement_plan::{Plan, sha256_hex};
 use escapement_series::{
     Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind, plan_streams,
 };
-use escapement_store::encode_request;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -238,20 +237,15 @@ impl Shared {
             )));
         }
         // Apply the size limit and calculate the retry digest on the stored format.
-        let encoded = encode_request(&request).map_err(|e| Error::Refused(e.to_string()))?;
-        if encoded.len() > settings.max_request_bytes {
+        let entry = Entry::new(id, request).map_err(|e| Error::Refused(e.to_string()))?;
+        let size = entry.payload().len();
+        if size > settings.max_request_bytes {
             return Err(Error::Refused(format!(
                 "a request of {} bytes, and the most is {}",
-                encoded.len(),
-                settings.max_request_bytes
+                size, settings.max_request_bytes
             )));
         }
-        let bytes = encoded.len() + modules.iter().map(|m| m.bytes.len()).sum::<usize>();
-        let entry = Entry {
-            id,
-            digest: sha256_hex(&encoded),
-            request,
-        };
+        let bytes = size + modules.iter().map(|m| m.bytes.len()).sum::<usize>();
         let ticket = {
             let mut queue = self.admission.queue();
             let ticket = queue.next;
@@ -317,7 +311,7 @@ impl Shared {
         if closing {
             return fail(tickets(), || Error::Closed);
         }
-        let ids: Vec<RequestId> = group.iter().map(|w| w.entry.id.clone()).collect();
+        let ids: Vec<RequestId> = group.iter().map(|w| w.entry.id().clone()).collect();
         // Only a leader takes the book, so it and `accepted` stay as read.
         let looked_up = store
             .identities(&ids)
@@ -346,35 +340,35 @@ impl Shared {
         let mut by_append: Vec<(u64, usize)> = Vec::new();
         for (w, known) in group.into_iter().zip(known) {
             if let Some((seq, digest)) = known {
-                let answer = if digest == w.entry.digest {
+                let answer = if digest == w.entry.digest() {
                     Ok(Receipt { sequence: seq })
                 } else {
-                    Err(reused(&w.entry.id))
+                    Err(reused(w.entry.id()))
                 };
                 answers.push((w.ticket, answer));
                 continue;
             }
-            if let Some(&index) = fresh.get(&w.entry.id) {
-                if entries[index].digest == w.entry.digest {
+            if let Some(&index) = fresh.get(w.entry.id()) {
+                if entries[index].digest() == w.entry.digest() {
                     by_append.push((w.ticket, index));
                 } else {
-                    answers.push((w.ticket, Err(reused(&w.entry.id))));
+                    answers.push((w.ticket, Err(reused(w.entry.id()))));
                 }
                 continue;
             }
             // The refresher's requests are the engine's own, one at a time:
             // a full inbox does not refuse them.
             let pending = accepted - applied + entries.len() as u64;
-            let refresh = matches!(w.entry.request, Request::Refresh(_));
+            let refresh = matches!(w.entry.request(), Request::Refresh(_));
             if !refresh && pending >= self.settings.max_pending {
                 answers.push((w.ticket, Err(Error::Capacity { pending })));
                 continue;
             }
             let loads = self.executors.loads_modules;
-            match book.settle(store, loads, &w.entry.request, &w.modules) {
+            match book.settle(store, loads, w.entry.request(), &w.modules) {
                 Ok(stored) => {
                     modules.extend(stored);
-                    fresh.insert(w.entry.id.clone(), entries.len());
+                    fresh.insert(w.entry.id().clone(), entries.len());
                     by_append.push((w.ticket, entries.len()));
                     entries.push(w.entry);
                 }
