@@ -148,8 +148,11 @@ def resolve(header):
 
 
 def load(name, digest):
-    """The module `name` at `digest`, run from the bytes the pool sent, under
-    its own name so that relative imports, pickling and tracebacks work."""
+    """Run the bytes the pool sent for `name` at `digest`.
+
+    Use the supplied filename for `__file__` and tracebacks, and register
+    the module under its own name for relative imports and pickling.
+    """
     version = versions.get(name)
     if version is None or version["digest"] != digest:
         raise RuntimeError(f"the pool did not send {name} at {digest}")
@@ -161,9 +164,12 @@ def load(name, digest):
         parent_module = (load(parent, versions[parent]["digest"]) if parent in versions
                          else importlib.import_module(parent))
     file = version["file"]
-    locations = [os.path.dirname(file)] if version["package"] else None
-    spec = importlib.util.spec_from_file_location(name, file,
-                                                  submodule_search_locations=locations)
+    # The pool already supplied source, so the filename can be a virtual label.
+    loader = importlib.machinery.SourceFileLoader(name, file)
+    spec = importlib.machinery.ModuleSpec(name, loader, origin=file, is_package=version["package"])
+    spec.has_location = True
+    if spec.submodule_search_locations is not None:
+        spec.submodule_search_locations.append(os.path.dirname(file))
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     try:

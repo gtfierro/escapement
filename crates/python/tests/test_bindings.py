@@ -519,17 +519,21 @@ def test_close_without_draining_wakes_a_waiter_and_keeps_the_request(tmp_path):
         assert table(later.read(["out"]))["number"].to_pylist() == [1.0, 2.0]
 
 
-def test_activation_captures_inline_module_bytes(tmp_path):
-    code = FUNCTIONS.encode()
+@pytest.mark.parametrize("entrypoint", ["activate_modules", "publish_catalog"])
+def test_activation_captures_inline_module_bytes(tmp_path, entrypoint):
+    file = "<generated>"
+    code = f"assert __file__ == {file!r}\n{FUNCTIONS}".encode()
     digest = sha256(code).hexdigest()
     name = "inline_calculations"
     plan = graph(name, digest, ("mean", "mean", MINUTE, ["probe"]))
-    module = (name, digest, str(tmp_path / "inline_calculations.py"), False, code)
+    module = (name, digest, file, False, code)
     with Engine.open(tmp_path / "inline.duckdb", module_paths=[]) as engine:
         engine.snapshot(after=engine.write("src", "seed", rows(("probe", 10, 21.0))))
-        receipt = engine.activate_modules("plan", plan, [module])
+        if entrypoint == "activate_modules":
+            receipt = engine.activate_modules("plan", plan, [module])
+        else:
+            receipt = engine.publish_catalog("plan", "one", plan, modules=[module])
         assert value(engine.snapshot(after=receipt), "mean") == 21.0
-    assert not (tmp_path / "inline_calculations.py").exists()
     with Engine.open(tmp_path / "inline.duckdb", module_paths=[]) as engine:
         reading = engine.write("src", "correct", rows(("probe", 10, 25.0)))
         assert value(engine.snapshot(after=reading), "mean") == 25.0

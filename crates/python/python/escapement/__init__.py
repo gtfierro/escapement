@@ -187,8 +187,10 @@ class Engine:
         """Admit a plan with durable module bytes supplied by its compiler.
 
         Each module is a tuple of its name, digest, file name, package flag,
-        and Python source bytes. Missing modules can still be captured from
-        the module paths. The engine verifies each digest before admission.
+        and Python source bytes. The file name is used for `__file__` and
+        tracebacks and can be a virtual label. Missing modules can still be
+        captured from the module paths. The engine verifies each digest before
+        admission.
         """
         text = _plan_text(plan)
         modules = self._activation_modules(text, modules)
