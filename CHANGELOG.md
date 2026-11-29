@@ -10,8 +10,10 @@ release notes.
 
 - The inbox stores reading writes as Arrow IPC to preserve their Float64
   bits. Plan and control requests use JSON with round-trip float decoding.
-- This release opens layout 5 stores. Use a fresh store and copy published raw
-  readings through the Acquirium migration command when moving from layout 4.
+- Opening a layout 5 store upgrades it to layout 6 in place, preserving
+  published data and pending requests. Rolling back to v0.1.3 requires a
+  pre-upgrade backup. For layout 4, copy published raw readings into a fresh
+  store with the Acquirium migration command.
 
 ## 0.1.2
 

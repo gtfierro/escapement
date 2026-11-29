@@ -6,12 +6,14 @@
 
 mod common;
 
-use common::{Duck, Pg, postgres};
+use common::{Duck, Pg, all_versions, postgres, streams};
+use escapement_series::view::apply_and_publish;
 use escapement_series::{
-    Changes, Entry, Interval, Publication, Request, RequestId, Row, Sequence, Store, Value,
+    Changes, Entry, Interval, Op, Publication, Request, RequestId, Row, Sequence, Store, StreamId,
+    Value,
 };
 use escapement_series::{contract::Fixture, plan::sha256_hex};
-use escapement_store::Options;
+use escapement_store::{LAYOUT, Options};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -59,7 +61,27 @@ fn check_stored_payloads(entries: &[Entry], stored: &[(String, Vec<u8>)]) {
     }
 }
 
+fn queue_layout_5_requests(store: &dyn Store) -> [Entry; 2] {
+    apply_and_publish(
+        store,
+        &streams(1),
+        &[Op::Put {
+            stream: StreamId(0),
+            time: 1,
+            value: Value::Number(4.0),
+        }],
+    )
+    .unwrap();
+    let entries = [new_write(), entry(2)];
+    store.append(&entries, &[], KEEP).unwrap();
+    entries
+}
+
 fn replay_and_clear(store: &dyn Store) {
+    assert_eq!(store.published().unwrap(), 1);
+    let versions = all_versions(store);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].value, Value::Number(4.0));
     let write = new_write();
     let control = entry(2);
     let pending = store.pending(0, 2).unwrap();
@@ -79,7 +101,7 @@ fn replay_and_clear(store: &dyn Store) {
     );
 
     store
-        .publish(1, &Publication::new(&[], &Changes::new(0)).through(2))
+        .publish(2, &Publication::new(&[], &Changes::new(1)).through(2))
         .unwrap();
     assert!(store.pending(0, 2).unwrap().is_empty());
     // Receipt lookup still works after publication clears the payloads.
@@ -95,12 +117,16 @@ fn replay_and_clear(store: &dyn Store) {
 }
 
 #[test]
-fn duckdb_replays_readings_and_control_requests_after_reopen() {
+fn duckdb_replays_layout_5_requests_after_upgrade() {
     let mut fixture = Duck::new();
-    let entries = [new_write(), entry(2)];
-    fixture.store().append(&entries, &[], KEEP).unwrap();
+    let entries = queue_layout_5_requests(fixture.store());
+    // Layout 5 uses these same tables and encodings for ordinary writes and retries.
+    // Release the store's file lock before opening a separate connection.
+    fixture.store = None;
     {
         let conn = duckdb::Connection::open(&fixture.path).unwrap();
+        conn.execute("UPDATE store_state SET layout = 5", [])
+            .unwrap();
         let mut query = conn
             .prepare("SELECT digest, payload FROM log ORDER BY seq")
             .unwrap();
@@ -112,16 +138,27 @@ fn duckdb_replays_readings_and_control_requests_after_reopen() {
         check_stored_payloads(&entries, &stored);
     }
     fixture.reopen();
+    assert_eq!(
+        fixture
+            .duck()
+            .connection()
+            .unwrap()
+            .query_row("SELECT layout FROM store_state", [], |row| row
+                .get::<_, i32>(0))
+            .unwrap(),
+        LAYOUT
+    );
     replay_and_clear(fixture.store());
 }
 
 #[test]
-fn postgres_replays_readings_and_control_requests_after_reopen() {
+fn postgres_replays_layout_5_requests_after_upgrade() {
     let mut fixture = Pg::new(postgres(), Options::default());
-    let entries = [new_write(), entry(2)];
-    fixture.store().append(&entries, &[], KEEP).unwrap();
-    let stored: Vec<_> = fixture
-        .client()
+    let entries = queue_layout_5_requests(fixture.store());
+    let mut conn = fixture.client();
+    conn.execute("UPDATE store_state SET layout = 5", &[])
+        .unwrap();
+    let stored: Vec<_> = conn
         .query("SELECT digest, payload FROM log ORDER BY seq", &[])
         .unwrap()
         .iter()
@@ -129,6 +166,12 @@ fn postgres_replays_readings_and_control_requests_after_reopen() {
         .collect();
     check_stored_payloads(&entries, &stored);
     fixture.reopen();
+    assert_eq!(
+        conn.query_one("SELECT layout FROM store_state", &[])
+            .unwrap()
+            .get::<_, i32>(0),
+        LAYOUT
+    );
     replay_and_clear(fixture.store());
 }
 
