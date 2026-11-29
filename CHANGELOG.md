@@ -8,7 +8,7 @@ release notes.
 
 ## Unreleased
 
-## 0.2.0
+## 0.2.1
 
 - Publish application catalog revisions with readings or plan activations.
   Snapshots report the revision at their epoch.
@@ -17,7 +17,7 @@ release notes.
 - Admit grouped writes with one durable receipt. Their retry identities are kept
   until the caller acknowledges finalization.
 - Activate plans with supplied Python source bytes, including virtual filenames.
-- Escapement 0.2.0 requires a layout 6 store.
+- Escapement 0.2.1 requires a layout 6 store.
 
 ## 0.1.3
 
