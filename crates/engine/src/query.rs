@@ -329,7 +329,7 @@ impl Snapshot {
     /// The readings of each stream in the range, as of the snapshot, in
     /// batches read as they are taken.
     pub fn read(&self, read: &Read) -> Result<Batches> {
-        let lease = Leases::acquire(&self.leases, Some(self.epoch))?;
+        let lease = Leases::acquire(&self.leases, &*self.store, Some(self.epoch))?;
         self.readable()?;
         let streams = self.named(read.streams)?;
         let interval = read.range.interval();
@@ -406,7 +406,7 @@ impl Snapshot {
         epoch: Epoch,
         streams: Option<&[&str]>,
     ) -> Result<BTreeMap<String, IntervalSet>> {
-        let _lease = Leases::acquire(&self.leases, Some(epoch))?;
+        let _lease = Leases::acquire(&self.leases, &*self.store, Some(epoch))?;
         self.readable()?;
         if epoch > self.epoch {
             return Err(Error::Refused(format!(
@@ -436,7 +436,7 @@ impl Snapshot {
         range: Range,
         after: Option<Epoch>,
     ) -> Result<Batches> {
-        let lease = Leases::acquire(&self.leases, after)?;
+        let lease = Leases::acquire(&self.leases, &*self.store, after)?;
         escapement_series::check_versions(
             self.epoch,
             after,
@@ -475,7 +475,7 @@ impl Snapshot {
     /// at a time as the batches are taken, over windows of epochs that
     /// widen while they hold few changes.
     pub fn changes(&self, after: Epoch, skip: u64, limit: Option<u64>) -> Result<Batches> {
-        let lease = Leases::acquire(&self.leases, Some(after))?;
+        let lease = Leases::acquire(&self.leases, &*self.store, Some(after))?;
         escapement_series::check_feed(
             after,
             self.epoch,

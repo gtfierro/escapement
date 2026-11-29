@@ -140,6 +140,7 @@ impl Store for Faulty {
         self.inner.plan_versions(through, after)
     }
     fn prune(&self, before: Epoch) -> Result<()> {
+        self.check("prune")?;
         self.inner.prune(before)
     }
     fn maintenance(&self, epoch: Epoch) -> Result<Records> {

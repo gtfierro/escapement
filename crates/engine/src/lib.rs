@@ -240,7 +240,11 @@ impl Snapshot {
     /// Holds the epoch against pruning until this handle and its clones go away.
     pub fn pin(mut self) -> Result<Self> {
         if self.lease.is_none() {
-            self.lease = Some(Leases::acquire(&self.leases, Some(self.epoch))?);
+            self.lease = Some(Leases::acquire(
+                &self.leases,
+                &*self.store,
+                Some(self.epoch),
+            )?);
         }
         Ok(self)
     }
@@ -259,8 +263,6 @@ pub(crate) struct Shared {
     /// Held while an epoch is built.
     pub stepping: Mutex<()>,
     leases: Arc<Mutex<Leases>>,
-    /// Serializes retention decisions and the deletes they authorize.
-    pruning: Mutex<()>,
 }
 
 /// What the threads report and wait on.
@@ -369,7 +371,6 @@ impl Engine {
             ..State::default()
         };
         let admission = admission::Admission::open(&*store)?;
-        let leases = Arc::new(Mutex::new(Leases::new(state.status.retention)));
         let shared = Arc::new(Shared {
             store,
             executors,
@@ -378,8 +379,7 @@ impl Engine {
             state: Mutex::new(state),
             changed: Condvar::new(),
             stepping: Mutex::new(()),
-            leases,
-            pruning: Mutex::new(()),
+            leases: Arc::default(),
         });
         let mut engine = Self {
             shared,
@@ -600,39 +600,30 @@ impl Engine {
     /// Deletes the versions that ended at or before `before`, or at or
     /// before an earlier epoch the engine still needs: one a refresh reads
     /// or a staged refresh waits on, the epoch a record reflects, or an
-    /// epoch a reader has leased. Returns the retention point.
+    /// epoch a reader has leased. Returns the retention point once committed.
     pub fn prune(&self, before: Epoch) -> Result<Epoch> {
-        let _pruning = self
-            .shared
-            .pruning
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let store = &*self.shared.store;
-        let retention = {
-            // Held while the point is chosen and recorded, so that no
-            // refresh pins an earlier epoch meanwhile, and none after.
-            let mut state = self.shared.state();
-            let status = &mut state.status;
-            let mut point = before.min(status.published);
-            if let Some((_, pinned)) = &status.refreshing {
-                point = point.min(*pinned);
-            }
-            for staging in store.staging()?.values() {
-                point = point.min(staging.pinned);
-            }
-            for record in store.maintenance(status.published)?.values() {
-                point = point.min(record.reflects);
-            }
-            let mut leases = Leases::lock(&self.shared.leases);
-            if let Some(oldest) = leases.oldest() {
-                point = point.min(oldest);
-            }
-            status.retention = status.retention.max(point);
-            leases.retention = status.retention;
-            status.retention
-        };
-        // Reads before the point are refused from here on: delete them.
+        // Hold state and the lease registry through the commit so neither
+        // a refresh nor a reader can pin earlier history once chosen for pruning.
+        let mut state = self.shared.state();
+        let status = &mut state.status;
+        let mut point = before.min(status.published);
+        if let Some((_, pinned)) = &status.refreshing {
+            point = point.min(*pinned);
+        }
+        for staging in store.staging()?.values() {
+            point = point.min(staging.pinned);
+        }
+        for record in store.maintenance(status.published)?.values() {
+            point = point.min(record.reflects);
+        }
+        let leases = Leases::lock(&self.shared.leases);
+        if let Some(oldest) = leases.oldest() {
+            point = point.min(oldest);
+        }
+        let retention = status.retention.max(point);
         store.prune(retention)?;
+        status.retention = retention;
         Ok(retention)
     }
 

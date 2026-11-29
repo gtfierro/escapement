@@ -9,12 +9,35 @@ use common::{Backend, fixture, reference, settings, versions};
 use escapement_engine::{Engine, Error, Executors, RequestId, Snapshot};
 use escapement_exec::{Attempt, Executor, Run};
 use escapement_geometry::Interval;
-use escapement_series::Value;
+use escapement_series::{MemoryStore, Store, Value};
 use escapement_store::{DuckStore, Options};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[test]
+fn failed_prune_preserves_snapshots_and_allows_a_retry() {
+    let store = common::faulty::Faulty::new(Arc::new(MemoryStore::new()));
+    let engine = Engine::open(store.clone(), reference(), settings(true)).unwrap();
+    write(&engine, "initial", vec![put("a", 10, 1.0)]);
+    engine.step().unwrap();
+    let first = engine.snapshot();
+    write(&engine, "corrected", vec![put("a", 10, 2.0)]);
+    engine.step().unwrap();
+    let head = engine.snapshot().epoch();
+
+    store.fail("prune", 1);
+    assert!(engine.prune(head).is_err());
+    assert_eq!(numbers_of(&first, "a"), [(10, 1.0)]);
+    assert_eq!(engine.status().retention, store.retention().unwrap());
+    let pinned = engine.pinned_snapshot(Some(first.epoch())).unwrap();
+    assert_eq!(engine.prune(head).unwrap(), first.epoch());
+    drop(pinned);
+
+    assert_eq!(engine.prune(head).unwrap(), head);
+    assert!(engine.snapshot_at(first.epoch()).is_err());
+}
 
 #[test]
 fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
