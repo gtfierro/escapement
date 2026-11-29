@@ -1593,7 +1593,7 @@ impl Store for PostgresStore {
                     &e.id().source,
                     &e.id().id,
                     &e.digest(),
-                    &e.request().kind(),
+                    &e.kind(),
                     &e.payload(),
                 ],
             )
@@ -1607,7 +1607,7 @@ impl Store for PostgresStore {
             .map_err(Error::backend)?;
         }
         tx.execute(
-            "DELETE FROM log WHERE seq <= $1",
+            "DELETE FROM log WHERE seq <= $1 AND kind <> 'group'",
             &[&forgotten(sequence, applied, keep)],
         )
         .map_err(Error::backend)?;
@@ -1615,6 +1615,14 @@ impl Store for PostgresStore {
             .map_err(Error::backend)?;
         tx.commit().map_err(Error::backend)?;
         epoch_of(sequence)
+    }
+
+    fn acknowledge_group(&self, id: &RequestId, sequence: Sequence) -> Result<()> {
+        lock(&self.logger).execute(
+            "UPDATE log SET kind = 'group_acknowledged' WHERE seq = $1 AND source = $2 AND request_id = $3 AND kind = 'group'",
+            &[&bigint(sequence)?, &id.source, &id.id],
+        ).map_err(Error::backend)?;
+        Ok(())
     }
 
     fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {

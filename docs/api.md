@@ -78,6 +78,25 @@ If given, `catalog_revision` is an opaque application metadata
 identifier published with the write. A retry retains the original
 revision.
 
+### `Engine.write_group`
+
+```python
+Engine.write_group(source, request_id, rows)
+```
+
+Admit up to 100,000 Arrow rows as one request and return its receipt.
+
+The byte limit still applies. The retry identity survives ordinary
+log compaction until the caller acknowledges durable finalization.
+
+### `Engine.acknowledge_group`
+
+```python
+Engine.acknowledge_group(source, request_id, receipt)
+```
+
+Release a finalized write group's retry identity for normal compaction.
+
 ### `Engine.activate`
 
 ```python
@@ -251,6 +270,10 @@ It reflects that request and every one before it, including the
 requests refreshes submit.
 
 ### `Snapshot.catalog_revision`
+
+```python
+Snapshot.catalog_revision
+```
 
 The application's catalog revision published at this epoch, if any.
 

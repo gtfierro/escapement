@@ -53,6 +53,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Maximum mutations in one atomic grouped write, subject to inbox byte limits.
+pub const MAX_GROUP_ROWS: usize = 100_000;
+
 /// How the engine runs.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -432,6 +435,23 @@ impl Engine {
             },
             Vec::new(),
         )
+    }
+
+    /// Admits a bounded batch as one request. Its identity is kept until acknowledged.
+    pub fn write_group(&self, id: RequestId, rows: Vec<Row>) -> Result<Receipt> {
+        if rows.is_empty() || rows.len() > MAX_GROUP_ROWS {
+            return Err(Error::Refused(format!(
+                "a grouped write needs 1 to {MAX_GROUP_ROWS} rows"
+            )));
+        }
+        let entry = escapement_series::Entry::grouped_write(id, Vec::new(), rows)
+            .map_err(|error| Error::Refused(error.to_string()))?;
+        self.shared.submit_entry(entry, Vec::new())
+    }
+
+    /// Releases extended retry protection after the caller durably finalizes a group.
+    pub fn acknowledge_group(&self, id: RequestId, receipt: Receipt) -> Result<()> {
+        Ok(self.shared.store.acknowledge_group(&id, receipt.sequence)?)
     }
 
     /// Admits an activation of `plan`, with the bytes of the modules it

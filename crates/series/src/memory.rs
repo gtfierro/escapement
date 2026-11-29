@@ -200,6 +200,7 @@ struct Log {
 
 #[derive(Debug)]
 struct Logged {
+    grouped: bool,
     id: RequestId,
     digest: String,
     request: Option<Request>,
@@ -680,6 +681,7 @@ impl Store for MemoryStore {
                     id: e.id().clone(),
                     digest: e.digest().to_owned(),
                     request: Some(e.request().clone()),
+                    grouped: e.kind() == "group",
                 },
             );
         }
@@ -690,8 +692,21 @@ impl Store for MemoryStore {
         }
         let (accepted, applied) = (log.accepted, log.applied);
         log.requests
-            .retain(|&s, _| s > applied || accepted - s < keep);
+            .retain(|&s, entry| entry.grouped || s > applied || accepted - s < keep);
         Ok(accepted)
+    }
+
+    fn acknowledge_group(&self, id: &RequestId, sequence: Sequence) -> Result<()> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner
+            .log
+            .requests
+            .get_mut(&sequence)
+            .filter(|entry| entry.id == *id)
+        {
+            entry.grouped = false;
+        }
+        Ok(())
     }
 
     fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {

@@ -282,6 +282,34 @@ impl NativeEngine {
         .map_err(error)
     }
 
+    fn write_group(
+        &self,
+        py: Python<'_>,
+        source: String,
+        request_id: String,
+        rows: &Bound<'_, PyAny>,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        let rows = arrow::import(rows, engine::MAX_GROUP_ROWS)?;
+        let id = RequestId::new(source, request_id);
+        py.detach(|| inner.write_group(id, rows))
+            .map(Into::into)
+            .map_err(error)
+    }
+
+    fn acknowledge_group(
+        &self,
+        py: Python<'_>,
+        source: String,
+        request_id: String,
+        receipt: Receipt,
+    ) -> PyResult<()> {
+        let inner = self.engine()?;
+        let id = RequestId::new(source, request_id);
+        py.detach(|| inner.acknowledge_group(id, receipt.into()))
+            .map_err(error)
+    }
+
     fn missing_modules(&self, py: Python<'_>, text: &str) -> PyResult<Vec<(String, String)>> {
         let inner = self.engine()?;
         py.detach(|| inner.missing_modules(&plan(text)?).map_err(error))

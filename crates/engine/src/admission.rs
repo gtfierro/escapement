@@ -242,6 +242,12 @@ impl Shared {
         }
         // Apply the size limit and calculate the retry digest on the stored format.
         let entry = Entry::new(id, request).map_err(|e| Error::Refused(e.to_string()))?;
+        self.submit_entry(entry, modules)
+    }
+
+    /// Enforce the byte bounds and queue a request with its durable encoding.
+    pub(crate) fn submit_entry(&self, entry: Entry, modules: Vec<Module>) -> Result<Receipt> {
+        let settings = &self.settings;
         let size = entry.payload().len();
         if size > settings.max_request_bytes {
             return Err(Error::Refused(format!(

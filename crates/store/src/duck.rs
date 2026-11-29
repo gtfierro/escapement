@@ -1475,7 +1475,7 @@ impl Store for DuckStore {
                         e.id().source,
                         e.id().id,
                         e.digest(),
-                        e.request().kind(),
+                        e.kind(),
                         e.payload()
                     ])
                     .map_err(Error::backend)?;
@@ -1494,7 +1494,7 @@ impl Store for DuckStore {
             }
         }
         tx.execute(
-            "DELETE FROM log WHERE seq <= ?",
+            "DELETE FROM log WHERE seq <= ? AND kind <> 'group'",
             [forgotten(sequence, applied, keep)],
         )
         .map_err(Error::backend)?;
@@ -1502,6 +1502,14 @@ impl Store for DuckStore {
             .map_err(Error::backend)?;
         tx.commit().map_err(Error::backend)?;
         epoch_of(sequence)
+    }
+
+    fn acknowledge_group(&self, id: &RequestId, sequence: Sequence) -> Result<()> {
+        lock(&self.logger).execute(
+            "UPDATE log SET kind = 'group_acknowledged' WHERE seq = ? AND source = ? AND request_id = ? AND kind = 'group'",
+            params![bigint(sequence)?, id.source, id.id],
+        ).map_err(Error::backend)?;
+        Ok(())
     }
 
     fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {

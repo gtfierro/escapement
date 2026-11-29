@@ -465,7 +465,12 @@ fn epoch_columns(record: &EpochRecord) -> Result<EpochColumns> {
 
 fn pending_row(sequence: i64, kind: &str, payload: &[u8]) -> Result<(Sequence, Request)> {
     let request = Request::decode_inbox(kind, payload)?;
-    if request.kind() != kind {
+    let request_kind = if matches!(kind, "group" | "group_acknowledged") {
+        "write"
+    } else {
+        kind
+    };
+    if request.kind() != request_kind {
         return Err(Error::Invalid(format!(
             "invalid payload for request {sequence}"
         )));

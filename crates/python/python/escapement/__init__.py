@@ -152,6 +152,18 @@ class Engine:
             source, request_id, rows, deletes=deletes, catalog_revision=catalog_revision,
         )
 
+    def write_group(self, source, request_id, rows):
+        """Admit up to 100,000 Arrow rows as one request and return its receipt.
+
+        The byte limit still applies. The retry identity survives ordinary
+        log compaction until the caller acknowledges durable finalization.
+        """
+        return self._inner.write_group(source, request_id, rows)
+
+    def acknowledge_group(self, source, request_id, receipt):
+        """Release a finalized write group's retry identity for normal compaction."""
+        return self._inner.acknowledge_group(source, request_id, receipt)
+
     def activate(self, request_id, plan, *, source="admin"):
         """Admit an activation of `plan`, and return its `Receipt`.
 

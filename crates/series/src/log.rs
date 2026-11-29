@@ -122,6 +122,7 @@ pub struct Entry {
     request: Request,
     payload: Vec<u8>,
     digest: String,
+    grouped: bool,
 }
 
 impl Entry {
@@ -154,7 +155,29 @@ impl Entry {
             request,
             payload,
             digest,
+            grouped: false,
         })
+    }
+
+    /// A write whose identity survives ordinary log compaction until acknowledged.
+    pub fn grouped_write(
+        id: RequestId,
+        deletes: Vec<(String, Interval)>,
+        rows: Vec<Row>,
+    ) -> Result<Self> {
+        let mut entry = Self::new(id, Request::Write { deletes, rows })?;
+        entry.digest = sha256_hex(format!("group:{}", entry.digest).as_bytes());
+        entry.grouped = true;
+        Ok(entry)
+    }
+
+    /// The inbox kind, including the retention policy for a grouped write.
+    pub fn kind(&self) -> &'static str {
+        if self.grouped {
+            "group"
+        } else {
+            self.request.kind()
+        }
     }
 
     /// The identity of the request.
@@ -181,7 +204,7 @@ impl Entry {
 impl Request {
     /// Decode an inbox payload using the codec for its stored request kind.
     pub fn decode_inbox(kind: &str, payload: &[u8]) -> Result<Self> {
-        if kind == "write" {
+        if matches!(kind, "write" | "group" | "group_acknowledged") {
             crate::write_ipc::decode(payload)
         } else {
             Self::decode(std::str::from_utf8(payload).map_err(Error::backend)?)

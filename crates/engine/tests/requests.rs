@@ -19,6 +19,53 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+fn group_identities_survive_until_acknowledged(backend: Backend) {
+    let settings = Settings {
+        epoch_requests: 1,
+        identities: 1,
+        ..settings(true)
+    };
+    let engine = Engine::open(backend.store(), executors(Arc::default()), settings).unwrap();
+    let id = RequestId::new("app", "recording");
+    let rows = vec![Row {
+        stream: "s".into(),
+        time: 1,
+        value: Some(Value::Number(2.0)),
+    }];
+    let grouped = engine.write_group(id.clone(), rows.clone()).unwrap();
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.write(id.clone(), vec![], rows.clone()),
+        Err(Error::Refused(_))
+    ));
+
+    engine
+        .write(RequestId::new("driver", "newer"), vec![], rows.clone())
+        .unwrap();
+    engine.step().unwrap();
+    assert_eq!(
+        engine.write_group(id.clone(), rows.clone()).unwrap(),
+        grouped
+    );
+    engine.acknowledge_group(id.clone(), grouped).unwrap();
+    engine
+        .write(RequestId::new("driver", "newest"), vec![], rows.clone())
+        .unwrap();
+    assert_ne!(engine.write_group(id, rows).unwrap(), grouped);
+}
+
+#[test]
+fn memory_and_duckdb_keep_group_identities_until_acknowledged() {
+    group_identities_survive_until_acknowledged(Backend::memory());
+    group_identities_survive_until_acknowledged(Backend::duckdb());
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_keeps_group_identities_until_acknowledged() {
+    group_identities_survive_until_acknowledged(Backend::postgres());
+}
+
 /// `p` is the sum of what a window reads, at the body's start; raising
 /// while `RAISING` is set.
 fn sum(raising: Arc<AtomicBool>) -> PerWindow {

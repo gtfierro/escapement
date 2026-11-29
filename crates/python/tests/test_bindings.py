@@ -209,6 +209,25 @@ def test_prune_respects_snapshot_and_reader_leases(tmp_path):
             engine.pinned_snapshot(initial)
 
 
+def test_grouped_write_has_one_receipt_and_survives_reopen(tmp_path):
+    path = tmp_path / "group.duckdb"
+    values = rows(("a", 10, 1.0), ("a", 20, 2.0))
+    with Engine.open(path, epoch_requests=1, max_request_rows=1) as engine:
+        with pytest.raises(Refused):
+            engine.write("probe", "plain", values)
+        group = engine.write_group("probe", "group", values.to_reader(max_chunksize=1))
+        snapshot = engine.snapshot(after=group)
+        assert snapshot.applied == group.sequence
+        assert table(snapshot.read(["a"]))["number"].to_pylist() == [1.0, 2.0]
+        del snapshot
+    with Engine.open(path) as engine:
+        assert engine.write_group("probe", "group", values).sequence == group.sequence
+        with pytest.raises(Refused, match="another payload"):
+            engine.write_group("probe", "group", rows(("a", 10, 9.0)))
+        engine.acknowledge_group("probe", "group", group)
+        engine.acknowledge_group("probe", "group", group)
+
+
 def test_catalog_revision_is_published_with_writes_and_survives_restart(tmp_path):
     path = tmp_path / "catalog.duckdb"
     with Engine.open(path, epoch_requests=1) as engine:

@@ -335,6 +335,14 @@ pub trait Store: Send + Sync {
     /// [`check_append`]: crate::check_append
     fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence>;
 
+    /// Allows normal identity compaction after an application durably finalizes
+    /// the grouped write at this sequence. Repeating an acknowledgment is safe.
+    fn acknowledge_group(&self, _id: &RequestId, _sequence: Sequence) -> Result<()> {
+        Err(Error::Invalid(
+            "the store does not support grouped write acknowledgments".into(),
+        ))
+    }
+
     /// The requests after `after` that no epoch has applied, at most
     /// `limit`, in order.
     fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>>;
