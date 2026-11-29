@@ -189,6 +189,46 @@ def test_arrow_round_trip_and_buffer_ownership(tmp_path):
             batches.__arrow_c_stream__()
 
 
+def test_prune_respects_snapshot_and_reader_leases(tmp_path):
+    with Engine.open(tmp_path / "leases.duckdb", batch_rows=1) as engine:
+        first = engine.write("probe", "first", rows(("a", 10, 1.0), ("a", 20, 2.0)))
+        initial = engine.snapshot(after=first).epoch
+        snapshot = engine.pinned_snapshot(initial)
+        later = engine.write("probe", "later", rows(("a", 10, 3.0), ("a", 20, 4.0)))
+        head = engine.snapshot(after=later).epoch
+
+        assert engine.prune(head) == initial
+        stream = snapshot.read(["a"], limit=2)
+        del snapshot
+        with pa.RecordBatchReader.from_stream(stream) as reader:
+            assert reader.read_next_batch()["number"].to_pylist() == [1.0]
+            assert engine.prune(head) == initial
+            assert reader.read_next_batch()["number"].to_pylist() == [2.0]
+        assert engine.prune(head) == head
+        with pytest.raises(Refused, match="retention"):
+            engine.pinned_snapshot(initial)
+
+
+def test_catalog_revision_is_published_with_writes_and_survives_restart(tmp_path):
+    path = tmp_path / "catalog.duckdb"
+    with Engine.open(path, epoch_requests=1) as engine:
+        admitted = engine.publish_catalog("plant", "one")
+        first = engine.snapshot(after=admitted).epoch
+        values = rows(("a", 10, 1.0))
+        written = engine.write("probe", "first-value", values, catalog_revision="two")
+        epoch = engine.snapshot(after=written).epoch
+        assert engine.snapshot(first).catalog_revision == "one"
+        assert engine.snapshot(epoch).catalog_revision == "two"
+        assert table(engine.snapshot(epoch).read(["a"]))["number"].to_pylist() == [1.0]
+        assert engine.write("probe", "first-value", values).sequence == written.sequence
+
+    with Engine.open(path) as engine:
+        assert engine.snapshot().catalog_revision == "two"
+        ordinary = engine.write("probe", "second-value", rows(("a", 20, 2.0)))
+        assert engine.snapshot(after=ordinary).catalog_revision == "two"
+        assert engine.snapshot(first).catalog_revision == "one"
+
+
 def test_minute_mean_alarm_late_correction_and_feeds(tmp_path):
     digest = install(tmp_path)
     plan = graph(

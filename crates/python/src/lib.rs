@@ -249,7 +249,7 @@ impl NativeEngine {
         })
     }
 
-    #[pyo3(signature = (source, request_id, rows=None, *, deletes=None))]
+    #[pyo3(signature = (source, request_id, rows=None, *, deletes=None, catalog_revision=None))]
     fn write(
         &self,
         py: Python<'_>,
@@ -257,6 +257,7 @@ impl NativeEngine {
         request_id: String,
         rows: Option<&Bound<'_, PyAny>>,
         deletes: Option<Vec<Delete<'_>>>,
+        catalog_revision: Option<String>,
     ) -> PyResult<Receipt> {
         let inner = self.engine()?;
         let deletes = deletes
@@ -272,9 +273,13 @@ impl NativeEngine {
             Some(rows) => arrow::import(rows, room)?,
             None => Vec::new(),
         };
-        py.detach(|| inner.write(RequestId::new(source, request_id), deletes, rows))
-            .map(Into::into)
-            .map_err(error)
+        let id = RequestId::new(source, request_id);
+        py.detach(|| match catalog_revision {
+            Some(revision) => inner.write_catalog(id, deletes, rows, revision),
+            None => inner.write(id, deletes, rows),
+        })
+        .map(Into::into)
+        .map_err(error)
     }
 
     fn missing_modules(&self, py: Python<'_>, text: &str) -> PyResult<Vec<(String, String)>> {
@@ -348,6 +353,44 @@ impl NativeEngine {
         })
         .map(|inner| Snapshot { inner })
         .map_err(error)
+    }
+
+    /// A snapshot of an epoch with a lease that prevents it being pruned.
+    #[pyo3(signature = (epoch=None))]
+    fn pinned_snapshot(&self, py: Python<'_>, epoch: Option<u64>) -> PyResult<Snapshot> {
+        let inner = self.engine()?;
+        py.detach(|| inner.pinned_snapshot(epoch))
+            .map(|inner| Snapshot { inner })
+            .map_err(error)
+    }
+
+    fn publish_catalog(
+        &self,
+        py: Python<'_>,
+        source: String,
+        request_id: String,
+        revision: String,
+        text: Option<&str>,
+        modules: Vec<Captured>,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        let modules = modules
+            .into_iter()
+            .map(|(module, digest, file, package, bytes)| Module {
+                module,
+                digest,
+                file,
+                package,
+                bytes,
+            })
+            .collect();
+        py.detach(|| {
+            let plan = text.map(plan).transpose()?;
+            inner
+                .publish_catalog(RequestId::new(source, request_id), revision, plan, modules)
+                .map(Into::into)
+                .map_err(error)
+        })
     }
 
     fn preview<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
@@ -477,6 +520,12 @@ impl Snapshot {
     #[getter]
     fn applied(&self) -> u64 {
         self.inner.applied()
+    }
+
+    /// The application's catalog revision published at this epoch, if any.
+    #[getter]
+    fn catalog_revision(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        py.detach(|| self.inner.catalog_revision()).map_err(error)
     }
 
     /// The readings of each named stream in the range.

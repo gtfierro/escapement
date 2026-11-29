@@ -129,7 +129,7 @@ class Engine:
         )
         return cls(inner, paths)
 
-    def write(self, source, request_id, rows=None, *, deletes=None):
+    def write(self, source, request_id, rows=None, *, deletes=None, catalog_revision=None):
         """Admit a write, and return its `Receipt`.
 
         `rows` is any Arrow table, record batch or stream, such as a PyArrow
@@ -143,8 +143,14 @@ class Engine:
         the same contents returns the first receipt, and with other contents
         raises `Refused`, for as long as the store keeps the identity: at
         least the 100,000 most recent requests.
+
+        If given, `catalog_revision` is an opaque application metadata
+        identifier published with the write. A retry retains the original
+        revision.
         """
-        return self._inner.write(source, request_id, rows, deletes=deletes)
+        return self._inner.write(
+            source, request_id, rows, deletes=deletes, catalog_revision=catalog_revision,
+        )
 
     def activate(self, request_id, plan, *, source="admin"):
         """Admit an activation of `plan`, and return its `Receipt`.
@@ -180,6 +186,19 @@ class Engine:
         raises `NotFound`; one before the retention point raises `Refused`.
         """
         return self._inner.snapshot(epoch, after=after, timeout=timeout)
+
+    def pinned_snapshot(self, epoch=None):
+        """Hold a snapshot's epoch against pruning until it is released."""
+        return self._inner.pinned_snapshot(epoch)
+
+    def publish_catalog(self, request_id, revision, plan=None, *, source="admin"):
+        """Publish a durable application catalog identifier, optionally beside a new plan."""
+        text = _plan_text(plan) if plan is not None else None
+        modules = [] if text is None else [
+            _capture(name, digest, self._paths)
+            for name, digest in self._inner.missing_modules(text)
+        ]
+        return self._inner.publish_catalog(source, request_id, revision, text, modules)
 
     def preview(self, plan):
         """What activating `plan` now would do, without admitting it.

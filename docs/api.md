@@ -57,7 +57,7 @@ Open the store at `target` and start the epoch driver and refresher.
 ### `Engine.write`
 
 ```python
-Engine.write(source, request_id, rows=None, *, deletes=None)
+Engine.write(source, request_id, rows=None, *, deletes=None, catalog_revision=None)
 ```
 
 Admit a write, and return its `Receipt`.
@@ -73,6 +73,10 @@ first time is created.
 the same contents returns the first receipt, and with other contents
 raises `Refused`, for as long as the store keeps the identity: at
 least the 100,000 most recent requests.
+
+If given, `catalog_revision` is an opaque application metadata
+identifier published with the write. A retry retains the original
+revision.
 
 ### `Engine.activate`
 
@@ -112,6 +116,22 @@ that applies the request of receipt `after`.
 With `after`, waits up to `timeout` seconds for that epoch, raising
 `Timeout` if it is not published by then. An epoch not yet published
 raises `NotFound`; one before the retention point raises `Refused`.
+
+### `Engine.pinned_snapshot`
+
+```python
+Engine.pinned_snapshot(epoch=None)
+```
+
+Hold a snapshot's epoch against pruning until it is released.
+
+### `Engine.publish_catalog`
+
+```python
+Engine.publish_catalog(request_id, revision, plan=None, *, source='admin')
+```
+
+Publish a durable application catalog identifier, optionally beside a new plan.
 
 ### `Engine.preview`
 
@@ -229,6 +249,10 @@ Snapshot.applied
 The sequence of the last request the snapshot reflects, 0 for none.
 It reflects that request and every one before it, including the
 requests refreshes submit.
+
+### `Snapshot.catalog_revision`
+
+The application's catalog revision published at this epoch, if any.
 
 ### `Snapshot.epoch`
 

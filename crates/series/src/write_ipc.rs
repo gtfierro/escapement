@@ -18,7 +18,11 @@ fn schema() -> Schema {
     ])
 }
 
-pub(super) fn encode(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    deletes: &[(String, Interval)],
+    rows: &[Row],
+    revision: Option<&str>,
+) -> Result<Vec<u8>> {
     let len = deletes.len() + rows.len();
     let mut stream = StringBuilder::new();
     let mut time = Int64Builder::with_capacity(len);
@@ -46,7 +50,11 @@ pub(super) fn encode(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Vec
         number.append_option(numeric);
         text.append_option(value.and_then(Value::as_text));
     }
-    let schema = Arc::new(schema());
+    let mut schema = schema();
+    if let Some(revision) = revision {
+        schema.metadata.insert("catalog_revision", revision);
+    }
+    let schema = Arc::new(schema);
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -66,7 +74,15 @@ pub(super) fn encode(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Vec
 pub(super) fn decode(bytes: &[u8]) -> Result<Request> {
     let malformed = || Error::Invalid("a pending Arrow write is malformed".into());
     let mut reader = StreamReader::try_new(bytes, None).map_err(Error::backend)?;
-    if reader.schema().as_ref() != &schema() {
+    let actual = reader.schema();
+    let mut expected = schema();
+    let revision = actual.metadata().get("catalog_revision").cloned();
+    if let Some(revision) = &revision {
+        expected
+            .metadata
+            .insert("catalog_revision", revision.as_str());
+    }
+    if actual.as_ref() != &expected {
         return Err(malformed());
     }
     let batch = reader
@@ -106,5 +122,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Request> {
             value,
         });
     }
-    Ok(Request::Write { deletes, rows })
+    Ok(match revision {
+        Some(revision) => Request::WriteCatalog {
+            deletes,
+            rows,
+            revision,
+        },
+        None => Request::Write { deletes, rows },
+    })
 }

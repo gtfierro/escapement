@@ -1,7 +1,7 @@
 //! The query interface: reads as of a snapshot, by stream name, in long
 //! form (decision 10), and what a reader can learn about each stream.
 
-use crate::{Error, Result, Snapshot};
+use crate::{Error, Lease, Leases, Result, Snapshot};
 use arrow_array::builder::{Float64Builder, Int8Builder, StringBuilder, UInt64Builder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -76,6 +76,7 @@ pub struct Batches {
     rows: VecDeque<Row>,
     batch_rows: usize,
     done: bool,
+    lease: Option<Arc<Lease>>,
 }
 
 type Pages = Box<dyn Iterator<Item = Result<Vec<Row>>> + Send>;
@@ -193,10 +194,14 @@ impl Iterator for Batches {
                 Some(Ok(rows)) => self.rows.extend(rows),
                 Some(Err(e)) => {
                     self.done = true;
+                    self.lease.take();
                     self.rows.clear();
                     return Some(Err(e));
                 }
-                None => self.done = true,
+                None => {
+                    self.done = true;
+                    self.lease.take();
+                }
             }
         }
         if self.rows.is_empty() {
@@ -324,6 +329,7 @@ impl Snapshot {
     /// The readings of each stream in the range, as of the snapshot, in
     /// batches read as they are taken.
     pub fn read(&self, read: &Read) -> Result<Batches> {
+        let lease = Leases::acquire(&self.leases, Some(self.epoch))?;
         self.readable()?;
         let streams = self.named(read.streams)?;
         let interval = read.range.interval();
@@ -331,7 +337,7 @@ impl Snapshot {
             Some(limit) => self.edges_pages(&streams, interval, limit, read.newest_first),
             None => Box::new(self.range_pages(&streams, interval, read.newest_first)?),
         };
-        Ok(self.batches(readings_schema(), &streams, pages))
+        Ok(self.batches(readings_schema(), &streams, pages, lease))
     }
 
     /// How much of each stream lies in the range, for the streams with a
@@ -400,6 +406,7 @@ impl Snapshot {
         epoch: Epoch,
         streams: Option<&[&str]>,
     ) -> Result<BTreeMap<String, IntervalSet>> {
+        let _lease = Leases::acquire(&self.leases, Some(epoch))?;
         self.readable()?;
         if epoch > self.epoch {
             return Err(Error::Refused(format!(
@@ -429,6 +436,7 @@ impl Snapshot {
         range: Range,
         after: Option<Epoch>,
     ) -> Result<Batches> {
+        let lease = Leases::acquire(&self.leases, after)?;
         escapement_series::check_versions(
             self.epoch,
             after,
@@ -451,7 +459,7 @@ impl Snapshot {
                 })
                 .collect())
         });
-        Ok(self.batches(versions_schema(), &streams, Box::new(pages)))
+        Ok(self.batches(versions_schema(), &streams, Box::new(pages), lease))
     }
 
     /// The change feed from epoch `after` through the snapshot: a row for
@@ -467,6 +475,7 @@ impl Snapshot {
     /// at a time as the batches are taken, over windows of epochs that
     /// widen while they hold few changes.
     pub fn changes(&self, after: Epoch, skip: u64, limit: Option<u64>) -> Result<Batches> {
+        let lease = Leases::acquire(&self.leases, Some(after))?;
         escapement_series::check_feed(
             after,
             self.epoch,
@@ -492,7 +501,7 @@ impl Snapshot {
             next: (after.saturating_add(1), skip),
             index,
         };
-        Ok(self.batches(changes_schema(), &streams, Box::new(feed)))
+        Ok(self.batches(changes_schema(), &streams, Box::new(feed), lease))
     }
 
     /// The plan's rows the snapshot can see, with their epochs; with
@@ -564,7 +573,13 @@ impl Snapshot {
         }
     }
 
-    fn batches(&self, schema: SchemaRef, streams: &[(String, StreamId)], pages: Pages) -> Batches {
+    fn batches(
+        &self,
+        schema: SchemaRef,
+        streams: &[(String, StreamId)],
+        pages: Pages,
+        lease: Arc<Lease>,
+    ) -> Batches {
         Batches {
             schema,
             pages,
@@ -572,6 +587,7 @@ impl Snapshot {
             rows: VecDeque::new(),
             batch_rows: self.batch_rows.max(1),
             done: false,
+            lease: Some(lease),
         }
     }
 

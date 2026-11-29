@@ -83,7 +83,7 @@ impl Book {
         given: &[Module],
     ) -> std::result::Result<Vec<Module>, String> {
         match request {
-            Request::Write { rows, .. } => {
+            Request::Write { rows, .. } | Request::WriteCatalog { rows, .. } => {
                 for stream in request.streams_written() {
                     if self.kinds.get(stream) == Some(&StreamKind::Derived) {
                         return Err(format!(
@@ -105,7 +105,10 @@ impl Book {
                 }
                 Ok(Vec::new())
             }
-            Request::Activate(plan) => {
+            Request::Activate(plan)
+            | Request::Catalog {
+                plan: Some(plan), ..
+            } => {
                 // Ids do not matter to the check: only names and kinds.
                 let known: Vec<StreamInfo> = self
                     .kinds
@@ -139,7 +142,7 @@ impl Book {
                 }
                 Ok(Vec::new())
             }
-            Request::Refresh(_) => Ok(Vec::new()),
+            Request::Refresh(_) | Request::Catalog { plan: None, .. } => Ok(Vec::new()),
         }
     }
 }
@@ -227,7 +230,8 @@ impl Shared {
     /// needs: its receipt once it is durable.
     pub fn submit(&self, id: RequestId, request: Request, modules: Vec<Module>) -> Result<Receipt> {
         let settings = &self.settings;
-        if let Request::Write { deletes, rows } = &request
+        if let Request::Write { deletes, rows } | Request::WriteCatalog { deletes, rows, .. } =
+            &request
             && deletes.len() + rows.len() > settings.max_request_rows
         {
             return Err(Error::Refused(format!(

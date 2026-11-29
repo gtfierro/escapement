@@ -25,6 +25,7 @@
 mod admission;
 mod driver;
 mod error;
+mod leases;
 mod query;
 mod refresher;
 
@@ -46,6 +47,7 @@ pub use query::{
 
 use escapement_exec::{Executor, Held, Pool, Source, Sourced};
 use escapement_series::{Request, Store};
+use leases::{Lease, Leases};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -206,6 +208,8 @@ pub struct Snapshot {
     applied: Sequence,
     store: Arc<dyn Store>,
     batch_rows: usize,
+    leases: Arc<Mutex<Leases>>,
+    lease: Option<Arc<Lease>>,
 }
 
 impl Snapshot {
@@ -224,6 +228,19 @@ impl Snapshot {
     pub fn plan(&self) -> Result<Plan> {
         Ok(self.store.plan(self.epoch)?)
     }
+
+    /// The application's opaque catalog revision active at this epoch.
+    pub fn catalog_revision(&self) -> Result<Option<String>> {
+        catalog_revision(&*self.store, self.epoch)
+    }
+
+    /// Holds the epoch against pruning until this handle and its clones go away.
+    pub fn pin(mut self) -> Result<Self> {
+        if self.lease.is_none() {
+            self.lease = Some(Leases::acquire(&self.leases, Some(self.epoch))?);
+        }
+        Ok(self)
+    }
 }
 
 /// What every thread shares.
@@ -238,6 +255,9 @@ pub(crate) struct Shared {
     pub changed: Condvar,
     /// Held while an epoch is built.
     pub stepping: Mutex<()>,
+    leases: Arc<Mutex<Leases>>,
+    /// Serializes retention decisions and the deletes they authorize.
+    pruning: Mutex<()>,
 }
 
 /// What the threads report and wait on.
@@ -248,6 +268,8 @@ pub(crate) struct State {
     pub closing: Option<bool>,
     /// Both workers have stopped and any drain has finished.
     pub closed: bool,
+    /// Catalog revision from the last successful publication.
+    pub catalog: Option<String>,
     /// When each instance's last refresh was applied.
     pub refreshed: BTreeMap<InstanceId, Instant>,
     /// Instances a refresh found nothing to do for, and the epoch it read.
@@ -288,6 +310,21 @@ impl Shared {
     }
 }
 
+fn catalog_revision(store: &dyn Store, epoch: Epoch) -> Result<Option<String>> {
+    if epoch == 0 {
+        return Ok(None);
+    }
+    let record = store.epochs(epoch - 1, 1)?.pop();
+    Ok(record.and_then(|record| {
+        record.note.and_then(|note| {
+            note.report
+                .get("catalog_revision")?
+                .as_str()
+                .map(str::to_owned)
+        })
+    }))
+}
+
 /// The engine, open on one store.
 pub struct Engine {
     shared: Arc<Shared>,
@@ -316,9 +353,11 @@ impl Engine {
                 "epochs and admissions need room for at least one request".into(),
             ));
         }
+        let published = store.published()?;
         let state = State {
+            catalog: catalog_revision(&*store, published)?,
             status: Status {
-                published: store.published()?,
+                published,
                 retention: store.retention()?,
                 accepted: store.accepted()?,
                 applied: store.applied()?,
@@ -327,6 +366,7 @@ impl Engine {
             ..State::default()
         };
         let admission = admission::Admission::open(&*store)?;
+        let leases = Arc::new(Mutex::new(Leases::new(state.status.retention)));
         let shared = Arc::new(Shared {
             store,
             executors,
@@ -335,6 +375,8 @@ impl Engine {
             state: Mutex::new(state),
             changed: Condvar::new(),
             stepping: Mutex::new(()),
+            leases,
+            pruning: Mutex::new(()),
         });
         let mut engine = Self {
             shared,
@@ -368,10 +410,51 @@ impl Engine {
             .submit(id, Request::Write { deletes, rows }, Vec::new())
     }
 
+    /// Admits a write and publishes it with the catalog revision interpreting it.
+    pub fn write_catalog(
+        &self,
+        id: RequestId,
+        deletes: Vec<(String, Interval)>,
+        rows: Vec<Row>,
+        revision: String,
+    ) -> Result<Receipt> {
+        if revision.is_empty() {
+            return Err(Error::Refused(
+                "a catalog revision must not be empty".into(),
+            ));
+        }
+        self.shared.submit(
+            id,
+            Request::WriteCatalog {
+                deletes,
+                rows,
+                revision,
+            },
+            Vec::new(),
+        )
+    }
+
     /// Admits an activation of `plan`, with the bytes of the modules it
     /// names that the store does not hold.
     pub fn activate(&self, id: RequestId, plan: Plan, modules: Vec<Module>) -> Result<Receipt> {
         self.shared.submit(id, Request::Activate(plan), modules)
+    }
+
+    /// Publishes a catalog revision at an epoch boundary, with an optional new plan.
+    pub fn publish_catalog(
+        &self,
+        id: RequestId,
+        revision: String,
+        plan: Option<Plan>,
+        modules: Vec<Module>,
+    ) -> Result<Receipt> {
+        if revision.is_empty() {
+            return Err(Error::Refused(
+                "a catalog revision must not be empty".into(),
+            ));
+        }
+        self.shared
+            .submit(id, Request::Catalog { revision, plan }, modules)
     }
 
     /// Names and digests of the plan's module versions absent from storage.
@@ -399,6 +482,18 @@ impl Engine {
             (status.published, status.applied)
         };
         self.snapshot_of(published, applied)
+    }
+
+    /// A snapshot with a retention lease. Without an epoch, pins the latest one.
+    pub fn pinned_snapshot(&self, epoch: Option<Epoch>) -> Result<Snapshot> {
+        if let Some(epoch) = epoch {
+            return self.snapshot_at(epoch)?.pin();
+        }
+        // Holding state until the lease is registered prevents prune from
+        // advancing beyond the epoch chosen here.
+        let state = self.shared.state();
+        self.snapshot_of(state.status.published, state.status.applied)
+            .pin()
     }
 
     /// Epoch `epoch`, refused if it is not published or is before the
@@ -447,6 +542,8 @@ impl Engine {
             applied,
             store: self.shared.store.clone(),
             batch_rows: self.shared.settings.batch_rows,
+            leases: Arc::clone(&self.shared.leases),
+            lease: None,
         }
     }
 
@@ -482,9 +579,14 @@ impl Engine {
 
     /// Deletes the versions that ended at or before `before`, or at or
     /// before an earlier epoch the engine still needs: one a refresh reads
-    /// or a staged refresh waits on, or the epoch a record reflects. Returns
-    /// the retention point.
+    /// or a staged refresh waits on, the epoch a record reflects, or an
+    /// epoch a reader has leased. Returns the retention point.
     pub fn prune(&self, before: Epoch) -> Result<Epoch> {
+        let _pruning = self
+            .shared
+            .pruning
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let store = &*self.shared.store;
         let retention = {
             // Held while the point is chosen and recorded, so that no
@@ -501,7 +603,12 @@ impl Engine {
             for record in store.maintenance(status.published)?.values() {
                 point = point.min(record.reflects);
             }
+            let mut leases = Leases::lock(&self.shared.leases);
+            if let Some(oldest) = leases.oldest() {
+                point = point.min(oldest);
+            }
             status.retention = status.retention.max(point);
+            leases.retention = status.retention;
             status.retention
         };
         // Reads before the point are refused from here on: delete them.

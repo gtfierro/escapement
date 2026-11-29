@@ -90,8 +90,24 @@ pub enum Request {
         /// Values written and keys deleted.
         rows: Vec<Row>,
     },
+    /// Source readings and the catalog revision that interprets them.
+    WriteCatalog {
+        /// Streams by name and interval to delete.
+        deletes: Vec<(String, Interval)>,
+        /// Values written and keys deleted.
+        rows: Vec<Row>,
+        /// An opaque reference to durable application metadata.
+        revision: String,
+    },
     /// A plan to activate, whole.
     Activate(Plan),
+    /// An application catalog revision, optionally with a new plan.
+    Catalog {
+        /// An opaque reference to durable application metadata.
+        revision: String,
+        /// The plan compiled from that metadata, if it changed.
+        plan: Option<Plan>,
+    },
     /// Failed instances to retry, or every one when empty.
     Retry(BTreeSet<InstanceId>),
     /// What the refresher computed.
@@ -111,11 +127,28 @@ pub struct Entry {
 impl Entry {
     /// Encode a request once, retaining the bytes and their retry digest.
     pub fn new(id: RequestId, request: Request) -> Result<Self> {
-        let payload = match &request {
-            Request::Write { deletes, rows } => crate::write_ipc::encode(deletes, rows)?,
-            _ => request.encode()?.into_bytes(),
+        let (payload, digest) = match &request {
+            Request::WriteCatalog {
+                deletes,
+                rows,
+                revision,
+            } => (
+                crate::write_ipc::encode(deletes, rows, Some(revision))?,
+                // The first request binds the revision. Retrying the same
+                // readings remains idempotent after the catalog has advanced.
+                sha256_hex(&crate::write_ipc::encode(deletes, rows, None)?),
+            ),
+            _ => {
+                let payload = match &request {
+                    Request::Write { deletes, rows } => {
+                        crate::write_ipc::encode(deletes, rows, None)?
+                    }
+                    _ => request.encode()?.into_bytes(),
+                };
+                let digest = sha256_hex(&payload);
+                (payload, digest)
+            }
         };
-        let digest = sha256_hex(&payload);
         Ok(Self {
             id,
             request,
@@ -451,11 +484,12 @@ fn plan_from_json(json: &Json) -> Result<Plan> {
 
 impl Request {
     /// The kind of request, as the log's tables name it: `write`,
-    /// `activate`, `retry` or `refresh`.
+    /// `activate`, `catalog`, `retry` or `refresh`.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Write { .. } => "write",
+            Self::Write { .. } | Self::WriteCatalog { .. } => "write",
             Self::Activate(_) => "activate",
+            Self::Catalog { .. } => "catalog",
             Self::Retry(_) => "retry",
             Self::Refresh(_) => "refresh",
         }
@@ -465,7 +499,7 @@ impl Request {
     /// control requests. Refuses a number that is not finite.
     pub fn encode(&self) -> Result<String> {
         let json = match self {
-            Self::Write { deletes, rows } => object([(
+            Self::Write { deletes, rows } | Self::WriteCatalog { deletes, rows, .. } => object([(
                 "write",
                 object([
                     (
@@ -493,6 +527,13 @@ impl Request {
                 ]),
             )]),
             Self::Activate(plan) => object([("activate", plan_json(plan))]),
+            Self::Catalog { revision, plan } => object([(
+                "catalog",
+                object([
+                    ("revision", Json::from(revision.as_str())),
+                    ("plan", plan.as_ref().map_or(Json::Null, plan_json)),
+                ]),
+            )]),
             Self::Retry(ids) => object([("retry", ids.iter().map(instance_json).collect())]),
             Self::Refresh(Refresh::Apply(id)) => {
                 object([("refresh", object([("apply", instance_json(id))]))])
@@ -518,6 +559,10 @@ impl Request {
                 )])
             }
         };
+        let mut json = json;
+        if let Self::WriteCatalog { revision, .. } = self {
+            json["write"]["catalog_revision"] = Json::from(revision.as_str());
+        }
         Ok(Canonical::new(&json).as_str().to_owned())
     }
 
@@ -562,9 +607,27 @@ impl Request {
                         _ => Err(malformed("write")),
                     })
                     .collect::<Result<_>>()?;
-                Ok(Self::Write { deletes, rows })
+                if let Some(revision) = o.get("catalog_revision") {
+                    Ok(Self::WriteCatalog {
+                        deletes,
+                        rows,
+                        revision: r.string(revision)?,
+                    })
+                } else {
+                    Ok(Self::Write { deletes, rows })
+                }
             }
             "activate" => Ok(Self::Activate(plan_from_json(body)?)),
+            "catalog" => {
+                let r = Reader("catalog");
+                let body = r.object(body)?;
+                let revision = r.text(body, "revision")?;
+                let plan = match r.field(body, "plan")? {
+                    Json::Null => None,
+                    value => Some(plan_from_json(value)?),
+                };
+                Ok(Self::Catalog { revision, plan })
+            }
             "retry" => {
                 let r = Reader("retry");
                 Ok(Self::Retry(
@@ -606,7 +669,7 @@ impl Request {
     /// other request, none.
     pub fn streams_written(&self) -> BTreeSet<&str> {
         match self {
-            Self::Write { deletes, rows } => deletes
+            Self::Write { deletes, rows } | Self::WriteCatalog { deletes, rows, .. } => deletes
                 .iter()
                 .map(|(s, _)| s.as_str())
                 .chain(rows.iter().map(|r| r.stream.as_str()))

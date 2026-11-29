@@ -65,17 +65,18 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     let mut state = shared.state();
     let status = &mut state.status;
     match &result {
-        Ok(Some((epoch, through))) => {
+        Ok(Some((epoch, through, catalog))) => {
             status.published = *epoch;
             status.applied = *through;
             status.fault = None;
+            state.catalog.clone_from(catalog);
         }
         Ok(None) => status.fault = None,
         Err(e) => status.fault = Some(e.to_string()),
     }
     drop(state);
     shared.changed.notify_all();
-    result.map(|r| r.map(|(epoch, _)| epoch))
+    result.map(|r| r.map(|(epoch, _, _)| epoch))
 }
 
 /// The requests one epoch applies, from those pending, in order.
@@ -89,7 +90,7 @@ fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
                 }
                 break;
             }
-            Request::Activate(_) => {
+            Request::Activate(_) | Request::Catalog { .. } | Request::WriteCatalog { .. } => {
                 taken.push((seq, request));
                 break;
             }
@@ -99,12 +100,16 @@ fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
     taken
 }
 
-fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence)>> {
+fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence, Option<String>)>> {
     let store = &*shared.store;
     // Only `step` changes them, one at a time.
-    let (base, applied) = {
-        let status = &shared.state().status;
-        (status.published, status.applied)
+    let (base, applied, mut catalog) = {
+        let state = shared.state();
+        (
+            state.status.published,
+            state.status.applied,
+            state.catalog.clone(),
+        )
     };
     let taken = compose(store.pending(applied, shared.settings.epoch_requests)?);
     let Some(&(through, _)) = taken.last() else {
@@ -121,7 +126,10 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence)>> {
     let mut refresh = None;
     for (_, request) in &taken {
         match request {
-            Request::Write { deletes, rows } => {
+            Request::Write { deletes, rows } | Request::WriteCatalog { deletes, rows, .. } => {
+                if let Request::WriteCatalog { revision, .. } = request {
+                    catalog = Some(revision.clone());
+                }
                 // A delete of a stream that does not exist deletes nothing.
                 for (stream, interval) in deletes {
                     if let Some(&stream) = ids.get(stream.as_str()) {
@@ -160,6 +168,13 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence)>> {
                 }
             }
             Request::Activate(p) => plan = Some(p),
+            Request::Catalog {
+                revision,
+                plan: new,
+            } => {
+                catalog = Some(revision.clone());
+                plan = new.as_ref();
+            }
             Request::Retry(instances) if instances.is_empty() => retry_failed = true,
             Request::Retry(instances) => retry.extend(instances.iter().cloned()),
             Request::Refresh(r) => refresh = Some(r.clone()),
@@ -191,18 +206,18 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence)>> {
     )?;
     let note = EpochNote {
         committed: now(),
-        report: report(&built),
+        report: report(&built, catalog.as_deref()),
     };
     let publication = escapement_repair::publication(&built, plan)
         .through(through)
         .noting(&note);
     let epoch = base + 1;
     store.publish(epoch, &publication).map_err(Error::from)?;
-    Ok(Some((epoch, through)))
+    Ok(Some((epoch, through, catalog)))
 }
 
 /// What each instance that was not current did, for the epoch's record.
-fn report(built: &Built) -> Json {
+fn report(built: &Built, catalog: Option<&str>) -> Json {
     let instances: Object = built
         .report
         .instances
@@ -223,5 +238,8 @@ fn report(built: &Built) -> Json {
         .collect();
     let mut o = Object::new();
     o.insert("instances".into(), Json::Object(instances));
+    if let Some(catalog) = catalog {
+        o.insert("catalog_revision".into(), Json::from(catalog));
+    }
     Json::Object(o)
 }
