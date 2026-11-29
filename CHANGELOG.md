@@ -8,6 +8,8 @@ release notes.
 
 ## Unreleased
 
+## 0.2.0
+
 - Publish application catalog revisions with readings or plan activations.
   Snapshots report the revision at their epoch.
 - Keep pinned snapshots and open Arrow readers readable as retention advances.
