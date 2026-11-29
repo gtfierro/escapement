@@ -177,7 +177,7 @@ fn postgres_replays_layout_5_requests_after_upgrade() {
 
 fn entry(i: u64) -> Entry {
     // Exercise both payload formats while appends and publications overlap.
-    let request = if i % 2 == 0 {
+    let request = if i.is_multiple_of(2) {
         Request::Retry(BTreeSet::new())
     } else {
         write_request()

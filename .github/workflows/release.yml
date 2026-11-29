@@ -1,7 +1,5 @@
-# Push a tag vX.Y.Z to release: CI runs on the tagged commit, every wheel is
-# built and installed on its own platform, then the wheels and sdist go to
-# PyPI as escapement-db, and everything to a GitHub release. The Rust crates
-# are not published.
+# Push a tag vX.Y.Z after its commit starts main CI. Artifact builds and
+# main CI can run together. Publishing waits for both to pass.
 #
 # Run it by hand (workflow_dispatch) for a dry run: it builds and smoke-tests
 # every artifact and publishes nothing.
@@ -28,6 +26,7 @@ jobs:
     name: Check version and changelog
     runs-on: ubuntu-latest
     outputs:
+      commit: ${{ steps.check.outputs.commit }}
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
     steps:
@@ -43,19 +42,58 @@ jobs:
             version=$(python3 scripts/check_release.py --notes release-notes.md)
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
         with:
           name: release-notes
           path: release-notes.md
 
-  ci:
-    name: CI
-    # A push to main already runs CI. Manual dry runs exercise the release artifacts.
+  main-ci:
+    name: Verify main CI for the release commit
     if: github.event_name == 'push'
-    uses: ./.github/workflows/ci.yml
-    with:
-      test-release-artifacts: true
+    # Start waiting only after the artifacts are ready.
+    needs: [version, sdist, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    steps:
+      - name: Require a successful main push CI run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          waiting_run=
+          while true; do
+            if ! run=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f branch=main -f event=push -f "head_sha=$RELEASE_COMMIT" -f per_page=1 |
+              jq -er --arg commit "$RELEASE_COMMIT" '
+                .workflow_runs[0] | select(
+                  .head_sha == $commit and .head_branch == "main" and .event == "push"
+                  and .status and .html_url
+                ) | [.status, (.conclusion // "-"), .html_url] | @tsv
+              '); then
+              echo "::error::Could not verify a main push CI run for release commit $RELEASE_COMMIT."
+              exit 1
+            fi
+            IFS=$'\t' read -r status conclusion run_url <<< "$run"
+            if [[ "$status" == completed ]]; then
+              if [[ "$conclusion" == success ]]; then
+                echo "Verified main CI for $RELEASE_COMMIT at $run_url"
+                break
+              fi
+              echo "::error::Main CI for $RELEASE_COMMIT concluded $conclusion at $run_url."
+              exit 1
+            fi
+            if [[ "$waiting_run" != "$run_url" ]]; then
+              echo "Waiting for main CI for $RELEASE_COMMIT at $run_url"
+              waiting_run=$run_url
+            fi
+            sleep 30
+          done
 
   wheels:
     name: Wheel (${{ matrix.name }})
@@ -203,7 +241,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [version, ci, wheels, sdist, smoke]
+    needs: [version, main-ci, wheels, sdist, smoke]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment:

@@ -5,17 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # release.yml runs these checks alongside the tagged builds.
-  workflow_call:
-    inputs:
-      test-release-artifacts:
-        description: The release workflow tests the Windows wheel and builds the source archive.
-        type: boolean
-        default: false
 
 concurrency:
-  # A called run gets its own group so it never cancels, or is cancelled by,
-  # the push run on the same commit.
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
@@ -53,34 +44,54 @@ jobs:
         run: cargo check --locked -p escapement-engine --no-default-features
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}${{ matrix.suite == 'python' && ', Python' || '' }})
     runs-on: ${{ matrix.os }}
-    env:
-      TEST_WINDOWS_WHEEL: ${{ inputs.test-release-artifacts && matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        include:
+          - {os: ubuntu-latest, suite: all}
+          - {os: macos-15, suite: all}
+          # Two builds with different dependency features can run in parallel.
+          - {os: windows-latest, suite: rust}
+          - {os: windows-latest, suite: python}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ matrix.suite == 'python' && 'python' || '' }}
+      - name: Set up the Windows compiler cache
+        if: runner.os == 'Windows'
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
+      - name: Enable the Windows compiler cache
+        if: steps.sccache.outcome == 'success'
+        shell: bash
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.13"
       - name: Cache embedded PostgreSQL
+        if: matrix.suite != 'python'
         uses: actions/cache@v4
         with:
           path: ~/.theseus
           key: theseus-${{ runner.os }}-${{ runner.arch }}-${{ env.POSTGRES_EMBEDDED_VERSION }}
       - name: Set up the Python test environment
-        # For a release the Rust tests only need dependencies in this venv.
-        # The parallel Windows wheel job runs the Python tests on its artifact.
-        run: uv sync --project crates/python --locked ${{ env.TEST_WINDOWS_WHEEL == 'true' && '--no-install-project' || '' }}
+        # Rust tests need the Python worker's dependencies. The separate
+        # Windows Python job also builds and installs the extension.
+        run: uv sync --project crates/python --locked ${{ matrix.suite == 'rust' && '--no-install-project' || '' }}
       - name: Rust tests
+        if: matrix.suite != 'python'
         # Release: the store's tests run the bundled DuckDB, which is many
         # times slower unoptimised.
         # The PostgreSQL tests start an embedded server; the token lifts the
@@ -90,10 +101,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --locked --release --workspace --all-features
       - name: Python package
-        if: env.TEST_WINDOWS_WHEEL != 'true'
+        if: matrix.suite != 'rust'
         run: uv run --project crates/python --locked pytest crates/python/tests
       - name: Example
-        if: env.TEST_WINDOWS_WHEEL != 'true'
+        if: matrix.suite != 'rust'
         run: uv run --project crates/python --locked python examples/tanks/main.py
 
   timescale:
@@ -128,12 +139,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --locked --release -p escapement-store
       - name: Benchmark runs on a small fixture
+        # Cargo builds the executable for integration tests. Running it
+        # directly keeps the dependency features used by the test build.
         run: >-
-          cargo run --locked --release -p escapement-store --bin escapement-store-bench --
+          target/release/escapement-store-bench
           --duckdb --timescale "$ESCAPEMENT_TEST_TIMESCALE" --streams 4 --days 15
 
   python-versions:
     name: Python ${{ matrix.python }}
+    needs: package
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -142,13 +156,19 @@ jobs:
         python: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
-      - run: uv run --project crates/python --locked --python ${{ matrix.python }} pytest crates/python/tests
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-abi3-wheel
+          path: dist
+      - name: Test the wheel built from the source archive
+        run: |
+          uv sync --project crates/python --locked --no-install-project --python ${{ matrix.python }}
+          uv pip install --python crates/python/.venv/bin/python --no-deps dist/*.whl
+          uv run --project crates/python --no-sync pytest crates/python/tests
 
   msrv:
     name: Rust 1.89 (MSRV)
@@ -162,7 +182,6 @@ jobs:
 
   package:
     name: Package dry run
-    if: ${{ !inputs.test-release-artifacts }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -170,6 +189,13 @@ jobs:
       # No rust-cache: the wheel builds from the packaged sources, which a
       # restored target directory doesn't help and only adds to the disk.
       - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
       - name: sdist builds a wheel from its own contents
         # Without --sdist/--wheel, uv builds the sdist and then a wheel from it.
-        run: uv build crates/python --out-dir dist
+        run: uv build --python 3.11 crates/python --out-dir dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: python-abi3-wheel
+          path: dist/*.whl
+          if-no-files-found: error

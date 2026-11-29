@@ -20,16 +20,16 @@ Do these steps before the first release.
 
 ## Each release
 
-1. Make sure CI is green on `main`.
-2. Set the new version in `Cargo.toml` under `[workspace.package]`, then run
+1. Set the new version in `Cargo.toml` under `[workspace.package]`, then run
    `cargo update -w` and `uv lock --project crates/python`.
-3. Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z`, and add a new empty
+2. Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z`, and add a new empty
    `## Unreleased` above it.
-4. Run `make lint test` and `python3 scripts/check_release.py --tag vX.Y.Z`,
+3. Run `make lint test` and `python3 scripts/check_release.py --tag vX.Y.Z`,
    then commit.
+4. Push the release commit to `main` and confirm it has a push-triggered CI run.
 5. Optional dry run: start *Actions → Release → Run workflow* on `main`. It
    builds and smoke-tests every wheel and publishes nothing.
-6. Tag and push:
+6. Tag the release commit and push. Artifact builds can run while main CI finishes.
 
    ```sh
    git tag -a vX.Y.Z -m "Escapement X.Y.Z"
@@ -38,12 +38,13 @@ Do these steps before the first release.
 
 The workflow then works through these steps:
 
-1. Rerun CI on the tagged commit.
-2. Build `cp311-abi3` wheels from `crates/python` for Linux x86_64 and aarch64
+1. Build `cp311-abi3` wheels from `crates/python` for Linux x86_64 and aarch64
    (`manylinux_2_28` and `musllinux_1_2`), macOS arm64 and x86_64 (11.0+), and
    Windows x64. Build the source distribution and verify that it builds a wheel.
-3. Install each wheel and its binary dependencies on the target platform under
+2. Install each wheel and its binary dependencies on the target platform under
    CPython 3.11 and 3.14, and run `scripts/smoke_wheel.py`.
+3. Confirm that CI from a push to `main` passed for the tagged commit.
+   The publish gate waits if that exact run is still in progress.
 4. Publish the wheels and sdist to PyPI, with attestations.
 5. Create a GitHub release with the changelog section and every artifact.
 
