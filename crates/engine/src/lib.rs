@@ -14,6 +14,15 @@
 //!   asynchronous instance furthest behind and asks an epoch to apply it.
 //! - **Snapshots** are epoch numbers. A reader takes one and reads as of
 //!   it, so readers never wait for an epoch.
+//! - **Retention**, with `history_epochs` set, follows publication: each
+//!   time the driver publishes an epoch it prunes the history older than
+//!   the last `history_epochs` epochs, short of any epoch a snapshot, a
+//!   refresh or a stale instance still needs.
+//! - **Closing** first closes admission, so a request is either admitted
+//!   before the close (and drained by it, if it drains) or refused with
+//!   [`Error::Closed`]. It then waits, up to an optional timeout, for the
+//!   threads to stop; a close that runs out of time leaves them stopping,
+//!   and a later close waits on them again.
 //!
 //! The design is `docs/plans/data-processing-model.md` in the Acquirium
 //! repository, sections "The log and epochs", "Threads" and "Queries", and
@@ -41,7 +50,7 @@ pub use escapement_series::{
 };
 pub use escapement_store::Options as StoreOptions;
 pub use query::{
-    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, changes_schema,
+    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, Values, changes_schema,
     readings_schema, versions_schema,
 };
 
@@ -85,6 +94,13 @@ pub struct Settings {
     pub fault_backoff: Duration,
     /// The most rows in one batch a read returns.
     pub batch_rows: usize,
+    /// Keep the last this many published epochs readable, and prune the
+    /// history before them as each epoch publishes. Never prunes an epoch a
+    /// pinned snapshot, an open read, a refresh or a stale instance still
+    /// needs; retention catches up at the next epoch once they let go.
+    /// `None` keeps every epoch until [`Engine::prune`] is called. At
+    /// least 1.
+    pub history_epochs: Option<u64>,
     /// No threads: the caller drives epochs and refreshes with
     /// [`Engine::step`] and [`Engine::refresh_once`].
     pub manual: bool,
@@ -105,6 +121,7 @@ impl Default for Settings {
             refresh_interval: Duration::from_secs(1),
             fault_backoff: Duration::from_secs(30),
             batch_rows: 65_536,
+            history_epochs: None,
             manual: false,
         }
     }
@@ -195,6 +212,9 @@ pub struct Status {
     pub refreshing: Option<(InstanceId, Epoch)>,
     /// The refresher's last fault, if its last refresh had one.
     pub refresh_fault: Option<String>,
+    /// Why the last prune `history_epochs` asked for failed, if it did. The
+    /// retention point stays where it was, and the next epoch tries again.
+    pub prune_fault: Option<String>,
 }
 
 impl Status {
@@ -269,9 +289,14 @@ pub(crate) struct Shared {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub status: Status,
-    /// `Some(drain)` once the engine closes.
+    /// `Some(drain)` once the engine closes. A later close without drain
+    /// turns a drain into a stop; nothing turns a stop back into a drain.
     pub closing: Option<bool>,
-    /// Both workers have stopped and any drain has finished.
+    /// The driver and refresher threads still running. Each takes one off
+    /// as it returns, whatever made it return.
+    pub workers: usize,
+    /// The engine is closing, no thread is running, and a manual engine's
+    /// drain has finished: nothing will apply another request.
     pub closed: bool,
     /// Catalog revision from the last successful publication.
     pub catalog: Option<String>,
@@ -312,6 +337,80 @@ impl Shared {
                 }
             };
         }
+    }
+
+    /// Deletes the versions that ended at or before `before`, or at or
+    /// before an earlier epoch the engine still needs: one a refresh reads
+    /// or a staged refresh waits on, the epoch a record reflects, or an
+    /// epoch a reader has leased. Returns the retention point once
+    /// committed.
+    pub(crate) fn prune(&self, before: Epoch) -> Result<Epoch> {
+        let store = &*self.store;
+        // Hold state and the lease registry through the commit so neither
+        // a refresh nor a reader can pin earlier history once chosen for pruning.
+        let mut state = self.state();
+        let status = &mut state.status;
+        let mut point = before.min(status.published);
+        if let Some((_, pinned)) = &status.refreshing {
+            point = point.min(*pinned);
+        }
+        for staging in store.staging()?.values() {
+            point = point.min(staging.pinned);
+        }
+        for record in store.maintenance(status.published)?.values() {
+            point = point.min(record.reflects);
+        }
+        let leases = Leases::lock(&self.leases);
+        if let Some(oldest) = leases.oldest() {
+            point = point.min(oldest);
+        }
+        let retention = status.retention.max(point);
+        store.prune(retention)?;
+        status.retention = retention;
+        Ok(retention)
+    }
+
+    /// Prunes to keep the last `history_epochs` published epochs, if that is
+    /// set. The driver calls it after each publication and [`Engine::open`]
+    /// once, so retention follows the epochs without a thread of its own. A
+    /// failure is reported in [`Status::prune_fault`] and leaves retention
+    /// where it was: keeping history longer is always safe, and the next
+    /// epoch tries again.
+    pub(crate) fn retain(&self) {
+        let Some(kept) = self.settings.history_epochs else {
+            return;
+        };
+        let (published, retention) = {
+            let status = &self.state().status;
+            (status.published, status.retention)
+        };
+        let before = published.saturating_add(1).saturating_sub(kept);
+        // Nothing to move: skip the queries a prune makes to find what is
+        // still needed.
+        if before <= retention {
+            return;
+        }
+        let result = self.prune(before);
+        self.state().status.prune_fault = result.err().map(|e| e.to_string());
+    }
+}
+
+/// Held by each worker thread while it runs. Dropped as the thread
+/// returns, or unwinds from a panic, so that a close never waits on a
+/// thread that is gone.
+struct Running(Arc<Shared>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.workers -= 1;
+        // The last thread to stop of a closing engine closes it, so that
+        // waiters see it even when no close is waiting any more.
+        if state.workers == 0 && state.closing.is_some() {
+            state.closed = true;
+        }
+        drop(state);
+        self.0.changed.notify_all();
     }
 }
 
@@ -358,6 +457,11 @@ impl Engine {
                 "epochs and admissions need room for at least one request".into(),
             ));
         }
+        if settings.history_epochs == Some(0) {
+            return Err(Error::Refused(
+                "history_epochs must keep at least the published epoch".into(),
+            ));
+        }
         let published = store.published()?;
         let state = State {
             catalog: catalog_revision(&*store, published)?,
@@ -381,6 +485,9 @@ impl Engine {
             stepping: Mutex::new(()),
             leases: Arc::default(),
         });
+        // A store opened with less history kept than it holds is pruned at
+        // once, not at the next epoch.
+        shared.retain();
         let mut engine = Self {
             shared,
             threads: Mutex::new(Vec::new()),
@@ -391,10 +498,13 @@ impl Engine {
                 ("escapement-epochs", driver::run as fn(&Shared)),
                 ("escapement-refresher", refresher::run as fn(&Shared)),
             ] {
-                let shared = engine.shared.clone();
+                // Counted before it starts, so a close that follows at once
+                // waits for it.
+                engine.shared.state().workers += 1;
+                let running = Running(engine.shared.clone());
                 let thread = std::thread::Builder::new()
                     .name(name.into())
-                    .spawn(move || run(&shared))
+                    .spawn(move || run(&running.0))
                     .map_err(|e| Error::Fault(format!("could not start {name}: {e}")))?;
                 threads.push(thread);
             }
@@ -601,30 +711,9 @@ impl Engine {
     /// before an earlier epoch the engine still needs: one a refresh reads
     /// or a staged refresh waits on, the epoch a record reflects, or an
     /// epoch a reader has leased. Returns the retention point once committed.
+    /// With `history_epochs` set the driver does this after every epoch.
     pub fn prune(&self, before: Epoch) -> Result<Epoch> {
-        let store = &*self.shared.store;
-        // Hold state and the lease registry through the commit so neither
-        // a refresh nor a reader can pin earlier history once chosen for pruning.
-        let mut state = self.shared.state();
-        let status = &mut state.status;
-        let mut point = before.min(status.published);
-        if let Some((_, pinned)) = &status.refreshing {
-            point = point.min(*pinned);
-        }
-        for staging in store.staging()?.values() {
-            point = point.min(staging.pinned);
-        }
-        for record in store.maintenance(status.published)?.values() {
-            point = point.min(record.reflects);
-        }
-        let leases = Leases::lock(&self.shared.leases);
-        if let Some(oldest) = leases.oldest() {
-            point = point.min(oldest);
-        }
-        let retention = status.retention.max(point);
-        store.prune(retention)?;
-        status.retention = retention;
-        Ok(retention)
+        self.shared.prune(before)
     }
 
     /// Builds and publishes one epoch from the pending requests, on the
@@ -650,52 +739,101 @@ impl Engine {
                 "the engine's threads build epochs and refreshes: it was not opened manual".into(),
             ));
         }
+        // A closing engine's epochs are its close's to build.
+        if self.shared.state().closing.is_some() {
+            return Err(Error::Closed);
+        }
         Ok(())
     }
 
-    /// Stops the threads: with `drain`, once every pending request is
-    /// applied, and otherwise after the epoch being built. A refresh stops
-    /// at its next run, and resumes from what it staged when the store is
-    /// next opened. Requests not applied stay pending.
+    /// Stops the engine and lets go of it: with `drain`, once every
+    /// pending request is applied, and otherwise after the epoch being
+    /// built. A refresh stops at its next run, and resumes from what it
+    /// staged when the store is next opened. Requests not applied stay
+    /// pending. Waits as long as stopping takes, so the store is free once
+    /// it returns, unless a snapshot still holds it.
     pub fn close(self, drain: bool) -> Result<()> {
-        self.shutdown(drain)
+        self.shutdown(drain, None).map(drop)
     }
 
-    /// Stops the engine through a shared handle, with the semantics of
-    /// [`Self::close`]. Snapshots keep their own store handles.
-    pub fn shutdown(&self, drain: bool) -> Result<()> {
-        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+    /// Stops the engine through a shared handle, as [`Self::close`] does,
+    /// waiting at most `timeout`. Snapshots keep their own store handles
+    /// and stay readable.
+    ///
+    /// Admission closes first, under the lock an admission transaction
+    /// holds: a request committed before it is in the log the drain
+    /// applies, and every request after it is refused with
+    /// [`Error::Closed`]. Callers need no ordering of their own.
+    ///
+    /// Returns whether the engine stopped within `timeout`; `None` waits
+    /// as long as it takes. A close that runs out of time leaves the
+    /// threads stopping, which a later close waits on again. A later close
+    /// without `drain` turns a drain into a stop after the epoch being
+    /// built. Once closed, a close returns `Ok(true)` at once. A drain that
+    /// stopped at a fault returns it as [`Error::Fault`].
+    pub fn shutdown(&self, drain: bool, timeout: Option<Duration>) -> Result<bool> {
+        let deadline = timeout
+            .map(|timeout| {
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| Error::Refused("timeout is too large".into()))
+            })
+            .transpose()?;
         if self.shared.state().closed {
-            return Ok(());
+            return Ok(true);
         }
         self.shared.stop_admitting(drain);
         self.shared.changed.notify_all();
-        for thread in threads.drain(..) {
-            let _ = thread.join();
+        // A manual engine has no driver: its drain runs here, an epoch at
+        // a time, so that the deadline, and a close that gives up the
+        // drain, are checked between epochs.
+        if self.shared.settings.manual {
+            while self.shared.state().closing == Some(true) {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Ok(false);
+                }
+                // A fault ends the drain; `step` recorded it for the
+                // return below.
+                match driver::step(&self.shared) {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }
-        let result = if drain && self.shared.settings.manual {
-            (|| {
-                while driver::step(&self.shared)?.is_some() {}
-                Ok(())
-            })()
-        } else {
-            Ok(())
-        };
-        let mut state = self.shared.state();
+        let (mut state, stopped) = self.shared.wait_until(deadline, |s| s.workers == 0);
+        if !stopped {
+            return Ok(false);
+        }
         state.closed = true;
         let fault = state.status.fault.clone();
+        let drained = state.closing == Some(true);
         drop(state);
         self.shared.changed.notify_all();
-        match (result, fault) {
-            (Ok(()), Some(fault)) if drain => Err(Error::Fault(fault)),
-            (result, _) => result,
+        // Every thread has returned, so these joins do not wait.
+        for thread in self
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            let _ = thread.join();
+        }
+        match fault {
+            Some(fault) if drain && drained => Err(Error::Fault(fault)),
+            _ => Ok(true),
         }
     }
 }
 
 impl Drop for Engine {
+    /// An engine never closed stops as `shutdown(false, None)` does, and
+    /// waits, so that its store is free when the drop returns. After a
+    /// shutdown that ran out of time, its threads finish in the background:
+    /// the caller has already chosen not to wait for them.
     fn drop(&mut self) {
-        let _ = self.shutdown(false);
+        if self.shared.state().closing.is_none() {
+            let _ = self.shutdown(false, None);
+        }
     }
 }
 

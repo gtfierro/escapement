@@ -1,8 +1,8 @@
 //! The query interface's laws, on the memory store, DuckDB and PostgreSQL:
 //!
 //! - **Queries answer from the snapshot.** For random streams, ranges,
-//!   limits, orders and epochs, each call equals the answer computed from
-//!   what was stored when the epoch was published.
+//!   limits, orders, kinds of value and epochs, each call equals the
+//!   answer computed from what was stored when the epoch was published.
 //! - **The feed integrates to the snapshot.** Pulling `versions(after)` and
 //!   `plan_versions(after)` into a second store, at random points, leaves
 //!   it reading as the first did at every epoch, with the same versions and
@@ -24,7 +24,7 @@ use arrow_array::{
 };
 use common::{Backend, request, runner, settings, write};
 use escapement_engine::{
-    Batches, Description, Engine, Range, Read, Reason, RequestId, Sequence, Snapshot,
+    Batches, Description, Engine, Range, Read, Reason, RequestId, Sequence, Snapshot, Values,
     changes_schema, readings_schema, versions_schema,
 };
 use escapement_plan::testing::plans;
@@ -270,6 +270,7 @@ impl Run {
                 range: Range::ALL,
                 limit: None,
                 newest_first: false,
+                values: None,
             })
             .unwrap();
         let first = batches
@@ -329,6 +330,8 @@ struct Query {
     end: Option<Time>,
     limit: Option<usize>,
     newest_first: bool,
+    /// The kind of value `read` keeps, or every reading.
+    values: Option<Values>,
     since: Index,
     /// How many of the first epoch's changes to skip, and the most rows.
     skip: u64,
@@ -343,21 +346,36 @@ fn queries() -> impl Strategy<Value = Vec<Query>> {
         time(),
         time(),
         prop::option::weighted(0.4, 0usize..4),
-        any::<bool>(),
+        (
+            any::<bool>(),
+            prop::option::weighted(0.5, prop_oneof![Just(Values::Number), Just(Values::Text)]),
+        ),
         any::<Index>(),
         (0u64..4, prop::option::weighted(0.5, 0u64..8)),
     )
         .prop_map(
-            |(epoch, streams, start, end, limit, newest_first, since, (skip, changes))| Query {
+            |(
                 epoch,
                 streams,
                 start,
                 end,
                 limit,
-                newest_first,
+                (newest_first, values),
                 since,
-                skip,
-                changes,
+                (skip, changes),
+            )| {
+                Query {
+                    epoch,
+                    streams,
+                    start,
+                    end,
+                    limit,
+                    newest_first,
+                    values,
+                    since,
+                    skip,
+                    changes,
+                }
             },
         );
     prop::collection::vec(query, 1..10)
@@ -404,6 +422,7 @@ fn ask(run: &Run, q: &Query) -> Result<Answer, TestCaseError> {
             range,
             limit: q.limit,
             newest_first: q.newest_first,
+            values: q.values,
         })
         .map_err(fail)?;
     let since = run.published[q.since.index(run.published.len())]
@@ -461,7 +480,12 @@ fn check(run: &Run, q: &Query, answer: &Answer) -> Result<(), TestCaseError> {
 
     let mut read = Vec::new();
     for name in &named {
-        let mut found = within(name);
+        // The filter comes before the limit: a limited read of one kind
+        // returns that kind's first or last readings.
+        let mut found: Vec<(Time, Value)> = within(name)
+            .into_iter()
+            .filter(|(_, v)| q.values.is_none_or(|kind| kind.keeps(v)))
+            .collect();
         if q.newest_first {
             found.reverse();
         }
@@ -936,6 +960,7 @@ fn feed_integrates(backend: &dyn Fn() -> Backend, cases: u32) {
                         range: Range::ALL,
                         limit: None,
                         newest_first: false,
+                        values: None,
                     })
                 };
                 let theirs = engine.snapshot_at(p.epoch).map_err(fail)?;
@@ -1043,6 +1068,7 @@ fn skewed_streams_take_one_bounded_page_per_batch() {
                 range: Range::ALL,
                 limit,
                 newest_first,
+                values: None,
             })
             .unwrap();
         let batch = batches.next().unwrap().unwrap();
@@ -1074,6 +1100,7 @@ fn duckdb_newest_readings_keep_the_sign_of_zero() {
             range: Range::ALL,
             limit: Some(1),
             newest_first: true,
+            values: None,
         })
         .unwrap()
         .next()

@@ -448,7 +448,7 @@ def test_exceptions_and_wait_releases_the_gil(tmp_path):
         with pytest.raises(NotFound):
             engine.snapshot(after=Receipt(9999))
         with pytest.raises(NotFound, match="unknown"):
-            engine.snapshot().read(["unknown"])
+            engine.snapshot().describe(["unknown"])
         with pytest.raises(Refused, match="either"):
             engine.snapshot(0, after=receipt)
         with pytest.raises(Refused, match="timeout"):
@@ -548,3 +548,123 @@ def test_activation_rejects_the_wrong_source_digest(tmp_path):
             engine.activate("bad", plan)
         assert engine.status()["accepted"] == 0
         assert engine.snapshot().plan()["templates"] == []
+
+
+def test_read_filters_values_before_the_limit_and_unknown_streams_are_empty(tmp_path):
+    with Engine.open(tmp_path / "values.duckdb", batch_rows=2) as engine:
+        readings = [("mixed", 1, 1.0), ("mixed", 2, "a"), ("mixed", 3, 3.0)]
+        # The newest number lies behind a run of text.
+        readings += [("mixed", t, "late") for t in range(4, 40)]
+        receipt = engine.write("probe", "seed", rows(*readings))
+        snapshot = engine.snapshot(after=receipt)
+        every = table(snapshot.read(["mixed"]))
+
+        newest = table(snapshot.read(["mixed"], limit=1, newest_first=True, values="number"))
+        assert newest["number"].to_pylist() == [3.0]
+        assert newest.schema == every.schema
+        numbers = table(snapshot.read(["mixed"], values="number"))
+        assert numbers["number"].to_pylist() == [1.0, 3.0]
+        assert numbers["text"].null_count == 2
+        first_text = table(snapshot.read(["mixed"], limit=2, values="text"))
+        assert first_text["text"].to_pylist() == ["a", "late"]
+        assert table(snapshot.read(["mixed"], values=None)).num_rows == every.num_rows
+        with pytest.raises(Refused, match="values"):
+            snapshot.read(["mixed"], values="numeric")
+
+        # A stream nothing has been written to reads as one with no readings.
+        for options in ({}, {"limit": 1, "newest_first": True}, {"values": "text"}):
+            empty = table(snapshot.read(["never"], **options))
+            assert empty.num_rows == 0 and empty.schema == every.schema
+        both = table(snapshot.read(["never", "mixed"], limit=1))
+        assert both["stream"].to_pylist() == ["mixed"]
+        assert table(snapshot.versions(["never"])).num_rows == 0
+        assert snapshot.changed_since(0, ["never"]) == {}
+        with pytest.raises(NotFound, match="never"):
+            snapshot.describe(["never"])
+
+
+def eventually(done, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_history_epochs_prune_as_epochs_publish_and_spare_pins(tmp_path):
+    with pytest.raises(Refused, match="history_epochs"):
+        Engine.open(tmp_path / "refused.duckdb", history_epochs=0)
+    with Engine.open(tmp_path / "history.duckdb", history_epochs=1) as engine:
+        def publish(n):
+            receipt = engine.write("probe", f"w{n}", rows(("a", 10, float(n))))
+            return engine.snapshot(after=receipt).epoch
+
+        first = publish(1)
+        eventually(lambda: engine.status()["retention"] == first)
+        pinned = engine.pinned_snapshot()
+        for n in (2, 3):
+            publish(n)
+        assert engine.status()["retention"] == first
+        assert value(pinned, "a") == 1.0
+        del pinned
+        latest = publish(4)
+        eventually(lambda: engine.status()["retention"] == latest)
+        status = engine.status()
+        assert status["prune_fault"] is None
+        with pytest.raises(Refused, match="retention"):
+            engine.snapshot(first)
+
+
+def test_close_reports_its_timeout_and_a_later_close_waits_again(tmp_path):
+    plan, started, release = gated_plan(tmp_path)
+    path = tmp_path / "data.duckdb"
+    engine = Engine.open(path, module_paths=[tmp_path], epoch_requests=1)
+    try:
+        engine.snapshot(after=engine.activate("deploy", plan))
+        engine.write("probe", "first", rows(("src", 1, 1.0)))
+        eventually(started.exists)
+        engine.write("probe", "pending", rows(("src", 2, 2.0)))
+        assert engine.close(timeout=0.1) is False
+        # Still stopping: requests are refused, but the engine reports.
+        with pytest.raises(Closed):
+            engine.write("probe", "late", rows(("src", 3, 3.0)))
+        assert engine.status()["pending"] == 2
+        with pytest.raises(Refused, match="timeout"):
+            engine.close(timeout=-1)
+        release.touch()
+        assert engine.close(timeout=30) is True
+        assert engine.close() is True
+        with pytest.raises(Closed):
+            engine.status()
+    finally:
+        release.touch()
+        engine.close(drain=False)
+    with Engine.open(path, module_paths=[tmp_path]) as engine:
+        status = engine.status()
+        assert status["pending"] == 0 and status["accepted"] == 3
+
+
+def test_close_admits_or_refuses_each_concurrent_write(tmp_path):
+    path = tmp_path / "racing.duckdb"
+    engine = Engine.open(path)
+    receipts = []
+
+    def send(sender):
+        for n in range(10**6):
+            try:
+                receipts.append(engine.write(f"sender-{sender}", str(n), rows(("a", n, 1.0))))
+            except Capacity:
+                continue
+            except Closed:
+                return
+
+    with ThreadPoolExecutor(4) as pool:
+        senders = [pool.submit(send, sender) for sender in range(4)]
+        time.sleep(0.3)
+        assert engine.close() is True
+        for sender in senders:
+            sender.result(timeout=30)
+    with Engine.open(path) as engine:
+        status = engine.status()
+        assert receipts
+        assert sorted(r.sequence for r in receipts) == list(range(1, len(receipts) + 1))
+        assert status["accepted"] == status["applied"] == len(receipts)

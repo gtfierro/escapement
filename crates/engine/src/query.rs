@@ -1,5 +1,13 @@
 //! The query interface: reads as of a snapshot, by stream name, in long
 //! form (decision 10), and what a reader can learn about each stream.
+//!
+//! Streams are named by their readers, and a stream exists once a request
+//! puts a reading in it or a plan names it as an output. Until then it holds
+//! no readings, so the reads of readings ([`Snapshot::read`],
+//! [`Snapshot::extent`], [`Snapshot::versions`] and
+//! [`Snapshot::changed_since`]) answer a name no stream has as they would a
+//! stream with nothing in it. Only [`Snapshot::describe`], which reports
+//! what a stream is, refuses one.
 
 use crate::{Error, Lease, Leases, Result, Snapshot};
 use arrow_array::builder::{Float64Builder, Int8Builder, StringBuilder, UInt64Builder};
@@ -9,7 +17,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use escapement_plan::{Freshness, InstanceId, Plan};
-use escapement_series::batch::{edges_rows, extent_rows, feed_rows, readings_rows, versions_rows};
+use escapement_series::batch::{
+    Reading, edges_rows, extent_rows, feed_rows, readings_rows, versions_rows,
+};
 use escapement_series::{
     Edge, End, Epoch, FeedKey, Interval, IntervalSet, PlanHistory, RecordError, Records, Store,
     StreamId, StreamKind, Time, UNBOUNDED_END, UNBOUNDED_START, Value,
@@ -50,18 +60,47 @@ impl Range {
     }
 }
 
+/// Which readings a read returns, by the kind of value they hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Values {
+    /// Only the readings that are numbers.
+    Number,
+    /// Only the readings that are text.
+    Text,
+}
+
+impl Values {
+    /// Whether a read for these values returns `value`.
+    pub fn keeps(self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (Self::Number, Value::Number(_)) | (Self::Text, Value::Text(_))
+        )
+    }
+
+    /// Whether a read with the filter `values` returns `value`: with no
+    /// filter, every value is returned.
+    fn admit(values: Option<Self>, value: &Value) -> bool {
+        values.is_none_or(|v| v.keeps(value))
+    }
+}
+
 /// A read of readings.
 #[derive(Clone, Copy, Debug)]
 pub struct Read<'a> {
-    /// The streams, by name. Each is read once, in name order.
+    /// The streams, by name. Each is read once, in name order. A name no
+    /// stream has reads as a stream with no readings.
     pub streams: &'a [&'a str],
     /// The times.
     pub range: Range,
     /// The most readings of each stream: the first ones, or with
-    /// `newest_first` the last ones.
+    /// `newest_first` the last ones. It counts only the readings `values`
+    /// keeps.
     pub limit: Option<usize>,
     /// Each stream's readings newest first.
     pub newest_first: bool,
+    /// Only the numbers or only the text, or with `None` every reading.
+    pub values: Option<Values>,
 }
 
 /// Record batches, read as they are taken. Each holds at most the engine's
@@ -327,15 +366,25 @@ pub type PlanRows = PlanHistory;
 
 impl Snapshot {
     /// The readings of each stream in the range, as of the snapshot, in
-    /// batches read as they are taken.
+    /// batches read as they are taken. A name no stream has contributes no
+    /// rows; the batches have [`readings_schema`] whatever they hold.
+    ///
+    /// With `values`, the filter is applied as the store is read, before
+    /// the limit, so a limited read returns as many readings of that kind
+    /// as the stream has, up to the limit, however many of the other kind
+    /// lie between them.
     pub fn read(&self, read: &Read) -> Result<Batches> {
         let lease = Leases::acquire(&self.leases, &*self.store, Some(self.epoch))?;
         self.readable()?;
-        let streams = self.named(read.streams)?;
+        let streams = self.known(read.streams)?;
         let interval = read.range.interval();
         let pages = match read.limit {
-            Some(limit) => self.edges_pages(&streams, interval, limit, read.newest_first),
-            None => Box::new(self.range_pages(&streams, interval, read.newest_first)?),
+            Some(limit) => {
+                self.edges_pages(&streams, interval, limit, read.newest_first, read.values)
+            }
+            None => {
+                Box::new(self.range_pages(&streams, interval, read.newest_first, read.values)?)
+            }
         };
         Ok(self.batches(readings_schema(), &streams, pages, lease))
     }
@@ -344,10 +393,7 @@ impl Snapshot {
     /// reading there, in name order. Every stream with none named. Names
     /// no stream has are left out, not refused: they have no readings.
     pub fn extent(&self, streams: Option<&[&str]>, range: Range) -> Result<Vec<Extent>> {
-        let streams = match streams {
-            Some(names) => self.known(names)?,
-            None => self.named_or_all(None)?,
-        };
+        let streams = self.known_or_all(streams)?;
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         let found = extent_rows(
             &self
@@ -370,8 +416,13 @@ impl Snapshot {
     }
 
     /// What each stream is, in name order: every stream with none named.
+    /// A name no stream has is refused with [`Error::NotFound`]: it has no
+    /// kind to report.
     pub fn describe(&self, streams: Option<&[&str]>) -> Result<Vec<Description>> {
-        let named = self.named_or_all(streams)?;
+        let named = match streams {
+            Some(names) => self.named(names)?,
+            None => self.all()?,
+        };
         let kinds: BTreeMap<StreamId, StreamKind> = self
             .store
             .streams()?
@@ -400,7 +451,7 @@ impl Snapshot {
     /// For each stream that changed after epoch `epoch`, a set of times
     /// that holds every reading that differs at the snapshot: exact for a
     /// few changes, and otherwise intervals covering them. Every stream
-    /// with none named.
+    /// with none named; a name no stream has did not change.
     pub fn changed_since(
         &self,
         epoch: Epoch,
@@ -415,7 +466,7 @@ impl Snapshot {
             )));
         }
         escapement_series::check_read(epoch, self.store.published()?, self.store.retention()?)?;
-        let streams = self.named_or_all(streams)?;
+        let streams = self.known_or_all(streams)?;
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         let sets = self.store.changed(&ids, epoch, self.epoch)?;
         Ok(streams
@@ -429,7 +480,8 @@ impl Snapshot {
     /// Every version of each stream in the range the snapshot can see, a
     /// version that ends after it with no `until`; with `after`, only those
     /// that began or ended after that epoch: the change feed. Ordered by
-    /// stream name, time and `since`. Every stream with none named.
+    /// stream name, time and `since`. Every stream with none named; a name
+    /// no stream has has no versions.
     pub fn versions(
         &self,
         streams: Option<&[&str]>,
@@ -443,7 +495,7 @@ impl Snapshot {
             self.store.published()?,
             self.store.retention()?,
         )?;
-        let streams = self.named_or_all(streams)?;
+        let streams = self.known_or_all(streams)?;
         let (store, epoch, interval) = (self.store.clone(), self.epoch, range.interval());
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         // One stream at a time, so that a long history is never held whole.
@@ -482,7 +534,7 @@ impl Snapshot {
             self.store.published()?,
             self.store.retention()?,
         )?;
-        let streams = self.named_or_all(None)?;
+        let streams = self.all()?;
         let index: BTreeMap<StreamId, i32> = streams
             .iter()
             .enumerate()
@@ -556,21 +608,24 @@ impl Snapshot {
             .collect())
     }
 
-    /// [`Snapshot::named`], or every stream for `None`.
-    fn named_or_all(&self, names: Option<&[&str]>) -> Result<Vec<(String, StreamId)>> {
+    /// [`Snapshot::known`], or every stream for `None`.
+    fn known_or_all(&self, names: Option<&[&str]>) -> Result<Vec<(String, StreamId)>> {
         match names {
-            Some(names) => self.named(names),
-            None => {
-                let mut all: Vec<(String, StreamId)> = self
-                    .store
-                    .streams()?
-                    .into_iter()
-                    .map(|s| (s.name, s.id))
-                    .collect();
-                all.sort();
-                Ok(all)
-            }
+            Some(names) => self.known(names),
+            None => self.all(),
         }
+    }
+
+    /// Every stream, in name order, with its id.
+    fn all(&self) -> Result<Vec<(String, StreamId)>> {
+        let mut all: Vec<(String, StreamId)> = self
+            .store
+            .streams()?
+            .into_iter()
+            .map(|s| (s.name, s.id))
+            .collect();
+        all.sort();
+        Ok(all)
     }
 
     fn batches(
@@ -593,12 +648,19 @@ impl Snapshot {
 
     /// With a limit: each stream's first or last readings, as many streams
     /// to a call as fit in a batch.
+    ///
+    /// The grouped call asks for `limit` readings of each stream. With a
+    /// `values` filter some of them may be of the other kind, so a stream
+    /// that filled its share and kept fewer than `limit` goes on alone from
+    /// past the last reading the call returned, in [`EdgePages`]. Without a
+    /// filter every reading is kept, and that never happens.
     fn edges_pages(
         &self,
         streams: &[(String, StreamId)],
         interval: Interval,
         limit: usize,
         newest_first: bool,
+        values: Option<Values>,
     ) -> Pages {
         let (store, epoch) = (self.store.clone(), self.epoch);
         let page_size = self.batch_rows.max(1);
@@ -610,23 +672,25 @@ impl Snapshot {
         } else {
             End::Oldest
         };
+        let edge = move |stream| Edge {
+            stream,
+            interval,
+            end,
+            limit: limit as u64,
+        };
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         if limit > page_size {
             return Box::new(
                 ids.into_iter()
                     .enumerate()
                     .flat_map(move |(index, stream)| {
-                        edge_stream_pages(
+                        EdgePages::new(
                             store.clone(),
                             epoch,
                             index,
-                            Edge {
-                                stream,
-                                interval,
-                                end,
-                                limit: limit as u64,
-                            },
+                            edge(stream),
                             page_size as u64,
+                            values,
                         )
                     }),
             );
@@ -640,36 +704,43 @@ impl Snapshot {
             .map(<[_]>::to_vec)
             .collect();
         Box::new(groups.into_iter().map(move |group| {
-            let requests: Vec<Edge> = group
-                .iter()
-                .map(|(_, stream)| Edge {
-                    stream: *stream,
-                    interval,
-                    limit: limit as u64,
-                    end,
-                })
-                .collect();
-            let found = edges_rows(&store.edges(epoch, &requests)?, &requests)?;
-            Ok(found
-                .into_iter()
-                .map(|r| Row {
-                    stream: group[r.request as usize].0 as i32,
-                    time: r.reading.time,
-                    value: r.reading.value,
-                    extra: Extra::None,
-                })
-                .collect())
+            let requests: Vec<Edge> = group.iter().map(|(_, stream)| edge(*stream)).collect();
+            let mut found: Vec<Vec<Reading>> = vec![Vec::new(); group.len()];
+            for r in edges_rows(&store.edges(epoch, &requests)?, &requests)? {
+                found[r.request as usize].push(r.reading);
+            }
+            let mut rows = Vec::new();
+            for ((&(index, _), &request), readings) in group.iter().zip(&requests).zip(found) {
+                let mut rest = EdgePages::new(
+                    store.clone(),
+                    epoch,
+                    index,
+                    request,
+                    page_size as u64,
+                    values,
+                );
+                rows.extend(rest.keep(readings, request.limit));
+                for page in rest {
+                    rows.extend(page?);
+                }
+            }
+            Ok(rows)
         }))
     }
 
     /// With no limit: every reading. The extents of the streams plan the
     /// calls: streams together while their readings fit in a batch, and a
     /// larger streams are paged by the last time returned.
+    ///
+    /// The extents count readings of both kinds, so with a `values` filter
+    /// they over-count what is kept. That only makes the calls smaller than
+    /// a batch; the filter itself is applied to every row the store returns.
     fn range_pages(
         &self,
         streams: &[(String, StreamId)],
         interval: Interval,
         newest_first: bool,
+        values: Option<Values>,
     ) -> Result<impl Iterator<Item = Result<Vec<Row>>> + Send + use<>> {
         let (store, epoch) = (self.store.clone(), self.epoch);
         let batch_rows = self.batch_rows.max(1) as u64;
@@ -729,12 +800,13 @@ impl Snapshot {
             let call = match page {
                 Page::Range(call) => call,
                 Page::Stream(index, edge) => {
-                    return Box::new(edge_stream_pages(
+                    return Box::new(EdgePages::new(
                         store.clone(),
                         epoch,
                         index,
                         edge,
                         batch_rows,
+                        values,
                     ));
                 }
             };
@@ -746,7 +818,10 @@ impl Snapshot {
                 let mut by_stream: BTreeMap<StreamId, Vec<Row>> = BTreeMap::new();
                 let index: BTreeMap<StreamId, usize> =
                     call.iter().map(|(k, s, _)| (*s, *k)).collect();
-                for r in found {
+                for r in found
+                    .into_iter()
+                    .filter(|r| Values::admit(values, &r.value))
+                {
                     by_stream.entry(r.stream).or_default().push(Row {
                         stream: index[&r.stream] as i32,
                         time: r.time,
@@ -883,49 +958,112 @@ impl Iterator for Feed {
     }
 }
 
-/// Pages one stream by its unique timestamps at the pinned epoch.
-fn edge_stream_pages(
+/// One stream's first or last readings, read a page at a time by the time
+/// of the last reading each call returned, keeping the readings `values`
+/// admits. `edge.limit` counts the readings still to keep, and `edge.interval`
+/// the times not yet read.
+///
+/// The store cannot filter by kind, so with a filter a call cannot know how
+/// many of the readings it asks for it will keep. Its first call asks for
+/// what is left to keep, and each later one for twice the last, up to a
+/// page: a stream dense in the kind asked for is read about as far as the
+/// limit, and one sparse in it costs a logarithmic number of calls before
+/// each call reads a full page. Without a filter every reading is kept, so
+/// each call asks for what is left, up to a page.
+struct EdgePages {
     store: Arc<dyn Store>,
     epoch: Epoch,
-    index: usize,
-    mut edge: Edge,
-    page_size: u64,
-) -> impl Iterator<Item = Result<Vec<Row>>> + Send {
-    std::iter::from_fn(move || {
-        if edge.limit == 0 || edge.interval.is_empty() {
-            return None;
+    index: i32,
+    edge: Edge,
+    page: u64,
+    values: Option<Values>,
+    /// What the last call asked for.
+    asked: u64,
+}
+
+impl EdgePages {
+    fn new(
+        store: Arc<dyn Store>,
+        epoch: Epoch,
+        index: usize,
+        edge: Edge,
+        page: u64,
+        values: Option<Values>,
+    ) -> Self {
+        Self {
+            store,
+            epoch,
+            index: index as i32,
+            edge,
+            page,
+            values,
+            asked: 0,
         }
-        let page = Edge {
-            limit: edge.limit.min(page_size),
-            ..edge
-        };
-        let rows = match store
-            .edges(epoch, &[page])
-            .and_then(|batch| edges_rows(&batch, &[page]))
-        {
-            Ok(rows) => rows,
-            Err(e) => return Some(Err(e.into())),
-        };
-        let last = rows.last()?.reading.time;
-        match edge.end {
-            End::Newest => edge.interval.end = last,
-            End::Oldest => edge.interval.start = last + 1,
+    }
+
+    /// Takes the readings a call asking for `asked` returned, in the order
+    /// read: moves the interval past the last of them, and keeps those
+    /// `values` admits, up to the limit. A call that returned fewer than it
+    /// asked for has read every reading left, which ends the stream.
+    fn keep(&mut self, readings: Vec<Reading>, asked: u64) -> Vec<Row> {
+        self.asked = asked;
+        let read = readings.len() as u64;
+        if let Some(last) = readings.last() {
+            match self.edge.end {
+                End::Newest => self.edge.interval.end = last.time,
+                End::Oldest => self.edge.interval.start = last.time + 1,
+            }
         }
-        if rows.len() as u64 == page.limit {
-            edge.limit -= page.limit;
-        } else {
-            edge.limit = 0;
-        }
-        Some(Ok(rows
+        let kept: Vec<Row> = readings
             .into_iter()
+            .filter(|r| Values::admit(self.values, &r.value))
+            .take(self.edge.limit as usize)
             .map(|r| Row {
-                stream: index as i32,
-                time: r.reading.time,
-                value: r.reading.value,
+                stream: self.index,
+                time: r.time,
+                value: r.value,
                 extra: Extra::None,
             })
-            .collect()))
-    })
+            .collect();
+        self.edge.limit = if read < asked {
+            0
+        } else {
+            self.edge.limit - kept.len() as u64
+        };
+        kept
+    }
+}
+
+impl Iterator for EdgePages {
+    type Item = Result<Vec<Row>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.edge.limit == 0 || self.edge.interval.is_empty() {
+            return None;
+        }
+        let ask = match self.values {
+            None => self.edge.limit,
+            Some(_) => self.edge.limit.max(self.asked.saturating_mul(2)),
+        }
+        .min(self.page);
+        let page = Edge {
+            limit: ask,
+            ..self.edge
+        };
+        let found = self
+            .store
+            .edges(self.epoch, &[page])
+            .and_then(|batch| edges_rows(&batch, &[page]));
+        match found {
+            Ok(rows) => Some(Ok(
+                self.keep(rows.into_iter().map(|r| r.reading).collect(), ask)
+            )),
+            Err(e) => {
+                self.edge.limit = 0;
+                Some(Err(e.into()))
+            }
+        }
+    }
 }
 
 /// Why `id` is behind at the snapshot, if it is.

@@ -216,14 +216,23 @@ impl Admission {
 }
 
 impl Shared {
-    /// Waits for an admission transaction to finish before closing the log.
+    /// Closes admission, or with `drain` false turns a closing drain into a
+    /// stop.
+    ///
+    /// The book's lock is held by an admission from before it reads
+    /// `closing` until its append has committed and `accepted` covers it.
+    /// Taking the lock here waits out the admission running, so every
+    /// request is on one side of the close: committed, counted in
+    /// `accepted` and so drained, or refused by the next admission with
+    /// [`Error::Closed`].
     pub(crate) fn stop_admitting(&self, drain: bool) {
         let _book = self
             .admission
             .book
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.state().closing.get_or_insert(drain);
+        let mut state = self.state();
+        state.closing = Some(state.closing.unwrap_or(true) && drain);
     }
 
     /// Admits `request` under `id`, with the module bytes an activation

@@ -49,6 +49,7 @@ fn newest_readings_at_benicia_scale() {
             range,
             limit: Some(limit),
             newest_first: true,
+            values: None,
         };
         let interval = range.interval();
         let edges: Vec<_> = (0..shape.streams)

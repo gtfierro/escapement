@@ -117,8 +117,15 @@ with Engine.open("plant.duckdb", workers=4) as engine:
   `changed_since`, `versions`, `changes` and `plan_versions`, and `applied`,
   the sequence of the last request it reflects. Each returned Arrow stream
   can be consumed once.
+- `snapshot.read(streams, values="number")` returns only numbers, and
+  `values="text"` only text; `limit` counts only those. A name no stream has
+  reads as an empty stream.
 - `status`, `epochs`, `epochs_of`, `retry` and `prune` report on and manage
-  the engine.
+  the engine. `Engine.open(..., history_epochs=N)` prunes after each epoch to
+  keep the last N.
+- `close(drain=True, timeout=None)` returns whether the engine stopped in
+  time. A request racing the close is either admitted and drained, or raises
+  `Closed`.
 
 The [Python API reference](api.md) documents every class, method and
 argument.

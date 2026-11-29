@@ -32,7 +32,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0)
+Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0, history_epochs=None)
 ```
 
 Open the store at `target` and start the epoch driver and refresher.
@@ -53,6 +53,11 @@ Open the store at `target` and start the epoch driver and refresher.
 - `batch_rows`: the most rows in one Arrow batch a read returns.
 - `refresh_interval`: the fewest seconds between refreshes of one
   asynchronous instance.
+- `history_epochs`: keep the last this many published epochs
+  readable. As each epoch publishes, the driver prunes the history
+  before them, as `prune` would, never past an epoch a pinned
+  snapshot, an unfinished read or a refresh still needs. `None`
+  keeps every epoch until `prune` is called.
 
 ### `Engine.write`
 
@@ -205,7 +210,9 @@ What the engine is doing, as a dictionary.
 - `fault`: why the epoch driver is paused, or `None`;
 - `refreshing`: the `((template, key), epoch)` being refreshed, or
   `None`;
-- `refresh_fault`: the refresher's last fault, or `None`.
+- `refresh_fault`: the refresher's last fault, or `None`;
+- `prune_fault`: why the last prune `history_epochs` asked for
+  failed, or `None`. Retention stays put and the next epoch retries.
 
 ### `Engine.epochs`
 
@@ -238,22 +245,32 @@ Engine.prune(before)
 Delete the versions that ended at or before epoch `before`.
 
 The retention point moves to `before`, or to an earlier epoch the
-engine still needs: one a refresh reads, or one a stale instance's
-output reflects. Snapshots before the point raise `Refused`. Returns
-the new retention point.
+engine still needs: one a refresh reads, one a stale instance's
+output reflects, or one a pinned snapshot or unfinished read holds.
+Snapshots before the point raise `Refused`. Returns the new retention
+point. An engine opened with `history_epochs` does this itself.
 
 ### `Engine.close`
 
 ```python
-Engine.close(*, drain=True)
+Engine.close(*, drain=True, timeout=None)
 ```
 
-Stop the epoch driver and refresher.
+Stop the epoch driver and refresher, and return whether they
+stopped within `timeout` seconds; `None` waits as long as it takes.
 
 With `drain`, first applies every pending request; otherwise stops
 after the epoch being built, and pending requests wait for the next
-open. Later calls raise `Closed`; snapshots taken before stay
-readable.
+open. A request submitted concurrently is either admitted before
+the close, and so drained, or raises `Closed`.
+
+A close that returns `False` leaves the engine stopping: requests
+raise `Closed`, `status` reports the drain's progress, and calling
+`close` again waits on the same stop. `close(drain=False)` then
+gives up the drain after the epoch being built. Once the engine has
+stopped, `close` returns `True` and every other call raises
+`Closed`; snapshots taken before stay readable. A drain that stopped
+at a fault raises `Fault`.
 
 ## Snapshot
 
@@ -302,7 +319,7 @@ The epoch every read on the snapshot is as of.
 ### `Snapshot.read`
 
 ```python
-Snapshot.read(streams, *, start=None, end=None, limit=None, newest_first=False)
+Snapshot.read(streams, *, start=None, end=None, limit=None, newest_first=False, values=None)
 ```
 
 The readings of each named stream in the range.
@@ -314,7 +331,12 @@ the last two. Rows are ordered by stream name, then time. With
 `limit`, each stream gives at most that many: its first, or with
 `newest_first` its last.
 
-Raises `NotFound` for a name no stream has.
+`values="number"` returns only the readings that are numbers, and
+`values="text"` only those that are text; the limit counts only
+those. `None` returns both.
+
+A name no stream has gives no rows, as a stream nothing has been
+written to yet: the result still has the columns above.
 
 ### `Snapshot.extent`
 
@@ -375,8 +397,8 @@ snapshot.
 Returns a dictionary from stream name to a list of `(start, end)`
 spans, `None` marking an open side, that holds every reading that
 differs. It is exact for a few changes, and otherwise a few intervals
-that cover them. Streams that did not change are left out.
-`streams=None` asks about every stream.
+that cover them. Streams that did not change are left out, as are
+names no stream has. `streams=None` asks about every stream.
 
 ### `Snapshot.versions`
 
@@ -393,7 +415,7 @@ for a version current at the snapshot. Rows are ordered by stream
 name, time and `since`. With `after`, only the versions that began
 or ended after that epoch: applied to a copy that holds every version
 through `after`, they bring it to the snapshot. `streams=None` reads
-every stream.
+every stream; a name no stream has gives no rows.
 
 ### `Snapshot.changes`
 
@@ -486,5 +508,5 @@ Every error the engine raises is one of these. All but the first subclass `Escap
 | `Capacity` | The inbox holds `max_pending` requests already. Retry once epochs have applied some. |
 | `Closed` | The engine is closed, or an Arrow stream has already been consumed. |
 | `Timeout` | A wait for a request ended before an epoch applied it. The request is still pending. |
-| `NotFound` | No stream has the name, the epoch is not published, or the request was not accepted. |
+| `NotFound` | `describe` was asked about a name no stream has, the epoch is not published, or the request was not accepted. |
 | `Fault` | The engine or its storage failed. The epoch driver retries after a pause; `Engine.status()` reports the last fault. |

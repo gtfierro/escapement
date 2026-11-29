@@ -8,6 +8,9 @@
 //! publishes nothing: the requests stay pending, and the driver tries
 //! again after a pause that doubles up to `fault_backoff`, or sooner when
 //! a request is accepted.
+//!
+//! With `history_epochs` set, each publication is followed by a prune that
+//! keeps that many epochs, on this thread before the next epoch begins.
 
 use crate::{Error, Result, Shared, State, now};
 use escapement_plan::{InstanceId, Json, Object, Plan};
@@ -76,6 +79,13 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     }
     drop(state);
     shared.changed.notify_all();
+    // Retention follows publication. Readers waiting on the epoch were
+    // woken first: the epoch just published is never pruned, so they need
+    // not wait for this. Holding `stepping` through it keeps the next epoch
+    // from starting until the history the last one ended is gone.
+    if matches!(result, Ok(Some(_))) {
+        shared.retain();
+    }
     result.map(|r| r.map(|(epoch, _, _)| epoch))
 }
 

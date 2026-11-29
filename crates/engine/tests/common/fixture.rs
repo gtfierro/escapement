@@ -377,6 +377,7 @@ pub fn read(snapshot: &Snapshot, stream: &str, range: Range) -> Vec<(Time, Value
             range,
             limit: None,
             newest_first: false,
+            values: None,
         })
         .unwrap();
     let mut out = Vec::new();

@@ -47,9 +47,11 @@ consumed once. To read the same snapshot again, call `snapshot.read` again.
 
 Snapshot methods include `extent`, `describe`, `plan`, `changed_since`,
 `versions`, `changes`, and `plan_versions`. The version feeds accept an
-epoch cursor and give each row its `since` and `until` epochs. `extent`
-leaves out names no stream has rather than refusing them. A snapshot's
-`applied` is the sequence of the last request it reflects.
+epoch cursor and give each row its `since` and `until` epochs. A name no
+stream has reads as a stream with no readings; only `describe` refuses it.
+`read(..., values="number")` or `values="text"` returns one kind of reading,
+and `limit` counts only those. A snapshot's `applied` is the sequence of the
+last request it reflects.
 
 `snapshot.changes(after, skip=0, limit=None)` is the change feed from
 epoch `after` through the snapshot, as one Arrow stream: a row with
@@ -60,7 +62,10 @@ reads storage a page at a time, so taking only the first rows reads only
 those.
 
 The engine also exposes `preview`, `retry`, `status`, `epochs`,
-`epochs_of`, and `prune`.
+`epochs_of`, and `prune`. `Engine.open(..., history_epochs=N)` prunes after
+each epoch to keep the last N, never past a pinned snapshot.
+`close(drain=True, timeout=None)` returns whether the engine stopped within
+the timeout; a later call waits on the same stop.
 
 The [Python API reference](../../docs/api.md) documents every class, method
 and argument. It is generated from the package's docstrings by

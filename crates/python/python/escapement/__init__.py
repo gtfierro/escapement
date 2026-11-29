@@ -97,6 +97,7 @@ class Engine:
         max_request_rows=10_000,
         batch_rows=65_536,
         refresh_interval=1.0,
+        history_epochs=None,
     ):
         """Open the store at `target` and start the epoch driver and refresher.
 
@@ -116,6 +117,11 @@ class Engine:
         - `batch_rows`: the most rows in one Arrow batch a read returns.
         - `refresh_interval`: the fewest seconds between refreshes of one
           asynchronous instance.
+        - `history_epochs`: keep the last this many published epochs
+          readable. As each epoch publishes, the driver prunes the history
+          before them, as `prune` would, never past an epoch a pinned
+          snapshot, an unfinished read or a refresh still needs. `None`
+          keeps every epoch until `prune` is called.
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
@@ -125,7 +131,7 @@ class Engine:
             paths=paths, workers=workers, refresh_workers=refresh_workers,
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
-            refresh_interval=refresh_interval,
+            refresh_interval=refresh_interval, history_epochs=history_epochs,
         )
         return cls(inner, paths)
 
@@ -255,7 +261,9 @@ class Engine:
         - `fault`: why the epoch driver is paused, or `None`;
         - `refreshing`: the `((template, key), epoch)` being refreshed, or
           `None`;
-        - `refresh_fault`: the refresher's last fault, or `None`.
+        - `refresh_fault`: the refresher's last fault, or `None`;
+        - `prune_fault`: why the last prune `history_epochs` asked for
+          failed, or `None`. Retention stays put and the next epoch retries.
         """
         return self._inner.status()
 
@@ -278,21 +286,31 @@ class Engine:
         """Delete the versions that ended at or before epoch `before`.
 
         The retention point moves to `before`, or to an earlier epoch the
-        engine still needs: one a refresh reads, or one a stale instance's
-        output reflects. Snapshots before the point raise `Refused`. Returns
-        the new retention point.
+        engine still needs: one a refresh reads, one a stale instance's
+        output reflects, or one a pinned snapshot or unfinished read holds.
+        Snapshots before the point raise `Refused`. Returns the new retention
+        point. An engine opened with `history_epochs` does this itself.
         """
         return self._inner.prune(before)
 
-    def close(self, *, drain=True):
-        """Stop the epoch driver and refresher.
+    def close(self, *, drain=True, timeout=None):
+        """Stop the epoch driver and refresher, and return whether they
+        stopped within `timeout` seconds; `None` waits as long as it takes.
 
         With `drain`, first applies every pending request; otherwise stops
         after the epoch being built, and pending requests wait for the next
-        open. Later calls raise `Closed`; snapshots taken before stay
-        readable.
+        open. A request submitted concurrently is either admitted before
+        the close, and so drained, or raises `Closed`.
+
+        A close that returns `False` leaves the engine stopping: requests
+        raise `Closed`, `status` reports the drain's progress, and calling
+        `close` again waits on the same stop. `close(drain=False)` then
+        gives up the drain after the epoch being built. Once the engine has
+        stopped, `close` returns `True` and every other call raises
+        `Closed`; snapshots taken before stay readable. A drain that stopped
+        at a fault raises `Fault`.
         """
-        self._inner.close(drain=drain)
+        return self._inner.close(drain=drain, timeout=timeout)
 
     def __enter__(self):
         return self

@@ -50,7 +50,8 @@ create_exception!(
     _native,
     NotFound,
     EscapementError,
-    "No stream has the name, the epoch is not published, or the request was not accepted."
+    "`describe` was asked about a name no stream has, the epoch is not published, or the \
+     request was not accepted."
 );
 create_exception!(
     _native,
@@ -203,7 +204,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval, history_epochs=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -217,6 +218,7 @@ impl NativeEngine {
         max_request_rows: usize,
         batch_rows: usize,
         refresh_interval: f64,
+        history_epochs: Option<u64>,
     ) -> PyResult<Self> {
         if workers == 0 || refresh_workers == 0 || batch_rows == 0 {
             return Err(Refused::new_err(
@@ -234,6 +236,7 @@ impl NativeEngine {
             max_request_rows,
             batch_rows,
             refresh_interval: duration(refresh_interval, "refresh_interval")?,
+            history_epochs,
             ..engine::Settings::default()
         };
         let store = engine::StoreOptions {
@@ -459,6 +462,7 @@ impl NativeEngine {
                 .map(|(id, epoch)| ((id.template, id.key), epoch)),
         )?;
         result.set_item("refresh_fault", status.refresh_fault)?;
+        result.set_item("prune_fault", status.prune_fault)?;
         Ok(result)
     }
 
@@ -502,15 +506,22 @@ impl NativeEngine {
         py.detach(|| inner.prune(before)).map_err(error)
     }
 
-    #[pyo3(signature = (*, drain=true))]
-    fn close(&self, py: Python<'_>, drain: bool) -> PyResult<()> {
-        py.detach(|| {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
-            match inner {
-                Some(inner) => inner.shutdown(drain).map_err(error),
-                None => Ok(()),
-            }
-        })
+    #[pyo3(signature = (*, drain=true, timeout=None))]
+    fn close(&self, py: Python<'_>, drain: bool, timeout: Option<f64>) -> PyResult<bool> {
+        let timeout = timeout.map(|t| duration(t, "timeout")).transpose()?;
+        // The handle stays until the engine has stopped, so that a close
+        // that runs out of time can be waited on again, and `status` still
+        // reports the drain meanwhile. Submissions are refused by the
+        // engine itself from the moment the close begins.
+        let Some(inner) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Ok(true);
+        };
+        let closed = py.detach(|| inner.shutdown(drain, timeout));
+        // A fault is returned only once the engine has stopped.
+        if !matches!(closed, Ok(false)) {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        closed.map_err(error)
     }
 }
 
@@ -565,8 +576,14 @@ impl Snapshot {
     /// `limit`, each stream gives at most that many: its first, or with
     /// `newest_first` its last.
     ///
-    /// Raises `NotFound` for a name no stream has.
-    #[pyo3(signature = (streams, *, start=None, end=None, limit=None, newest_first=false))]
+    /// `values="number"` returns only the readings that are numbers, and
+    /// `values="text"` only those that are text; the limit counts only
+    /// those. `None` returns both.
+    ///
+    /// A name no stream has gives no rows, as a stream nothing has been
+    /// written to yet: the result still has the columns above.
+    #[pyo3(signature = (streams, *, start=None, end=None, limit=None, newest_first=false, values=None))]
+    #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         py: Python<'_>,
@@ -575,14 +592,26 @@ impl Snapshot {
         end: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         newest_first: bool,
+        values: Option<&str>,
     ) -> PyResult<arrow::Batches> {
         let range = range(start, end)?;
+        let values = match values {
+            None => None,
+            Some("number") => Some(engine::Values::Number),
+            Some("text") => Some(engine::Values::Text),
+            Some(other) => {
+                return Err(Refused::new_err(format!(
+                    "values must be \"number\", \"text\" or None, not {other:?}"
+                )));
+            }
+        };
         py.detach(|| {
             self.inner.read(&engine::Read {
                 streams: &names(&streams),
                 range,
                 limit,
                 newest_first,
+                values,
             })
         })
         .map(arrow::Batches::new)
@@ -687,8 +716,8 @@ impl Snapshot {
     /// Returns a dictionary from stream name to a list of `(start, end)`
     /// spans, `None` marking an open side, that holds every reading that
     /// differs. It is exact for a few changes, and otherwise a few intervals
-    /// that cover them. Streams that did not change are left out.
-    /// `streams=None` asks about every stream.
+    /// that cover them. Streams that did not change are left out, as are
+    /// names no stream has. `streams=None` asks about every stream.
     #[pyo3(signature = (epoch, streams=None))]
     fn changed_since<'py>(
         &self,
@@ -719,7 +748,7 @@ impl Snapshot {
     /// name, time and `since`. With `after`, only the versions that began
     /// or ended after that epoch: applied to a copy that holds every version
     /// through `after`, they bring it to the snapshot. `streams=None` reads
-    /// every stream.
+    /// every stream; a name no stream has gives no rows.
     #[pyo3(signature = (streams=None, *, start=None, end=None, after=None))]
     fn versions(
         &self,

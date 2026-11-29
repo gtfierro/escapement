@@ -8,6 +8,29 @@ release notes.
 
 ## Unreleased
 
+- `Snapshot.read(..., values="number" | "text")` returns only the readings of
+  that kind. The filter applies before `limit`, so a limited read returns as
+  many readings of the kind as the stream has, up to the limit.
+- Reads of readings (`read`, `versions`, `changed_since`, as `extent` already
+  did) answer a name no stream has as a stream with no readings, with the
+  usual schema, instead of raising `NotFound`. A stream exists once a
+  request puts a reading in it, so a stream never written is such a name.
+  `describe` still raises `NotFound` for one.
+- `Engine.open(..., history_epochs=N)` keeps the last N published epochs
+  readable: the driver prunes after each epoch publishes, never past an
+  epoch a pinned snapshot, an unfinished read or a refresh still needs. A
+  failed prune is reported as `status()["prune_fault"]` and retried at the
+  next epoch.
+- `Engine.close(drain=..., timeout=...)` returns whether the engine stopped
+  within the timeout. A close that runs out of time leaves the engine
+  stopping and refusing requests; a later close waits on the same stop, and
+  `close(drain=False)` gives up a drain after the epoch being built.
+  Admission closes before the threads are told to stop, so a concurrent
+  request is either admitted and drained or refused with `Closed`.
+- The Rust `Engine::shutdown` takes a timeout and returns whether the
+  engine stopped within it; `Engine::close` still waits. `Read` has a
+  `values` field, and `Settings` a `history_epochs` field.
+
 ## 0.2.1
 
 - Publish application catalog revisions with readings or plan activations.

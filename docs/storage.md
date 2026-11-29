@@ -83,13 +83,19 @@ never waits for readers.
 ## Reading readings
 
 ```text
-read(streams, start, end, limit, newest_first)
+read(streams, start, end, limit, newest_first, values)
 ```
 
 `read` returns every reading of each stream in `[start, end)` as Arrow
 record batches with columns stream, time, number and text, ordered by stream
 and time. `limit` applies per stream, so one call returns the newest value of
-every stream, or every stream's value at a past time.
+every stream, or every stream's value at a past time. `values` keeps only the
+numbers or only the text, and applies before `limit`: the newest number of a
+stream is found however much text was written after it.
+
+A stream exists once a request puts a reading in it. A name no stream has
+reads as a stream with no readings, so a reader can name a stream before its
+first reading arrives.
 
 The engine returns readings as stored. Aligning or resampling streams is
 computation: do a one-off in the caller's dataframe library, and make a
@@ -100,7 +106,7 @@ result worth keeping into a template.
 | Call | Returns |
 | --- | --- |
 | `extent` | Which streams have readings in a range, with counts and first and last times; a name no stream has is left out |
-| `describe` | Each stream's kind, and for derived streams whether they are current |
+| `describe` | Each stream's kind, and for derived streams whether they are current; a name no stream has is refused |
 | `plan` | The plan as of the snapshot |
 | `changed_since(epoch)` | The event-time intervals that differ between that epoch and this one |
 | `versions(after=epoch)` | Every version that began or ended after that epoch |
@@ -147,6 +153,17 @@ ended before H. Then:
 - a read as of an epoch before H is refused, never answered wrongly;
 - an instance whose record reflects an epoch before H is recomputed in full
   the next time it runs.
+
+`prune` never moves H past an epoch something still reads: a pinned
+snapshot, an Arrow stream not yet consumed, a refresh, or the epoch a stale
+instance's output reflects.
+
+An engine opened with `history_epochs=N` sets H itself. After each epoch
+publishes, the driver prunes to keep the last N epochs, before it starts the
+next one. Retention therefore moves only when an epoch publishes: a pin
+released while the engine is idle frees its history at the next epoch. A
+prune that fails leaves H where it was, which only keeps more history, and is
+reported in `status()` until a later one succeeds.
 
 ## Direct SQL
 

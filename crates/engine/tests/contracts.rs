@@ -6,7 +6,9 @@ use common::fixture::{
     Builder, Raising, activate, delete, executors, numbers_of, put, series, sums, text, write,
 };
 use common::{Backend, decode, settings};
-use escapement_engine::{Engine, Error, Range, Read, Reason, RequestId, Settings, readings_schema};
+use escapement_engine::{
+    Engine, Error, Range, Read, Reason, RequestId, Row, Settings, Values, readings_schema,
+};
 use escapement_geometry::{Interval, Role, Window};
 use escapement_plan::{Binding, Class, InstanceId, Json, Plan, RoleSpec};
 use escapement_series::{RecordError, Value};
@@ -481,6 +483,7 @@ fn arrow_queries_match_reading_queries() {
             range: Range::ALL,
             limit: None,
             newest_first: true,
+            values: None,
         })
         .unwrap();
     assert_eq!(batches.schema(), readings_schema());
@@ -505,6 +508,7 @@ fn arrow_queries_match_reading_queries() {
             range: Range::new(0, 0),
             limit: None,
             newest_first: false,
+            values: None,
         })
         .unwrap();
     assert_eq!(empty.schema(), readings_schema());
@@ -732,7 +736,7 @@ fn a_range_delete_cannot_touch_a_derived_stream() {
 }
 
 #[test]
-fn extent_leaves_out_unknown_streams_and_snapshots_know_what_they_applied() {
+fn unknown_streams_hold_no_readings_and_snapshots_know_what_they_applied() {
     let engine = manual();
     assert_eq!(engine.snapshot().applied(), 0);
     assert!(
@@ -758,18 +762,166 @@ fn extent_leaves_out_unknown_streams_and_snapshots_know_what_they_applied() {
             .collect::<Vec<_>>(),
         [("a", 3, 1, 5)]
     );
-    // Other reads still refuse a name no stream has.
+    // Only describe refuses a name no stream has: it has no kind.
     assert!(matches!(
-        snapshot.read(&Read {
-            streams: &["never"],
-            range: Range::ALL,
-            limit: None,
-            newest_first: false,
-        }),
+        snapshot.describe(Some(&["never"])),
         Err(Error::NotFound(_))
     ));
     assert_eq!(snapshot.applied(), 3);
     assert_eq!(engine.snapshot_at(two).unwrap().applied(), 3);
     assert_eq!(engine.snapshot_at(one).unwrap().applied(), 2);
     assert_eq!(engine.snapshot_at(0).unwrap().applied(), 0);
+}
+
+/// The readings of `streams` a read returns, as (stream, time, value).
+fn read_all(
+    snapshot: &escapement_engine::Snapshot,
+    streams: &[&str],
+    limit: Option<usize>,
+    newest_first: bool,
+    values: Option<Values>,
+) -> Vec<(String, i64, Value)> {
+    let batches = snapshot
+        .read(&Read {
+            streams,
+            range: Range::ALL,
+            limit,
+            newest_first,
+            values,
+        })
+        .unwrap();
+    assert_eq!(batches.schema(), readings_schema());
+    batches.flat_map(|b| decode(&b.unwrap())).collect()
+}
+
+#[test]
+fn a_stream_never_written_reads_as_one_with_no_readings() {
+    let engine = manual();
+    let empty = engine.snapshot();
+    for limit in [None, Some(1)] {
+        for values in [None, Some(Values::Number), Some(Values::Text)] {
+            assert!(read_all(&empty, &["never"], limit, true, values).is_empty());
+        }
+    }
+    write(&engine, "first", vec![put("a", 1, 1.0), text("a", 2, "x")]);
+    engine.step().unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        read_all(&snapshot, &["never", "a"], None, false, None),
+        [
+            ("a".into(), 1, Value::Number(1.0)),
+            ("a".into(), 2, Value::text("x"))
+        ]
+    );
+    // The other reads of readings agree: no versions, no changes.
+    assert_eq!(
+        snapshot
+            .versions(Some(&["never"]), Range::ALL, None)
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .sum::<usize>(),
+        0
+    );
+    assert!(
+        snapshot
+            .changed_since(0, Some(&["never"]))
+            .unwrap()
+            .is_empty()
+    );
+    // A deleted-only name stays unknown and reads the same way; an epoch
+    // that is not published is still missing.
+    write(&engine, "delete", vec![delete("gone", 1)]);
+    engine.step().unwrap();
+    assert!(read_all(&engine.snapshot(), &["gone"], Some(1), false, None).is_empty());
+    assert!(matches!(engine.snapshot_at(99), Err(Error::Store(_))));
+}
+
+/// Readings of `stream` alternating numbers and text for `n` times, then a
+/// run of `run` texts: one kind's readings far from the other's.
+fn mixed(stream: &str, n: i64, run: i64) -> Vec<Row> {
+    let mut rows: Vec<Row> = (0..n)
+        .map(|t| {
+            if t % 2 == 0 {
+                put(stream, t, t as f64)
+            } else {
+                text(stream, t, &t.to_string())
+            }
+        })
+        .collect();
+    rows.extend((n..n + run).map(|t| text(stream, t, "late")));
+    rows
+}
+
+/// With `batch_rows` of 1 every reading is a page; with a few, limited reads
+/// of several streams share a call and a stream that comes up short goes on
+/// alone; with many, each read is one call. Each store call is slow on the
+/// debug builds of the databases, so they try fewer sizes.
+fn reads_of_one_kind_fill_their_limit(backend: fn() -> Backend, sizes: &[usize]) {
+    for &batch_rows in sizes {
+        let backend = backend();
+        let engine = open(
+            &backend,
+            Settings {
+                batch_rows,
+                ..settings(true)
+            },
+        );
+        let mut rows = mixed("dense", 12, 0);
+        rows.extend(mixed("sparse", 3, 40));
+        rows.push(text("words", 5, "only"));
+        write(&engine, "seed", rows);
+        engine.step().unwrap();
+        let snapshot = engine.snapshot();
+        let streams = ["words", "sparse", "never", "dense"];
+        let every = read_all(&snapshot, &streams, None, false, None);
+        for values in [None, Some(Values::Number), Some(Values::Text)] {
+            for newest_first in [false, true] {
+                for limit in [None, Some(0), Some(1), Some(2), Some(5), Some(9), Some(60)] {
+                    // The model: every reading, filtered, then limited per
+                    // stream.
+                    let mut expected = Vec::new();
+                    for name in ["dense", "sparse", "words"] {
+                        let mut found: Vec<_> = every
+                            .iter()
+                            .filter(|(s, _, v)| s == name && values.is_none_or(|k| k.keeps(v)))
+                            .cloned()
+                            .collect();
+                        if newest_first {
+                            found.reverse();
+                        }
+                        found.truncate(limit.unwrap_or(usize::MAX));
+                        expected.extend(found);
+                    }
+                    assert_eq!(
+                        read_all(&snapshot, &streams, limit, newest_first, values),
+                        expected,
+                        "{} batch_rows {batch_rows}, {values:?}, newest {newest_first}, \
+                         limit {limit:?}",
+                        backend.name
+                    );
+                }
+            }
+        }
+        // The newest number of the sparse stream lies past 40 texts.
+        assert_eq!(
+            read_all(&snapshot, &["sparse"], Some(1), true, Some(Values::Number)),
+            [("sparse".into(), 2, Value::Number(2.0))]
+        );
+    }
+}
+
+#[test]
+fn reads_of_one_kind_fill_their_limit_on_memory() {
+    reads_of_one_kind_fill_their_limit(Backend::memory, &[1, 3, 8, 65_536]);
+}
+
+#[test]
+fn reads_of_one_kind_fill_their_limit_on_duckdb() {
+    reads_of_one_kind_fill_their_limit(Backend::duckdb, &[8, 65_536]);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn reads_of_one_kind_fill_their_limit_on_postgres() {
+    reads_of_one_kind_fill_their_limit(Backend::postgres, &[8, 65_536]);
 }

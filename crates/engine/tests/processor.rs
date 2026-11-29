@@ -144,6 +144,7 @@ fn times(snapshot: &Snapshot, range: Range, limit: usize, newest_first: bool) ->
             range,
             limit: Some(limit),
             newest_first,
+            values: None,
         })
         .unwrap()
         .flat_map(|batch| decode(&batch.unwrap()))
@@ -169,15 +170,20 @@ fn range_queries_preserve_boundaries_order_samples_and_snapshot_epoch() {
     assert_eq!(times(&pinned, Range::ALL, 1, true), [i64::MAX - 1]);
     assert!(times(&pinned, Range::new(10, 10), 10, false).is_empty());
     assert!(times(&pinned, Range::ALL, 0, false).is_empty());
-    assert!(matches!(
-        pinned.read(&Read {
-            streams: &["missing"],
-            range: Range::new(20, 10),
-            limit: Some(10),
-            newest_first: false,
-        }),
-        Err(Error::NotFound(why)) if why.contains("missing")
-    ));
+    // A name no stream has holds no readings.
+    assert_eq!(
+        pinned
+            .read(&Read {
+                streams: &["missing"],
+                range: Range::new(20, 10),
+                limit: Some(10),
+                newest_first: false,
+                values: None,
+            })
+            .unwrap()
+            .count(),
+        0
+    );
     write(&engine, "delete", vec![delete("src", 10)]);
     engine.step().unwrap();
     assert_eq!(times(&pinned, Range::new(10, 20), 10, true), [15, 10]);
