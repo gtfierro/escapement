@@ -49,12 +49,8 @@ use escapement_series::{
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The layout version written by this crate. Opening a layout 5 store upgrades it.
+/// The layout version this crate reads and writes.
 pub const LAYOUT: i32 = 6;
-
-// Layout 5 has the same tables and readable payloads. The marker keeps older
-// engines from opening a store that may contain catalog or grouped requests.
-const UPGRADE_LAYOUT_5: &str = "UPDATE store_state SET layout = 6 WHERE layout = 5";
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]

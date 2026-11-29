@@ -216,9 +216,8 @@ fn tables(timescale: bool, options: &Options) -> String {
 impl PostgresStore {
     /// Connects to `url` and opens the store in `options.schema`, or in the
     /// connection's current schema, creating the schema and the tables if
-    /// needed. Upgrades layout 5 under the owner lock. Refuses a schema
-    /// another engine owns, an unrelated `readings` table, or any other
-    /// unsupported layout.
+    /// needed. Refuses schemas another engine owns, unsupported layouts,
+    /// and unrelated `readings` tables.
     pub fn open(url: &str, options: &Options) -> Result<Self> {
         let mut client = Client::connect(url, NoTls).map_err(Error::backend)?;
         let schema = match &options.schema {
@@ -279,11 +278,7 @@ impl PostgresStore {
             .query_one("SELECT layout, published, retention FROM store_state", &[])
             .map_err(Error::backend)?;
         let layout: i32 = row.get(0);
-        if layout == 5 {
-            client
-                .execute(crate::UPGRADE_LAYOUT_5, &[])
-                .map_err(Error::backend)?;
-        } else if layout != LAYOUT {
+        if layout != LAYOUT {
             return Err(Error::Invalid(format!(
                 "schema {schema:?} is a store of layout {layout}; this build reads layout {LAYOUT}"
             )));

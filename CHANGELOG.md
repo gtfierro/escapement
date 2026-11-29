@@ -17,10 +17,7 @@ release notes.
 - Admit grouped writes with one durable receipt. Their retry identities are kept
   until the caller acknowledges finalization.
 - Activate plans with supplied Python source bytes, including virtual filenames.
-- Opening a layout 5 store upgrades it to layout 6 in place, preserving
-  published data and pending requests. Rolling back to v0.1.3 requires a
-  pre-upgrade backup. For layout 4, copy published raw readings into a fresh
-  store with the Acquirium migration command.
+- Escapement 0.2.0 requires a layout 6 store.
 
 ## 0.1.3
 

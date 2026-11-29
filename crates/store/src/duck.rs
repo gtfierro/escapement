@@ -3,10 +3,10 @@
 use crate::current::Current;
 use crate::sql;
 use crate::{
-    Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, UPGRADE_LAYOUT_5, active_at, bigint,
-    binding_row, changed_sets, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
-    last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
-    seen_through, staging_row, stored_plan, template_row,
+    Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
+    changed_sets, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each,
+    lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
+    staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
@@ -361,8 +361,8 @@ fn batch(conn: &Connection, sql: &str, schema: SchemaRef) -> Result<RecordBatch>
 
 impl DuckStore {
     /// Opens the store in the DuckDB file at `path`, creating the file and
-    /// the tables if needed. Upgrades layout 5 under the owner lock and
-    /// refuses any other unsupported layout or an unrelated `readings` table.
+    /// the tables if needed. Refuses unsupported layouts and unrelated
+    /// `readings` tables.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
         let conn = Connection::open(path).map_err(Error::backend)?;
         let file = (path != Path::new(":memory:"))
@@ -403,9 +403,7 @@ impl DuckStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(Error::backend)?;
-        if layout == 5 {
-            conn.execute(UPGRADE_LAYOUT_5, []).map_err(Error::backend)?;
-        } else if layout != LAYOUT {
+        if layout != LAYOUT {
             return Err(Error::Invalid(format!(
                 "{} is a store of layout {layout}; this build reads layout {LAYOUT}",
                 path.display()

@@ -61,7 +61,7 @@ fn check_stored_payloads(entries: &[Entry], stored: &[(String, Vec<u8>)]) {
     }
 }
 
-fn queue_layout_5_requests(store: &dyn Store) -> [Entry; 2] {
+fn queue_requests(store: &dyn Store) -> [Entry; 2] {
     apply_and_publish(
         store,
         &streams(1),
@@ -117,16 +117,11 @@ fn replay_and_clear(store: &dyn Store) {
 }
 
 #[test]
-fn duckdb_replays_layout_5_requests_after_upgrade() {
+fn duckdb_replays_pending_requests_after_restart() {
     let mut fixture = Duck::new();
-    let entries = queue_layout_5_requests(fixture.store());
-    // Layout 5 uses these same tables and encodings for ordinary writes and retries.
-    // Release the store's file lock before opening a separate connection.
-    fixture.store = None;
+    let entries = queue_requests(fixture.store());
     {
-        let conn = duckdb::Connection::open(&fixture.path).unwrap();
-        conn.execute("UPDATE store_state SET layout = 5", [])
-            .unwrap();
+        let conn = fixture.duck().connection().unwrap();
         let mut query = conn
             .prepare("SELECT digest, payload FROM log ORDER BY seq")
             .unwrap();
@@ -152,12 +147,10 @@ fn duckdb_replays_layout_5_requests_after_upgrade() {
 }
 
 #[test]
-fn postgres_replays_layout_5_requests_after_upgrade() {
+fn postgres_replays_pending_requests_after_restart() {
     let mut fixture = Pg::new(postgres(), Options::default());
-    let entries = queue_layout_5_requests(fixture.store());
+    let entries = queue_requests(fixture.store());
     let mut conn = fixture.client();
-    conn.execute("UPDATE store_state SET layout = 5", &[])
-        .unwrap();
     let stored: Vec<_> = conn
         .query("SELECT digest, payload FROM log ORDER BY seq", &[])
         .unwrap()

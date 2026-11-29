@@ -1,4 +1,4 @@
-//! The Arrow IPC payload for a pending write, used since layout 5.
+//! The Arrow IPC payload for a pending write.
 
 use crate::{Error, Interval, Request, Result, Row, Value};
 use arrow_array::builder::{Float64Builder, Int64Builder, StringBuilder};
