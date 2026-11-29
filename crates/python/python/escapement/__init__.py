@@ -174,11 +174,24 @@ class Engine:
         changes later. The epoch that applies the activation evaluates what
         the plan changes, and publishes it with the new plan.
         """
-        text = _plan_text(plan)
-        modules = [
-            _capture(name, digest, self._paths)
+        return self.activate_modules(request_id, plan, (), source=source)
+
+    def _activation_modules(self, text, supplied):
+        by_name = {(item[0], item[1]): item for item in supplied}
+        return [
+            by_name[(name, digest)] if (name, digest) in by_name else _capture(name, digest, self._paths)
             for name, digest in self._inner.missing_modules(text)
         ]
+
+    def activate_modules(self, request_id, plan, modules, *, source="admin"):
+        """Admit a plan with durable module bytes supplied by its compiler.
+
+        Each module is a tuple of its name, digest, file name, package flag,
+        and Python source bytes. Missing modules can still be captured from
+        the module paths. The engine verifies each digest before admission.
+        """
+        text = _plan_text(plan)
+        modules = self._activation_modules(text, modules)
         return self._inner.activate(source, request_id, text, modules)
 
     def retry(self, request_id, instances=None, *, source="admin"):
@@ -203,13 +216,10 @@ class Engine:
         """Hold a snapshot's epoch against pruning until it is released."""
         return self._inner.pinned_snapshot(epoch)
 
-    def publish_catalog(self, request_id, revision, plan=None, *, source="admin"):
+    def publish_catalog(self, request_id, revision, plan=None, *, source="admin", modules=()):
         """Publish a durable application catalog identifier, optionally beside a new plan."""
         text = _plan_text(plan) if plan is not None else None
-        modules = [] if text is None else [
-            _capture(name, digest, self._paths)
-            for name, digest in self._inner.missing_modules(text)
-        ]
+        modules = [] if text is None else self._activation_modules(text, modules)
         return self._inner.publish_catalog(source, request_id, revision, text, modules)
 
     def preview(self, plan):

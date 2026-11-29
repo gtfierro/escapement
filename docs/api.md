@@ -112,6 +112,18 @@ saved in the store, so workers run that source even if the file
 changes later. The epoch that applies the activation evaluates what
 the plan changes, and publishes it with the new plan.
 
+### `Engine.activate_modules`
+
+```python
+Engine.activate_modules(request_id, plan, modules, *, source='admin')
+```
+
+Admit a plan with durable module bytes supplied by its compiler.
+
+Each module is a tuple of its name, digest, file name, package flag,
+and Python source bytes. Missing modules can still be captured from
+the module paths. The engine verifies each digest before admission.
+
 ### `Engine.retry`
 
 ```python
@@ -147,7 +159,7 @@ Hold a snapshot's epoch against pruning until it is released.
 ### `Engine.publish_catalog`
 
 ```python
-Engine.publish_catalog(request_id, revision, plan=None, *, source='admin')
+Engine.publish_catalog(request_id, revision, plan=None, *, source='admin', modules=())
 ```
 
 Publish a durable application catalog identifier, optionally beside a new plan.
