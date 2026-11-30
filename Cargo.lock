@@ -804,6 +804,7 @@ dependencies = [
  "postgres",
  "postgresql_embedded",
  "proptest",
+ "serde_json",
  "tempfile",
 ]
 

@@ -42,11 +42,11 @@ use escapement_series::plan::{
     BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow, Time,
 };
 use escapement_series::{
-    Changes, Epoch, EpochNote, EpochRecord, Error, IntervalSet, Record, RecordError, Request,
-    Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, changed_from_touched,
-    intervals_from_text,
+    Changes, Entry, Epoch, EpochNote, EpochRecord, Error, IntervalSet, Record, RecordError,
+    Request, RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind,
+    changed_from_touched, check_append, intervals_from_text,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this crate reads and writes.
@@ -234,7 +234,9 @@ impl Names {
 
     /// Stored outputs back as port to stream name.
     fn outputs(&self, text: &str) -> Result<BTreeMap<String, String>> {
-        let Json::Object(object) = canonical(text)?.value() else {
+        let parsed: Json = serde_json::from_str(text)
+            .map_err(|e| Error::Invalid(format!("stored plan: JSON text: {e}")))?;
+        let Json::Object(object) = parsed else {
             return Err(Error::Invalid(
                 "stored plan: outputs is not an object".into(),
             ));
@@ -430,7 +432,8 @@ fn epoch_row(row: StoredEpoch) -> Result<EpochRecord> {
     let note = match (committed, report) {
         (Some(committed), Some(report)) => Some(EpochNote {
             committed,
-            report: canonical(&report)?.value(),
+            report: serde_json::from_str(&report)
+                .map_err(|e| Error::Invalid(format!("stored epoch report: {e}")))?,
         }),
         (None, None) => None,
         _ => return Err(Error::Invalid("a stored epoch's note is malformed".into())),
@@ -481,6 +484,19 @@ fn pending_row(sequence: i64, kind: &str, payload: &[u8]) -> Result<(Sequence, R
 /// A row limit as a BIGINT; larger limits read everything anyway.
 fn limit(rows: usize) -> i64 {
     i64::try_from(rows).unwrap_or(i64::MAX)
+}
+
+/// Check `entries` against the identities already held by the store in O(n).
+fn check_append_identities(
+    entries: &[Entry],
+    held: &[Option<(Sequence, String)>],
+) -> Result<()> {
+    let existing: HashSet<&RequestId> = entries
+        .iter()
+        .zip(held)
+        .filter_map(|(entry, found)| found.as_ref().map(|_| entry.id()))
+        .collect();
+    check_append(entries, |id| existing.contains(id))
 }
 
 /// The last sequence whose identity an append keeps forgetting: applied

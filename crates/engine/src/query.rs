@@ -419,28 +419,46 @@ impl Snapshot {
     /// A name no stream has is refused with [`Error::NotFound`]: it has no
     /// kind to report.
     pub fn describe(&self, streams: Option<&[&str]>) -> Result<Vec<Description>> {
-        let named = match streams {
-            Some(names) => self.named(names)?,
-            None => self.all()?,
-        };
-        let kinds: BTreeMap<StreamId, StreamKind> = self
-            .store
-            .streams()?
-            .into_iter()
-            .map(|s| (s.id, s.kind))
+        let all = self.store.streams()?;
+        let by_name: BTreeMap<&str, (StreamId, StreamKind)> = all
+            .iter()
+            .map(|s| (s.name.as_str(), (s.id, s.kind)))
             .collect();
+        let named: Vec<(String, StreamKind)> = match streams {
+            Some(names) => {
+                let unique: BTreeSet<&str> = names.iter().copied().collect();
+                let missing: Vec<&str> = unique
+                    .iter()
+                    .copied()
+                    .filter(|n| !by_name.contains_key(n))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(Error::NotFound(format!("no stream named {missing:?}")));
+                }
+                unique
+                    .into_iter()
+                    .map(|n| (n.to_owned(), by_name[n].1))
+                    .collect()
+            }
+            None => by_name
+                .iter()
+                .map(|(&name, &(_, kind))| (name.to_owned(), kind))
+                .collect(),
+        };
         let plan = self.store.plan(self.epoch)?;
         let records = self.store.maintenance(self.epoch)?;
         let owners: BTreeMap<&str, &InstanceId> =
             plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
         Ok(named
-            .iter()
-            .map(|(name, id)| {
+            .into_iter()
+            .map(|(name, kind)| {
                 let instance = owners.get(name.as_str()).map(|i| (*i).clone());
-                let behind = instance.as_ref().and_then(|i| behind(&plan, &records, i));
+                let behind = instance
+                    .as_ref()
+                    .and_then(|i| behind(&plan, &records, &owners, i));
                 Description {
-                    stream: name.clone(),
-                    kind: kinds[id],
+                    stream: name,
+                    kind,
                     instance,
                     behind,
                 }
@@ -458,14 +476,16 @@ impl Snapshot {
         streams: Option<&[&str]>,
     ) -> Result<BTreeMap<String, IntervalSet>> {
         let _lease = Leases::acquire(&self.leases, &*self.store, Some(epoch))?;
-        self.readable()?;
+        let published = self.store.published()?;
+        let retention = self.store.retention()?;
+        escapement_series::check_read(self.epoch, published, retention)?;
         if epoch > self.epoch {
             return Err(Error::Refused(format!(
                 "changes since epoch {epoch}, which is after the snapshot's {}",
                 self.epoch
             )));
         }
-        escapement_series::check_read(epoch, self.store.published()?, self.store.retention()?)?;
+        escapement_series::check_read(epoch, published, retention)?;
         let streams = self.known_or_all(streams)?;
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         let sets = self.store.changed(&ids, epoch, self.epoch)?;
@@ -567,32 +587,6 @@ impl Snapshot {
         let store = &*self.store;
         escapement_series::check_read(self.epoch, store.published()?, store.retention()?)?;
         Ok(())
-    }
-
-    /// The named streams, each once, in name order, with their ids. A name
-    /// no stream has is refused.
-    fn named(&self, names: &[&str]) -> Result<Vec<(String, StreamId)>> {
-        let names: Vec<&str> = names
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let ids = self.store.stream_ids(&names)?;
-        let missing: Vec<&str> = names
-            .iter()
-            .zip(&ids)
-            .filter(|(_, id)| id.is_none())
-            .map(|(n, _)| *n)
-            .collect();
-        if !missing.is_empty() {
-            return Err(Error::NotFound(format!("no stream named {missing:?}")));
-        }
-        Ok(names
-            .into_iter()
-            .zip(ids)
-            .map(|(n, id)| (n.to_owned(), id.expect("checked")))
-            .collect())
     }
 
     /// The named streams the store has, each once, in name order, with
@@ -1067,11 +1061,16 @@ impl Iterator for EdgePages {
 }
 
 /// Why `id` is behind at the snapshot, if it is.
-fn behind(plan: &Plan, records: &Records, id: &InstanceId) -> Option<Behind> {
+fn behind(
+    plan: &Plan,
+    records: &Records,
+    owners: &BTreeMap<&str, &InstanceId>,
+    id: &InstanceId,
+) -> Option<Behind> {
     let record = records.get(id)?;
     let reason = match &record.error {
         Some(error) => Reason::Error(error.clone()),
-        None => match holders(plan, records, id) {
+        None => match holders(plan, records, owners, id) {
             by if !by.is_empty() || !asynchronous(plan, id) => Reason::Held { by },
             _ => Reason::Refreshing,
         },
@@ -1088,9 +1087,12 @@ fn asynchronous(plan: &Plan, id: &InstanceId) -> bool {
 
 /// The failed synchronous instances upstream of `id` that hold it, through
 /// synchronous instances that are behind.
-fn holders(plan: &Plan, records: &Records, id: &InstanceId) -> Vec<InstanceId> {
-    let owners: BTreeMap<&str, &InstanceId> =
-        plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
+fn holders(
+    plan: &Plan,
+    records: &Records,
+    owners: &BTreeMap<&str, &InstanceId>,
+    id: &InstanceId,
+) -> Vec<InstanceId> {
     let behind_upstream = |id: &InstanceId| -> Vec<InstanceId> {
         plan.bindings_of(id)
             .filter_map(|b| owners.get(b.stream.as_str()).copied())

@@ -9,6 +9,7 @@ use escapement_engine as engine;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -88,6 +89,18 @@ fn duration(seconds: f64, name: &str) -> PyResult<Duration> {
         .map_err(|_| Refused::new_err(format!("{name} must be a finite nonnegative duration")))
 }
 
+fn datetime_helpers(py: Python<'_>) -> PyResult<(&Bound<'_, PyAny>, &Bound<'_, PyAny>)> {
+    static HELPERS: PyOnceLock<(Py<PyAny>, Py<PyAny>)> = PyOnceLock::new();
+    let (class, origin) = HELPERS.get_or_try_init(py, || -> PyResult<_> {
+        let datetime = py.import("datetime")?;
+        let class = datetime.getattr("datetime")?;
+        let utc = datetime.getattr("timezone")?.getattr("utc")?;
+        let origin = class.call_method1("fromtimestamp", (0, utc))?;
+        Ok((class.unbind(), origin.unbind()))
+    })?;
+    Ok((class.bind(py), origin.bind(py)))
+}
+
 fn ns(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     const INVALID: &str =
         "time must be an integer nanosecond timestamp or a timezone-aware datetime";
@@ -96,13 +109,10 @@ fn ns(value: &Bound<'_, PyAny>) -> PyResult<i64> {
             .extract()
             .map_err(|_| Refused::new_err("time is outside the signed 64-bit range"));
     }
-    let datetime = value.py().import("datetime")?;
-    let class = datetime.getattr("datetime")?;
-    if !value.is_instance(&class)? || value.call_method0("utcoffset")?.is_none() {
+    let (class, origin) = datetime_helpers(value.py())?;
+    if !value.is_instance(class)? || value.call_method0("utcoffset")?.is_none() {
         return Err(Refused::new_err(INVALID));
     }
-    let utc = datetime.getattr("timezone")?.getattr("utc")?;
-    let origin = class.call_method1("fromtimestamp", (0, utc))?;
     let delta = value.call_method1("__sub__", (origin,))?;
     let days: i128 = delta.getattr("days")?.extract::<i64>()?.into();
     let seconds: i128 = delta.getattr("seconds")?.extract::<i64>()?.into();
@@ -119,7 +129,11 @@ fn range(start: Option<&Bound<'_, PyAny>>, end: Option<&Bound<'_, PyAny>>) -> Py
 }
 
 fn json<'py>(py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
-    py.import("json")?.call_method1("loads", (text,))
+    static LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let loads = LOADS.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py.import("json")?.getattr("loads")?.unbind())
+    })?;
+    loads.bind(py).call1((text,))
 }
 
 /// Proof that a request is durable and will be applied: its place in the

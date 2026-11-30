@@ -14,7 +14,8 @@
 
 use crate::lock;
 use escapement_series::plan::Plan;
-use escapement_series::{Epoch, Publication, Result, StreamInfo};
+use escapement_series::{Epoch, Publication, Result, StreamId, StreamInfo};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub(crate) struct Current {
@@ -31,7 +32,19 @@ struct Plans {
 #[derive(Default)]
 struct Streams {
     generation: u64,
-    kept: Option<Vec<StreamInfo>>,
+    kept: Option<CachedStreams>,
+}
+
+struct CachedStreams {
+    list: Vec<StreamInfo>,
+    by_name: HashMap<String, StreamId>,
+}
+
+impl CachedStreams {
+    fn new(list: Vec<StreamInfo>) -> Self {
+        let by_name = list.iter().map(|s| (s.name.clone(), s.id)).collect();
+        Self { list, by_name }
+    }
 }
 
 impl Current {
@@ -68,19 +81,46 @@ impl Current {
         &self,
         load: impl FnOnce() -> Result<Vec<StreamInfo>>,
     ) -> Result<Vec<StreamInfo>> {
+        self.with_streams(load, |cached| cached.list.clone())
+    }
+
+    /// The stream id for each name in `names`, answered from the in-memory
+    /// stream cache when warm.
+    pub(crate) fn stream_ids(
+        &self,
+        names: &[&str],
+        load: impl FnOnce() -> Result<Vec<StreamInfo>>,
+    ) -> Result<Vec<Option<StreamId>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_streams(load, |cached| {
+            names
+                .iter()
+                .map(|name| cached.by_name.get(*name).copied())
+                .collect()
+        })
+    }
+
+    fn with_streams<T>(
+        &self,
+        load: impl FnOnce() -> Result<Vec<StreamInfo>>,
+        read: impl FnOnce(&CachedStreams) -> T,
+    ) -> Result<T> {
         let generation = {
             let streams = lock(&self.streams);
             if let Some(kept) = &streams.kept {
-                return Ok(kept.clone());
+                return Ok(read(kept));
             }
             streams.generation
         };
-        let loaded = load()?;
+        let loaded = CachedStreams::new(load()?);
+        let answer = read(&loaded);
         let mut streams = lock(&self.streams);
         if streams.generation == generation {
-            streams.kept = Some(loaded.clone());
+            streams.kept = Some(loaded);
         }
-        Ok(loaded)
+        Ok(answer)
     }
 
     /// Forgets what `publication`, just committed as `epoch`, changed.

@@ -5,9 +5,9 @@ use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each, lock,
-    mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
-    staging_row, stored_plan, template_row,
+    check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
+    last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
+    seen_through, staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::{
     ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
@@ -22,16 +22,15 @@ use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
     Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Key,
     Module, NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId,
-    Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_append,
-    check_feed, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
-    check_records, check_stage, check_through, check_versions, intervals_text, unstaged,
+    Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_feed,
+    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
+    check_stage, check_through, check_versions, intervals_text, unstaged,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Type;
 use postgres::{Client, GenericClient, NoTls, Transaction};
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -512,7 +511,7 @@ impl PostgresStore {
         apply_requests(&mut tx, epoch, publication)?;
         add_streams(&mut tx, streams)?;
         if let Some(plan) = publication.plan {
-            write_plan(&mut tx, epoch, plan)?;
+            write_plan(&mut tx, epoch, plan, &self.current)?;
         }
         // The plan the records are checked against: the one activated, or
         // the active one.
@@ -531,7 +530,7 @@ impl PostgresStore {
         write_records(&mut tx, epoch, publication, checked)?;
         let altered: Vec<i32> = changes.streams().iter().map(|s| s.0 as i32).collect();
         if !altered.is_empty() {
-            let present: Vec<i32> = tx
+            let present: BTreeSet<i32> = tx
                 .query("SELECT id FROM streams WHERE id = ANY($1)", &[&altered])
                 .map_err(Error::backend)?
                 .iter()
@@ -741,9 +740,14 @@ fn load_history(
 
 /// Ends the active plan rows `plan` lacks and adds the rows it has that the
 /// active plan lacks, at `epoch`. The publication's streams are added.
-fn write_plan(tx: &mut Transaction<'_>, epoch: Epoch, plan: &Plan) -> Result<()> {
+fn write_plan(
+    tx: &mut Transaction<'_>,
+    epoch: Epoch,
+    plan: &Plan,
+    current: &Current,
+) -> Result<()> {
     let names = names(tx)?;
-    let active = load_plan(tx, epoch - 1, &names)?;
+    let active = current.plan(epoch - 1, || load_plan(tx, epoch - 1, &names))?;
     let (ended, added) = plan_changes(&active, plan, &names)?;
     let e = epoch as i64;
     // Each ended row must be exactly one active row.
@@ -1106,25 +1110,57 @@ fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication)
     Ok(())
 }
 
-/// The request stored under each identity, and its digest.
+/// The request stored under each identity, and its digest, fetched in a single
+/// batched query.
 fn identities_in(
     client: &mut impl GenericClient,
     ids: &[RequestId],
 ) -> Result<Vec<Option<(Sequence, String)>>> {
-    let statement = client
-        .prepare("SELECT seq, digest FROM log WHERE source = $1 AND request_id = $2")
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sources: Vec<&str> = ids.iter().map(|id| id.source.as_str()).collect();
+    let request_ids: Vec<&str> = ids.iter().map(|id| id.id.as_str()).collect();
+    let rows = client
+        .query(
+            "SELECT l.source, l.request_id, l.seq, l.digest \
+             FROM log l \
+             JOIN UNNEST($1::text[], $2::text[]) AS q(source, request_id) \
+               ON l.source = q.source AND l.request_id = q.request_id",
+            &[&sources, &request_ids],
+        )
         .map_err(Error::backend)?;
-    ids.iter()
-        .map(|id| {
-            match client
-                .query_opt(&statement, &[&id.source, &id.id])
-                .map_err(Error::backend)?
-            {
-                Some(r) => Ok(Some((epoch_of(r.get(0))?, r.get(1)))),
-                None => Ok(None),
-            }
-        })
-        .collect()
+    let mut found: HashMap<(String, String), (Sequence, String)> =
+        HashMap::with_capacity(rows.len());
+    for r in rows {
+        found.insert(
+            (r.get(0), r.get(1)),
+            (epoch_of(r.get(2))?, r.get(3)),
+        );
+    }
+    Ok(ids
+        .iter()
+        .map(|id| found.get(&(id.source.clone(), id.id.clone())).cloned())
+        .collect())
+}
+
+impl PostgresStore {
+    fn load_streams(&self) -> Result<Vec<StreamInfo>> {
+        let mut pooled = self.reader()?;
+        pooled
+            .client()
+            .query("SELECT id, name, kind FROM streams ORDER BY id", &[])
+            .map_err(Error::backend)?
+            .iter()
+            .map(|r| {
+                Ok(StreamInfo {
+                    id: StreamId(r.get::<_, i32>(0) as u32),
+                    name: r.get(1),
+                    kind: StreamKind::parse(r.get(2))?,
+                })
+            })
+            .collect()
+    }
 }
 
 impl Store for PostgresStore {
@@ -1137,37 +1173,11 @@ impl Store for PostgresStore {
     }
 
     fn streams(&self) -> Result<Vec<StreamInfo>> {
-        self.current.streams(|| {
-            let mut pooled = self.reader()?;
-            pooled
-                .client()
-                .query("SELECT id, name, kind FROM streams ORDER BY id", &[])
-                .map_err(Error::backend)?
-                .iter()
-                .map(|r| {
-                    Ok(StreamInfo {
-                        id: StreamId(r.get::<_, i32>(0) as u32),
-                        name: r.get(1),
-                        kind: StreamKind::parse(r.get(2))?,
-                    })
-                })
-                .collect()
-        })
+        self.current.streams(|| self.load_streams())
     }
 
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        let mut pooled = self.reader()?;
-        let client = pooled.client();
-        let ids: BTreeMap<String, StreamId> = client
-            .query(
-                "SELECT name, id FROM streams WHERE name = ANY($1)",
-                &[&names],
-            )
-            .map_err(Error::backend)?
-            .iter()
-            .map(|r| (r.get(0), StreamId(r.get::<_, i32>(1) as u32)))
-            .collect();
-        Ok(names.iter().map(|n| ids.get(*n).copied()).collect())
+        self.current.stream_ids(names, || self.load_streams())
     }
 
     fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
@@ -1475,7 +1485,9 @@ impl Store for PostgresStore {
         let published = self.published.load(Ordering::Acquire);
         let mut tx = client.transaction().map_err(Error::backend)?;
         let names = names(&mut tx)?;
-        let plan = load_plan(&mut tx, published, &names)?;
+        let plan = self
+            .current
+            .plan(published, || load_plan(&mut tx, published, &names))?;
         let existing = load_staging(&mut tx, Some(instance))?.remove(instance);
         check_stage(
             instance,
@@ -1577,9 +1589,7 @@ impl Store for PostgresStore {
         let (accepted, applied): (i64, i64) = (row.get(0), row.get(1));
         let ids: Vec<RequestId> = entries.iter().map(|e| e.id().clone()).collect();
         let held = identities_in(&mut tx, &ids)?;
-        check_append(entries, |id| {
-            ids.iter().zip(&held).any(|(i, h)| i == id && h.is_some())
-        })?;
+        check_append_identities(entries, &held)?;
         let mut sequence = accepted;
         let insert = tx
             .prepare("INSERT INTO log VALUES ($1, $2, $3, $4, $5, $6)")
@@ -1667,29 +1677,34 @@ impl Store for PostgresStore {
     }
 
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
+        if sequences.is_empty() {
+            return Ok(Vec::new());
+        }
+        let valid: Vec<i64> = sequences
+            .iter()
+            .filter_map(|&s| i64::try_from(s).ok())
+            .collect();
+        if valid.is_empty() {
+            return Ok(vec![None; sequences.len()]);
+        }
         let mut reader = self.reader()?;
-        let client = reader.client();
-        let statement = client
-            .prepare(
-                "SELECT epoch FROM epochs WHERE last_request >= $1 AND first_request <= $1 \
-                 ORDER BY last_request LIMIT 1",
+        let rows = reader
+            .client()
+            .query(
+                "SELECT DISTINCT q.seq, e.epoch \
+                 FROM UNNEST($1::bigint[]) AS q(seq) \
+                 JOIN epochs e ON e.last_request >= q.seq AND e.first_request <= q.seq",
+                &[&valid],
             )
             .map_err(Error::backend)?;
-        sequences
+        let mut by_seq: HashMap<i64, Epoch> = HashMap::with_capacity(rows.len());
+        for r in rows {
+            by_seq.insert(r.get(0), epoch_of(r.get(1))?);
+        }
+        Ok(sequences
             .iter()
-            .map(|&s| {
-                let Ok(s) = i64::try_from(s) else {
-                    return Ok(None);
-                };
-                match client
-                    .query_opt(&statement, &[&s])
-                    .map_err(Error::backend)?
-                {
-                    Some(r) => Ok(Some(epoch_of(r.get(0))?)),
-                    None => Ok(None),
-                }
-            })
-            .collect()
+            .map(|&s| i64::try_from(s).ok().and_then(|s| by_seq.get(&s).copied()))
+            .collect())
     }
 
     fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {

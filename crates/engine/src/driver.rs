@@ -226,6 +226,20 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence, Option<
     Ok(Some((epoch, through, catalog)))
 }
 
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Evaluated => "evaluated",
+        Status::Current => "current",
+        Status::Held => "held",
+        Status::Failed => "failed",
+        Status::Kept => "kept",
+        Status::Skipped => "skipped",
+        Status::Applied => "applied",
+        Status::Rejected => "rejected",
+        Status::Removed => "removed",
+    }
+}
+
 /// What each instance that was not current did, for the epoch's record.
 fn report(built: &Built, catalog: Option<&str>) -> Json {
     let instances: Object = built
@@ -235,10 +249,7 @@ fn report(built: &Built, catalog: Option<&str>) -> Json {
         .filter(|(_, r)| r.status != Status::Current)
         .map(|(id, r)| {
             let mut o = Object::new();
-            o.insert(
-                "status".into(),
-                Json::from(format!("{:?}", r.status).to_lowercase()),
-            );
+            o.insert("status".into(), Json::from(status_name(r.status)));
             o.insert("evaluated".into(), Json::from(r.evaluated.len() as u64));
             o.insert("runs".into(), Json::from(r.runs));
             o.insert("input_rows".into(), Json::from(r.input_rows));

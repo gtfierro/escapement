@@ -4,14 +4,14 @@ use crate::current::Current;
 use crate::sql;
 use crate::{
     Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
-    changed_sets, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row, last_of_each,
-    lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
-    staging_row, stored_plan, template_row,
+    changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten,
+    instance_row, last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
+    record_row, seen_through, staging_row, stored_plan, template_row,
 };
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};
-use duckdb::{Connection, params, params_from_iter};
+use duckdb::{Connection, params};
 use escapement_series::batch::{
     EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, feed_schema, readings_schema,
     versions_schema,
@@ -20,7 +20,7 @@ use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
     Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module, NewStream,
     PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence,
-    Staging, Store, StreamId, StreamInfo, StreamKind, check_append, check_feed, check_plan_read,
+    Staging, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read,
     check_plan_versions, check_prune, check_publish, check_read, check_records, check_stage,
     check_through, check_versions, intervals_text, unstaged,
 };
@@ -346,17 +346,24 @@ fn bound_edges(conn: &Connection, requests: &[Edge]) -> Result<Vec<Edge>> {
         .collect())
 }
 
+/// Combines Arrow batches returned by DuckDB into a single batch with `schema`.
+/// Skips `concat_batches` when DuckDB already produced a single batch.
+fn collect_batches(batches: Vec<RecordBatch>, schema: SchemaRef) -> Result<RecordBatch> {
+    let whole = match batches.len() {
+        0 => return Ok(RecordBatch::new_empty(schema)),
+        1 => batches.into_iter().next().expect("one batch"),
+        _ => concat_batches(&batches[0].schema(), &batches).map_err(Error::backend)?,
+    };
+    RecordBatch::try_new(schema, whole.columns().to_vec())
+        .map_err(|e| Error::Invalid(format!("DuckDB returned columns of unexpected types: {e}")))
+}
+
 /// Runs a query and returns its result as one batch with `schema`, whose
 /// columns the query must produce in order and with the same types.
 fn batch(conn: &Connection, sql: &str, schema: SchemaRef) -> Result<RecordBatch> {
     let mut statement = conn.prepare(sql).map_err(Error::backend)?;
     let batches: Vec<RecordBatch> = statement.query_arrow([]).map_err(Error::backend)?.collect();
-    let Some(first) = batches.first() else {
-        return Ok(RecordBatch::new_empty(schema));
-    };
-    let whole = concat_batches(&first.schema(), &batches).map_err(Error::backend)?;
-    RecordBatch::try_new(schema, whole.columns().to_vec())
-        .map_err(|e| Error::Invalid(format!("DuckDB returned columns of unexpected types: {e}")))
+    collect_batches(batches, schema)
 }
 
 impl DuckStore {
@@ -520,7 +527,7 @@ impl DuckStore {
         apply_requests(&tx, epoch, publication)?;
         add_streams(&tx, streams)?;
         if let Some(plan) = publication.plan {
-            write_plan(&tx, epoch, plan)?;
+            write_plan(&tx, epoch, plan, &self.current)?;
         }
         // The plan the records are checked against: the one activated, or
         // the active one.
@@ -544,7 +551,7 @@ impl DuckStore {
                     sql::streams_in("id", altered.iter().copied())
                 ))
                 .map_err(Error::backend)?;
-            let present: Vec<u32> = found
+            let present: BTreeSet<u32> = found
                 .query_map([], |r| r.get(0))
                 .map_err(Error::backend)?
                 .collect::<std::result::Result<_, _>>()
@@ -554,38 +561,37 @@ impl DuckStore {
             }
         }
 
-        tx.execute_batch("DELETE FROM keys; DELETE FROM began;")
-            .map_err(Error::backend)?;
-        {
-            let mut keys = tx
-                .appender_to_catalog_and_db("keys", "temp", "main")
-                .map_err(Error::backend)?;
-            for (key, _) in changes.iter() {
-                keys.append_row(params![key.stream.0, key.time])
-                    .map_err(Error::backend)?;
-            }
-            keys.flush().map_err(Error::backend)?;
-            let mut began = tx
-                .appender_to_catalog_and_db("began", "temp", "main")
-                .map_err(Error::backend)?;
-            for (key, value) in changes.began() {
-                began
-                    .append_row(params![
-                        key.stream.0,
-                        key.time,
-                        value.as_number(),
-                        value.as_text()
-                    ])
-                    .map_err(Error::backend)?;
-            }
-            began.flush().map_err(Error::backend)?;
-        }
-
         // Move every key the epoch alters out of `readings`. Only the keys it
         // ends should be there; any other means the changes were worked out
         // against another snapshot.
         let ended = changes.ended().count();
         if !changes.is_empty() {
+            tx.execute_batch("DELETE FROM keys; DELETE FROM began;")
+                .map_err(Error::backend)?;
+            {
+                let mut keys = tx
+                    .appender_to_catalog_and_db("keys", "temp", "main")
+                    .map_err(Error::backend)?;
+                for (key, _) in changes.iter() {
+                    keys.append_row(params![key.stream.0, key.time])
+                        .map_err(Error::backend)?;
+                }
+                keys.flush().map_err(Error::backend)?;
+                let mut began = tx
+                    .appender_to_catalog_and_db("began", "temp", "main")
+                    .map_err(Error::backend)?;
+                for (key, value) in changes.began() {
+                    began
+                        .append_row(params![
+                            key.stream.0,
+                            key.time,
+                            value.as_number(),
+                            value.as_text()
+                        ])
+                        .map_err(Error::backend)?;
+                }
+                began.flush().map_err(Error::backend)?;
+            }
             let runs = sql::runs(changes.iter().map(|(k, _)| k), self.run_gap);
             let within = format!("AND ({})", sql::runs_predicate(&runs, "readings."));
             let moved = tx
@@ -688,6 +694,9 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
 
 /// The request stored under each identity, and its digest.
 fn identities_in(conn: &Connection, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut statement = conn
         .prepare("SELECT seq, digest FROM log WHERE source = ? AND request_id = ?")
         .map_err(Error::backend)?;
@@ -809,9 +818,9 @@ fn load_history(
 
 /// Ends the active plan rows `plan` lacks and adds the rows it has that the
 /// active plan lacks, at `epoch`. The publication's streams are added.
-fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan) -> Result<()> {
+fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan, current: &Current) -> Result<()> {
     let names = names(tx)?;
-    let active = load_plan(tx, epoch - 1, &names)?;
+    let active = current.plan(epoch - 1, || load_plan(tx, epoch - 1, &names))?;
     let (ended, added) = plan_changes(&active, plan, &names)?;
     let e = epoch as i64;
     // Each ended row must be exactly one active row.
@@ -1024,6 +1033,33 @@ fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
     add.flush().map_err(Error::backend)
 }
 
+impl DuckStore {
+    fn load_streams(&self) -> Result<Vec<StreamInfo>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare("SELECT id, name, kind FROM streams ORDER BY id")
+            .map_err(Error::backend)?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(Error::backend)?;
+        rows.map(|row| {
+            let (id, name, kind) = row.map_err(Error::backend)?;
+            Ok(StreamInfo {
+                id: StreamId(id),
+                name,
+                kind: StreamKind::parse(&kind)?,
+            })
+        })
+        .collect()
+    }
+}
+
 impl Store for DuckStore {
     fn published(&self) -> Result<Epoch> {
         Ok(self.published.load(Ordering::Acquire))
@@ -1034,56 +1070,11 @@ impl Store for DuckStore {
     }
 
     fn streams(&self) -> Result<Vec<StreamInfo>> {
-        self.current.streams(|| {
-            let conn = self.reader()?;
-            let mut statement = conn
-                .prepare("SELECT id, name, kind FROM streams ORDER BY id")
-                .map_err(Error::backend)?;
-            let rows = statement
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, u32>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(Error::backend)?;
-            rows.map(|row| {
-                let (id, name, kind) = row.map_err(Error::backend)?;
-                Ok(StreamInfo {
-                    id: StreamId(id),
-                    name,
-                    kind: StreamKind::parse(&kind)?,
-                })
-            })
-            .collect()
-        })
+        self.current.streams(|| self.load_streams())
     }
 
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.reader()?;
-        let mut ids = BTreeMap::new();
-        for batch in names.chunks(1024) {
-            let placeholders = vec!["?"; batch.len()].join(", ");
-            let mut statement = conn
-                .prepare(&format!(
-                    "SELECT name, id FROM streams WHERE name IN ({placeholders})"
-                ))
-                .map_err(Error::backend)?;
-            let rows = statement
-                .query_map(params_from_iter(batch.iter()), |r| {
-                    Ok((r.get::<_, String>(0)?, StreamId(r.get(1)?)))
-                })
-                .map_err(Error::backend)?;
-            for row in rows {
-                let (name, id) = row.map_err(Error::backend)?;
-                ids.insert(name, id);
-            }
-        }
-        Ok(names.iter().map(|name| ids.get(*name).copied()).collect())
+        self.current.stream_ids(names, || self.load_streams())
     }
 
     fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
@@ -1144,12 +1135,33 @@ impl Store for DuckStore {
                     .collect();
                 let mut found: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
                 let mut width = FIRST_WINDOW;
+                let mut first_round = true;
                 while !pending.is_empty() {
                     let narrowed: Vec<(usize, Edge)> = pending
                         .iter()
                         .map(|&i| (i, window(&requests[i], width)))
                         .collect();
-                    let rows = edges_rows(&edges_query(conn, epoch, &narrowed)?, requests)?;
+                    let result = edges_query(conn, epoch, &narrowed)?;
+                    if first_round {
+                        // Fast path: when every request finishes on the first
+                        // window, return the Arrow batch directly without
+                        // unpacking to `Vec<EdgeRow>` and rebuilding it.
+                        let req_col = result.column(0).as_primitive::<UInt32Type>();
+                        let mut counts = vec![0u64; requests.len()];
+                        for i in 0..result.num_rows() {
+                            if let Some(slot) = counts.get_mut(req_col.value(i) as usize) {
+                                *slot += 1;
+                            }
+                        }
+                        if narrowed
+                            .iter()
+                            .all(|&(i, edge)| counts[i] >= edge.limit || edge.interval == requests[i].interval)
+                        {
+                            return Ok(result);
+                        }
+                        first_round = false;
+                    }
+                    let rows = edges_rows(&result, requests)?;
                     let mut got: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
                     for row in rows {
                         got.entry(row.request).or_default().push(row);
@@ -1343,14 +1355,7 @@ impl Store for DuckStore {
             .query_arrow(params![instance.template, instance.key])
             .map_err(Error::backend)?
             .collect();
-        let schema = readings_schema();
-        let Some(first) = batches.first() else {
-            return Ok(RecordBatch::new_empty(schema));
-        };
-        let whole = concat_batches(&first.schema(), &batches).map_err(Error::backend)?;
-        RecordBatch::try_new(schema, whole.columns().to_vec()).map_err(|e| {
-            Error::Invalid(format!("DuckDB returned columns of unexpected types: {e}"))
-        })
+        collect_batches(batches, readings_schema())
     }
 
     fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
@@ -1358,7 +1363,9 @@ impl Store for DuckStore {
         let published = self.published.load(Ordering::Acquire);
         let tx = conn.transaction().map_err(Error::backend)?;
         let names = names(&tx)?;
-        let plan = load_plan(&tx, published, &names)?;
+        let plan = self
+            .current
+            .plan(published, || load_plan(&tx, published, &names))?;
         let existing = self.staging_of(&tx, instance)?;
         check_stage(
             instance,
@@ -1459,9 +1466,7 @@ impl Store for DuckStore {
             .map_err(Error::backend)?;
         let ids: Vec<RequestId> = entries.iter().map(|e| e.id().clone()).collect();
         let held = identities_in(&tx, &ids)?;
-        check_append(entries, |id| {
-            ids.iter().zip(&held).any(|(i, h)| i == id && h.is_some())
-        })?;
+        check_append_identities(entries, &held)?;
         let mut sequence = accepted;
         {
             let mut insert = tx
