@@ -448,13 +448,17 @@ pub fn output_rows(batch: &RecordBatch) -> Result<Vec<OutputRow>> {
         .collect())
 }
 
+type StreamRows = BTreeMap<String, BTreeMap<Time, Value>>;
+type RoleRows = BTreeMap<String, StreamRows>;
+
 /// A run, checked and indexed.
 pub(crate) struct Prepared<'a> {
     pub context: &'a Context,
     /// Each instance's windows, by anchor, with `direct`.
     pub windows: BTreeMap<String, BTreeMap<Time, bool>>,
-    /// Readings by instance, role and stream, by time.
-    pub rows: BTreeMap<(String, String, String), BTreeMap<Time, Value>>,
+    /// Readings nested by instance -> role -> stream -> time, so lookups borrow
+    /// `&str` without allocating keys.
+    pub rows: BTreeMap<String, RoleRows>,
     /// Stored output by instance and port, by time.
     pub stored: BTreeMap<(String, String), BTreeMap<Time, Value>>,
 }
@@ -596,14 +600,15 @@ impl<'a> Prepared<'a> {
 
     /// Indexes a row, refusing a second reading of one key.
     fn insert(&mut self, row: InputRow) -> Result<()> {
-        let key = (row.instance.clone(), row.role.clone(), row.stream.clone());
-        if self
+        let times = self
             .rows
-            .entry(key)
+            .entry(row.instance.clone())
             .or_default()
-            .insert(row.time, row.value)
-            .is_some()
-        {
+            .entry(row.role.clone())
+            .or_default()
+            .entry(row.stream.clone())
+            .or_default();
+        if times.insert(row.time, row.value).is_some() {
             return Err(invalid(format!(
                 "two readings of {} in role {} for instance {} at {}",
                 row.stream, row.role, row.instance, row.time
@@ -643,13 +648,23 @@ impl<'a> Prepared<'a> {
         let instance = context
             .instance(&row.instance)
             .expect("an instance of the run");
-        let mut bound = false;
-        for b in instance
-            .bindings
-            .iter()
-            .filter(|b| b.role == row.role && b.stream == row.stream)
-        {
-            bound = true;
+        // `instance.bindings` comes from `Plan::bindings_of`, which is sorted
+        // by `(role, stream, span)`, so the bindings for `(row.role, row.stream)`
+        // form a contiguous slice.
+        let bindings = &instance.bindings;
+        let lo = bindings
+            .partition_point(|b| (b.role.as_str(), b.stream.as_str()) < (&row.role, &row.stream));
+        let hi = lo
+            + bindings[lo..]
+                .partition_point(|b| b.role == row.role && b.stream == row.stream);
+        let slice = &bindings[lo..hi];
+        if slice.is_empty() {
+            return Err(invalid(format!(
+                "{} is not bound to {} in role {}",
+                row.stream, row.instance, row.role
+            )));
+        }
+        for b in slice {
             if !b.span.contains(row.time) {
                 continue;
             }
@@ -663,14 +678,7 @@ impl<'a> Prepared<'a> {
                 return Ok(true);
             }
         }
-        if bound {
-            Ok(false)
-        } else {
-            Err(invalid(format!(
-                "{} is not bound to {} in role {}",
-                row.stream, row.instance, row.role
-            )))
-        }
+        Ok(false)
     }
 
     /// Every window must exist: a driving role has a reading in what it

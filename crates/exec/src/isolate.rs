@@ -1,6 +1,5 @@
 //! Isolating the instances that fail a run whole.
 
-use crate::run::Prepared;
 use crate::{
     Attempt, Executor, FailureKind, Outcome, Result, Run, RunResult, input_batch, input_rows,
     output_batch, output_rows,
@@ -22,9 +21,21 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Nothing is retried: whether a timeout or a crash is tried again is the
 /// caller's rule.
 pub fn run(executor: &dyn Executor, run: &Run) -> Result<RunResult> {
-    let prepared = Prepared::new(run)?;
-    let instances: Vec<String> = prepared.windows.keys().cloned().collect();
-    isolate(executor, run, &instances)
+    // Evaluate once up front rather than pre-validating `run` here; the
+    // executor itself validates via `Prepared::new`, so the happy path avoids
+    // unpacking and indexing every run twice.
+    let failure = match executor.evaluate(run)? {
+        Attempt::Finished(result) => return Ok(result),
+        Attempt::Failed(failure) => failure,
+    };
+    let instances: Vec<String> = run
+        .windows
+        .iter()
+        .map(|w| w.instance.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    split(executor, run, &instances, failure)
 }
 
 fn isolate(executor: &dyn Executor, run: &Run, instances: &[String]) -> Result<RunResult> {
@@ -32,6 +43,15 @@ fn isolate(executor: &dyn Executor, run: &Run, instances: &[String]) -> Result<R
         Attempt::Finished(result) => return Ok(result),
         Attempt::Failed(failure) => failure,
     };
+    split(executor, run, instances, failure)
+}
+
+fn split(
+    executor: &dyn Executor,
+    run: &Run,
+    instances: &[String],
+    failure: crate::Failure,
+) -> Result<RunResult> {
     // A module that does not load fails every instance alike: splitting the
     // run would only fail each half the same way.
     if instances.len() == 1 || failure.kind == FailureKind::Load {

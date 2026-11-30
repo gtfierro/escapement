@@ -287,7 +287,9 @@ class Run:
         self.windows = {c: windows.column(c).to_pylist() for c in windows.column_names}
         self.inputs = {c: inputs.column(c).to_pylist() for c in inputs.column_names}
         self.window_table, self.input_table, self.row_table = windows, inputs, rows
-        self.rows = pl.from_arrow(rows).drop("window").with_columns(pl.col("time").cast(TIME))
+        # Lazily converted for per-window mode; vectorized builds its own frame
+        # with instance and anchor columns directly from `self.row_table`.
+        self._rows = None
         self.stored = {}
         for i, p, t, v, x in zip(*(stored.column(c).to_pylist() for c in
                                    ("instance", "port", "time", "value", "text"))):
@@ -317,18 +319,25 @@ class Run:
         c = self.windows
         instance = c["instance"][w]
         anchor, start, end = c["anchor"][w], c["body_start"][w], c["body_end"][w]
+        params = self.context["instances"][instance]["parameters"]
         return {
             "template": self.context["template"], "instance": instance,
-            "parameters": copy.deepcopy(self.context["instances"][instance]["parameters"]),
+            "parameters": copy.deepcopy(params) if params else {},
             "anchor": dt(anchor), "anchor_ns": anchor,
             "body": [dt(start), dt(end)], "body_ns": [start, end],
             "inputs": [self.input(j) for j in range(c["inputs_start"][w], c["inputs_end"][w])],
         }
 
     def bound_rows(self, w):
+        if self._rows is None:
+            self._rows = (
+                pl.from_arrow(self.row_table)
+                .drop("window")
+                .with_columns(pl.col("time").cast(TIME))
+            )
         c = self.windows
         start = c["rows_start"][w]
-        return self.rows.slice(start, c["rows_end"][w] - start)
+        return self._rows.slice(start, c["rows_end"][w] - start)
 
     # Per window.
 
@@ -444,8 +453,12 @@ class Run:
                         ["anchor", "body_start", "body_end"])
         context = {
             "template": self.context["template"],
-            "instances": {k: {"parameters": copy.deepcopy(
-                self.context["instances"][k]["parameters"])} for k in self.by_instance},
+            "instances": {
+                k: {
+                    "parameters": copy.deepcopy(p) if (p := self.context["instances"][k]["parameters"]) else {}
+                }
+                for k in self.by_instance
+            },
             "windows": windows, "inputs": inputs,
         }
         result = function(rows, context)

@@ -7,8 +7,10 @@
 use crate::run::Prepared;
 use crate::{Context, Interval, Object, Time, Value};
 use escapement_geometry::{Anchors, Reach};
+use escapement_plan::Binding;
 #[cfg(feature = "testing")]
 use escapement_plan::RoleSpec;
+#[cfg(feature = "testing")]
 use std::collections::BTreeMap;
 
 /// One input of a window: a binding of the instance in a role that meets
@@ -68,52 +70,79 @@ pub struct WindowCall<'a> {
     pub inputs: Vec<Input>,
 }
 
-/// What window `t` of `instance` reads through bound roles.
+/// The contiguous slice of `bindings` (sorted by `(role, stream, span)`) for `role`.
+fn role_bindings<'a>(bindings: &'a [Binding], role: &str) -> &'a [Binding] {
+    let lo = bindings.partition_point(|b| b.role.as_str() < role);
+    let hi = lo + bindings[lo..].partition_point(|b| b.role == role);
+    &bindings[lo..hi]
+}
+
+/// What window `t` of `instance` reads through bound roles, already ordered by
+/// `(role, stream, time)`.
 pub(crate) fn bound(prepared: &Prepared, instance: &str, t: Time) -> (Vec<Reading>, Vec<Input>) {
     let context = prepared.context;
     let window = &context.template().window;
     let bindings = &context.instance(instance).expect("an instance").bindings;
+    let by_role = prepared.rows.get(instance);
     let (mut rows, mut inputs) = (Vec::new(), Vec::new());
     for (name, spec) in context.bound_roles() {
         let reads = window.reads(&spec.role(), t);
-        // Each stream's covers, which never overlap: a stream's bindings in
-        // one role do not.
-        let mut covers: BTreeMap<&str, Vec<Interval>> = BTreeMap::new();
-        for b in bindings.iter().filter(|b| b.role == name) {
-            let cover = reads.intersect(&b.span);
-            if cover.is_empty() {
-                continue;
+        let by_stream = by_role.and_then(|m| m.get(name));
+        let is_latest = matches!(spec.reach, Reach::Latest { .. });
+        let slice = role_bindings(bindings, name);
+        // Within one role, `slice` is sorted by `(stream, span.start)` and a
+        // stream's spans are disjoint, so processing each stream's bindings
+        // sequentially yields readings in ascending time order without a map
+        // or sort.
+        let mut i = 0;
+        while i < slice.len() {
+            let stream = slice[i].stream.as_str();
+            let readings = by_stream.and_then(|m| m.get(stream));
+            let mut latest: Option<(Time, &Value)> = None;
+            while i < slice.len() && slice[i].stream == stream {
+                let b = &slice[i];
+                i += 1;
+                let cover = reads.intersect(&b.span);
+                if cover.is_empty() {
+                    continue;
+                }
+                inputs.push(Input {
+                    role: name.to_owned(),
+                    stream: b.stream.clone(),
+                    context: b.context.clone(),
+                    reads,
+                    covers: cover,
+                    port: None,
+                });
+                let Some(readings) = readings else {
+                    continue;
+                };
+                if is_latest {
+                    // Spans for one stream are sorted ascending, so any reading
+                    // in a later span is strictly newer than earlier spans.
+                    if let Some((&time, value)) = readings.range(cover.start..cover.end).next_back()
+                    {
+                        latest = Some((time, value));
+                    }
+                } else {
+                    rows.extend(readings.range(cover.start..cover.end).map(|(&time, value)| {
+                        Reading {
+                            role: name.to_owned(),
+                            stream: b.stream.clone(),
+                            time,
+                            value: value.clone(),
+                        }
+                    }));
+                }
             }
-            covers.entry(&b.stream).or_default().push(cover);
-            inputs.push(Input {
-                role: name.to_owned(),
-                stream: b.stream.clone(),
-                context: b.context.clone(),
-                reads,
-                covers: cover,
-                port: None,
-            });
-        }
-        for (stream, covers) in covers {
-            let key = (instance.to_owned(), name.to_owned(), stream.to_owned());
-            let Some(readings) = prepared.rows.get(&key) else {
-                continue;
-            };
-            let mut found: Vec<(Time, &Value)> = covers
-                .iter()
-                .flat_map(|c| readings.range(c.start..c.end))
-                .map(|(t, v)| (*t, v))
-                .collect();
-            found.sort_by_key(|(t, _)| *t);
-            if matches!(spec.reach, Reach::Latest { .. }) {
-                found = found.pop().into_iter().collect();
+            if let Some((time, value)) = latest {
+                rows.push(Reading {
+                    role: name.to_owned(),
+                    stream: stream.to_owned(),
+                    time,
+                    value: value.clone(),
+                });
             }
-            rows.extend(found.into_iter().map(|(time, value)| Reading {
-                role: name.to_owned(),
-                stream: stream.to_owned(),
-                time,
-                value: value.clone(),
-            }));
         }
     }
     (rows, inputs)
@@ -217,9 +246,37 @@ pub(crate) fn call<'a>(
 /// Whether window `t` of `instance` exists: a driving role has a reading
 /// in what it reads, or, at instant anchors, at `t` itself.
 pub(crate) fn exists(prepared: &Prepared, instance: &str, t: Time) -> bool {
+    let Some(by_role) = prepared.rows.get(instance) else {
+        return false;
+    };
     let context = prepared.context;
-    let instant = matches!(context.template().window.anchors(), Anchors::Instant);
-    let (rows, _) = bound(prepared, instance, t);
-    rows.iter()
-        .any(|r| context.template().roles[&r.role].driving && (!instant || r.time == t))
+    let window = &context.template().window;
+    let instant = matches!(window.anchors(), Anchors::Instant);
+    let bindings = &context.instance(instance).expect("an instance").bindings;
+    for (name, spec) in context.bound_roles() {
+        if !spec.driving {
+            continue;
+        }
+        let Some(by_stream) = by_role.get(name) else {
+            continue;
+        };
+        let reads = window.reads(&spec.role(), t);
+        for b in role_bindings(bindings, name) {
+            let cover = reads.intersect(&b.span);
+            if cover.is_empty() {
+                continue;
+            }
+            let Some(readings) = by_stream.get(&b.stream) else {
+                continue;
+            };
+            if instant {
+                if cover.contains(t) && readings.contains_key(&t) {
+                    return true;
+                }
+            } else if readings.range(cover.start..cover.end).next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }

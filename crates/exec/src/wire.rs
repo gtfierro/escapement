@@ -161,11 +161,9 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
     for (instance, anchors) in &prepared.windows {
         for (&t, &direct) in anchors {
             let n = index(w.instance.len())?;
-            let (mut readings, mut found) = window::bound(prepared, instance, t);
+            let (readings, mut found) = window::bound(prepared, instance, t);
             found.extend(window::own_inputs(context, instance, t));
             found.sort();
-            readings
-                .sort_by(|a, b| (&a.role, &a.stream, a.time).cmp(&(&b.role, &b.stream, b.time)));
             let body = template.window.body(t);
             w.instance.push(instance.clone());
             w.anchor.push(t);
@@ -183,45 +181,58 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
             w.input_slices.1.push(index(inputs.len())?);
         }
     }
-    let strings = |v: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(v)) };
-    let times = |v: Vec<Option<Time>>| -> ArrayRef { Arc::new(Int64Array::from(v)) };
-    let indexes = |v: Vec<u32>| -> ArrayRef { Arc::new(UInt32Array::from(v)) };
+    let window_count = w.anchor.len();
     let batch = |columns: Vec<(&str, ArrayRef)>| {
         RecordBatch::try_from_iter(columns).expect("columns of one length")
     };
     let windows = batch(vec![
         (
             "instance",
-            strings(w.instance.iter().map(String::as_str).collect()),
+            Arc::new(StringArray::from_iter_values(
+                w.instance.iter().map(String::as_str),
+            )),
         ),
-        ("anchor", Arc::new(Int64Array::from(w.anchor.clone()))),
-        ("body_start", times(w.body.0)),
-        ("body_end", times(w.body.1)),
+        ("anchor", Arc::new(Int64Array::from(w.anchor))),
+        ("body_start", Arc::new(Int64Array::from(w.body.0))),
+        ("body_end", Arc::new(Int64Array::from(w.body.1))),
         ("direct", Arc::new(BooleanArray::from(w.direct))),
-        ("rows_start", indexes(w.row_slices.0)),
-        ("rows_end", indexes(w.row_slices.1)),
-        ("inputs_start", indexes(w.input_slices.0)),
-        ("inputs_end", indexes(w.input_slices.1)),
+        ("rows_start", Arc::new(UInt32Array::from(w.row_slices.0))),
+        ("rows_end", Arc::new(UInt32Array::from(w.row_slices.1))),
+        (
+            "inputs_start",
+            Arc::new(UInt32Array::from(w.input_slices.0)),
+        ),
+        ("inputs_end", Arc::new(UInt32Array::from(w.input_slices.1))),
     ]);
     let end = |f: fn(&Input) -> Time| -> ArrayRef {
-        times(inputs.iter().map(|(_, i, _)| bounded(f(i))).collect())
+        Arc::new(Int64Array::from_iter(
+            inputs.iter().map(|(_, i, _)| bounded(f(i))),
+        ))
     };
     let inputs_batch = batch(vec![
         (
             "window",
-            indexes(inputs.iter().map(|(n, _, _)| *n).collect()),
+            Arc::new(UInt32Array::from_iter_values(
+                inputs.iter().map(|(n, _, _)| *n),
+            )),
         ),
         (
             "role",
-            strings(inputs.iter().map(|(_, i, _)| i.role.as_str()).collect()),
+            Arc::new(StringArray::from_iter_values(
+                inputs.iter().map(|(_, i, _)| i.role.as_str()),
+            )),
         ),
         (
             "stream",
-            strings(inputs.iter().map(|(_, i, _)| i.stream.as_str()).collect()),
+            Arc::new(StringArray::from_iter_values(
+                inputs.iter().map(|(_, i, _)| i.stream.as_str()),
+            )),
         ),
         (
             "context",
-            strings(inputs.iter().map(|(_, i, _)| i.context.as_str()).collect()),
+            Arc::new(StringArray::from_iter_values(
+                inputs.iter().map(|(_, i, _)| i.context.as_str()),
+            )),
         ),
         ("reads_start", end(|i| i.reads.start)),
         ("reads_end", end(|i| i.reads.end)),
@@ -229,29 +240,35 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
         ("covers_end", end(|i| i.covers.end)),
         (
             "port",
-            Arc::new(StringArray::from(
-                inputs
-                    .iter()
-                    .map(|(_, i, _)| i.port.as_deref())
-                    .collect::<Vec<_>>(),
+            Arc::new(StringArray::from_iter(
+                inputs.iter().map(|(_, i, _)| i.port.as_deref()),
             )),
         ),
         (
             "latest",
-            Arc::new(BooleanArray::from(
-                inputs.iter().map(|(_, _, l)| *l).collect::<Vec<_>>(),
+            Arc::new(BooleanArray::from_iter(
+                inputs.iter().map(|(_, _, l)| Some(*l)),
             )),
         ),
     ]);
     let rows_batch = batch(vec![
-        ("window", indexes(rows.iter().map(|(n, _)| *n).collect())),
+        (
+            "window",
+            Arc::new(UInt32Array::from_iter_values(
+                rows.iter().map(|(n, _)| *n),
+            )),
+        ),
         (
             "role",
-            strings(rows.iter().map(|(_, r)| r.role.as_str()).collect()),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|(_, r)| r.role.as_str()),
+            )),
         ),
         (
             "stream",
-            strings(rows.iter().map(|(_, r)| r.stream.as_str()).collect()),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|(_, r)| r.stream.as_str()),
+            )),
         ),
         (
             "time",
@@ -261,16 +278,14 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
         ),
         (
             "value",
-            Arc::new(Float64Array::from(
-                rows.iter()
-                    .map(|(_, r)| r.value.number())
-                    .collect::<Vec<_>>(),
+            Arc::new(Float64Array::from_iter(
+                rows.iter().map(|(_, r)| r.value.number()),
             )),
         ),
         (
             "text",
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, r)| r.value.text()).collect::<Vec<_>>(),
+            Arc::new(StringArray::from_iter(
+                rows.iter().map(|(_, r)| r.value.text()),
             )),
         ),
     ]);
@@ -281,7 +296,7 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
             ipc(&rows_batch),
             ipc(stored),
         ],
-        windows: w.anchor.len(),
+        windows: window_count,
     })
 }
 
