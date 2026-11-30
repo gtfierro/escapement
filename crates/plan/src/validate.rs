@@ -352,8 +352,11 @@ impl Plan {
             }
         }
 
-        // Bindings, grouped by (instance, role, stream) to find overlaps.
-        let mut spans: BTreeMap<(&InstanceId, &str, &str), Vec<crate::Interval>> = BTreeMap::new();
+        // `self.bindings` is ordered by `(instance, role, stream, span, context)`,
+        // so bindings for the same `(instance, role, stream)` are adjacent and
+        // ordered by `span.start`. Tracking the previous group's `end` suffices
+        // to detect any overlap in O(1) memory.
+        let mut prev: Option<(&InstanceId, &str, &str, i64)> = None;
         let mut sources: BTreeMap<InstanceId, BTreeSet<InstanceId>> = BTreeMap::new();
         for b in &self.bindings {
             let Some(template) = self.templates.get(&b.instance.template) else {
@@ -385,15 +388,23 @@ impl Plan {
                     stream: b.stream.clone(),
                 });
             }
-            let seen = spans.entry((&b.instance, &b.role, &b.stream)).or_default();
-            if seen.iter().any(|s| s.meets(&b.span)) {
-                return Err(Invalid::OverlappingBindings {
-                    instance: b.instance.clone(),
-                    role: b.role.clone(),
-                    stream: b.stream.clone(),
-                });
+            match prev {
+                Some((inst, role, stream, prev_end))
+                    if inst == &b.instance && role == b.role && stream == b.stream =>
+                {
+                    if b.span.start < prev_end {
+                        return Err(Invalid::OverlappingBindings {
+                            instance: b.instance.clone(),
+                            role: b.role.clone(),
+                            stream: b.stream.clone(),
+                        });
+                    }
+                    prev = Some((inst, role, stream, b.span.end));
+                }
+                _ => {
+                    prev = Some((&b.instance, &b.role, &b.stream, b.span.end));
+                }
             }
-            seen.push(b.span);
             if let Some((owner, _)) = owners.get(&b.stream) {
                 sources
                     .entry(b.instance.clone())

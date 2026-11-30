@@ -130,8 +130,8 @@ pub fn intervals_text(set: &IntervalSet) -> String {
 
 /// Reads [`intervals_text`] back, from JSON text in any form.
 pub fn intervals_from_text(text: &str) -> Result<IntervalSet> {
-    let canonical = Canonical::parse(text).map_err(|_| stored("interval set"))?;
-    intervals_from_json(&canonical.value())
+    let json: Json = serde_json::from_str(text).map_err(|_| stored("interval set"))?;
+    intervals_from_json(&json)
 }
 
 fn object(entries: impl IntoIterator<Item = (&'static str, Json)>) -> Json {
@@ -144,11 +144,8 @@ fn object(entries: impl IntoIterator<Item = (&'static str, Json)>) -> Json {
 }
 
 impl RecordError {
-    /// The error as the canonical JSON text the `maintenance` table holds:
-    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}` or
-    /// `{"rejected":{"message":..,"reader":[template, key]}}`.
-    pub fn to_text(&self) -> String {
-        let json = match self {
+    pub(crate) fn to_json(&self) -> Json {
+        match self {
             Self::Failed {
                 kind,
                 message,
@@ -174,14 +171,11 @@ impl RecordError {
                     ),
                 ]),
             )]),
-        };
-        Canonical::new(&json).as_str().to_owned()
+        }
     }
 
-    /// Reads [`to_text`](Self::to_text) back, from JSON text in any form.
-    pub fn from_text(text: &str) -> Result<Self> {
+    pub(crate) fn from_json(json: &Json) -> Result<Self> {
         let bad = || stored("maintenance error");
-        let json = Canonical::parse(text).map_err(|_| bad())?.value();
         let Json::Object(outer) = json else {
             return Err(bad());
         };
@@ -215,6 +209,19 @@ impl RecordError {
             }
             _ => Err(bad()),
         }
+    }
+
+    /// The error as the canonical JSON text the `maintenance` table holds:
+    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}` or
+    /// `{"rejected":{"message":..,"reader":[template, key]}}`.
+    pub fn to_text(&self) -> String {
+        Canonical::new(&self.to_json()).as_str().to_owned()
+    }
+
+    /// Reads [`to_text`](Self::to_text) back, from JSON text in any form.
+    pub fn from_text(text: &str) -> Result<Self> {
+        let json: Json = serde_json::from_str(text).map_err(|_| stored("maintenance error"))?;
+        Self::from_json(&json)
     }
 }
 

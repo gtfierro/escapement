@@ -129,23 +129,16 @@ impl Entry {
     /// Encode a request once, retaining the bytes and their retry digest.
     pub fn new(id: RequestId, request: Request) -> Result<Self> {
         let (payload, digest) = match &request {
+            Request::Write { deletes, rows } => {
+                crate::write_ipc::encode_with_digest(deletes, rows, None)?
+            }
             Request::WriteCatalog {
                 deletes,
                 rows,
                 revision,
-            } => (
-                crate::write_ipc::encode(deletes, rows, Some(revision))?,
-                // The first request binds the revision. Retrying the same
-                // readings remains idempotent after the catalog has advanced.
-                sha256_hex(&crate::write_ipc::encode(deletes, rows, None)?),
-            ),
+            } => crate::write_ipc::encode_with_digest(deletes, rows, Some(revision))?,
             _ => {
-                let payload = match &request {
-                    Request::Write { deletes, rows } => {
-                        crate::write_ipc::encode(deletes, rows, None)?
-                    }
-                    _ => request.encode()?.into_bytes(),
-                };
+                let payload = request.encode()?.into_bytes();
                 let digest = sha256_hex(&payload);
                 (payload, digest)
             }
@@ -400,8 +393,9 @@ pub(crate) fn binding_row_json(b: &BindingRow) -> Json {
 
 /// Decodes a plan's JSON rows. Plan validation remains an admission check.
 pub fn plan_from_text(text: &str) -> Result<Plan> {
-    let json = Canonical::parse(text).map_err(|e| Error::Invalid(e.to_string()))?;
-    plan_from_json(&json.value())
+    let json: Json =
+        serde_json::from_str(text).map_err(|e| Error::Invalid(format!("JSON text: {e}")))?;
+    plan_from_json(&json)
 }
 
 /// Reads JSON written by this module.
@@ -565,22 +559,17 @@ impl Request {
                 instance,
                 pinned,
                 error,
-            }) => {
-                let error = Canonical::parse(&error.to_text())
-                    .map_err(|_| malformed("error"))?
-                    .value();
+            }) => object([(
+                "refresh",
                 object([(
-                    "refresh",
-                    object([(
-                        "failed",
-                        object([
-                            ("instance", instance_json(instance)),
-                            ("pinned", Json::from(*pinned)),
-                            ("error", error),
-                        ]),
-                    )]),
-                )])
-            }
+                    "failed",
+                    object([
+                        ("instance", instance_json(instance)),
+                        ("pinned", Json::from(*pinned)),
+                        ("error", error.to_json()),
+                    ]),
+                )]),
+            )]),
         };
         let mut json = json;
         if let Self::WriteCatalog { revision, .. } = self {
@@ -591,9 +580,7 @@ impl Request {
 
     /// Reads [`encode`](Self::encode) back.
     pub fn decode(text: &str) -> Result<Self> {
-        let json = Canonical::parse(text)
-            .map_err(|_| malformed("encoding"))?
-            .value();
+        let json: Json = serde_json::from_str(text).map_err(|_| malformed("encoding"))?;
         let r = Reader("encoding");
         let outer = r.object(&json)?;
         let (tag, body) = match outer.iter().next() {
@@ -673,8 +660,7 @@ impl Request {
                             .field(f, "pinned")?
                             .as_u64()
                             .ok_or_else(|| malformed("refresh"))?;
-                        let error =
-                            RecordError::from_text(Canonical::new(r.field(f, "error")?).as_str())?;
+                        let error = RecordError::from_json(r.field(f, "error")?)?;
                         Ok(Self::Refresh(Refresh::Failed {
                             instance: r.instance(r.field(f, "instance")?)?,
                             pinned,

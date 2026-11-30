@@ -791,6 +791,7 @@ dependencies = [
  "escapement-plan",
  "escapement-series",
  "proptest",
+ "serde_json",
  "thiserror",
 ]
 

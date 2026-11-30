@@ -174,14 +174,31 @@ impl IntervalSet {
 
     /// The times in either set.
     pub fn union(&self, other: &IntervalSet) -> IntervalSet {
-        let mut all: Vec<Interval> = self
-            .intervals
-            .iter()
-            .chain(other.intervals.iter())
-            .copied()
-            .collect();
-        all.sort_by_key(|i| i.start);
-        Self::from_sorted(all)
+        let (a, b) = (&self.intervals, &other.intervals);
+        let (mut i, mut j) = (0, 0);
+        let mut out: Vec<Interval> = Vec::with_capacity(a.len() + b.len());
+        let mut push = |interval: Interval| match out.last_mut() {
+            Some(last) if interval.start <= last.end => {
+                last.end = last.end.max(interval.end);
+            }
+            _ => out.push(interval),
+        };
+        while i < a.len() && j < b.len() {
+            if a[i].start <= b[j].start {
+                push(a[i]);
+                i += 1;
+            } else {
+                push(b[j]);
+                j += 1;
+            }
+        }
+        for &interval in &a[i..] {
+            push(interval);
+        }
+        for &interval in &b[j..] {
+            push(interval);
+        }
+        IntervalSet { intervals: out }
     }
 
     /// The times in both sets.
@@ -250,9 +267,12 @@ impl IntervalSet {
             .enumerate()
             .map(|(i, w)| (w[1].start as i128 - w[0].end as i128, i))
             .collect();
-        gaps.sort_unstable();
+        let fill_count = n - max;
+        // Partition around the `fill_count`-th smallest gap; `(gap, index)` is a
+        // total order so equal gaps still break ties from the earliest.
+        gaps.select_nth_unstable(fill_count - 1);
         let mut fill = vec![false; n - 1];
-        for &(_, i) in &gaps[..n - max] {
+        for &(_, i) in &gaps[..fill_count] {
             fill[i] = true;
         }
         let mut out = Vec::with_capacity(max);

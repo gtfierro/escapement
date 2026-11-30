@@ -3,9 +3,10 @@
 use crate::{Error, Interval, Request, Result, Row, Value};
 use arrow_array::builder::{Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::types::{Float64Type, Int64Type};
-use arrow_array::{Array, RecordBatch, cast::AsArray};
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow_schema::{DataType, Field, Schema};
+use escapement_plan::sha256_hex;
 use std::sync::Arc;
 
 fn schema() -> Schema {
@@ -18,11 +19,10 @@ fn schema() -> Schema {
     ])
 }
 
-pub(super) fn encode(
-    deletes: &[(String, Interval)],
-    rows: &[Row],
-    revision: Option<&str>,
-) -> Result<Vec<u8>> {
+/// Build the five Arrow columns once so a catalog-tagged write can serialize
+/// both the stored payload and the revision-free retry digest without
+/// rebuilding or re-validating every row.
+fn build_columns(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Vec<ArrayRef>> {
     let len = deletes.len() + rows.len();
     let mut stream = StringBuilder::new();
     let mut time = Int64Builder::with_capacity(len);
@@ -50,25 +50,49 @@ pub(super) fn encode(
         number.append_option(numeric);
         text.append_option(value.and_then(Value::as_text));
     }
+    Ok(vec![
+        Arc::new(stream.finish()),
+        Arc::new(time.finish()),
+        Arc::new(end.finish()),
+        Arc::new(number.finish()),
+        Arc::new(text.finish()),
+    ])
+}
+
+fn write_stream(columns: Vec<ArrayRef>, revision: Option<&str>) -> Result<Vec<u8>> {
     let mut schema = schema();
     if let Some(revision) = revision {
         schema.metadata.insert("catalog_revision", revision);
     }
     let schema = Arc::new(schema);
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(stream.finish()),
-            Arc::new(time.finish()),
-            Arc::new(end.finish()),
-            Arc::new(number.finish()),
-            Arc::new(text.finish()),
-        ],
-    )
-    .map_err(Error::backend)?;
+    let batch = RecordBatch::try_new(schema.clone(), columns).map_err(Error::backend)?;
     let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(Error::backend)?;
     writer.write(&batch).map_err(Error::backend)?;
     writer.into_inner().map_err(Error::backend)
+}
+
+/// Encode a write request as an Arrow IPC stream and compute its retry digest.
+/// For catalog writes the payload carries `catalog_revision` while the retry
+/// digest hashes the revision-free stream so retries remain idempotent after
+/// the catalog advances.
+pub(super) fn encode_with_digest(
+    deletes: &[(String, Interval)],
+    rows: &[Row],
+    revision: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let columns = build_columns(deletes, rows)?;
+    match revision {
+        Some(rev) => {
+            let payload = write_stream(columns.clone(), Some(rev))?;
+            let retry_bytes = write_stream(columns, None)?;
+            Ok((payload, sha256_hex(&retry_bytes)))
+        }
+        None => {
+            let payload = write_stream(columns, None)?;
+            let digest = sha256_hex(&payload);
+            Ok((payload, digest))
+        }
+    }
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Request> {

@@ -234,7 +234,6 @@ fn clamp(x: i128) -> Time {
     x.clamp(UNBOUNDED_START as i128, UNBOUNDED_END as i128) as Time
 }
 
-/// `a / b` rounded toward negative infinity, for `b > 0`.
 impl Window {
     /// A window shape, checked.
     pub fn new(anchors: Anchors, body: Body) -> Result<Self, ShapeError> {

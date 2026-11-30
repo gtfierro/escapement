@@ -18,9 +18,9 @@ pub struct Canonical(String);
 impl Canonical {
     /// The canonical form of `value`.
     pub fn new(value: &Json) -> Self {
-        let mut out = String::new();
+        let mut out = Vec::new();
         write(&mut out, value);
-        Self(out)
+        Self(String::from_utf8(out).expect("serde_json writes valid UTF-8"))
     }
 
     /// Parses JSON text in any form, such as a database returns it, and
@@ -54,35 +54,35 @@ impl fmt::Display for Canonical {
     }
 }
 
-fn write(out: &mut String, value: &Json) {
+fn write(out: &mut Vec<u8>, value: &Json) {
     match value {
         Json::Object(map) => {
             // Sorted here: `serde_json`'s own order depends on a cargo
             // feature any crate in the build can turn on.
             let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
+            keys.sort_unstable();
+            out.push(b'{');
             for (i, key) in keys.into_iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
-                out.push_str(&Json::String(key.clone()).to_string());
-                out.push(':');
+                serde_json::to_writer(&mut *out, key).expect("writing a JSON string");
+                out.push(b':');
                 write(out, &map[key]);
             }
-            out.push('}');
+            out.push(b'}');
         }
         Json::Array(items) => {
-            out.push('[');
+            out.push(b'[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 write(out, item);
             }
-            out.push(']');
+            out.push(b']');
         }
-        scalar => out.push_str(&scalar.to_string()),
+        scalar => serde_json::to_writer(out, scalar).expect("writing a JSON scalar"),
     }
 }
 

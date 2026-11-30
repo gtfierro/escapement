@@ -218,8 +218,18 @@ impl Plan {
         &'a self,
         id: &InstanceId,
     ) -> impl Iterator<Item = &'a Binding> + use<'a> {
-        let id = id.clone();
-        self.bindings.iter().filter(move |b| b.instance == id)
+        // `Binding` orders by `instance` first, so the bindings of `id` form a
+        // contiguous range starting at the minimum possible binding for `id`.
+        let start = Binding {
+            instance: id.clone(),
+            role: String::new(),
+            stream: String::new(),
+            span: Interval::new(i64::MIN, i64::MIN),
+            context: String::new(),
+        };
+        let range = self.bindings.range(&start..);
+        let id = start.instance;
+        range.take_while(move |b| b.instance == id)
     }
 
     /// Every stream an instance outputs, with its owner and port.
