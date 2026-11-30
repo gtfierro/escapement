@@ -27,14 +27,15 @@ pub use refresh::{Refreshed, refresh};
 #[cfg(feature = "testing")]
 pub mod testing;
 
-use escapement_exec::Executor;
+use escapement_exec::{Context, Executor};
 use escapement_geometry::Time;
-use escapement_plan::{InstanceId, Plan};
+use escapement_plan::{Class, Comparison, InstanceId, Plan, Rows as PlanRows};
 use escapement_series::view::{self, View};
 use escapement_series::{
     Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Store, StreamId,
     StreamKind, plan_streams,
 };
+use std::sync::OnceLock;
 
 /// A published epoch's number.
 pub type Number = escapement_series::Epoch;
@@ -461,13 +462,22 @@ fn build_on(
     }
     let comparisons = plans
         .iter()
-        .map(|(e, p)| (*e, escapement_plan::compare(p, plan)))
+        .map(|(&e, p)| {
+            // Skip canonical JSON + SHA-256 self-comparison when no plan is
+            // activated and the cut is the base plan itself.
+            let c = if e == base && epoch.activate.is_none() {
+                unchanged_comparison(plan)
+            } else {
+                escapement_plan::compare(p, plan)
+            };
+            (e, c)
+        })
         .collect();
-    let contexts = plan
+    let contexts: BTreeMap<String, OnceLock<Context>> = plan
         .templates
         .keys()
-        .map(|t| Ok((t.clone(), escapement_exec::Context::new(plan, t)?)))
-        .collect::<Result<_>>()?;
+        .map(|t| (t.clone(), OnceLock::new()))
+        .collect();
     let outputs = plan.outputs().map(|(s, _, _)| s).collect();
     let shared = instance::Shared {
         store,
@@ -585,4 +595,18 @@ pub fn publication<'a>(built: &'a Built, plan: Option<&'a Plan>) -> Publication<
 /// The view of the epoch being built that `changes` give.
 pub(crate) fn building(changes: &Changes) -> View<'_> {
     View::building(changes)
+}
+
+/// The result of `escapement_plan::compare(plan, plan)` for a validated `plan`,
+/// built directly without serializing or hashing any rows.
+pub(crate) fn unchanged_comparison(plan: &Plan) -> Comparison {
+    Comparison {
+        instances: plan
+            .instances
+            .keys()
+            .map(|id| (id.clone(), Class::Unchanged))
+            .collect(),
+        ended: PlanRows::default(),
+        added: PlanRows::default(),
+    }
 }

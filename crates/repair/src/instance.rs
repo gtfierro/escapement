@@ -16,6 +16,7 @@ use escapement_series::{
     Changes, Edge, End, Op, Reading, Record, RecordError, Records, Staging, Store, StreamId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// What every instance's task in an epoch shares.
 pub(crate) struct Shared<'a> {
@@ -35,8 +36,9 @@ pub(crate) struct Shared<'a> {
     pub retry: &'a BTreeSet<InstanceId>,
     /// Every stream's id, by name, with the streams the epoch adds.
     pub ids: &'a BTreeMap<String, StreamId>,
-    /// The context of each template of the plan.
-    pub contexts: &'a BTreeMap<String, Context>,
+    /// The context of each template of the plan, built lazily on first run so
+    /// templates with no dirty instances skip canonical JSON serialization.
+    pub contexts: &'a BTreeMap<String, OnceLock<Context>>,
     /// The plan at each cut, and at the base.
     pub plans: &'a BTreeMap<Number, Plan>,
     /// How the plan built differs from each of `plans`.
@@ -97,12 +99,19 @@ impl Visited {
     }
 }
 
-impl Shared<'_> {
+impl<'a> Shared<'a> {
     fn id_of(&self, name: &str) -> Result<StreamId> {
         self.ids
             .get(name)
             .copied()
             .ok_or_else(|| Error::Invalid(format!("no stream {name:?}")))
+    }
+
+    /// The execution context for `template`, built once on demand.
+    pub fn context(&self, template: &str) -> &'a Context {
+        self.contexts[template].get_or_init(|| {
+            Context::new(self.plan, template).expect("a validated plan builds a context")
+        })
     }
 
     /// The streams `id` owns in the epoch.
@@ -141,13 +150,13 @@ impl Shared<'_> {
         Ok(streams)
     }
 
-    /// The cut: the record's (reflects, definition), or the base and the
-    /// definition active there. An instance the plan at the cut lacks has
-    /// the empty definition.
-    fn cut(&self, id: &InstanceId) -> (Number, String) {
+    /// The cut: the record's `(reflects, Some(definition))`, or `(base, None)`
+    /// so that `base_plan.digest(id)` is only computed if a record is actually
+    /// written for `id`.
+    fn cut(&self, id: &InstanceId) -> (Number, Option<String>) {
         match self.records.get(id) {
-            Some(r) => (r.reflects, r.definition.clone()),
-            None => (self.base, self.base_plan.digest(id).unwrap_or_default()),
+            Some(r) => (r.reflects, Some(r.definition.clone())),
+            None => (self.base, None),
         }
     }
 }
@@ -170,8 +179,9 @@ pub(crate) fn begin<'a>(
         return Ok(Begun::Done(work.asynchronous(record)?));
     }
     if held {
-        let record = record.cloned().unwrap_or(Record {
-            definition,
+        let record = record.cloned().unwrap_or_else(|| Record {
+            definition: definition
+                .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default()),
             reflects,
             error: None,
         });
@@ -209,8 +219,19 @@ struct Own {
     ports: Vec<(String, StreamId)>,
 }
 
-/// The readings a set of windows reads, by binding, by time.
-type Rows = Vec<BTreeMap<Time, Value>>;
+/// The readings a set of windows reads, by binding, sorted by strictly
+/// increasing time.
+type Rows = Vec<Vec<(Time, Value)>>;
+
+/// The slice of a sorted binding-row vector lying in `interval`.
+fn slice_range(rows: &[(Time, Value)], interval: Interval) -> &[(Time, Value)] {
+    if interval.is_empty() || rows.is_empty() {
+        return &[];
+    }
+    let lo = rows.partition_point(|(t, _)| *t < interval.start);
+    let hi = lo + rows[lo..].partition_point(|(t, _)| *t < interval.end);
+    &rows[lo..hi]
+}
 
 /// What stops an instance: a failure of its function or a limit.
 /// What a step of an instance's work gives, or why the instance stops.
@@ -242,7 +263,7 @@ impl Stop {
 pub(crate) struct Work<'a> {
     shared: &'a Shared<'a>,
     id: &'a InstanceId,
-    context: &'a Context,
+    template: &'a Template,
     window: Window,
     bound: Vec<Bound>,
     outputs: BTreeMap<String, StreamId>,
@@ -250,7 +271,9 @@ pub(crate) struct Work<'a> {
     own: Vec<Own>,
     changes: Changes,
     reflects: Number,
-    definition: String,
+    /// The cut's definition digest when already known (from an existing
+    /// record); `None` defers `base_plan.digest(id)` until a record is built.
+    definition: Option<String>,
     report: InstanceReport,
     retried: bool,
     /// The windows the instance has to evaluate in the epoch: those of
@@ -312,7 +335,7 @@ impl<'a> Work<'a> {
         template: &'a Template,
         changes: Changes,
         reflects: Number,
-        definition: String,
+        definition: Option<String>,
     ) -> Result<Self> {
         let mut bound = Vec::new();
         for b in shared.plan.bindings_of(id) {
@@ -352,7 +375,7 @@ impl<'a> Work<'a> {
         Ok(Self {
             shared,
             id,
-            context: &shared.contexts[&id.template],
+            template,
             window: template.window,
             bound,
             outputs,
@@ -372,6 +395,16 @@ impl<'a> Work<'a> {
         self.shared.store
     }
 
+    fn context(&self) -> &'a Context {
+        self.shared.context(&self.id.template)
+    }
+
+    fn cut_definition(&self) -> String {
+        self.definition
+            .clone()
+            .unwrap_or_else(|| self.shared.base_plan.digest(self.id).unwrap_or_default())
+    }
+
     /// The anchors whose windows may differ between epoch `after` and the
     /// epoch being built: every one (`None`) when the definition differs,
     /// otherwise the readers of each binding's changed times and of each
@@ -379,21 +412,41 @@ impl<'a> Work<'a> {
     fn dirty(&self, after: Number) -> Result<Option<IntervalSet>> {
         let clock = self.shared.clock;
         clock.time(Part::Dirty, || {
-            let then = &self.shared.plans[&after];
-            if then.digest(self.id) != self.shared.plan.digest(self.id) {
+            let comparison = &self.shared.comparisons[&after];
+            // A validated plan gives `self.id` a definition digest; it matches
+            // the cut's digest iff `compare` classified it Unchanged or Rebound.
+            if !matches!(
+                comparison.instances.get(self.id),
+                Some(Class::Unchanged | Class::Rebound)
+            ) {
                 return Ok(None);
             }
-            let streams: Vec<StreamId> = self.bound.iter().map(|b| b.id).collect();
-            let changed = view::changed(self.store(), &building(&self.changes), &streams, after)?;
+            // Deduplicate bound stream IDs before querying `view::changed` so a
+            // stream bound across multiple spans or roles is queried once.
+            let mut unique: Vec<StreamId> = Vec::with_capacity(self.bound.len());
+            let mut index: Vec<usize> = Vec::with_capacity(self.bound.len());
+            for b in &self.bound {
+                if let Some(pos) = unique.iter().position(|&s| s == b.id) {
+                    index.push(pos);
+                } else {
+                    index.push(unique.len());
+                    unique.push(b.id);
+                }
+            }
+            let changed = view::changed(self.store(), &building(&self.changes), &unique, after)?;
             let mut dirty = IntervalSet::new();
-            for (b, set) in self.bound.iter().zip(changed) {
-                let set = set.intersect(&b.span.into());
+            for (b, pos) in self.bound.iter().zip(index) {
+                if changed[pos].is_empty() {
+                    continue;
+                }
+                let set = changed[pos].intersect(&b.span.into());
                 dirty = dirty.union(&anchors::readers(&self.window, &b.geometry, &set));
             }
-            let template = self.context.template();
-            for (role, spans) in self.shared.comparisons[&after].rebound_spans(self.id) {
-                let geometry = template.roles[&role].role();
-                dirty = dirty.union(&anchors::readers(&self.window, &geometry, &spans));
+            if comparison.instances.get(self.id) == Some(&Class::Rebound) {
+                for (role, spans) in comparison.rebound_spans(self.id) {
+                    let geometry = self.template.roles[&role].role();
+                    dirty = dirty.union(&anchors::readers(&self.window, &geometry, &spans));
+                }
             }
             Ok(Some(dirty))
         })
@@ -476,8 +529,8 @@ impl<'a> Work<'a> {
             }
             _ => {}
         }
-        let plain = Record {
-            definition: self.definition.clone(),
+        let plain = || Record {
+            definition: self.cut_definition(),
             reflects: self.reflects,
             error: None,
         };
@@ -488,11 +541,11 @@ impl<'a> Work<'a> {
                     Some(RecordError::Failed { windows, .. }) => self.due(windows, base)?,
                     Some(RecordError::Rejected { reader, .. }) => self.rejection_due(reader)?,
                 };
-                Some(if due { plain } else { r.clone() })
+                Some(if due { plain() } else { r.clone() })
             }
             None => match self.dirty(base)? {
                 Some(dirty) if dirty.is_empty() => None,
-                _ => Some(plain),
+                _ => Some(plain()),
             },
         };
         Ok(Visited::unchanged(record, Status::Skipped))
@@ -616,7 +669,7 @@ impl<'a> Work<'a> {
     fn read(&self, anchors: &[Time]) -> Result<Rows> {
         let clock = self.shared.clock;
         clock.time(Part::Reads, || {
-            let mut rows: Rows = vec![BTreeMap::new(); self.bound.len()];
+            let mut rows: Rows = vec![Vec::new(); self.bound.len()];
             if anchors.is_empty() {
                 return Ok(rows);
             }
@@ -649,11 +702,20 @@ impl<'a> Work<'a> {
                 .flat_map(|(b, set)| set.iter().map(move |i| (b.id, *i)))
                 .collect();
             if !requests.is_empty() {
+                // `found` is strictly sorted by `(stream, time)`, so binary-search
+                // directly to each binding's stream slice and preserve time order.
                 let found = readings_rows(&view::range(self.store(), &view, &requests)?)?;
                 for (k, (b, set)) in self.bound.iter().zip(&spans).enumerate() {
-                    for r in found.iter().filter(|r| r.stream == b.id) {
+                    if set.is_empty() {
+                        continue;
+                    }
+                    let lo = found.partition_point(|r| r.stream < b.id);
+                    for r in &found[lo..] {
+                        if r.stream != b.id {
+                            break;
+                        }
                         if set.contains(r.time) {
-                            rows[k].insert(r.time, r.value.clone());
+                            rows[k].push((r.time, r.value.clone()));
                         }
                     }
                 }
@@ -661,7 +723,13 @@ impl<'a> Work<'a> {
             if !edges.is_empty() {
                 let found = view::edges(self.store(), &view, &edges)?;
                 for row in edges_rows(&found, &edges)? {
-                    rows[owners[row.request as usize]].insert(row.reading.time, row.reading.value);
+                    rows[owners[row.request as usize]].push((row.reading.time, row.reading.value));
+                }
+                for (k, b) in self.bound.iter().enumerate() {
+                    if b.latest && rows[k].len() > 1 {
+                        rows[k].sort_unstable_by_key(|(t, _)| *t);
+                        rows[k].dedup_by_key(|(t, _)| *t);
+                    }
                 }
             }
             Ok(rows)
@@ -679,22 +747,34 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Of `anchors`, those whose windows exist, by `exec`'s rule.
+    /// Of `anchors`, those whose windows exist: a driving binding has a reading
+    /// in what the window reads, or at instant anchors, at the anchor itself.
     fn existing(&self, anchors: &[Time], rows: &Rows) -> Result<Vec<Time>> {
         let clock = self.shared.clock;
         clock.time(Part::Dirty, || {
-            let windows: Vec<WindowRef> = anchors
+            let instant = matches!(self.window.anchors(), Anchors::Instant);
+            let exists = anchors
                 .iter()
-                .map(|t| WindowRef::new(&self.id.key, *t))
+                .copied()
+                .filter(|&t| {
+                    self.bound.iter().enumerate().any(|(k, b)| {
+                        if !b.geometry.driving || rows[k].is_empty() {
+                            return false;
+                        }
+                        let cover = self.covers(k, t);
+                        if cover.is_empty() {
+                            return false;
+                        }
+                        if instant {
+                            cover.contains(t)
+                                && rows[k].binary_search_by_key(&t, |(time, _)| *time).is_ok()
+                        } else {
+                            !slice_range(&rows[k], cover).is_empty()
+                        }
+                    })
+                })
                 .collect();
-            let input: Vec<InputRow> = rows
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| self.bound[*k].geometry.driving)
-                .flat_map(|(k, r)| r.iter().map(move |(t, v)| self.input_row(k, *t, v)))
-                .collect();
-            let (exists, _) = self.context.existing(&windows, input)?;
-            Ok(exists.into_iter().map(|w| w.anchor).collect())
+            Ok(exists)
         })
     }
 
@@ -898,7 +978,11 @@ impl<'a> Work<'a> {
         let clock = self.shared.clock;
         clock.time(Part::Reads, || {
             let budget = self.shared.settings.row_budget;
-            let mut covered: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
+            // `exists` is strictly increasing, so each span binding's `covers`
+            // has non-decreasing `start` and `end`. That means `covers` can only
+            // overlap the last interval in `covered[k]`, and its fresh tail is
+            // always `[max(covers.start, prev_end), covers.end)`.
+            let mut covered: Vec<Vec<Interval>> = vec![Vec::new(); self.bound.len()];
             let mut latest: BTreeSet<(usize, Time)> = BTreeSet::new();
             let mut count = 0usize;
             let mut end = start;
@@ -913,19 +997,16 @@ impl<'a> Work<'a> {
                         continue;
                     }
                     if self.bound[k].latest {
-                        if let Some((&time, _)) =
-                            rows[k].range(covers.start..covers.end).next_back()
+                        if let Some(&(time, _)) = slice_range(&rows[k], covers).last()
                             && !latest.contains(&(k, time))
                         {
                             new += 1;
                             add_latest.push((k, time));
                         }
                     } else {
-                        let fresh =
-                            IntervalSet::from(covers).subtract(&covers_of(&covered[k], covers));
-                        for i in fresh.iter() {
-                            new += rows[k].range(i.start..i.end).count();
-                        }
+                        let prev_end = covered[k].last().map_or(UNBOUNDED_START, |i| i.end);
+                        let fresh = Interval::new(covers.start.max(prev_end), covers.end);
+                        new += slice_range(&rows[k], fresh).len();
                         add_covers.push((k, covers));
                     }
                 }
@@ -934,23 +1015,27 @@ impl<'a> Work<'a> {
                 }
                 count += new;
                 for (k, c) in add_covers {
-                    covered[k].insert(c);
+                    match covered[k].last_mut() {
+                        Some(last) if c.start <= last.end => last.end = last.end.max(c.end),
+                        _ => covered[k].push(c),
+                    }
                 }
                 latest.extend(add_latest);
                 end += 1;
             }
             let mut input = Vec::with_capacity(count);
-            for (k, set) in covered.iter().enumerate() {
-                for i in set.iter() {
-                    for (time, value) in rows[k].range(i.start..i.end) {
+            for (k, intervals) in covered.iter().enumerate() {
+                for &i in intervals {
+                    for (time, value) in slice_range(&rows[k], i) {
                         input.push(self.input_row(k, *time, value));
                     }
                 }
             }
             for &(k, time) in &latest {
-                if !covered[k].contains(time) {
-                    input.push(self.input_row(k, time, &rows[k][&time]));
-                }
+                let pos = rows[k]
+                    .binary_search_by_key(&time, |(t, _)| *t)
+                    .expect("latest time came from rows");
+                input.push(self.input_row(k, time, &rows[k][pos].1));
             }
             (end, input)
         })
@@ -960,8 +1045,9 @@ impl<'a> Work<'a> {
     /// anchors evaluated, and the output rows; or why the instance stops.
     fn evaluate(&mut self, windows: Vec<WindowRef>, rows: &[InputRow]) -> Result<Step> {
         let stored = self.stored(&windows)?;
+        let context = self.context();
         loop {
-            let run = Run::new(self.context, windows.clone(), rows, &stored);
+            let run = Run::new(context, windows.clone(), rows, &stored);
             let executor = self.shared.executor;
             let result = (self.shared.clock)
                 .time(Part::Executor, || escapement_exec::run(executor, &run))?;
@@ -1000,8 +1086,7 @@ impl<'a> Work<'a> {
                 }
                 // Only a per-window function's raise or invalid output
                 // names its windows; a vectorized call's names the run.
-                let per_window = self.context.template().function.mode
-                    == escapement_plan::Mode::PerWindow
+                let per_window = self.template.function.mode == escapement_plan::Mode::PerWindow
                     && matches!(failure.kind, FailureKind::Raised | FailureKind::Invalid);
                 let windows = if per_window && !failed.is_empty() {
                     anchors::points(failed.iter().copied())
@@ -1045,26 +1130,40 @@ impl<'a> Work<'a> {
             Ok(p) => p,
             Err(stop) => return Ok(Begun::Done(self.finish(Err(stop), dirty)?)),
         };
-        if let Some(start) = prepared.next(prepared.start) {
-            let (end, input) = self.take(&prepared.exists, start, &prepared.rows);
-            if prepared.next(end).is_none() {
-                let windows = self.windows(&prepared.exists[start..end], &prepared.pending);
-                let stored = self.stored(&windows)?;
-                return Ok(Begun::Run(Pending {
-                    work: self,
-                    rows: input.len(),
-                    input,
-                    stored,
-                    windows,
-                    prepared,
-                    start,
-                    end,
-                    dirty,
-                }));
-            }
+        let Some(start) = prepared.next(prepared.start) else {
+            let stopped = self.conclude(None)?;
+            return Ok(Begun::Done(self.finish(stopped, dirty)?));
+        };
+        let (end, input) = self.take(&prepared.exists, start, &prepared.rows);
+        let windows = self.windows(&prepared.exists[start..end], &prepared.pending);
+        if prepared.next(end).is_none() {
+            let stored = self.stored(&windows)?;
+            return Ok(Begun::Run(Pending {
+                work: self,
+                rows: input.len(),
+                input,
+                stored,
+                windows,
+                prepared,
+                start,
+                end,
+                dirty,
+            }));
         }
-        // More than one run: they go alone, the first taken again.
-        let stopped = self.runs(prepared)?;
+        // More than one run: evaluate the first run already taken, then
+        // continue alone without rebuilding it.
+        let Prepared {
+            exists,
+            rows,
+            mut pending,
+            ..
+        } = prepared;
+        let step = self.evaluate(windows, &input)?;
+        let mut raised = None;
+        let stopped = match self.absorb(&exists, end, step, &mut raised, &mut pending)? {
+            Some(stop) => Err(stop),
+            None => self.runs_from(&exists, &rows, end, &mut pending, raised)?,
+        };
         Ok(Begun::Done(self.finish(stopped, dirty)?))
     }
 
@@ -1090,7 +1189,7 @@ impl<'a> Work<'a> {
                         ..r
                     },
                     None => Record {
-                        definition: self.definition.clone(),
+                        definition: self.cut_definition(),
                         reflects: self.reflects,
                         error: Some(error),
                     },
@@ -1178,7 +1277,7 @@ impl<'a> Work<'a> {
         if exists.len() as u64 > limits.windows {
             return Ok(Err(self.limit("windows", limits.windows)));
         }
-        let read: usize = rows.iter().map(BTreeMap::len).sum();
+        let read: usize = rows.iter().map(Vec::len).sum();
         if read as u64 > limits.input_rows {
             return Ok(Err(self.limit("input_rows", limits.input_rows)));
         }
@@ -1397,7 +1496,7 @@ pub(crate) struct Pending<'a> {
 
 impl<'a> Pending<'a> {
     pub fn context(&self) -> &'a Context {
-        self.work.context
+        self.work.context()
     }
 
     pub fn key(&self) -> &str {
@@ -1457,9 +1556,4 @@ impl<'a> Pending<'a> {
         };
         work.finish(stopped, dirty)
     }
-}
-
-/// The part of `set` within `covers`.
-fn covers_of(set: &IntervalSet, covers: Interval) -> IntervalSet {
-    set.intersect(&covers.into())
 }

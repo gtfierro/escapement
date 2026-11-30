@@ -9,6 +9,7 @@ use escapement_plan::{Freshness, InstanceId, Plan};
 use escapement_series::batch::readings_rows;
 use escapement_series::{Changes, RecordError, Records, Store};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// What a refresh did, and what it asks an epoch to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,13 +143,17 @@ pub fn refresh(
     plans.insert(pinned, plan.clone());
     let comparisons = plans
         .iter()
-        .map(|(e, p)| (*e, escapement_plan::compare(p, &plan)))
+        .map(|(&e, p)| {
+            let c = if e == pinned {
+                crate::unchanged_comparison(&plan)
+            } else {
+                escapement_plan::compare(p, &plan)
+            };
+            (e, c)
+        })
         .collect();
-    let contexts = [(
-        instance.template.clone(),
-        Context::new(&plan, &instance.template)?,
-    )]
-    .into();
+    let contexts: BTreeMap<String, OnceLock<Context>> =
+        [(instance.template.clone(), OnceLock::new())].into();
     let ids = store
         .streams()?
         .into_iter()
@@ -185,7 +190,7 @@ pub fn refresh(
         template,
         Changes::new(pinned),
         record.reflects,
-        record.definition.clone(),
+        Some(record.definition.clone()),
     )?;
     let outcome = work.refresh(stage);
     if let Err(Error::Store(escapement_series::Error::Invalid(_))) = &outcome
