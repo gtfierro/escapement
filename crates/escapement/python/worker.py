@@ -197,12 +197,11 @@ class Invalid(Exception):
     pass
 
 
-def output_columns(port, frame, vectorized):
-    """A returned frame's rows as lists: instances (vectorized), times in
-    nanoseconds, values and texts."""
+def output_columns(port, frame):
+    """A returned frame's rows as lists: times in nanoseconds, values and texts."""
     if not isinstance(frame, pl.DataFrame):
         raise Invalid(f"port {q(port)}: returned a {type(frame).__name__}, not a Polars DataFrame")
-    allowed = ("instance", "time", "value", "text") if vectorized else ("time", "value", "text")
+    allowed = ("time", "value", "text")
     for c in frame.columns:
         if c not in allowed:
             raise Invalid(f"port {q(port)}: column {q(c)} is not one of {', '.join(allowed)}")
@@ -213,15 +212,14 @@ def output_columns(port, frame, vectorized):
     t = schema["time"]
     if t != pl.Null and not (isinstance(t, pl.Datetime) and t.time_zone is not None):
         raise Invalid(f"port {q(port)}: column \"time\" must be a Datetime with a time zone, not {t}")
-    for c, dtype in (("value", pl.Float64), ("text", pl.String), ("instance", pl.String)):
+    for c, dtype in (("value", pl.Float64), ("text", pl.String)):
         if c in schema and schema[c] not in (dtype, pl.Null):
             raise Invalid(f"port {q(port)}: column {q(c)} must be {dtype}, not {schema[c]}")
     n = frame.height
     times = frame["time"].dt.epoch("ns").to_list() if t != pl.Null else [None] * n
     values = frame["value"].to_list()
     texts = frame["text"].to_list() if "text" in schema else [None] * n
-    instances = frame["instance"].to_list() if vectorized else None
-    return instances, times, values, texts
+    return times, values, texts
 
 
 def check_rows(rows, owned):
@@ -259,7 +257,7 @@ def window_output(result, ports, start, end):
     check_ports(result, ports)
     rows = []
     for port in ports:
-        _, times, values, texts = output_columns(port, result[port], False)
+        times, values, texts = output_columns(port, result[port])
         rows.extend(zip([port] * len(times), times, values, texts))
     check_rows(rows, lambda t: start <= t < end)
     return rows
@@ -286,10 +284,11 @@ class Run:
         windows, inputs, rows, stored = (table(p) for p in payloads)
         self.windows = {c: windows.column(c).to_pylist() for c in windows.column_names}
         self.inputs = {c: inputs.column(c).to_pylist() for c in inputs.column_names}
-        self.window_table, self.input_table, self.row_table = windows, inputs, rows
-        # Lazily converted for per-window mode; vectorized builds its own frame
-        # with instance and anchor columns directly from `self.row_table`.
-        self._rows = None
+        self.rows = (
+            pl.from_arrow(rows)
+            .drop("window")
+            .with_columns(pl.col("time").cast(TIME))
+        )
         self.stored = {}
         for i, p, t, v, x in zip(*(stored.column(c).to_pylist() for c in
                                    ("instance", "port", "time", "value", "text"))):
@@ -329,15 +328,9 @@ class Run:
         }
 
     def bound_rows(self, w):
-        if self._rows is None:
-            self._rows = (
-                pl.from_arrow(self.row_table)
-                .drop("window")
-                .with_columns(pl.col("time").cast(TIME))
-            )
         c = self.windows
         start = c["rows_start"][w]
-        return self._rows.slice(start, c["rows_end"][w] - start)
+        return self.rows.slice(start, c["rows_end"][w] - start)
 
     # Per window.
 
@@ -434,67 +427,6 @@ class Run:
             rows.extend(out)
         return {"evaluated": evaluated}, rows
 
-    # Vectorized.
-
-    def vectorized(self, function):
-        windows = pl.from_arrow(self.window_table)
-        inputs = pl.from_arrow(self.input_table)
-        rows = pl.from_arrow(self.row_table)
-        times = lambda frame, names: frame.with_columns(pl.col(n).cast(TIME) for n in names)
-        tagged = lambda frame: pl.DataFrame({
-            "instance": windows["instance"].gather(frame["window"]),
-            "anchor": windows["anchor"].gather(frame["window"]),
-        }).hstack(frame.drop("window"))
-        rows = times(tagged(rows), ["anchor", "time"])
-        inputs = times(tagged(inputs).drop("port", "latest"),
-                       ["anchor", "reads_start", "reads_end",
-                        "covers_start", "covers_end"])
-        windows = times(windows.select("instance", "anchor", "body_start", "body_end"),
-                        ["anchor", "body_start", "body_end"])
-        context = {
-            "template": self.context["template"],
-            "instances": {
-                k: {
-                    "parameters": copy.deepcopy(p) if (p := self.context["instances"][k]["parameters"]) else {}
-                }
-                for k in self.by_instance
-            },
-            "windows": windows, "inputs": inputs,
-        }
-        result = function(rows, context)
-        every = lambda message: ({k: {**failure("invalid", message),
-                                      "windows": [self.windows["anchor"][w] for w in ws]}
-                                  for k, ws in self.by_instance.items()}, [])
-        try:
-            check_ports(result, self.ports)
-            columns = {port: output_columns(port, result[port], True) for port in self.ports}
-        except Invalid as e:
-            return every(str(e))
-        mine = {k: [] for k in self.by_instance}
-        for port in self.ports:
-            for instance, t, v, text in zip(*columns[port]):
-                if instance not in mine:
-                    raise Invalid(f"returned a row for {q(instance)}, which is not in the run")
-                mine[instance].append((port, t, v, text))
-        instances, outputs = {}, []
-        for instance, ws in self.by_instance.items():
-            bodies = sorted((self.windows["body_start"][w], self.windows["body_end"][w]) for w in ws)
-            starts = [s for s, _ in bodies]
-
-            def owned(t, bodies=bodies, starts=starts):
-                k = bisect_left(starts, t + 1) - 1
-                return k >= 0 and bodies[k][0] <= t < bodies[k][1]
-
-            anchors = [self.windows["anchor"][w] for w in ws]
-            try:
-                check_rows(mine[instance], owned)
-            except Invalid as e:
-                instances[instance] = {**failure("invalid", str(e)), "windows": anchors}
-                continue
-            instances[instance] = {"evaluated": anchors}
-            outputs.extend((instance, *row) for row in mine[instance])
-        return instances, outputs
-
 
 def run(header, payloads):
     context = contexts[header["context"]]
@@ -505,10 +437,7 @@ def run(header, payloads):
         return False
     r = Run(context, payloads)
     try:
-        if header["mode"] == "per_window":
-            instances, outputs = r.per_window(function)
-        else:
-            instances, outputs = r.vectorized(function)
+        instances, outputs = r.per_window(function)
     except Invalid as e:
         send({"type": "result", "failed": failure("invalid", str(e))})
         return False

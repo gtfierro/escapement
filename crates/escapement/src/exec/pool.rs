@@ -9,7 +9,6 @@
 use crate::exec::run::Prepared;
 use crate::exec::wire::{self, Message, PROTOCOL, ReadError};
 use crate::exec::{Attempt, Error, Executor, Failure, FailureKind, Outcome, Result, Run};
-use crate::plan::Mode;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -674,10 +673,6 @@ impl Pool {
             "module": function.module,
             "digest": function.digest,
             "name": function.name,
-            "mode": match function.mode {
-                Mode::PerWindow => "per_window",
-                Mode::Vectorized => "vectorized",
-            },
             "context": context.digest(),
             "windows": encoded.windows,
         });

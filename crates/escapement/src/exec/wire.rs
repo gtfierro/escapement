@@ -475,8 +475,7 @@ mod tests {
         use crate::exec::{Context, InputRow, Run, WindowRef};
         use crate::geometry::Window;
         use crate::plan::{
-            Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec,
-            Template,
+            Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
         };
         let mut plan = Plan::default();
         plan.templates.insert(
@@ -486,7 +485,6 @@ mod tests {
                     module: "m".into(),
                     name: "f".into(),
                     digest: "0".into(),
-                    mode: Mode::PerWindow,
                 },
                 window: Window::buckets(0, 10).unwrap(),
                 roles: [("r0".to_string(), RoleSpec::span(0, 0))].into(),

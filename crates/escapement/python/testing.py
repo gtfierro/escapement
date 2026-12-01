@@ -75,45 +75,6 @@ def summary(rows, context):
     return {p: frame(start, s + float(i)) for i, p in enumerate(parameters["ports"])}
 
 
-def summary_vectorized(rows, context):
-    ns = lambda frame, c: frame[c].dt.epoch("ns").to_list()
-    by_window = {}
-    for key in zip(rows["instance"].to_list(), ns(rows, "anchor"), rows["role"].to_list(),
-                   rows["stream"].to_list(), ns(rows, "time"), rows["value"].to_list(),
-                   rows["text"].to_list()):
-        by_window.setdefault(key[:2], []).append(key[2:])
-    inputs = context["inputs"]
-    inputs_by = {}
-    for key in zip(inputs["instance"].to_list(), ns(inputs, "anchor"), ns(inputs, "covers_start"),
-                   ns(inputs, "covers_end"),
-                   ns(inputs, "reads_start"), ns(inputs, "reads_end"),
-                   inputs["context"].to_list()):
-        inputs_by.setdefault(key[:2], []).append((*key[2:], None))
-    windows = context["windows"]
-    out = {}
-    for instance, anchor, start in zip(windows["instance"].to_list(), ns(windows, "anchor"),
-                                       ns(windows, "body_start")):
-        parameters = context["instances"][instance]["parameters"]
-        misbehave(parameters)
-        s = summary_value(anchor, len(parameters), by_window.get((instance, anchor), []),
-                          inputs_by.get((instance, anchor), []))
-        big = parameters.get("big")
-        for i, p in enumerate(parameters["ports"]):
-            port = out.setdefault(p, {"instance": [], "time": [], "value": [], "text": []})
-            port["instance"].append(instance)
-            port["time"].append(start)
-            port["value"].append(None if big else s + float(i))
-            port["text"].append("x" * big if big else None)
-    ports = next(iter(context["instances"].values()))["parameters"]["ports"]
-    empty = {"instance": [], "time": [], "value": [], "text": []}
-    return {p: pl.DataFrame({
-        "instance": pl.Series(out.get(p, empty)["instance"], dtype=pl.String),
-        "time": pl.Series(out.get(p, empty)["time"], dtype=pl.Int64).cast(TIME),
-        "value": pl.Series(out.get(p, empty)["value"], dtype=pl.Float64),
-        "text": pl.Series(out.get(p, empty)["text"], dtype=pl.String),
-    }) for p in ports}
-
-
 def running(rows, context):
     parameters = context["parameters"]
     previous, inflow = [], 0.0

@@ -3,7 +3,7 @@
 
 use escapement::geometry::{Interval, IntervalSet, Reach, ShapeError, Window};
 use escapement::plan::{
-    Binding, Class, Freshness, Function, Instance, InstanceId, Invalid, Json, Mode, Plan, Reads,
+    Binding, Class, Freshness, Function, Instance, InstanceId, Invalid, Json, Plan, Reads,
     RoleSpec, Template, compare,
 };
 use serde_json::json;
@@ -17,7 +17,6 @@ fn function(name: &str) -> Function {
         module: "tanks.py".into(),
         name: name.into(),
         digest: "3f2a".into(),
-        mode: Mode::PerWindow,
     }
 }
 
@@ -163,18 +162,6 @@ fn a_running_total_reads_its_own_output_and_cannot_be_vectorized() {
     plan.bindings
         .insert(Binding::new(meter.clone(), "flow", "urn:flow"));
     plan.validate().unwrap();
-
-    plan.templates
-        .get_mut("running_total")
-        .unwrap()
-        .function
-        .mode = Mode::Vectorized;
-    assert_eq!(
-        refused(&plan),
-        Invalid::VectorizedReadsOwnPorts {
-            template: "running_total".into()
-        }
-    );
 }
 
 #[test]
@@ -718,15 +705,6 @@ fn an_instance_without_bindings_is_valid_and_gaining_them_rebinds_it() {
     bare.validate().unwrap();
     let c = compare(&bare, &tanks());
     assert!(c.instances.values().all(|c| *c == Class::Rebound));
-}
-
-/// `plans_reject_sequential_functions_they_cannot_order`: see
-/// `a_running_total_reads_its_own_output_and_cannot_be_vectorized`.
-#[test]
-fn a_vectorized_function_may_read_other_instances() {
-    let mut plan = tanks();
-    plan.templates.get_mut("tank_mean").unwrap().function.mode = Mode::Vectorized;
-    plan.validate().unwrap();
 }
 
 // Comparison beyond the old tests.

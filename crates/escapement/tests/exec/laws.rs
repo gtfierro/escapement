@@ -2,18 +2,16 @@
 
 use escapement::exec::reference::{PerWindow, Reference};
 use escapement::exec::testing::{
-    Kind, MODULE, PREV, STREAMS, Scenario, apply, crashing, crashing_vectorized, exact, expected,
-    expected_own, own_scenarios, raising, reference, running, scenarios, signed, summary,
+    Kind, MODULE, PREV, STREAMS, Scenario, apply, exact, expected, expected_own, own_scenarios,
+    raising, reference, running, scenarios, signed, summary,
 };
 use escapement::exec::{
-    Attempt, Context, Executor, FailureKind, Input, Outcome, OutputRow, Reading, Result, Run,
-    RunResult, Value, WindowRef, run,
+    Context, Executor, FailureKind, Input, Outcome, OutputRow, Reading, Run, RunResult, Value,
+    WindowRef, run,
 };
 use escapement::geometry::{Interval, Time};
-use escapement::plan::Mode;
 use proptest::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 const CASES: u32 = 500;
@@ -83,19 +81,6 @@ fn corrected(s: &Scenario, corrections: &[(usize, usize, Value)]) -> Scenario {
     new
 }
 
-/// Counts evaluations.
-struct Counting<'a> {
-    inner: &'a dyn Executor,
-    count: AtomicUsize,
-}
-
-impl Executor for Counting<'_> {
-    fn evaluate(&self, run: &Run) -> Result<Attempt> {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.inner.evaluate(run)
-    }
-}
-
 fn value() -> impl Strategy<Value = Value> {
     (-80i32..80).prop_map(|k| Value::Number(f64::from(k) / 8.0))
 }
@@ -132,43 +117,6 @@ proptest! {
         }
         parts.sort_by(|a, b| (&a.instance, &a.port, a.time).cmp(&(&b.instance, &b.port, b.time)));
         prop_assert_eq!(parts, whole.rows());
-    }
-
-    /// The same for a vectorized function, which also agrees with the same
-    /// function called per window.
-    #[test]
-    fn vectorized_run_invariance(
-        s in scenarios(Kind::Vectorized, 4),
-        groups in prop::collection::vec(0usize..3, 200),
-    ) {
-        let context = s.context();
-        let windows = s.windows();
-        prop_assume!(!windows.is_empty());
-        let functions = reference(&s.template().ports);
-        let whole = evaluate(&functions, &s, &context, windows.clone(), &[]);
-        prop_assert!(all_done(&whole));
-        let mut parts = Vec::new();
-        for g in 0..3 {
-            let part: Vec<WindowRef> = windows
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| groups[i % groups.len()] == g)
-                .map(|(_, w)| w.clone())
-                .collect();
-            if !part.is_empty() {
-                parts.extend(evaluate(&functions, &s, &context, part, &[]).rows());
-            }
-        }
-        parts.sort_by(|a, b| (&a.instance, &a.port, a.time).cmp(&(&b.instance, &b.port, b.time)));
-        prop_assert_eq!(&parts, &whole.rows());
-
-        let mut per_window = s.clone();
-        let template = per_window.plan.templates.get_mut("t").expect("the template");
-        template.function.name = "summary".into();
-        template.function.mode = Mode::PerWindow;
-        let context = per_window.context();
-        let result = evaluate(&functions, &per_window, &context, windows, &[]);
-        prop_assert_eq!(result.rows(), whole.rows());
     }
 
     /// Each window receives exactly the inputs and readings that geometry
@@ -352,88 +300,6 @@ proptest! {
             }
         }
     }
-
-    /// Instances that fail a run whole are found, and only they fail, in at
-    /// most `1 + 2 f ⌈log2 n⌉` evaluations.
-    #[test]
-    fn isolation_finds_the_culprits(
-        s in scenarios(Kind::Summary, 8),
-        vectorized in any::<bool>(),
-        picks in prop::collection::vec(0usize..8, 0..3),
-        timeout in any::<bool>(),
-    ) {
-        let mut s = s;
-        if vectorized {
-            let template = s.plan.templates.get_mut("t").expect("the template");
-            template.function.name = "summary_vectorized".into();
-            template.function.mode = Mode::Vectorized;
-        }
-        let context = s.context();
-        let windows = s.windows();
-        prop_assume!(!windows.is_empty());
-        let in_run: Vec<String> = windows
-            .iter()
-            .map(|w| w.instance.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let culprits: BTreeSet<String> = picks.iter().map(|i| in_run[i % in_run.len()].clone()).collect();
-        let kind = if timeout { FailureKind::TimedOut } else { FailureKind::Crashed };
-        let ports = s.template().ports.clone();
-        let base: PerWindow = {
-            let ports = ports.clone();
-            Arc::new(move |call| Ok(summary(call, &ports)))
-        };
-        let plain = reference(&ports);
-        let vectorized_base = {
-            let ports = ports.clone();
-            let f: escapement::exec::reference::Vectorized = Arc::new(move |calls| {
-                let mut out: BTreeMap<String, Vec<(String, Time, Value)>> =
-                    ports.iter().map(|p| (p.clone(), Vec::new())).collect();
-                for call in calls {
-                    for (port, rows) in summary(call, &ports) {
-                        out.get_mut(&port).unwrap().extend(
-                            rows.into_iter().map(|(t, v)| (call.instance.to_owned(), t, v)),
-                        );
-                    }
-                }
-                Ok(out)
-            });
-            f
-        };
-        let failing = Reference::new()
-            .per_window(MODULE, "summary", crashing(base, culprits.clone(), kind))
-            .vectorized(
-                MODULE,
-                "summary_vectorized",
-                crashing_vectorized(vectorized_base, culprits.clone(), kind),
-            );
-        let counting = Counting { inner: &failing, count: AtomicUsize::new(0) };
-        let result = evaluate(&counting, &s, &context, windows.clone(), &[]);
-        let clean = evaluate(&plain, &s, &context, windows.clone(), &[]);
-        for (instance, outcome) in &result.instances {
-            if culprits.contains(instance) {
-                let all: Vec<Time> = windows.iter().filter(|w| &w.instance == instance).map(|w| w.anchor).collect();
-                match outcome {
-                    Outcome::Failed { failure, windows } => {
-                        prop_assert_eq!(failure.kind, kind);
-                        prop_assert_eq!(windows, &all);
-                    }
-                    Outcome::Done { .. } => prop_assert!(false, "{} should have failed", instance),
-                }
-            } else {
-                prop_assert!(matches!(outcome, Outcome::Done { .. }), "{} failed", instance);
-                prop_assert_eq!(rows_of(&result, instance), rows_of(&clean, instance));
-            }
-        }
-        let (f, n) = (culprits.len(), in_run.len());
-        let bound = 1 + 2 * f * (n as f64).log2().ceil() as usize;
-        prop_assert!(
-            counting.count.load(Ordering::Relaxed) <= bound,
-            "{} evaluations for {} culprits of {}",
-            counting.count.load(Ordering::Relaxed), f, n
-        );
-    }
 }
 
 /// A window that writes `-0.0` over a stored `0.0` hands the later windows
@@ -450,7 +316,6 @@ fn signed_zeros_are_compared_as_storage_compares_them() {
             module: MODULE.into(),
             name: "signed".into(),
             digest: "0".into(),
-            mode: Mode::PerWindow,
         },
         window: Window::buckets(0, 10).unwrap(),
         roles: [

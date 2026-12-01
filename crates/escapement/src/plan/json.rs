@@ -4,7 +4,7 @@
 //! is stated here and cannot change with a derive's defaults.
 
 use crate::geometry::{Anchors, Body, Reach, Window};
-use crate::plan::model::{Freshness, Function, Mode, Reads, RoleSpec, Template};
+use crate::plan::model::{Freshness, Function, Reads, RoleSpec, Template};
 use crate::plan::{Json, Object};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,10 +130,6 @@ pub(crate) fn function(f: &Function) -> Json {
         "module": f.module,
         "name": f.name,
         "digest": f.digest,
-        "mode": match f.mode {
-            Mode::PerWindow => "per_window",
-            Mode::Vectorized => "vectorized",
-        },
     })
 }
 
@@ -243,21 +239,34 @@ pub(crate) fn strings(value: &Json, what: &str) -> Decoded<BTreeSet<String>> {
 }
 
 fn decode_function(value: &Json) -> Decoded<Function> {
-    let m = object(value, &["module", "name", "digest", "mode"], "function")?;
+    let map = value
+        .as_object()
+        .ok_or_else(|| DecodeError::new("function", "expected an object"))?;
+    for key in map.keys() {
+        if !matches!(key.as_str(), "module" | "name" | "digest" | "mode") {
+            return Err(DecodeError::new(
+                "function",
+                format!("unknown field {key:?}"),
+            ));
+        }
+    }
+    for req in ["module", "name", "digest"] {
+        if !map.contains_key(req) {
+            return Err(DecodeError::new(
+                "function",
+                format!("missing field {req:?}"),
+            ));
+        }
+    }
+    if let Some(mode) = map.get("mode")
+        && mode.as_str() != Some("per_window")
+    {
+        return Err(DecodeError::new("function.mode", "expected \"per_window\""));
+    }
     Ok(Function {
-        module: string(&m["module"], "function.module")?,
-        name: string(&m["name"], "function.name")?,
-        digest: string(&m["digest"], "function.digest")?,
-        mode: match m["mode"].as_str() {
-            Some("per_window") => Mode::PerWindow,
-            Some("vectorized") => Mode::Vectorized,
-            _ => {
-                return Err(DecodeError::new(
-                    "function.mode",
-                    "expected \"per_window\" or \"vectorized\"",
-                ));
-            }
-        },
+        module: string(&map["module"], "function.module")?,
+        name: string(&map["name"], "function.name")?,
+        digest: string(&map["digest"], "function.digest")?,
     })
 }
 

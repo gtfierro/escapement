@@ -9,16 +9,11 @@ use crate::exec::{
     check, output_batch,
 };
 use crate::geometry::Time;
-use crate::plan::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// What a per-window function returns: rows by port.
 pub type Ports = BTreeMap<String, Vec<(Time, Value)>>;
-
-/// What a vectorized function returns: rows by port, each naming its
-/// instance.
-pub type RunPorts = BTreeMap<String, Vec<(String, Time, Value)>>;
 
 /// How a closure fails.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,20 +27,10 @@ pub enum Raise {
 /// A per-window function.
 pub type PerWindow = Arc<dyn Fn(&WindowCall) -> std::result::Result<Ports, Raise> + Send + Sync>;
 
-/// A vectorized function: it receives every window of the run.
-pub type Vectorized =
-    Arc<dyn Fn(&[WindowCall]) -> std::result::Result<RunPorts, Raise> + Send + Sync>;
-
-#[derive(Clone)]
-enum Function {
-    PerWindow(PerWindow),
-    Vectorized(Vectorized),
-}
-
 /// Rust closures by module and name.
 #[derive(Clone, Default)]
 pub struct Reference {
-    functions: BTreeMap<(String, String), Function>,
+    functions: BTreeMap<(String, String), PerWindow>,
 }
 
 impl Reference {
@@ -56,15 +41,7 @@ impl Reference {
 
     /// With `f` as the per-window function `module:name`.
     pub fn per_window(mut self, module: &str, name: &str, f: PerWindow) -> Self {
-        self.functions
-            .insert((module.into(), name.into()), Function::PerWindow(f));
-        self
-    }
-
-    /// With `f` as the vectorized function `module:name`.
-    pub fn vectorized(mut self, module: &str, name: &str, f: Vectorized) -> Self {
-        self.functions
-            .insert((module.into(), name.into()), Function::Vectorized(f));
+        self.functions.insert((module.into(), name.into()), f);
         self
     }
 }
@@ -73,24 +50,16 @@ impl Executor for Reference {
     fn evaluate(&self, run: &Run) -> Result<Attempt> {
         let prepared = Prepared::new(run)?;
         let function = &prepared.context.template().function;
-        let found = self
+        let Some(f) = self
             .functions
-            .get(&(function.module.clone(), function.name.clone()));
-        Ok(match (found, function.mode) {
-            (Some(Function::PerWindow(f)), Mode::PerWindow) => per_window(&prepared, f),
-            (Some(Function::Vectorized(f)), Mode::Vectorized) => vectorized(&prepared, f),
-            (Some(_), _) => Attempt::Failed(Failure::new(
-                FailureKind::Load,
-                format!(
-                    "{}:{} is not a {:?} function",
-                    function.module, function.name, function.mode
-                ),
-            )),
-            (None, _) => Attempt::Failed(Failure::new(
+            .get(&(function.module.clone(), function.name.clone()))
+        else {
+            return Ok(Attempt::Failed(Failure::new(
                 FailureKind::Load,
                 format!("no function {}:{}", function.module, function.name),
-            )),
-        })
+            )));
+        };
+        Ok(per_window(&prepared, f))
     }
 }
 
@@ -253,85 +222,6 @@ fn own_instance(
         rows.extend(rows_of(instance, ports));
     }
     Ok((Outcome::Done { evaluated }, rows))
-}
-
-fn vectorized(prepared: &Prepared, f: &Vectorized) -> Attempt {
-    let context = prepared.context;
-    let calls: Vec<WindowCall> = prepared
-        .windows
-        .iter()
-        .flat_map(|(instance, anchors)| {
-            anchors
-                .keys()
-                .map(|&t| window::call(prepared, instance, t, Default::default()))
-        })
-        .collect();
-    let ports = match f(&calls) {
-        Ok(ports) => ports,
-        Err(Raise::Raised(message)) => {
-            return Attempt::Failed(Failure::new(FailureKind::Raised, message));
-        }
-        Err(Raise::Run(failure)) => return Attempt::Failed(failure),
-    };
-    let every = |failure: Failure| {
-        prepared
-            .windows
-            .iter()
-            .map(|(instance, anchors)| {
-                let outcome = Outcome::Failed {
-                    failure: failure.clone(),
-                    windows: anchors.keys().copied().collect(),
-                };
-                (instance.clone(), outcome)
-            })
-            .collect()
-    };
-    if let Err(message) = check::ports(context, ports.keys()) {
-        return finish(
-            every(Failure::new(FailureKind::Invalid, message)),
-            Vec::new(),
-        );
-    }
-    let mut by_instance: BTreeMap<&str, Vec<(&str, Time, &Value)>> = BTreeMap::new();
-    for (port, rows) in &ports {
-        for (instance, time, value) in rows {
-            if !prepared.windows.contains_key(instance) {
-                return Attempt::Failed(Failure::new(
-                    FailureKind::Invalid,
-                    format!("returned a row for {instance:?}, which is not in the run"),
-                ));
-            }
-            by_instance
-                .entry(instance)
-                .or_default()
-                .push((port, *time, value));
-        }
-    }
-    let mut outcomes = BTreeMap::new();
-    let mut outputs = Vec::new();
-    for (instance, anchors) in &prepared.windows {
-        let evaluated: BTreeSet<Time> = anchors.keys().copied().collect();
-        let rows = by_instance.remove(instance.as_str()).unwrap_or_default();
-        let outcome = match check::rows(context, &evaluated, rows.iter().copied()) {
-            Ok(()) => {
-                outputs.extend(rows.iter().map(|(port, time, value)| OutputRow {
-                    instance: instance.clone(),
-                    port: (*port).to_owned(),
-                    time: *time,
-                    value: (*value).clone(),
-                }));
-                Outcome::Done {
-                    evaluated: evaluated.into_iter().collect(),
-                }
-            }
-            Err(message) => Outcome::Failed {
-                failure: Failure::new(FailureKind::Invalid, message),
-                windows: evaluated.into_iter().collect(),
-            },
-        };
-        outcomes.insert(instance.clone(), outcome);
-    }
-    finish(outcomes, outputs)
 }
 
 fn finish(instances: BTreeMap<String, Outcome>, mut outputs: Vec<OutputRow>) -> Attempt {

@@ -7,8 +7,7 @@ use escapement::exec::testing::MODULE;
 use escapement::geometry::Time;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Object, Plan, RoleSpec,
-    Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
 };
 use escapement::series::Value;
 use escapement::{Engine, Executors, Range, Read, Receipt, RequestId, Row, Snapshot};
@@ -197,7 +196,6 @@ impl Builder {
                     module: MODULE.into(),
                     name: function.into(),
                     digest: format!("{function}-1"),
-                    mode: Mode::PerWindow,
                 },
                 window,
                 roles: roles

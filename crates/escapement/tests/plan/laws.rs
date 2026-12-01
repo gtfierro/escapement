@@ -3,7 +3,7 @@
 use escapement::geometry::{Interval, Window};
 use escapement::plan::testing::{apply, edits, plan_and_edit, plans};
 use escapement::plan::{
-    Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Mode, Plan, RoleSpec, compare,
+    Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Plan, RoleSpec, compare,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,7 +90,7 @@ proptest! {
     #[test]
     fn digests_change_with_every_definitional_field(p in plans()) {
         type Change = fn(&mut Plan, &InstanceId);
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 9] = [
             ("parameter", |p, id| {
                 p.instances.get_mut(id).unwrap().parameters.insert("zz".into(), Json::Null);
             }),
@@ -101,10 +101,6 @@ proptest! {
             ("module", |p, id| p.templates.get_mut(&id.template).unwrap().function.module.push('\'')),
             ("name", |p, id| p.templates.get_mut(&id.template).unwrap().function.name.push('\'')),
             ("digest", |p, id| p.templates.get_mut(&id.template).unwrap().function.digest.push('\'')),
-            ("mode", |p, id| {
-                let f = &mut p.templates.get_mut(&id.template).unwrap().function;
-                f.mode = match f.mode { Mode::PerWindow => Mode::Vectorized, Mode::Vectorized => Mode::PerWindow };
-            }),
             ("window", |p, id| {
                 let t = p.templates.get_mut(&id.template).unwrap();
                 t.window = if t.window == Window::instant() {

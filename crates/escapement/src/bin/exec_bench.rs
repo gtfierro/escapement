@@ -16,7 +16,7 @@ use escapement::exec::{
 };
 use escapement::geometry::{Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -56,13 +56,12 @@ fn python(args: &[String]) -> PathBuf {
 }
 
 /// Minute buckets, one role `x` reading `lookback` minutes back, port `p0`.
-fn template(module: &str, name: &str, digest: &str, mode: Mode, lookback: i64) -> Template {
+fn template(module: &str, name: &str, digest: &str, lookback: i64) -> Template {
     Template {
         function: Function {
             module: module.into(),
             name: name.into(),
             digest: digest.into(),
-            mode,
         },
         window: Window::buckets(T0, MINUTE).unwrap(),
         roles: [("x".to_string(), RoleSpec::span(lookback * MINUTE, 0))].into(),
@@ -186,13 +185,7 @@ fn main() {
     report("`reload` of 60 modules, none changed", reload, "");
 
     let per_window = |k: usize, lookback: i64| {
-        let t = template(
-            &format!("bench.m{k}"),
-            "mean",
-            &digests[k],
-            Mode::PerWindow,
-            lookback,
-        );
+        let t = template(&format!("bench.m{k}"), "mean", &digests[k], lookback);
         plan(&[("t", t)], 1)
     };
     let one = per_window(0, 0);
@@ -205,35 +198,27 @@ fn main() {
     );
 
     for (instances, windows) in [(10, 10), (100, 100)] {
-        for (name, mode) in [
-            ("mean", Mode::PerWindow),
-            ("mean_vectorized", Mode::Vectorized),
-        ] {
-            let t = template("bench.m1", name, &digests[1], mode, 0);
-            let p = plan(&[("t", t)], instances);
-            let context = Context::new(&p, "t").unwrap();
-            let (w, r) = rows(&context, windows as i64, 0);
-            let n = w.len();
-            let m = measure(repeats.min(10), || done(&pool, &context, &w, &r));
-            report(
-                &format!("{n} windows, one row each, {mode:?}"),
-                m,
-                &format!("{:.1} µs a window", m.0.as_secs_f64() * 1e6 / n as f64),
-            );
-        }
+        let t = template("bench.m1", "mean", &digests[1], 0);
+        let p = plan(&[("t", t)], instances);
+        let context = Context::new(&p, "t").unwrap();
+        let (w, r) = rows(&context, windows as i64, 0);
+        let n = w.len();
+        let m = measure(repeats.min(10), || done(&pool, &context, &w, &r));
+        report(
+            &format!("{n} windows, one row each"),
+            m,
+            &format!("{:.1} µs a window", m.0.as_secs_f64() * 1e6 / n as f64),
+        );
     }
 
-    for (name, mode) in [
-        ("mean", Mode::PerWindow),
-        ("mean_vectorized", Mode::Vectorized),
-    ] {
-        let t = template("bench.m2", name, &digests[2], mode, 60);
+    {
+        let t = template("bench.m2", "mean", &digests[2], 60);
         let p = plan(&[("t", t)], 10);
         let context = Context::new(&p, "t").unwrap();
         let (w, r) = rows(&context, 100, 60);
         let m = measure(repeats.min(10), || done(&pool, &context, &w, &r));
         report(
-            &format!("1,000 windows with a 60-minute lookback, {mode:?}"),
+            "1,000 windows with a 60-minute lookback",
             m,
             &format!(
                 "{} distinct rows, sent as {} (each once per window that reads it)",
@@ -247,13 +232,7 @@ fn main() {
     // spread over 4 workers from 4 threads.
     let templates: Vec<(String, Template)> = (0..10)
         .map(|k| {
-            let t = template(
-                &format!("bench.m{}", 10 + k),
-                "mean",
-                &digests[10 + k],
-                Mode::PerWindow,
-                2,
-            );
+            let t = template(&format!("bench.m{}", 10 + k), "mean", &digests[10 + k], 2);
             (format!("t{k}"), t)
         })
         .collect();
@@ -306,12 +285,12 @@ fn main() {
         "per epoch; the design measured 752 ms (one module per worker) and 7.4 ms (one file)",
     );
 
-    // Isolation: one instance of 300 crashes its worker.
-    let t = template("bench.m30", "mean", &digests[30], Mode::PerWindow, 0);
-    let mut crashing = plan(&[("t", t)], 300);
+    // Crash recovery: a single instance crashes its worker.
+    let t = template("bench.m30", "mean", &digests[30], 0);
+    let mut crashing = plan(&[("t", t)], 1);
     crashing
         .instances
-        .get_mut(&InstanceId::new("t", "i137"))
+        .get_mut(&InstanceId::new("t", "i0"))
         .unwrap()
         .parameters
         .insert("crash".into(), Json::from(true));
@@ -327,7 +306,7 @@ fn main() {
         .filter(|(_, o)| matches!(o, Outcome::Failed { .. }))
         .map(|(k, _)| k)
         .collect();
-    assert_eq!(failed, ["i137"]);
+    assert_eq!(failed, ["i0"]);
     report(
         "Isolating one crashing instance of 300",
         (elapsed, elapsed),

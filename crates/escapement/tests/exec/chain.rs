@@ -23,7 +23,7 @@ use escapement::exec::{
 };
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +64,6 @@ fn template(name: &str, window: Window, roles: Vec<(&str, RoleSpec)>) -> Templat
             module: MODULE.into(),
             name: name.into(),
             digest: "0".into(),
-            mode: Mode::PerWindow,
         },
         window,
         roles: roles.into_iter().map(|(n, r)| (n.to_string(), r)).collect(),

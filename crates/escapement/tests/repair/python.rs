@@ -11,7 +11,7 @@ use escapement::exec::testing::{MODULE, write_python_functions};
 use escapement::exec::{Executor, Pool};
 use escapement::geometry::Window;
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use escapement::repair::testing::{
     Write, changes, epoch, functions, prepared_plans, sources, with_parameter, without_work, writes,
@@ -123,7 +123,7 @@ fn summaries(plan: &Plan) -> Vec<InstanceId> {
         .keys()
         .filter(|id| {
             let f = &plan.templates[&id.template].function;
-            f.name == "summary" && f.mode == Mode::PerWindow
+            f.name == "summary"
         })
         .cloned()
         .collect()
@@ -172,7 +172,6 @@ fn one(digest: &str, parameters: &[(&str, Json)]) -> (Plan, InstanceId) {
                 module: MODULE.into(),
                 name: "summary".into(),
                 digest: digest.into(),
-                mode: Mode::PerWindow,
             },
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),

@@ -1,7 +1,7 @@
 //! The rules a plan must keep, and the graph of its instances.
 
 use crate::geometry::{Role, ShapeError};
-use crate::plan::model::{InstanceId, Mode, Plan, Reads, Template};
+use crate::plan::model::{InstanceId, Plan, Reads, Template};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -49,12 +49,6 @@ pub enum Invalid {
         role: String,
         /// The port.
         port: String,
-    },
-    /// A vectorized function on a template that reads its own ports: each
-    /// window's input includes the output of the one before.
-    VectorizedReadsOwnPorts {
-        /// The template.
-        template: String,
     },
     /// An instance of a template the plan does not have.
     UnknownTemplate {
@@ -142,10 +136,6 @@ impl fmt::Display for Invalid {
             } => write!(
                 f,
                 "template {template:?}, role {role:?}: the template has no port {port:?}"
-            ),
-            Self::VectorizedReadsOwnPorts { template } => write!(
-                f,
-                "template {template:?} reads its own ports, so it must be called per window"
             ),
             Self::UnknownTemplate { instance } => {
                 write!(f, "instance {instance}: the plan has no such template")
@@ -265,15 +255,6 @@ fn check_template(id: &str, t: &Template) -> Result<(), Invalid> {
             error,
         }
     })?;
-    let self_reading = t
-        .roles
-        .values()
-        .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
-    if self_reading && t.function.mode == Mode::Vectorized {
-        return Err(Invalid::VectorizedReadsOwnPorts {
-            template: id.into(),
-        });
-    }
     Ok(())
 }
 

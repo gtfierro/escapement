@@ -5,14 +5,14 @@
 //! instance is computed from nothing, every window that exists in one run,
 //! with no dirty rule, no stored intermediate results and no cutoff.
 
-use crate::exec::reference::{PerWindow, Ports, Raise, Reference, RunPorts, Vectorized};
+use crate::exec::reference::{PerWindow, Ports, Raise, Reference};
 use crate::exec::testing::{MODULE, PREV, running, signed, summary};
 use crate::exec::{
     Context, Executor, Failure, FailureKind, InputRow, Outcome, Run, WindowCall, WindowRef,
 };
 use crate::geometry::{Anchors, Interval, Time};
 use crate::plan::testing::{Edit, SOURCES, apply, edits, fit, plans, source};
-use crate::plan::{Freshness, InstanceId, Json, Mode, Plan, Reads};
+use crate::plan::{Freshness, InstanceId, Json, Plan, Reads};
 use crate::repair::Settings;
 use crate::series::batch::readings_rows;
 use crate::series::view::{self, apply_and_publish};
@@ -94,33 +94,14 @@ fn failing(f: fn(&WindowCall, &BTreeSet<String>) -> Ports) -> PerWindow {
 }
 
 /// The test functions, each reading its ports from the instance's `ports`
-/// parameter: `summary`, `summary_vectorized`, `running` and `signed`.
+/// parameter: `summary`, `running` and `signed`.
 /// Each raises at the anchors of a `raise_at` parameter and crashes on a
 /// `crash` parameter that is true.
 pub fn functions() -> Reference {
-    let vectorized: Vectorized = Arc::new(|calls| {
-        let mut out = RunPorts::new();
-        for call in calls {
-            if let Some(raise) = raises(call) {
-                return Err(match raise {
-                    Raise::Raised(m) => Raise::Raised(m),
-                    run => run,
-                });
-            }
-            for (port, rows) in summary(call, &ports_of(call)) {
-                out.entry(port).or_default().extend(
-                    rows.into_iter()
-                        .map(|(t, v)| (call.instance.to_owned(), t, v)),
-                );
-            }
-        }
-        Ok(out)
-    });
     Reference::new()
         .per_window(MODULE, "summary", failing(summary))
         .per_window(MODULE, "running", failing(running))
         .per_window(MODULE, "signed", failing(signed))
-        .vectorized(MODULE, "summary_vectorized", vectorized)
 }
 
 /// What kinds of template [`prepare_with`] makes, besides the plain ones.
@@ -201,11 +182,14 @@ pub fn prepare_with(mut plan: Plan, flavor: Flavor) -> Plan {
             .values()
             .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
         template.function.module = MODULE.into();
-        template.function.name = match (own, template.function.mode) {
-            (true, _) if signed && template.function.digest.ends_with('1') => "signed",
-            (true, _) => "running",
-            (false, Mode::Vectorized) => "summary_vectorized",
-            (false, Mode::PerWindow) => "summary",
+        template.function.name = if own {
+            if signed && template.function.digest.ends_with('1') {
+                "signed"
+            } else {
+                "running"
+            }
+        } else {
+            "summary"
         }
         .into();
         let asynchronous = asynchronous(&template.function.digest, read.contains(name));

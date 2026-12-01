@@ -25,8 +25,8 @@ CODE = '''
 import polars as pl
 
 def aggregate(rows, ctx):
-    batch = rows.group_by("instance", "anchor").agg(pl.col("value").mean())
-    return {"p": batch.rename({"anchor": "time"})}
+    time = pl.Series([ctx["anchor_ns"]], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
+    return {"p": pl.DataFrame({"time": time, "value": [rows["value"].mean()]})}
 '''
 
 
@@ -41,7 +41,7 @@ def plan(digest, *, template, source, output, width, freshness):
             "definition": {
                 "function": {
                     "module": "benicia_bench_functions", "name": "aggregate",
-                    "digest": digest, "mode": "vectorized",
+                    "digest": digest,
                 },
                 "window": window,
                 "roles": {"x": {

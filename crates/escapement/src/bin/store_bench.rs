@@ -18,8 +18,7 @@
 use arrow_array::RecordBatch;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
-    compare,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template, compare,
 };
 use escapement::series::view::{self, View};
 use escapement::series::{
@@ -167,7 +166,6 @@ fn benicia_plan(shape: &Shape) -> Plan {
                     module: format!("apps/app{t}.py"),
                     name: "compute".into(),
                     digest: format!("{t:064x}"),
-                    mode: Mode::PerWindow,
                 },
                 window: Window::buckets(T0, 15 * MINUTE).expect("a window"),
                 roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),

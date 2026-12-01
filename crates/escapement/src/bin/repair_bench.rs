@@ -22,7 +22,7 @@ use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Executor, Pool, Run};
 use escapement::geometry::{Interval, IntervalSet, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use escapement::repair::{Built, Epoch, Settings, Timings, build_timed, publish, refresh};
 use escapement::series::view;
@@ -97,7 +97,6 @@ fn template(t: usize, digest: &str) -> Template {
             module: MODULE.into(),
             name: "mean".into(),
             digest: digest.into(),
-            mode: Mode::PerWindow,
         },
         window: Window::buckets(T0, 15 * MINUTE).expect("a window"),
         roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),

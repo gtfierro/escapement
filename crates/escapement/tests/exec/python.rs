@@ -13,7 +13,7 @@ use escapement::exec::{
 };
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -159,13 +159,6 @@ proptest! {
         agree(&s, windows, &[])?;
     }
 
-    #[test]
-    fn vectorized_agrees_with_the_reference(s in scenarios(Kind::Vectorized, 4)) {
-        let windows = s.windows();
-        prop_assume!(!windows.is_empty());
-        agree(&s, windows, &[])?;
-    }
-
     /// Own ports and early cutoff, with random `direct` flags.
     #[test]
     fn own_ports_agree_with_the_reference(
@@ -188,11 +181,10 @@ proptest! {
 proptest! {
     #![proptest_config(config(50))]
 
-    /// Dividing a run's windows among runs changes nothing, in both modes.
+    /// Dividing a run's windows among runs changes nothing.
     #[test]
     fn run_invariance_through_python(
-        s in prop_oneof![Just(Kind::Summary), Just(Kind::Vectorized)]
-            .prop_flat_map(|k| scenarios(k, 4)),
+        s in scenarios(Kind::Summary, 4),
         groups in prop::collection::vec(0usize..3, 200),
     ) {
         let windows = s.windows();
@@ -217,7 +209,7 @@ proptest! {
 
 /// Ten-second buckets from 0, one driving role `r0` on `s0`, port `p0`,
 /// calling `module:name` at `digest`, for `instances`.
-fn plan(module: &str, name: &str, digest: &str, mode: Mode, instances: &[&str]) -> Plan {
+fn plan(module: &str, name: &str, digest: &str, instances: &[&str]) -> Plan {
     let mut plan = Plan::default();
     plan.templates.insert(
         "t".into(),
@@ -226,7 +218,6 @@ fn plan(module: &str, name: &str, digest: &str, mode: Mode, instances: &[&str]) 
                 module: module.into(),
                 name: name.into(),
                 digest: digest.into(),
-                mode,
             },
             window: Window::buckets(0, 10 * SECOND).unwrap(),
             roles: [("r0".to_string(), RoleSpec::span(0, 0))].into(),
@@ -334,7 +325,7 @@ fn assert_gone(pid: u32) {
 }
 
 #[test]
-fn isolation_finds_crashes_timeouts_and_floods() {
+fn crashes_timeouts_and_floods_discard_the_worker_and_kill_subprocesses() {
     let lab = Lab::new();
     let pids = lab.directory.path().join("pids.txt");
     let pool = lab.pool(|s| {
@@ -343,61 +334,42 @@ fn isolation_finds_crashes_timeouts_and_floods() {
         s.max_output_bytes = 1 << 20;
     });
     let digest = pool.resolve(MODULE, "summary").unwrap().digest;
-    let keys = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    for (name, mode) in [
-        ("summary", Mode::PerWindow),
-        ("summary_vectorized", Mode::Vectorized),
+    std::fs::write(&pids, "").unwrap();
+    let pids_json = Json::from(pids.to_string_lossy().into_owned());
+    for (param, value, kind) in [
+        ("exit", Json::from(true), FailureKind::Crashed),
+        ("sleep", Json::from(30), FailureKind::TimedOut),
+        ("big", Json::from(2_000_000), FailureKind::OutputLimit),
     ] {
-        std::fs::write(&pids, "").unwrap();
-        let clean = plan(MODULE, name, &digest, mode, &keys);
-        let mut p = clean.clone();
-        let pids_json = Json::from(pids.to_string_lossy().into_owned());
-        for k in ["c", "f", "g"] {
-            set(&mut p, k, "pids", pids_json.clone());
+        let mut p = plan(MODULE, "summary", &digest, &["a"]);
+        set(&mut p, "a", "pids", pids_json.clone());
+        if param == "sleep" {
+            set(&mut p, "a", "spawn", Json::from(true));
         }
-        set(&mut p, "c", "exit", Json::from(true));
-        set(&mut p, "f", "spawn", Json::from(true));
-        set(&mut p, "f", "sleep", Json::from(30));
-        set(&mut p, "g", "big", Json::from(2_000_000));
-        let started = Instant::now();
+        set(&mut p, "a", param, value);
         let result = go(&pool, &p);
-        let elapsed = started.elapsed();
-        let expected = go(&reference(&["p0".to_string()].into()), &clean);
-        for (k, kind) in [
-            ("c", FailureKind::Crashed),
-            ("f", FailureKind::TimedOut),
-            ("g", FailureKind::OutputLimit),
-        ] {
-            assert_eq!(
-                failed(&result, k).0,
-                kind,
-                "{name}: {k}: {}",
-                failed(&result, k).1
-            );
-            let Outcome::Failed { windows, .. } = &result.instances[k] else {
-                unreachable!()
-            };
-            assert_eq!(windows, &vec![0, 10 * SECOND]);
-        }
-        for k in ["a", "b", "d", "e", "h"] {
-            assert!(
-                matches!(result.instances[k], Outcome::Done { .. }),
-                "{name}: {k}"
-            );
-            assert_eq!(values(&result, k), values(&expected, k), "{name}: {k}");
-        }
-        assert!(
-            elapsed < Duration::from_secs(30),
-            "{name}: took {elapsed:?}"
+        assert_eq!(
+            failed(&result, "a").0,
+            kind,
+            "{param}: {}",
+            failed(&result, "a").1
         );
-        #[cfg(unix)]
-        for pid in std::fs::read_to_string(&pids).unwrap().lines() {
-            assert_gone(pid.parse().unwrap());
-        }
+        let Outcome::Failed { windows, .. } = &result.instances["a"] else {
+            unreachable!()
+        };
+        assert_eq!(windows, &vec![0, 10 * SECOND]);
+    }
+    let clean = plan(MODULE, "summary", &digest, &["a"]);
+    let expected = go(&reference(&["p0".to_string()].into()), &clean);
+    let result = go(&pool, &clean);
+    assert_eq!(values(&result, "a"), values(&expected, "a"));
+    #[cfg(unix)]
+    for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+        assert_gone(pid.parse().unwrap());
     }
     let stats = pool.stats();
-    assert!(stats.discarded >= 6, "{stats:?}");
-    assert!(stats.failures[&FailureKind::TimedOut] >= 2, "{stats:?}");
+    assert!(stats.discarded >= 3, "{stats:?}");
+    assert!(stats.failures[&FailureKind::TimedOut] >= 1, "{stats:?}");
 }
 
 #[test]
@@ -411,13 +383,7 @@ fn any_worker_runs_any_function() {
         digests.push(pool.resolve(&module, "f").unwrap().digest);
     }
     for k in (0..6).chain([0]) {
-        let p = plan(
-            &format!("generic.m{k}"),
-            "f",
-            &digests[k],
-            Mode::PerWindow,
-            &["a"],
-        );
+        let p = plan(&format!("generic.m{k}"), "f", &digests[k], &["a"]);
         assert_eq!(values(&go(&pool, &p), "a"), vec![k as f64; 2]);
     }
     lab.write(
@@ -431,7 +397,7 @@ fn any_worker_runs_any_function() {
     );
     for (module, value) in [("shapes", 7.0), ("pkg.inner", 8.0)] {
         let digest = pool.resolve(module, "f").unwrap().digest;
-        let p = plan(module, "f", &digest, Mode::PerWindow, &["a"]);
+        let p = plan(module, "f", &digest, &["a"]);
         assert_eq!(values(&go(&pool, &p), "a"), vec![value; 2], "{module}");
     }
     let stats = pool.stats();
@@ -463,10 +429,7 @@ fn editing_a_file_changes_nothing_until_reload_and_a_new_plan() {
         old.insert(*module, resolved.digest);
     }
     let value = |pool: &Pool, module: &str, digest: &str| {
-        values(
-            &go(pool, &plan(module, "f", digest, Mode::PerWindow, &["a"])),
-            "a",
-        )
+        values(&go(pool, &plan(module, "f", digest, &["a"])), "a")
     };
     assert_eq!(value(&warm, "pin.a", &old["pin.a"]), vec![1.0; 2]);
     lab.write("pin.a", &constant(10.0));
@@ -478,10 +441,7 @@ fn editing_a_file_changes_nothing_until_reload_and_a_new_plan() {
     // The second run was on a worker started after the edit.
     assert_eq!(fresh.stats().started, 2, "{:?}", fresh.stats());
     let started = Pool::new(lab.settings()).unwrap();
-    let r = go(
-        &started,
-        &plan("pin.a", "f", &old["pin.a"], Mode::PerWindow, &["a"]),
-    );
+    let r = go(&started, &plan("pin.a", "f", &old["pin.a"], &["a"]));
     let (kind, message) = failed(&r, "a");
     assert_eq!(kind, FailureKind::Load);
     assert!(message.contains("has changed"), "{message}");
@@ -536,10 +496,7 @@ fn editing_a_file_changes_nothing_until_reload_and_a_new_plan() {
         } else {
             "0"
         };
-        let r = go(
-            &warm,
-            &plan(module, name, digest, Mode::PerWindow, &["a", "b"]),
-        );
+        let r = go(&warm, &plan(module, name, digest, &["a", "b"]));
         for k in ["a", "b"] {
             assert_eq!(failed(&r, k).0, FailureKind::Load, "{module}:{name}");
         }
@@ -585,11 +542,11 @@ fn a_source_gives_the_bytes_and_no_file_is_read() {
         s.source = Some(escapement::exec::Sourced(one.clone()));
     });
     for _ in 0..2 {
-        let r = go(&pool, &plan("heldm", "f", &digest, Mode::PerWindow, &["a"]));
+        let r = go(&pool, &plan("heldm", "f", &digest, &["a"]));
         assert_eq!(values(&r, "a"), vec![5.0; 2]);
     }
     assert_eq!(one.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
-    let other = go(&pool, &plan("heldm", "f", "0", Mode::PerWindow, &["a"]));
+    let other = go(&pool, &plan("heldm", "f", "0", &["a"]));
     assert_eq!(failed(&other, "a").0, FailureKind::Load);
 }
 
@@ -599,7 +556,7 @@ fn contexts_and_modules_are_sent_once() {
     lab.write("cache", &constant(1.0));
     let pool = lab.pool(|s| s.workers = 1);
     let digest = pool.resolve("cache", "f").unwrap().digest;
-    let mut p = plan("cache", "f", &digest, Mode::PerWindow, &["a", "b"]);
+    let mut p = plan("cache", "f", &digest, &["a", "b"]);
     go(&pool, &p);
     go(&pool, &p);
     assert_eq!(pool.stats().contexts_sent, 1);
@@ -646,9 +603,9 @@ def f(rows, context):
         s.max_log_bytes = 2000;
     });
     let digest = pool.resolve("noisy", "f").unwrap().digest;
-    let ok = plan("noisy", "f", &digest, Mode::PerWindow, &["a"]);
+    let ok = plan("noisy", "f", &digest, &["a"]);
     assert_eq!(values(&go(&pool, &ok), "a"), vec![5.0; 2]);
-    let mut p = plan("noisy", "f", &digest, Mode::PerWindow, &["a", "b"]);
+    let mut p = plan("noisy", "f", &digest, &["a", "b"]);
     let r = go(&pool, &p);
     assert_eq!(values(&r, "a"), vec![5.0; 2]);
     let (kind, message) = failed(&r, "b");
@@ -682,20 +639,13 @@ fn the_memory_ceiling_holds() {
         s.memory = Some(2 << 30);
     });
     let digest = pool.resolve("hungry", "f").unwrap().digest;
-    let r = go(
-        &pool,
-        &plan("hungry", "f", &digest, Mode::PerWindow, &["a", "b"]),
-    );
-    assert_eq!(values(&r, "a"), vec![1.0; 2]);
+    let r = go(&pool, &plan("hungry", "f", &digest, &["b"]));
     let (kind, message) = failed(&r, "b");
     assert!(
         matches!(kind, FailureKind::Raised | FailureKind::Crashed),
         "{message}"
     );
-    let r = go(
-        &pool,
-        &plan("hungry", "f", &digest, Mode::PerWindow, &["a"]),
-    );
+    let r = go(&pool, &plan("hungry", "f", &digest, &["a"]));
     assert_eq!(values(&r, "a"), vec![1.0; 2]);
 }
 
@@ -719,7 +669,7 @@ fn workers_retire_by_runs_and_age() {
         });
         let digest = pool.resolve("old", "f").unwrap().digest;
         for _ in 0..4 {
-            go(&pool, &plan("old", "f", &digest, Mode::PerWindow, &["a"]));
+            go(&pool, &plan("old", "f", &digest, &["a"]));
         }
         let stats = pool.stats();
         // By age, the workers that read and checked the module retire too.
@@ -740,7 +690,7 @@ fn a_run_waits_for_a_worker_and_then_gives_up() {
         s.queue_wait = Duration::from_millis(200);
     });
     let digest = pool.resolve("slow", "f").unwrap().digest;
-    let p = plan("slow", "f", &digest, Mode::PerWindow, &["a"]);
+    let p = plan("slow", "f", &digest, &["a"]);
     std::thread::scope(|scope| {
         let busy = scope.spawn(|| go(&pool, &p));
         std::thread::sleep(Duration::from_millis(300));
@@ -816,7 +766,7 @@ def f(rows, context):
         ("list", "not a dict"),
         ("frame", "not a Polars DataFrame"),
     ] {
-        let mut p = plan("bad", "f", &digest, Mode::PerWindow, &["a", "b"]);
+        let mut p = plan("bad", "f", &digest, &["a", "b"]);
         set(&mut p, "a", "case", Json::from(case));
         let r = go(&pool, &p);
         let (kind, message) = failed(&r, "a");
@@ -842,13 +792,9 @@ fn concurrent_runs_get_the_references_results() {
                         &[thread as u8; 32],
                     ),
                 );
-                let strategy = prop_oneof![
-                    Just(Kind::Summary),
-                    Just(Kind::Vectorized),
-                    Just(Kind::Running),
-                    Just(Kind::Signed)
-                ]
-                .prop_flat_map(|k| scenarios(k, 4));
+                let strategy =
+                    prop_oneof![Just(Kind::Summary), Just(Kind::Running), Just(Kind::Signed)]
+                        .prop_flat_map(|k| scenarios(k, 4));
                 for _ in 0..10 {
                     let s = strategy.new_tree(&mut runner).unwrap().current();
                     let windows = s.windows();

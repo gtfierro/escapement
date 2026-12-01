@@ -9,8 +9,7 @@
 
 use crate::geometry::{Anchors, Interval, Reach, UNBOUNDED_END, UNBOUNDED_START, Window};
 use crate::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Object, Plan, RoleSpec,
-    Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -81,7 +80,6 @@ struct RawTemplate {
     roles: Vec<RoleSpec>,
     ports: usize,
     own: Option<(Reach, u8)>,
-    vectorized: bool,
     freshness: Freshness,
     annotations: Json,
     digest: u8,
@@ -93,18 +91,16 @@ fn raw_template() -> impl Strategy<Value = RawTemplate> {
         prop::collection::vec(bound_role(), 1..4),
         1usize..4,
         prop::option::of((own_reach(), any::<u8>())),
-        any::<bool>(),
         prop_oneof![Just(Freshness::Synchronous), Just(Freshness::Asynchronous)],
         json(),
         0u8..3,
     )
         .prop_map(
-            |(window, roles, ports, own, vectorized, freshness, annotations, digest)| RawTemplate {
+            |(window, roles, ports, own, freshness, annotations, digest)| RawTemplate {
                 window,
                 roles,
                 ports,
                 own,
-                vectorized,
                 freshness,
                 annotations,
                 digest,
@@ -131,7 +127,6 @@ fn template(raw: RawTemplate) -> Template {
         roles.insert(format!("r{i}"), role);
     }
     let ports: Vec<String> = (0..raw.ports).map(port).collect();
-    let self_reading = raw.own.is_some();
     if let Some((reach, mask)) = raw.own {
         let mut read: Vec<&String> = ports
             .iter()
@@ -154,11 +149,6 @@ fn template(raw: RawTemplate) -> Template {
             module: "module".into(),
             name: "function".into(),
             digest: format!("digest-{}", raw.digest),
-            mode: if raw.vectorized && !self_reading {
-                Mode::Vectorized
-            } else {
-                Mode::PerWindow
-            },
         },
         window: raw.window,
         roles,

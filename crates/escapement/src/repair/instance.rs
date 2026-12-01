@@ -1083,10 +1083,8 @@ impl<'a> Work<'a> {
                     self.retried = true;
                     return Ok(None);
                 }
-                // Only a per-window function's raise or invalid output
-                // names its windows; a vectorized call's names the run.
-                let per_window = self.template.function.mode == crate::plan::Mode::PerWindow
-                    && matches!(failure.kind, FailureKind::Raised | FailureKind::Invalid);
+                // A function's raise or invalid output names the windows that failed.
+                let per_window = matches!(failure.kind, FailureKind::Raised | FailureKind::Invalid);
                 let windows = if per_window && !failed.is_empty() {
                     anchors::points(failed.iter().copied())
                 } else {

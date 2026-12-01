@@ -20,7 +20,7 @@ pub use pg::*;
 
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use escapement::series::batch::versions_rows;
 use escapement::series::contract::Fixture;
@@ -49,7 +49,6 @@ pub fn small_plan() -> Plan {
                 module: "means.py".into(),
                 name: "mean".into(),
                 digest: "0".into(),
-                mode: Mode::PerWindow,
             },
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),

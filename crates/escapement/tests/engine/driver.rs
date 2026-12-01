@@ -8,7 +8,7 @@ use escapement::exec::testing::MODULE;
 use escapement::exec::{Attempt, Executor, Run};
 use escapement::geometry::Window;
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use escapement::repair::testing::stored;
 use escapement::series::{MemoryStore, Store, Value};
@@ -217,7 +217,6 @@ fn single_bucket_plan() -> Plan {
                 module: MODULE.into(),
                 name: "sum".into(),
                 digest: "0".into(),
-                mode: Mode::PerWindow,
             },
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),

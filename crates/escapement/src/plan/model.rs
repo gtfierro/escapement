@@ -44,17 +44,6 @@ pub struct Function {
     pub name: String,
     /// The caller's digest of the code, such as a SHA-256 in hex.
     pub digest: String,
-    /// How the function is called.
-    pub mode: Mode,
-}
-
-/// How a function is called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Mode {
-    /// Once per window.
-    PerWindow,
-    /// Once for many windows, which it computes independently.
-    Vectorized,
 }
 
 /// Whether epochs wait for a template's instances.

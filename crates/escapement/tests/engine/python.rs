@@ -111,11 +111,11 @@ use crate::common::fixture::{
     Builder, Raising, delete, executors, numbers_of, put, series, text, write as write_rows,
 };
 use escapement::geometry::{Interval, Window};
-use escapement::plan::{Json, Mode, Object, RoleSpec};
+use escapement::plan::{Json, Object, RoleSpec};
 use escapement::series::{RecordError, Value};
 use escapement::{Module, Reason};
 
-fn custom(code: &str, mode: Mode, window: Window, role: RoleSpec) -> (Plan, Module) {
+fn custom(code: &str, window: Window, role: RoleSpec) -> (Plan, Module) {
     let helper = r#"
 import polars as pl
 def times(ns):
@@ -130,7 +130,6 @@ def times(ns):
     let t = plan.templates.get_mut("t").unwrap();
     t.function.digest.clone_from(&module.digest);
     t.function.module.clone_from(&module.module);
-    t.function.mode = mode;
     (plan, module)
 }
 
@@ -169,21 +168,10 @@ def run(frame, ctx):
     return {"p": pl.DataFrame({"time": times([ctx["anchor_ns"]]), "value": [float(frame["value"].sum())]})}
 "#;
 
-const VECTOR_SUM: &str = r#"
-import polars as pl
-def run(rows, ctx):
-    data = rows.group_by("instance", "anchor").agg(pl.col("value").sum()).rename({"anchor": "time"})
-    return {"p": data}
-"#;
-
 #[test]
 fn polars_pipeline_matches_native_on_corrections_and_graph_repair() {
-    let (mut python_plan, module) = custom(
-        SUM,
-        Mode::PerWindow,
-        Window::buckets(0, 10).unwrap(),
-        RoleSpec::span(0, 0),
-    );
+    let (mut python_plan, module) =
+        custom(SUM, Window::buckets(0, 10).unwrap(), RoleSpec::span(0, 0));
     let child = Builder(python_plan.clone())
         .instance(
             "t",
@@ -240,12 +228,7 @@ def run(frame, ctx):
     value = {"value": [None], "text": ["fault: " + ",".join(sorted(texts))]} if len(texts) else {"value": [frame["value"].mean()]}
     return {"p": pl.DataFrame({"time": times([ctx["anchor_ns"]]), **value})}
 "#;
-    let (plan, module) = custom(
-        code,
-        Mode::PerWindow,
-        Window::buckets(0, 10).unwrap(),
-        RoleSpec::span(0, 0),
-    );
+    let (plan, module) = custom(code, Window::buckets(0, 10).unwrap(), RoleSpec::span(0, 0));
     let engine = open_python(&Backend::memory(), |_| {});
     write_rows(
         &engine,
@@ -263,13 +246,8 @@ def run(frame, ctx):
     );
 }
 
-fn coverage_plan(code: &str, mode: Mode, span: Interval) -> (Plan, Module) {
-    let (mut plan, module) = custom(
-        code,
-        mode,
-        Window::buckets(0, 5).unwrap(),
-        RoleSpec::span(0, 0),
-    );
+fn coverage_plan(code: &str, span: Interval) -> (Plan, Module) {
+    let (mut plan, module) = custom(code, Window::buckets(0, 5).unwrap(), RoleSpec::span(0, 0));
     plan = Builder(plan)
         .instance_over(
             "t",
@@ -304,35 +282,12 @@ def run(frame, ctx):
     start, end = ctx["body_ns"]
     return {"p": pl.DataFrame({"time": times([start]), "value": [(hi - lo) / (end - start)]})}
 "#;
-    let (plan, module) = coverage_plan(code, Mode::PerWindow, Interval::new(i64::MIN, 2));
+    let (plan, module) = coverage_plan(code, Interval::new(i64::MIN, 2));
     let engine = open_python(&Backend::memory(), |_| {});
     write_rows(&engine, "data", vec![put("src", 3, 30.)]);
     deploy(&engine, plan, module);
     engine.step().unwrap();
     assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 0.4)]);
-}
-
-#[test]
-fn batch_windows_keep_silent_declarations_and_their_own_spans() {
-    let code = r#"
-import polars as pl
-def run(frame, ctx):
-    assert frame["stream"].unique().to_list() == ["src"]
-    bindings = ctx["inputs"].filter(pl.col("stream") == "silent")
-    assert bindings["context"].to_list() == ["kelvin"] * bindings.height
-    values = (pl.col("covers_end").cast(pl.Int64) - pl.col("covers_start").cast(pl.Int64)) / 5
-    return {"p": bindings.select("instance", pl.col("anchor").alias("time"), values.alias("value"))}
-"#;
-    let (plan, module) = coverage_plan(code, Mode::Vectorized, Interval::new(1, 6));
-    let engine = open_python(&Backend::memory(), |_| {});
-    write_rows(
-        &engine,
-        "data",
-        vec![put("src", 2, 10.), put("src", 5, 20.)],
-    );
-    deploy(&engine, plan, module);
-    engine.step().unwrap();
-    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 0.8), (5, 0.2)]);
 }
 
 #[test]
@@ -348,12 +303,7 @@ fn malformed_python_results_never_publish_source_or_frontier() {
     .enumerate()
     {
         let code = format!("import polars as pl\ndef run(frame,ctx): return {returned}\n");
-        let (plan, module) = custom(
-            &code,
-            Mode::PerWindow,
-            Window::instant(),
-            RoleSpec::span(0, 0),
-        );
+        let (plan, module) = custom(&code, Window::instant(), RoleSpec::span(0, 0));
         let engine = open_python(&Backend::memory(), |_| {});
         let receipt = write_rows(&engine, "receipt", vec![put("src", 1, 20.)]);
         deploy(&engine, plan, module);
@@ -368,12 +318,7 @@ fn malformed_python_results_never_publish_source_or_frontier() {
 #[test]
 fn worker_timeout_and_changed_artifact_block_epoch_without_losing_receipt() {
     let code = "import time\ndef run(frame, ctx): time.sleep(10)\n";
-    let (plan, mut module) = custom(
-        code,
-        Mode::PerWindow,
-        Window::instant(),
-        RoleSpec::span(0, 0),
-    );
+    let (plan, mut module) = custom(code, Window::instant(), RoleSpec::span(0, 0));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("custom.py");
     module.file = path.to_str().unwrap().into();
@@ -406,12 +351,7 @@ import polars as pl
 def run(frame, ctx):
     return {"p": pl.DataFrame({"time": times(range(400)), "value": [None] * 400, "text": ["x" * 1024] * 400})}
 "#;
-    let (plan, module) = custom(
-        code,
-        Mode::PerWindow,
-        Window::buckets(0, 500).unwrap(),
-        RoleSpec::span(0, 0),
-    );
+    let (plan, module) = custom(code, Window::buckets(0, 500).unwrap(), RoleSpec::span(0, 0));
     for bytes in [true, false] {
         let backend = Backend::memory();
         let mut pool = escapement::exec::Settings::new(escapement::exec::testing::python());
@@ -448,12 +388,7 @@ def run(frame, ctx):
         os._exit(3)
     return {"p": pl.DataFrame({"time": times([ctx["anchor_ns"]]), "value": [value]})}
 "#;
-    let (plan, module) = custom(
-        code,
-        Mode::PerWindow,
-        Window::instant(),
-        RoleSpec::span(0, 0),
-    );
+    let (plan, module) = custom(code, Window::instant(), RoleSpec::span(0, 0));
     let engine = open_python(&Backend::memory(), |_| {});
     write_rows(
         &engine,
@@ -476,17 +411,15 @@ def run(frame, ctx):
 }
 
 #[test]
-fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
+fn per_window_python_matches_native_on_rolling_repairs() {
     let role = RoleSpec::span(5, 1);
     let shape = Window::grid_points(0, 2).unwrap();
-    let (per_plan, per_module) = custom(SUM, Mode::PerWindow, shape, role.clone());
-    let (vec_plan, vec_module) = custom(VECTOR_SUM, Mode::Vectorized, shape, role);
+    let (per_plan, per_module) = custom(SUM, shape, role);
     let mut reference_plan = per_plan.clone();
     let function = &mut reference_plan.templates.get_mut("t").unwrap().function;
     function.name = "sum".into();
     function.module = escapement::exec::testing::MODULE.into();
     let a = open_python(&Backend::memory(), |_| {});
-    let b = open_python(&Backend::memory(), |_| {});
     let c = Engine::open(
         Backend::memory().store(),
         executors(&Raising::default()),
@@ -494,7 +427,6 @@ fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
     )
     .unwrap();
     deploy(&a, per_plan, per_module);
-    deploy(&b, vec_plan, vec_module);
     c.activate(RequestId::new("admin", "plan"), reference_plan, vec![])
         .unwrap();
     for (key, rows) in [
@@ -503,46 +435,18 @@ fn batch_python_matches_per_window_python_and_native_on_rolling_repairs() {
         ("correct", vec![put("src", 1, 30.)]),
         ("delete", vec![delete("src", 7)]),
     ] {
-        for e in [&a, &b, &c] {
+        for e in [&a, &c] {
             write_rows(e, key, rows.clone());
             while e.step().unwrap().is_some() {}
         }
         let expected = numbers_of(&c.snapshot(), "out");
         assert!(!expected.is_empty());
         assert_eq!(numbers_of(&a.snapshot(), "out"), expected, "{key}");
-        assert_eq!(numbers_of(&b.snapshot(), "out"), expected, "{key}");
     }
 }
 
 #[test]
-fn batch_rows_outside_affected_windows_fail_without_publishing_outputs() {
-    let code = r#"
-def run(frame, ctx):
-    w = ctx["windows"]
-    return {"p": w.select("instance").with_columns((w["anchor"].cast(pl.Int64) + 5).cast(pl.Datetime("ns", "UTC")).alias("time"), value=1.0)}
-"#;
-    let (plan, module) = custom(
-        code,
-        Mode::Vectorized,
-        Window::instant(),
-        RoleSpec::span(0, 0),
-    );
-    let engine = open_python(&Backend::memory(), |_| {});
-    write_rows(&engine, "data", vec![put("src", 1, 20.)]);
-    deploy(&engine, plan, module);
-    engine.step().unwrap();
-    let (kind, message) = failure(&engine);
-    assert_eq!(kind, "invalid");
-    assert!(
-        message.contains("outside") || message.contains("window"),
-        "{message}"
-    );
-    assert!(numbers_of(&engine.snapshot(), "out").is_empty());
-    assert_eq!(numbers_of(&engine.snapshot(), "src"), [(1, 20.)]);
-}
-
-#[test]
-fn parameters_reach_both_modes_typed_and_a_new_value_rebuilds_history() {
+fn parameters_reach_python_typed_and_a_new_value_rebuilds_history() {
     let per = r#"
 import polars as pl
 def run(frame, ctx):
@@ -550,44 +454,34 @@ def run(frame, ctx):
     assert isinstance(scale, float)
     return {"p": pl.DataFrame({"time": times([ctx["anchor_ns"]]), "value": [frame["value"].mean() * scale]})}
 "#;
-    let batch = r#"
-import polars as pl
-def run(frame, ctx):
-    scale = ctx["instances"]["a"]["parameters"]["scale"]
-    assert isinstance(scale, float)
-    return {"p": frame.group_by("instance", "anchor").agg(pl.col("value").mean() * scale).rename({"anchor": "time"})}
-"#;
-    for (code, mode) in [(per, Mode::PerWindow), (batch, Mode::Vectorized)] {
-        let (plan, module) = custom(
-            code,
-            mode,
-            Window::grid_points(0, 1).unwrap(),
-            RoleSpec::span(1, 0),
-        );
-        let with = |scale| {
-            Builder(plan.clone())
-                .parameter("t", "a", "scale", Json::from(scale))
-                .build()
-        };
-        let engine = open_python(&Backend::memory(), |_| {});
-        write_rows(
-            &engine,
-            "data",
-            vec![put("src", 0, 10.), put("src", 1, 20.)],
-        );
-        deploy(&engine, with(2.5), module);
-        engine.step().unwrap();
-        assert_eq!(
-            numbers_of(&engine.snapshot(), "out"),
-            [(0, 25.), (1, 37.5), (2, 50.)]
-        );
-        engine
-            .activate(RequestId::new("admin", "rescale"), with(3.5), vec![])
-            .unwrap();
-        engine.step().unwrap();
-        assert_eq!(
-            numbers_of(&engine.snapshot(), "out"),
-            [(0, 35.), (1, 52.5), (2, 70.)]
-        );
-    }
+    let (plan, module) = custom(
+        per,
+        Window::grid_points(0, 1).unwrap(),
+        RoleSpec::span(1, 0),
+    );
+    let with = |scale| {
+        Builder(plan.clone())
+            .parameter("t", "a", "scale", Json::from(scale))
+            .build()
+    };
+    let engine = open_python(&Backend::memory(), |_| {});
+    write_rows(
+        &engine,
+        "data",
+        vec![put("src", 0, 10.), put("src", 1, 20.)],
+    );
+    deploy(&engine, with(2.5), module);
+    engine.step().unwrap();
+    assert_eq!(
+        numbers_of(&engine.snapshot(), "out"),
+        [(0, 25.), (1, 37.5), (2, 50.)]
+    );
+    engine
+        .activate(RequestId::new("admin", "rescale"), with(3.5), vec![])
+        .unwrap();
+    engine.step().unwrap();
+    assert_eq!(
+        numbers_of(&engine.snapshot(), "out"),
+        [(0, 35.), (1, 52.5), (2, 70.)]
+    );
 }

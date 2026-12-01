@@ -6,14 +6,14 @@
 //! by brute force over the readings, without the module's own selection, so
 //! that a test can compare the two.
 
-use crate::exec::reference::{PerWindow, Ports, Raise, Reference, RunPorts, Vectorized};
+use crate::exec::reference::{PerWindow, Ports, Raise, Reference};
 use crate::exec::{
     Context, Failure, FailureKind, InputRow, OutputRow, Run, RunResult, Value, WindowCall,
     WindowRef,
 };
 use crate::geometry::{Anchors, Interval, Reach, Time, UNBOUNDED_END, UNBOUNDED_START, Window};
 use crate::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Object, Plan, Reads, RoleSpec,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, Reads, RoleSpec,
     Template,
 };
 use proptest::prelude::*;
@@ -40,8 +40,6 @@ pub const PREV: &str = "prev";
 pub enum Kind {
     /// [`summary`], per window.
     Summary,
-    /// [`summary`], vectorized.
-    Vectorized,
     /// [`running`], with an own-ports role.
     Running,
     /// [`signed`], with an own-ports role.
@@ -166,18 +164,16 @@ fn template(kind: Kind, window: Window, mut roles: Vec<RoleSpec>, own: (Reach, b
         };
         roles.insert(PREV.into(), spec.own_ports(["p0"]));
     }
-    let (name, mode) = match kind {
-        Kind::Summary => ("summary", Mode::PerWindow),
-        Kind::Vectorized => ("summary_vectorized", Mode::Vectorized),
-        Kind::Running => ("running", Mode::PerWindow),
-        Kind::Signed => ("signed", Mode::PerWindow),
+    let name = match kind {
+        Kind::Summary => "summary",
+        Kind::Running => "running",
+        Kind::Signed => "signed",
     };
     Template {
         function: Function {
             module: MODULE.into(),
             name: name.into(),
             digest: "0".into(),
-            mode,
         },
         window,
         roles,
@@ -662,9 +658,9 @@ pub fn signed(call: &WindowCall, ports: &BTreeSet<String>) -> Ports {
 }
 
 /// A [`Reference`] with the test functions for a template with `ports`:
-/// `summary`, `summary_vectorized`, `running` and `signed`.
+/// `summary`, `running` and `signed`.
 pub fn reference(ports: &BTreeSet<String>) -> Reference {
-    let (a, b, c, d) = (ports.clone(), ports.clone(), ports.clone(), ports.clone());
+    let (a, b, d) = (ports.clone(), ports.clone(), ports.clone());
     let summary_fn: PerWindow = Arc::new(move |call| {
         let raise_at = call.parameters.get("raise_at").and_then(Json::as_array);
         if raise_at.is_some_and(|at| at.iter().any(|t| t.as_i64() == Some(call.anchor))) {
@@ -677,25 +673,10 @@ pub fn reference(ports: &BTreeSet<String>) -> Reference {
     });
     let running_fn: PerWindow = Arc::new(move |call| Ok(running(call, &b)));
     let signed_fn: PerWindow = Arc::new(move |call| Ok(signed(call, &d)));
-    let vectorized_fn: Vectorized = Arc::new(move |calls| {
-        let ports = &c;
-        let mut out: RunPorts = ports.iter().map(|p| (p.clone(), Vec::new())).collect();
-        for call in calls {
-            for (port, rows) in summary(call, ports) {
-                let target = out.get_mut(&port).expect("a port");
-                target.extend(
-                    rows.into_iter()
-                        .map(|(t, v)| (call.instance.to_owned(), t, v)),
-                );
-            }
-        }
-        Ok(out)
-    });
     Reference::new()
         .per_window(MODULE, "summary", summary_fn)
         .per_window(MODULE, "running", running_fn)
         .per_window(MODULE, "signed", signed_fn)
-        .vectorized(MODULE, "summary_vectorized", vectorized_fn)
 }
 
 /// The Python twins of the test functions, `python/testing.py`.
@@ -774,22 +755,6 @@ pub fn crashing(f: PerWindow, instances: BTreeSet<String>, kind: FailureKind) ->
             )))
         } else {
             f(call)
-        }
-    })
-}
-
-/// `f`, failing the whole run with `kind` whenever an instance in
-/// `instances` is among its windows.
-pub fn crashing_vectorized(
-    f: Vectorized,
-    instances: BTreeSet<String>,
-    kind: FailureKind,
-) -> Vectorized {
-    Arc::new(move |calls| {
-        if calls.iter().any(|c| instances.contains(c.instance)) {
-            Err(Raise::Run(Failure::new(kind, format!("{kind}"))))
-        } else {
-            f(calls)
         }
     })
 }

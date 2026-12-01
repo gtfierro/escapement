@@ -3,7 +3,7 @@
 //! case.
 
 use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
-use escapement::exec::reference::{PerWindow, Ports, Reference, RunPorts, Vectorized};
+use escapement::exec::reference::{PerWindow, Ports, Reference};
 use escapement::exec::testing::{MODULE, PREV, apply, running};
 use escapement::exec::{
     Attempt, Context, Error, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult,
@@ -11,7 +11,7 @@ use escapement::exec::{
 };
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Ten-wide buckets from 0, one driving role `r0`, port `p0`; instances
 /// `a` and `b` each read `s0`.
-fn plan(name: &str, mode: Mode) -> Plan {
+fn plan(name: &str) -> Plan {
     let mut plan = Plan::default();
     plan.templates.insert(
         "t".into(),
@@ -28,7 +28,6 @@ fn plan(name: &str, mode: Mode) -> Plan {
                 module: MODULE.into(),
                 name: name.into(),
                 digest: "0".into(),
-                mode,
             },
             window: Window::buckets(0, 10).unwrap(),
             roles: [("r0".to_string(), RoleSpec::span(0, 0))].into(),
@@ -146,7 +145,7 @@ fn checks_refuse_and_name_the_rule() {
             "two rows at one time",
         ),
     ];
-    let plan = plan("f", Mode::PerWindow);
+    let plan = plan("f");
     for (what, bad, says) in cases {
         let result = evaluate(&returning(bad), &plan);
         let (kind, message, windows) = failed(&result, "a");
@@ -164,63 +163,6 @@ fn checks_refuse_and_name_the_rule() {
     assert!(matches!(result.instances["a"], Outcome::Done { .. }));
 }
 
-fn vectorized(
-    f: impl Fn(&[escapement::exec::WindowCall]) -> RunPorts + Send + Sync + 'static,
-) -> Reference {
-    let f: Vectorized = Arc::new(move |calls| Ok(f(calls)));
-    Reference::new().vectorized(MODULE, "v", f)
-}
-
-#[test]
-fn vectorized_checks_fail_only_the_instance_they_can_name() {
-    let plan = plan("v", Mode::Vectorized);
-    let rows_for = |calls: &[escapement::exec::WindowCall], skew: Time| -> RunPorts {
-        let rows = calls
-            .iter()
-            .map(|c| {
-                let t = if c.instance == "a" {
-                    c.body.start + skew
-                } else {
-                    c.body.start
-                };
-                (c.instance.to_owned(), t, Value::Number(1.0))
-            })
-            .collect();
-        [("p0".to_string(), rows)].into()
-    };
-    // a's rows land outside its windows: only a fails, on every window.
-    let result = evaluate(&vectorized(move |calls| rows_for(calls, 100)), &plan);
-    let (kind, message, windows) = failed(&result, "a");
-    assert_eq!(kind, FailureKind::Invalid);
-    assert!(message.contains("outside the body"), "{message}");
-    assert_eq!(windows, vec![0, 10]);
-    assert!(matches!(result.instances["b"], Outcome::Done { .. }));
-
-    // A missing port, or a row for an instance not in the run, blames no
-    // one instance: every instance fails.
-    let missing = evaluate(&vectorized(|_| RunPorts::new()), &plan);
-    let stranger = evaluate(
-        &vectorized(|_| {
-            [(
-                "p0".to_string(),
-                vec![("zz".to_string(), 0, Value::Number(1.0))],
-            )]
-            .into()
-        }),
-        &plan,
-    );
-    for (what, result, says) in [
-        ("a missing port", missing, "did not return port"),
-        ("a stranger's row", stranger, "not in the run"),
-    ] {
-        for instance in ["a", "b"] {
-            let (kind, message, _) = failed(&result, instance);
-            assert_eq!(kind, FailureKind::Invalid, "{what}");
-            assert!(message.contains(says), "{what}: {message}");
-        }
-    }
-}
-
 #[test]
 fn a_function_the_executor_lacks_fails_to_load() {
     /// Counts evaluations.
@@ -231,7 +173,7 @@ fn a_function_the_executor_lacks_fails_to_load() {
             self.0.evaluate(run)
         }
     }
-    let plan = plan("nonesuch", Mode::PerWindow);
+    let plan = plan("nonesuch");
     let counting = Counting(returning(Ports::new()), AtomicUsize::new(0));
     let context = Context::new(&plan, "t").unwrap();
     let result = run(&counting, &Run::new(&context, windows(), &rows(), &[])).unwrap();
@@ -271,7 +213,7 @@ type Refusal = (
 
 #[test]
 fn runs_that_break_the_rules_are_refused() {
-    let plan = plan("f", Mode::PerWindow);
+    let plan = plan("f");
     let a = |t| WindowRef::new("a", t);
     let mut twice = rows();
     twice.push(row("a", 1, 5.0));
@@ -387,7 +329,7 @@ fn runs_that_break_the_rules_are_refused() {
 
 #[test]
 fn batches_with_the_wrong_shape_are_refused() {
-    let plan = plan("f", Mode::PerWindow);
+    let plan = plan("f");
     let context = Context::new(&plan, "t").unwrap();
     let functions = returning(Ports::new());
     let strings = |s: &str| Arc::new(StringArray::from(vec![s])) as Arc<dyn arrow_array::Array>;
@@ -426,7 +368,7 @@ fn batches_with_the_wrong_shape_are_refused() {
 
 #[test]
 fn the_context_digest_follows_what_workers_receive() {
-    let base = plan("f", Mode::PerWindow);
+    let base = plan("f");
     let digest = |p: &Plan| Context::new(p, "t").unwrap().digest().to_owned();
     let same = digest(&base);
     assert_eq!(digest(&base.clone()), same);
@@ -495,7 +437,6 @@ fn capped_total() -> Plan {
                 module: MODULE.into(),
                 name: "running".into(),
                 digest: "0".into(),
-                mode: Mode::PerWindow,
             },
             window: Window::buckets(0, 10).unwrap(),
             roles: [

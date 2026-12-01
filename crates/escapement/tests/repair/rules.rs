@@ -6,7 +6,7 @@ use escapement::exec::testing::MODULE;
 use escapement::exec::{Failure, FailureKind};
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
 use escapement::repair::testing::{
     Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
@@ -61,7 +61,6 @@ fn template(own: bool) -> Template {
             module: MODULE.into(),
             name: "mean".into(),
             digest: "0".into(),
-            mode: Mode::PerWindow,
         },
         window: Window::buckets(0, 10).unwrap(),
         roles: roles.into_iter().collect(),

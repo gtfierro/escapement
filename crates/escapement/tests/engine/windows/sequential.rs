@@ -8,7 +8,7 @@ use escapement::exec::reference::{PerWindow, Ports, Reference};
 use escapement::exec::testing::MODULE;
 use escapement::exec::{Value, WindowCall};
 use escapement::geometry::{Interval, Window};
-use escapement::plan::{Class, InstanceId, Json, Mode, Object, Plan, RoleSpec};
+use escapement::plan::{Class, InstanceId, Json, Object, Plan, RoleSpec};
 use escapement::{Engine, Executors, RequestId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -383,20 +383,15 @@ fn preview_counts_every_group_a_repair_may_replay() {
 #[test]
 fn plans_reject_sequential_functions_they_cannot_order() {
     let engine = open(&Backend::memory(), 1);
-    let invalid = |mode, role| {
+    let invalid = |role| {
         let mut invalid = plan();
         let t = invalid.templates.get_mut("total").unwrap();
-        t.function.mode = mode;
         t.roles.insert("prev".into(), role);
         invalid
     };
     for invalid in [
-        invalid(Mode::Vectorized, RoleSpec::latest(None).own_ports(["p"])),
-        invalid(
-            Mode::PerWindow,
-            RoleSpec::latest(None).own_ports(["p"]).driving(true),
-        ),
-        invalid(Mode::PerWindow, RoleSpec::latest(Some(0)).own_ports(["p"])),
+        invalid(RoleSpec::latest(None).own_ports(["p"]).driving(true)),
+        invalid(RoleSpec::latest(Some(0)).own_ports(["p"])),
     ] {
         assert!(
             engine

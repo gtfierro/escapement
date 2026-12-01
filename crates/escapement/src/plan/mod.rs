@@ -28,7 +28,7 @@ mod validate;
 pub use compare::{Class, Comparison, compare};
 pub use json::{Canonical, DecodeError};
 pub use model::{
-    Binding, Freshness, Function, Instance, InstanceId, Mode, Plan, Reads, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Plan, Reads, RoleSpec, Template,
 };
 pub use rows::{BindingRow, InstanceRow, Rows, TemplateRow};
 pub use validate::{Dag, Invalid};
