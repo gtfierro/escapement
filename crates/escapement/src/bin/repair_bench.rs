@@ -622,13 +622,6 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
         );
         bench.put("  its store calls", store_calls);
     }
-    let unshared = Settings {
-        share_runs: false,
-        ..settings
-    };
-    let alone = bench.live(&reference, false, runs.max(10), &unshared)?;
-    bench.put("  with runs not shared", summary(times(&alone)));
-    bench.put("  its parts, summed over threads (medians)", parts(&alone));
     let revised = bench.live(&reference, true, runs.max(10), &settings)?;
     bench.put(
         "A live epoch with half of them revisions",
@@ -835,9 +828,6 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
             summary(times(&live)),
         );
         bench.put("  its parts, summed over threads (medians)", parts(&live));
-        let alone = bench.live(pool, false, runs.max(10), &unshared)?;
-        bench.put("  with runs not shared", summary(times(&alone)));
-        bench.put("  its parts, summed over threads (medians)", parts(&alone));
     }
     Ok(bench)
 }

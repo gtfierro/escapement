@@ -708,68 +708,6 @@ impl Executor for Interrupting<'_> {
     }
 }
 
-/// An executor that counts the runs it is asked to evaluate, those with
-/// windows of more than one instance, and those of them in which something
-/// failed.
-pub struct Counting<'a> {
-    inner: &'a dyn Executor,
-    calls: std::sync::atomic::AtomicUsize,
-    shared: std::sync::atomic::AtomicUsize,
-    failed: std::sync::atomic::AtomicUsize,
-}
-
-impl<'a> Counting<'a> {
-    /// `inner`, counted.
-    pub fn new(inner: &'a dyn Executor) -> Self {
-        Self {
-            inner,
-            calls: Default::default(),
-            shared: Default::default(),
-            failed: Default::default(),
-        }
-    }
-
-    /// How many runs with windows of more than one instance failed whole,
-    /// or failed an instance.
-    pub fn shared_failures(&self) -> usize {
-        self.failed.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// How many runs it has been asked to evaluate.
-    pub fn calls(&self) -> usize {
-        self.calls.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// How many of them had windows of more than one instance.
-    pub fn shared(&self) -> usize {
-        self.shared.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl Executor for Counting<'_> {
-    fn evaluate(&self, run: &Run) -> crate::exec::Result<crate::exec::Attempt> {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.calls.fetch_add(1, SeqCst);
-        let first = run.windows.first().map(|w| &w.instance);
-        let shared = run.windows.iter().any(|w| Some(&w.instance) != first);
-        let attempt = self.inner.evaluate(run)?;
-        if shared {
-            self.shared.fetch_add(1, SeqCst);
-            let failed = match &attempt {
-                crate::exec::Attempt::Failed(_) => true,
-                crate::exec::Attempt::Finished(r) => r
-                    .instances
-                    .values()
-                    .any(|o| matches!(o, crate::exec::Outcome::Failed { .. })),
-            };
-            if failed {
-                self.failed.fetch_add(1, SeqCst);
-            }
-        }
-        Ok(attempt)
-    }
-}
-
 /// A put on every source stream at `time`: an epoch that dirties most
 /// instances at once.
 pub fn every_source(time: Time) -> Vec<Write> {

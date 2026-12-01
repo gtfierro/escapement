@@ -161,16 +161,15 @@ proptest! {
         recovers(&store)?;
     }
 
-    /// The same history with random row budgets and thread counts, with
-    /// runs shared or not, builds the same epochs, but for the work they
-    /// took: runs and rows;
+    /// The same history with random row budgets and thread counts builds the
+    /// same epochs, but for the work they took: runs and rows;
     /// templates that tell `-0.0` from `0.0`, asynchronous templates and
     /// their refreshes, and random limits, included.
     #[test]
     fn runs_are_invisible(
         plan in plans().prop_map(|p| prepare_with(p, MIXED)),
         steps in refreshing_steps(6),
-        budgets in prop::collection::vec((1usize..40, 1usize..5, any::<bool>()), 7..=7),
+        budgets in prop::collection::vec((1usize..40, 1usize..5), 7..=7),
         limits in (prop::option::of(1u64..30), prop::option::of(1u64..200), prop::option::of(1u64..30)),
     ) {
         let limits = escapement::repair::Limits {
@@ -178,15 +177,14 @@ proptest! {
             input_rows: limits.1.unwrap_or(u64::MAX),
             output_rows: limits.2.unwrap_or(u64::MAX),
         };
-        let one = |budget: Option<(usize, usize, bool)>| {
+        let one = |budget: Option<(usize, usize)>| {
             let store = MemoryStore::new();
             let mut builts = Vec::new();
             let mut settings = settings();
             settings.limits = limits;
-            if let Some((row_budget, threads, share)) = budget {
+            if let Some((row_budget, threads)) = budget {
                 settings.row_budget = row_budget;
                 settings.threads = threads;
-                settings.share_runs = share;
             }
             run_history(&store, &functions(), &settings, plan.clone(), &steps, MIXED, |_, _, built| {
                 builts.push(escapement::repair::testing::without_work(built.clone()));
@@ -470,62 +468,4 @@ fn rejected_refreshes_keep_the_law() {
     }
     println!("{rejected} rejected, {applied} applied");
     assert!(rejected >= 10, "{rejected} rejected");
-}
-
-/// Sharing runs changes nothing an epoch builds, the work it reports
-/// included: random histories with failures, crashes and refreshes, at the
-/// default row budget, where most instances need one run, with runs shared
-/// and not. Random writes seldom dirty two instances of a template at once,
-/// so each history ends with writes to every source. Most plans cannot
-/// share a run at all: their templates have one instance, or instances at
-/// different depths or asynchronous.
-#[test]
-fn shared_runs_build_what_runs_alone_do() {
-    use escapement::repair::testing::{Counting, every_source};
-    use proptest::strategy::ValueTree;
-    use proptest::test_runner::TestRunner;
-    let mut runner = TestRunner::deterministic();
-    let functions = functions();
-    let cases = 200;
-    let (mut shared_runs, mut failures, mut sharing) = (0, 0, 0);
-    for _ in 0..cases {
-        let plan = prepare_with(plans().new_tree(&mut runner).unwrap().current(), MIXED);
-        let mut steps = refreshing_steps(6).new_tree(&mut runner).unwrap().current();
-        let t = (-20i64..0).new_tree(&mut runner).unwrap().current();
-        for k in 0..2 {
-            let times = (t + k..t + 100).step_by(7);
-            steps.push(Step::Write(times.flat_map(every_source).collect()));
-        }
-        let [(shared, counted), (alone, _)] = [true, false].map(|share| {
-            let store = MemoryStore::new();
-            let executor = Counting::new(&functions);
-            let settings = Settings {
-                share_runs: share,
-                ..settings()
-            };
-            let mut builts = Vec::new();
-            run_history(
-                &store,
-                &executor,
-                &settings,
-                plan.clone(),
-                &steps,
-                MIXED,
-                |_, _, built| {
-                    builts.push(built.clone());
-                    Ok::<(), escapement::repair::Error>(())
-                },
-            )
-            .unwrap();
-            (builts, (executor.shared(), executor.shared_failures()))
-        });
-        assert_eq!(shared, alone);
-        shared_runs += counted.0;
-        failures += counted.1;
-        sharing += usize::from(counted.0 > 0);
-    }
-    let found =
-        format!("{shared_runs} shared runs, {failures} failing, in {sharing} of {cases} histories");
-    println!("{found}");
-    assert!(sharing >= 25 && failures >= 5, "{found}");
 }

@@ -182,7 +182,6 @@ fn shared_sources_run_in_parallel_and_diamond_waits() {
     let (executors, entered, release) = gated(&["a", "b"]);
     let mut s = settings(true);
     s.repair.threads = 2;
-    s.repair.share_runs = false;
     let engine = Engine::open(Backend::memory().store(), executors, s).unwrap();
     let plan = Builder(sums())
         .instance("t", "b", &[("p", "b")], &[("x", "src")])
