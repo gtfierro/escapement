@@ -19,6 +19,7 @@ arrow-schema = "=60.1.0"
 duckdb = { version = "=1.20000.2", features = ["bundled", "json"] }
 postgres = { version = "0.19", optional = true }
 rayon = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"

@@ -10,9 +10,10 @@
 //! epoch can be read.
 
 use crate::geometry::{Interval, IntervalSet};
-use crate::plan::{Canonical, InstanceId, Json, Object, Plan};
+use crate::plan::{Canonical, InstanceId, Json, Plan};
 use crate::series::error::{Error, Result};
 use crate::series::types::Epoch;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// How far an instance's stored output is behind.
@@ -65,41 +66,50 @@ pub type RecordChanges = BTreeMap<InstanceId, Option<Record>>;
 // ---------------------------------------------------------------------------
 // JSON, as the tables store it
 
-/// An interval set as JSON: `[[start, end], ...]`, unbounded ends as the
-/// extreme integers.
-pub fn intervals_json(set: &IntervalSet) -> Json {
-    Json::Array(
-        set.iter()
-            .map(|i| Json::Array(vec![Json::from(i.start), Json::from(i.end)]))
-            .collect(),
-    )
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum RecordErrorWire {
+    Failed {
+        kind: String,
+        message: String,
+        windows: Vec<[i64; 2]>,
+    },
+    Rejected {
+        reader: [String; 2],
+        message: String,
+    },
 }
 
 fn stored(what: &str) -> Error {
     Error::Invalid(format!("stored {what} is malformed"))
 }
 
-/// Reads [`intervals_json`] back.
-pub fn intervals_from_json(json: &Json) -> Result<IntervalSet> {
-    let Json::Array(items) = json else {
-        return Err(stored("interval set"));
-    };
+pub(crate) fn intervals_pairs(set: &IntervalSet) -> Vec<[i64; 2]> {
+    set.iter().map(|i| [i.start, i.end]).collect()
+}
+
+pub(crate) fn intervals_from_pairs(pairs: Vec<[i64; 2]>) -> Result<IntervalSet> {
     let mut set = IntervalSet::new();
-    for item in items {
-        match item.as_array().map(Vec::as_slice) {
-            Some([start, end]) => {
-                let (Some(start), Some(end)) = (start.as_i64(), end.as_i64()) else {
-                    return Err(stored("interval set"));
-                };
-                if start >= end {
-                    return Err(stored("interval set"));
-                }
-                set.insert(Interval::new(start, end));
-            }
-            _ => return Err(stored("interval set")),
+    for [start, end] in pairs {
+        if start >= end {
+            return Err(stored("interval set"));
         }
+        set.insert(Interval::new(start, end));
     }
     Ok(set)
+}
+
+/// An interval set as JSON: `[[start, end], ...]`, unbounded ends as the
+/// extreme integers.
+pub fn intervals_json(set: &IntervalSet) -> Json {
+    serde_json::to_value(intervals_pairs(set)).expect("intervals serialize to JSON")
+}
+
+/// Reads [`intervals_json`] back.
+pub fn intervals_from_json(json: &Json) -> Result<IntervalSet> {
+    let pairs: Vec<[i64; 2]> =
+        serde_json::from_value(json.clone()).map_err(|_| stored("interval set"))?;
+    intervals_from_pairs(pairs)
 }
 
 /// The canonical JSON text of an interval set.
@@ -109,85 +119,51 @@ pub fn intervals_text(set: &IntervalSet) -> String {
 
 /// Reads [`intervals_text`] back, from JSON text in any form.
 pub fn intervals_from_text(text: &str) -> Result<IntervalSet> {
-    let json: Json = serde_json::from_str(text).map_err(|_| stored("interval set"))?;
-    intervals_from_json(&json)
-}
-
-fn object(entries: impl IntoIterator<Item = (&'static str, Json)>) -> Json {
-    Json::Object(
-        entries
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect::<Object>(),
-    )
+    let pairs: Vec<[i64; 2]> = serde_json::from_str(text).map_err(|_| stored("interval set"))?;
+    intervals_from_pairs(pairs)
 }
 
 impl RecordError {
     pub(crate) fn to_json(&self) -> Json {
-        match self {
+        let wire = match self {
             Self::Failed {
                 kind,
                 message,
                 windows,
-            } => object([(
-                "failed",
-                object([
-                    ("kind", Json::from(kind.as_str())),
-                    ("message", Json::from(message.as_str())),
-                    ("windows", intervals_json(windows)),
-                ]),
-            )]),
-            Self::Rejected { reader, message } => object([(
-                "rejected",
-                object([
-                    ("message", Json::from(message.as_str())),
-                    (
-                        "reader",
-                        Json::Array(vec![
-                            Json::from(reader.template.as_str()),
-                            Json::from(reader.key.as_str()),
-                        ]),
-                    ),
-                ]),
-            )]),
-        }
+            } => RecordErrorWire::Failed {
+                kind: kind.clone(),
+                message: message.clone(),
+                windows: intervals_pairs(windows),
+            },
+            Self::Rejected { reader, message } => RecordErrorWire::Rejected {
+                reader: [reader.template.clone(), reader.key.clone()],
+                message: message.clone(),
+            },
+        };
+        serde_json::to_value(wire).expect("maintenance error serializes to JSON")
     }
 
     pub(crate) fn from_json(json: &Json) -> Result<Self> {
-        let bad = || stored("maintenance error");
-        let Json::Object(outer) = json else {
-            return Err(bad());
-        };
-        let text_of = |o: &Object, k: &str| -> Result<String> {
-            o.get(k)
-                .and_then(Json::as_str)
-                .map(str::to_owned)
-                .ok_or_else(bad)
-        };
-        match outer.iter().next() {
-            Some((tag, Json::Object(inner))) if outer.len() == 1 && tag == "failed" => {
-                Ok(Self::Failed {
-                    kind: text_of(inner, "kind")?,
-                    message: text_of(inner, "message")?,
-                    windows: intervals_from_json(inner.get("windows").ok_or_else(bad)?)?,
-                })
-            }
-            Some((tag, Json::Object(inner))) if outer.len() == 1 && tag == "rejected" => {
-                let reader = match inner
-                    .get("reader")
-                    .and_then(Json::as_array)
-                    .map(Vec::as_slice)
-                {
-                    Some([Json::String(t), Json::String(k)]) => InstanceId::new(t, k),
-                    _ => return Err(bad()),
-                };
-                Ok(Self::Rejected {
-                    reader,
-                    message: text_of(inner, "message")?,
-                })
-            }
-            _ => Err(bad()),
-        }
+        let wire: RecordErrorWire =
+            serde_json::from_value(json.clone()).map_err(|_| stored("maintenance error"))?;
+        Ok(match wire {
+            RecordErrorWire::Failed {
+                kind,
+                message,
+                windows,
+            } => Self::Failed {
+                kind,
+                message,
+                windows: intervals_from_pairs(windows)?,
+            },
+            RecordErrorWire::Rejected {
+                reader: [t, k],
+                message,
+            } => Self::Rejected {
+                reader: InstanceId::new(t, k),
+                message,
+            },
+        })
     }
 
     /// The error as the canonical JSON text the `maintenance` table holds:
@@ -254,7 +230,25 @@ mod tests {
     use crate::geometry::{UNBOUNDED_END, UNBOUNDED_START};
 
     #[test]
-    fn errors_round_trip() {
+    fn errors_round_trip_and_match_golden_json() {
+        let failed = RecordError::Failed {
+            kind: "raised".into(),
+            message: "boom".into(),
+            windows: [Interval::new(0, 60)].into_iter().collect(),
+        };
+        assert_eq!(
+            failed.to_text(),
+            r#"{"failed":{"kind":"raised","message":"boom","windows":[[0,60]]}}"#
+        );
+        let rejected = RecordError::Rejected {
+            reader: InstanceId::new("t", "k"),
+            message: "reader failed".into(),
+        };
+        assert_eq!(
+            rejected.to_text(),
+            r#"{"rejected":{"message":"reader failed","reader":["t","k"]}}"#
+        );
+
         let windows: IntervalSet = [
             Interval::new(UNBOUNDED_START, -5),
             Interval::new(0, 60),

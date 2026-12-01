@@ -11,13 +11,13 @@
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{
-    BindingRow, Canonical, InstanceId, InstanceRow, Json, Object, Plan, Rows, TemplateRow,
-    sha256_hex,
+    BindingRow, Canonical, InstanceId, InstanceRow, Json, Plan, Rows, TemplateRow, sha256_hex,
 };
 use crate::series::batch::Reading;
 use crate::series::error::{Error, Result};
-use crate::series::maintenance::{RecordError, intervals_from_json, intervals_json};
+use crate::series::maintenance::{RecordError, intervals_from_pairs, intervals_pairs};
 use crate::series::types::{Epoch, StreamId, Value};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A request's place in the log. Sequences start at 1 and have no gaps.
@@ -323,31 +323,11 @@ pub fn epoch_of(records: &[EpochRecord], sequence: Sequence) -> Option<Epoch> {
 // ---------------------------------------------------------------------------
 // The canonical encoding
 
-fn object(entries: impl IntoIterator<Item = (&'static str, Json)>) -> Json {
-    Json::Object(
-        entries
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect::<Object>(),
-    )
-}
-
 fn malformed(what: &str) -> Error {
     Error::Invalid(format!("a stored request's {what} is malformed"))
 }
 
-fn interval_json(i: &Interval) -> [Json; 2] {
-    [Json::from(i.start), Json::from(i.end)]
-}
-
-fn instance_json(id: &InstanceId) -> Json {
-    Json::Array(vec![
-        Json::from(id.template.as_str()),
-        Json::from(id.key.as_str()),
-    ])
-}
-
-fn value_json(value: &Option<Value>) -> Result<Json> {
+fn value_to_json(value: &Option<Value>) -> Result<Json> {
     match value {
         None => Ok(Json::Null),
         Some(Value::Text(s)) => Ok(Json::from(s.as_str())),
@@ -356,167 +336,180 @@ fn value_json(value: &Option<Value>) -> Result<Json> {
     }
 }
 
+fn value_from_json(value: Json, what: &str) -> Result<Option<Value>> {
+    match value {
+        Json::Null => Ok(None),
+        Json::String(s) => Ok(Some(Value::Text(s))),
+        n => Ok(Some(Value::number(
+            n.as_f64().ok_or_else(|| malformed(what))?,
+        )?)),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemplateRowWire {
+    id: String,
+    #[serde(default)]
+    definition: Json,
+    #[serde(default)]
+    annotations: Json,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InstanceRowWire {
+    template: String,
+    key: String,
+    #[serde(default)]
+    parameters: Json,
+    outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    annotations: Json,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BindingRowWire {
+    template: String,
+    instance: String,
+    role: String,
+    stream: String,
+    valid_from: Option<Time>,
+    valid_to: Option<Time>,
+    context: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlanWire {
+    templates: Vec<TemplateRowWire>,
+    instances: Vec<InstanceRowWire>,
+    bindings: Vec<BindingRowWire>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RefreshWire {
+    Apply {
+        instance: [String; 2],
+        pinned: Epoch,
+        definition: String,
+        region: Vec<[i64; 2]>,
+        rows: Vec<(u32, Time, Json)>,
+    },
+    Failed {
+        instance: [String; 2],
+        pinned: Epoch,
+        error: Json,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestWire {
+    Write {
+        deletes: Vec<(String, i64, i64)>,
+        rows: Vec<(String, Time, Json)>,
+    },
+    Activate(PlanWire),
+    Catalog {
+        revision: String,
+        plan: Option<PlanWire>,
+    },
+    Retry(Vec<[String; 2]>),
+    Refresh(RefreshWire),
+}
+
+fn to_template_wire(t: &TemplateRow) -> TemplateRowWire {
+    TemplateRowWire {
+        id: t.id.clone(),
+        definition: t.definition.value(),
+        annotations: t.annotations.value(),
+    }
+}
+
+fn to_instance_wire(i: &InstanceRow) -> InstanceRowWire {
+    InstanceRowWire {
+        template: i.template.clone(),
+        key: i.key.clone(),
+        parameters: i.parameters.value(),
+        outputs: i.outputs.clone(),
+        annotations: i.annotations.value(),
+    }
+}
+
+fn to_binding_wire(b: &BindingRow) -> BindingRowWire {
+    BindingRowWire {
+        template: b.template.clone(),
+        instance: b.instance.clone(),
+        role: b.role.clone(),
+        stream: b.stream.clone(),
+        valid_from: b.valid_from,
+        valid_to: b.valid_to,
+        context: b.context.clone(),
+    }
+}
+
+fn to_plan_wire(plan: &Plan) -> PlanWire {
+    let rows = plan.rows();
+    PlanWire {
+        templates: rows.templates.iter().map(to_template_wire).collect(),
+        instances: rows.instances.iter().map(to_instance_wire).collect(),
+        bindings: rows.bindings.iter().map(to_binding_wire).collect(),
+    }
+}
+
+fn from_plan_wire(wire: PlanWire) -> Result<Plan> {
+    let mut rows = Rows::default();
+    for t in wire.templates {
+        rows.templates.insert(TemplateRow {
+            id: t.id,
+            definition: Canonical::new(&t.definition),
+            annotations: Canonical::new(&t.annotations),
+        });
+    }
+    for i in wire.instances {
+        rows.instances.insert(InstanceRow {
+            template: i.template,
+            key: i.key,
+            parameters: Canonical::new(&i.parameters),
+            outputs: i.outputs,
+            annotations: Canonical::new(&i.annotations),
+        });
+    }
+    for b in wire.bindings {
+        rows.bindings.insert(BindingRow {
+            template: b.template,
+            instance: b.instance,
+            role: b.role,
+            stream: b.stream,
+            valid_from: b.valid_from,
+            valid_to: b.valid_to,
+            context: b.context,
+        });
+    }
+    Plan::from_rows(&rows).map_err(|e| Error::Invalid(format!("a stored request's plan: {e}")))
+}
+
 /// The canonical JSON representation of a plan's three tables.
 pub fn plan_json(plan: &Plan) -> Json {
-    let rows = plan.rows();
-    object([
-        (
-            "templates",
-            rows.templates.iter().map(template_row_json).collect(),
-        ),
-        (
-            "instances",
-            rows.instances.iter().map(instance_row_json).collect(),
-        ),
-        (
-            "bindings",
-            rows.bindings.iter().map(binding_row_json).collect(),
-        ),
-    ])
+    serde_json::to_value(to_plan_wire(plan)).expect("plan serializes to JSON")
 }
 
 pub(crate) fn template_row_json(t: &TemplateRow) -> Json {
-    object([
-        ("id", Json::from(t.id.as_str())),
-        ("definition", t.definition.value()),
-        ("annotations", t.annotations.value()),
-    ])
+    serde_json::to_value(to_template_wire(t)).expect("template row serializes to JSON")
 }
 
 pub(crate) fn instance_row_json(i: &InstanceRow) -> Json {
-    object([
-        ("template", Json::from(i.template.as_str())),
-        ("key", Json::from(i.key.as_str())),
-        ("parameters", i.parameters.value()),
-        (
-            "outputs",
-            i.outputs
-                .iter()
-                .map(|(p, s)| (p.clone(), Json::from(s.as_str())))
-                .collect(),
-        ),
-        ("annotations", i.annotations.value()),
-    ])
+    serde_json::to_value(to_instance_wire(i)).expect("instance row serializes to JSON")
 }
 
 pub(crate) fn binding_row_json(b: &BindingRow) -> Json {
-    object([
-        ("template", Json::from(b.template.as_str())),
-        ("instance", Json::from(b.instance.as_str())),
-        ("role", Json::from(b.role.as_str())),
-        ("stream", Json::from(b.stream.as_str())),
-        ("valid_from", b.valid_from.map_or(Json::Null, Json::from)),
-        ("valid_to", b.valid_to.map_or(Json::Null, Json::from)),
-        ("context", Json::from(b.context.as_str())),
-    ])
+    serde_json::to_value(to_binding_wire(b)).expect("binding row serializes to JSON")
 }
 
 /// Decodes a plan's JSON rows. Plan validation remains an admission check.
 pub fn plan_from_text(text: &str) -> Result<Plan> {
-    let json: Json =
-        serde_json::from_str(text).map_err(|e| Error::Invalid(format!("JSON text: {e}")))?;
-    plan_from_json(&json)
-}
-
-/// Reads JSON written by this module.
-struct Reader<'a>(&'a str);
-
-impl Reader<'_> {
-    fn object<'j>(&self, json: &'j Json) -> Result<&'j Object> {
-        json.as_object().ok_or_else(|| malformed(self.0))
-    }
-
-    fn field<'j>(&self, o: &'j Object, key: &str) -> Result<&'j Json> {
-        o.get(key).ok_or_else(|| malformed(self.0))
-    }
-
-    fn text(&self, o: &Object, key: &str) -> Result<String> {
-        self.field(o, key)?
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| malformed(self.0))
-    }
-
-    fn array<'j>(&self, json: &'j Json) -> Result<&'j [Json]> {
-        json.as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(|| malformed(self.0))
-    }
-
-    fn int(&self, json: &Json) -> Result<i64> {
-        json.as_i64().ok_or_else(|| malformed(self.0))
-    }
-
-    fn optional_int(&self, json: &Json) -> Result<Option<i64>> {
-        match json {
-            Json::Null => Ok(None),
-            j => self.int(j).map(Some),
-        }
-    }
-
-    fn string(&self, json: &Json) -> Result<String> {
-        json.as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| malformed(self.0))
-    }
-
-    fn interval(&self, start: &Json, end: &Json) -> Result<Interval> {
-        Ok(Interval::new(self.int(start)?, self.int(end)?))
-    }
-
-    fn instance(&self, json: &Json) -> Result<InstanceId> {
-        match self.array(json)? {
-            [t, k] => Ok(InstanceId::new(self.string(t)?, self.string(k)?)),
-            _ => Err(malformed(self.0)),
-        }
-    }
-
-    fn canonical(&self, o: &Object, key: &str) -> Canonical {
-        o.get(key)
-            .map_or_else(|| Canonical::new(&Json::Null), Canonical::new)
-    }
-}
-
-fn plan_from_json(json: &Json) -> Result<Plan> {
-    let r = Reader("plan");
-    let o = r.object(json)?;
-    let mut rows = Rows::default();
-    for t in r.array(r.field(o, "templates")?)? {
-        let t = r.object(t)?;
-        rows.templates.insert(TemplateRow {
-            id: r.text(t, "id")?,
-            definition: r.canonical(t, "definition"),
-            annotations: r.canonical(t, "annotations"),
-        });
-    }
-    for i in r.array(r.field(o, "instances")?)? {
-        let i = r.object(i)?;
-        let outputs = r
-            .object(r.field(i, "outputs")?)?
-            .iter()
-            .map(|(p, s)| Ok((p.clone(), r.string(s)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        rows.instances.insert(InstanceRow {
-            template: r.text(i, "template")?,
-            key: r.text(i, "key")?,
-            parameters: r.canonical(i, "parameters"),
-            outputs,
-            annotations: r.canonical(i, "annotations"),
-        });
-    }
-    for b in r.array(r.field(o, "bindings")?)? {
-        let b = r.object(b)?;
-        rows.bindings.insert(BindingRow {
-            template: r.text(b, "template")?,
-            instance: r.text(b, "instance")?,
-            role: r.text(b, "role")?,
-            stream: r.text(b, "stream")?,
-            valid_from: r.optional_int(r.field(b, "valid_from")?)?,
-            valid_to: r.optional_int(r.field(b, "valid_to")?)?,
-            context: r.text(b, "context")?,
-        });
-    }
-    Plan::from_rows(&rows).map_err(|e| Error::Invalid(format!("a stored request's plan: {e}")))
+    let wire: PlanWire = serde_json::from_str(text)
+        .map_err(|e| Error::Invalid(format!("invalid plan JSON: {e}")))?;
+    from_plan_wire(wire)
 }
 
 impl Request {
@@ -535,216 +528,119 @@ impl Request {
     /// The request as canonical JSON text. The inbox uses this encoding for
     /// control requests. Refuses a number that is not finite.
     pub fn encode(&self) -> Result<String> {
-        let json = match self {
-            Self::Write { deletes, rows } => object([(
-                "write",
-                object([
-                    (
-                        "deletes",
-                        deletes
-                            .iter()
-                            .map(|(s, i)| {
-                                let [a, b] = interval_json(i);
-                                Json::Array(vec![Json::from(s.as_str()), a, b])
-                            })
-                            .collect(),
-                    ),
-                    (
-                        "rows",
-                        rows.iter()
-                            .map(|r| {
-                                Ok(Json::Array(vec![
-                                    Json::from(r.stream.as_str()),
-                                    Json::from(r.time),
-                                    value_json(&r.value)?,
-                                ]))
-                            })
-                            .collect::<Result<_>>()?,
-                    ),
-                ]),
-            )]),
-            Self::Activate(plan) => object([("activate", plan_json(plan))]),
-            Self::Catalog { revision, plan } => object([(
-                "catalog",
-                object([
-                    ("revision", Json::from(revision.as_str())),
-                    ("plan", plan.as_ref().map_or(Json::Null, plan_json)),
-                ]),
-            )]),
-            Self::Retry(ids) => object([("retry", ids.iter().map(instance_json).collect())]),
+        let pair = |id: &InstanceId| [id.template.clone(), id.key.clone()];
+        let wire = match self {
+            Self::Write { deletes, rows } => RequestWire::Write {
+                deletes: deletes
+                    .iter()
+                    .map(|(s, i)| (s.clone(), i.start, i.end))
+                    .collect(),
+                rows: rows
+                    .iter()
+                    .map(|r| Ok((r.stream.clone(), r.time, value_to_json(&r.value)?)))
+                    .collect::<Result<_>>()?,
+            },
+            Self::Activate(plan) => RequestWire::Activate(to_plan_wire(plan)),
+            Self::Catalog { revision, plan } => RequestWire::Catalog {
+                revision: revision.clone(),
+                plan: plan.as_ref().map(to_plan_wire),
+            },
+            Self::Retry(ids) => RequestWire::Retry(ids.iter().map(pair).collect()),
             Self::Refresh(Refresh::Apply {
                 instance,
                 pinned,
                 definition,
                 region,
                 rows,
-            }) => object([(
-                "refresh",
-                object([(
-                    "apply",
-                    object([
-                        ("instance", instance_json(instance)),
-                        ("pinned", Json::from(*pinned)),
-                        ("definition", Json::from(definition.as_str())),
-                        ("region", intervals_json(region)),
-                        (
-                            "rows",
-                            rows.iter()
-                                .map(|r| {
-                                    Ok(Json::Array(vec![
-                                        Json::from(r.stream.0),
-                                        Json::from(r.time),
-                                        value_json(&Some(r.value.clone()))?,
-                                    ]))
-                                })
-                                .collect::<Result<_>>()?,
-                        ),
-                    ]),
-                )]),
-            )]),
+            }) => RequestWire::Refresh(RefreshWire::Apply {
+                instance: pair(instance),
+                pinned: *pinned,
+                definition: definition.clone(),
+                region: intervals_pairs(region),
+                rows: rows
+                    .iter()
+                    .map(|r| Ok((r.stream.0, r.time, value_to_json(&Some(r.value.clone()))?)))
+                    .collect::<Result<_>>()?,
+            }),
             Self::Refresh(Refresh::Failed {
                 instance,
                 pinned,
                 error,
-            }) => object([(
-                "refresh",
-                object([(
-                    "failed",
-                    object([
-                        ("instance", instance_json(instance)),
-                        ("pinned", Json::from(*pinned)),
-                        ("error", error.to_json()),
-                    ]),
-                )]),
-            )]),
+            }) => RequestWire::Refresh(RefreshWire::Failed {
+                instance: pair(instance),
+                pinned: *pinned,
+                error: error.to_json(),
+            }),
         };
+        let json = serde_json::to_value(wire).expect("request serializes to JSON");
         Ok(Canonical::new(&json).as_str().to_owned())
     }
 
     /// Reads [`encode`](Self::encode) back.
     pub fn decode(text: &str) -> Result<Self> {
-        let json: Json = serde_json::from_str(text).map_err(|_| malformed("encoding"))?;
-        let r = Reader("encoding");
-        let outer = r.object(&json)?;
-        let (tag, body) = match outer.iter().next() {
-            Some(entry) if outer.len() == 1 => entry,
-            _ => return Err(malformed("encoding")),
-        };
-        match tag.as_str() {
-            "write" => {
-                let r = Reader("write");
-                let o = r.object(body)?;
-                let deletes = r
-                    .array(r.field(o, "deletes")?)?
-                    .iter()
-                    .map(|d| match r.array(d)? {
-                        [s, a, b] => Ok((r.string(s)?, r.interval(a, b)?)),
-                        _ => Err(malformed("write")),
+        let wire: RequestWire = serde_json::from_str(text).map_err(|_| malformed("encoding"))?;
+        Ok(match wire {
+            RequestWire::Write { deletes, rows } => Self::Write {
+                deletes: deletes
+                    .into_iter()
+                    .map(|(s, a, b)| (s, Interval::new(a, b)))
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|(stream, time, v)| {
+                        Ok(Row {
+                            stream,
+                            time,
+                            value: value_from_json(v, "write")?,
+                        })
                     })
-                    .collect::<Result<_>>()?;
-                let rows = r
-                    .array(r.field(o, "rows")?)?
-                    .iter()
-                    .map(|row| match r.array(row)? {
-                        [s, t, v] => Ok(Row {
-                            stream: r.string(s)?,
-                            time: r.int(t)?,
-                            value: match v {
-                                Json::Null => None,
-                                Json::String(s) => Some(Value::Text(s.clone())),
-                                n => Some(Value::number(
-                                    n.as_f64().ok_or_else(|| malformed("write"))?,
-                                )?),
-                            },
-                        }),
-                        _ => Err(malformed("write")),
+                    .collect::<Result<_>>()?,
+            },
+            RequestWire::Activate(plan) => Self::Activate(from_plan_wire(plan)?),
+            RequestWire::Catalog { revision, plan } => Self::Catalog {
+                revision,
+                plan: plan.map(from_plan_wire).transpose()?,
+            },
+            RequestWire::Retry(ids) => Self::Retry(
+                ids.into_iter()
+                    .map(|[t, k]| InstanceId::new(t, k))
+                    .collect(),
+            ),
+            RequestWire::Refresh(RefreshWire::Apply {
+                instance: [t, k],
+                pinned,
+                definition,
+                region,
+                rows,
+            }) => Self::Refresh(Refresh::Apply {
+                instance: InstanceId::new(t, k),
+                pinned,
+                definition,
+                region: intervals_from_pairs(region)?,
+                rows: rows
+                    .into_iter()
+                    .map(|(s, time, v)| {
+                        let Some(value) = value_from_json(v, "refresh")? else {
+                            return Err(malformed("refresh"));
+                        };
+                        Ok(Reading {
+                            stream: StreamId(s),
+                            time,
+                            value,
+                        })
                     })
-                    .collect::<Result<_>>()?;
-                Ok(Self::Write { deletes, rows })
-            }
-            "activate" => Ok(Self::Activate(plan_from_json(body)?)),
-            "catalog" => {
-                let r = Reader("catalog");
-                let body = r.object(body)?;
-                let revision = r.text(body, "revision")?;
-                let plan = match r.field(body, "plan")? {
-                    Json::Null => None,
-                    value => Some(plan_from_json(value)?),
-                };
-                Ok(Self::Catalog { revision, plan })
-            }
-            "retry" => {
-                let r = Reader("retry");
-                Ok(Self::Retry(
-                    r.array(body)?
-                        .iter()
-                        .map(|i| r.instance(i))
-                        .collect::<Result<_>>()?,
-                ))
-            }
-            "refresh" => {
-                let r = Reader("refresh");
-                let o = r.object(body)?;
-                match o.iter().next() {
-                    Some((tag, apply)) if o.len() == 1 && tag == "apply" => {
-                        let a = r.object(apply)?;
-                        let pinned = r
-                            .field(a, "pinned")?
-                            .as_u64()
-                            .ok_or_else(|| malformed("refresh"))?;
-                        let definition = r.text(a, "definition")?;
-                        let region = intervals_from_json(r.field(a, "region")?)?;
-                        let rows = r
-                            .array(r.field(a, "rows")?)?
-                            .iter()
-                            .map(|row| match r.array(row)? {
-                                [s, t, v] => {
-                                    let stream = StreamId(
-                                        s.as_u64()
-                                            .and_then(|n| u32::try_from(n).ok())
-                                            .ok_or_else(|| malformed("refresh"))?,
-                                    );
-                                    let value = match v {
-                                        Json::String(s) => Value::Text(s.clone()),
-                                        n => Value::number(
-                                            n.as_f64().ok_or_else(|| malformed("refresh"))?,
-                                        )?,
-                                    };
-                                    Ok(Reading {
-                                        stream,
-                                        time: r.int(t)?,
-                                        value,
-                                    })
-                                }
-                                _ => Err(malformed("refresh")),
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok(Self::Refresh(Refresh::Apply {
-                            instance: r.instance(r.field(a, "instance")?)?,
-                            pinned,
-                            definition,
-                            region,
-                            rows,
-                        }))
-                    }
-                    Some((tag, failed)) if o.len() == 1 && tag == "failed" => {
-                        let f = r.object(failed)?;
-                        let pinned = r
-                            .field(f, "pinned")?
-                            .as_u64()
-                            .ok_or_else(|| malformed("refresh"))?;
-                        let error = RecordError::from_json(r.field(f, "error")?)?;
-                        Ok(Self::Refresh(Refresh::Failed {
-                            instance: r.instance(r.field(f, "instance")?)?,
-                            pinned,
-                            error,
-                        }))
-                    }
-                    _ => Err(malformed("refresh")),
-                }
-            }
-            _ => Err(malformed("encoding")),
-        }
+                    .collect::<Result<_>>()?,
+            }),
+            RequestWire::Refresh(RefreshWire::Failed {
+                instance: [t, k],
+                pinned,
+                error,
+            }) => Self::Refresh(Refresh::Failed {
+                instance: InstanceId::new(t, k),
+                pinned,
+                error: RecordError::from_json(&error)?,
+            }),
+        })
     }
 
     /// The names of the streams a write writes or deletes in; for any
@@ -758,5 +654,45 @@ impl Request {
                 .collect(),
             _ => BTreeSet::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_control_requests_canonical_json_is_stable() {
+        let retry = Request::Retry([InstanceId::new("t", "a")].into());
+        assert_eq!(retry.encode().unwrap(), r#"{"retry":[["t","a"]]}"#);
+        assert_eq!(Request::decode(&retry.encode().unwrap()).unwrap(), retry);
+
+        let catalog = Request::Catalog {
+            revision: "rev1".into(),
+            plan: None,
+        };
+        assert_eq!(
+            catalog.encode().unwrap(),
+            r#"{"catalog":{"plan":null,"revision":"rev1"}}"#
+        );
+        assert_eq!(
+            Request::decode(&catalog.encode().unwrap()).unwrap(),
+            catalog
+        );
+
+        let failed = Request::Refresh(Refresh::Failed {
+            instance: InstanceId::new("m", "k"),
+            pinned: 7,
+            error: RecordError::Failed {
+                kind: "raised".into(),
+                message: "err".into(),
+                windows: [Interval::new(0, 10)].into_iter().collect(),
+            },
+        });
+        assert_eq!(
+            failed.encode().unwrap(),
+            r#"{"refresh":{"failed":{"error":{"failed":{"kind":"raised","message":"err","windows":[[0,10]]}},"instance":["m","k"],"pinned":7}}}"#
+        );
+        assert_eq!(Request::decode(&failed.encode().unwrap()).unwrap(), failed);
     }
 }

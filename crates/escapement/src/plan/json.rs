@@ -1,12 +1,13 @@
-//! The canonical JSON of definitions and rows, and decoding it.
+//! Canonical JSON encoding and decoding for plan definitions and rows.
 //!
-//! Written by hand rather than with `serde` derives, so that the stored form
-//! is stated here and cannot change with a derive's defaults.
+//! Explicit wire structs with `#[serde(deny_unknown_fields)]` define the stored
+//! schema, while [`Canonical`] guarantees deterministic key ordering and compact
+//! formatting across Rust and database JSON representations.
 
 use crate::geometry::{Anchors, Body, Reach, Window};
+use crate::plan::Json;
 use crate::plan::model::{Freshness, Function, Reads, RoleSpec, Template};
-use crate::plan::{Json, Object};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -123,264 +124,224 @@ impl std::error::Error for DecodeError {}
 
 pub(crate) type Decoded<T> = Result<T, DecodeError>;
 
-// Encoding.
+// Explicit wire structs matching the stored JSON format.
 
-pub(crate) fn function(f: &Function) -> Json {
-    json!({
-        "module": f.module,
-        "name": f.name,
-        "digest": f.digest,
-    })
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FunctionWire {
+    module: String,
+    name: String,
+    digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
 }
 
-pub(crate) fn window(w: &Window) -> Json {
-    let anchors = match w.anchors() {
-        Anchors::Instant => json!({"instant": {}}),
-        Anchors::Grid { origin, step } => json!({"grid": {"origin": origin, "step": step}}),
-    };
-    let body = match w.body_kind() {
-        Body::Point => "point",
-        Body::Bucket => "bucket",
-    };
-    json!({"anchors": anchors, "body": body})
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum AnchorsWire {
+    Instant {},
+    Grid { origin: i64, step: i64 },
 }
 
-pub(crate) fn role(r: &RoleSpec) -> Json {
-    let reach = match r.reach {
-        Reach::Span { before, after } => json!({"span": {"before": before, "after": after}}),
-        Reach::Latest { max_age } => json!({"latest": {"max_age": max_age}}),
-    };
-    let reads = match &r.reads {
-        Reads::Bound => json!("bound"),
-        Reads::OwnPorts(ports) => json!({"own_ports": ports}),
-    };
-    json!({"reach": reach, "driving": r.driving, "reads": reads})
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BodyWire {
+    Point,
+    Bucket,
 }
 
-pub(crate) fn roles(roles: &BTreeMap<String, RoleSpec>) -> Json {
-    Json::Object(roles.iter().map(|(k, r)| (k.clone(), role(r))).collect())
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowWire {
+    anchors: AnchorsWire,
+    body: BodyWire,
 }
 
-fn freshness(f: Freshness) -> Json {
-    json!(match f {
-        Freshness::Synchronous => "synchronous",
-        Freshness::Asynchronous => "asynchronous",
-    })
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ReachWire {
+    Span { before: i64, after: i64 },
+    Latest { max_age: Option<i64> },
 }
 
-/// A template row's `definition`: everything but its id and annotations.
-pub(crate) fn template(t: &Template) -> Json {
-    json!({
-        "function": function(&t.function),
-        "window": window(&t.window),
-        "roles": roles(&t.roles),
-        "ports": t.ports,
-        "freshness": freshness(t.freshness),
-    })
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadsWire {
+    Bound,
+    OwnPorts(Vec<String>),
 }
 
-// Decoding. Each refuses unknown and missing fields.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleWire {
+    reach: ReachWire,
+    driving: bool,
+    reads: ReadsWire,
+}
 
-fn object<'a>(value: &'a Json, keys: &[&str], what: &str) -> Decoded<&'a Object> {
-    let map = value
-        .as_object()
-        .ok_or_else(|| DecodeError::new(what, "expected an object"))?;
-    if let Some(extra) = map.keys().find(|k| !keys.contains(&k.as_str())) {
-        return Err(DecodeError::new(what, format!("unknown field {extra:?}")));
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FreshnessWire {
+    Synchronous,
+    Asynchronous,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateWire {
+    function: FunctionWire,
+    window: WindowWire,
+    roles: BTreeMap<String, RoleWire>,
+    ports: Vec<String>,
+    freshness: FreshnessWire,
+}
+
+fn to_function_wire(f: &Function) -> FunctionWire {
+    FunctionWire {
+        module: f.module.clone(),
+        name: f.name.clone(),
+        digest: f.digest.clone(),
+        mode: None,
     }
-    if let Some(missing) = keys.iter().find(|k| !map.contains_key(**k)) {
-        return Err(DecodeError::new(what, format!("missing field {missing:?}")));
-    }
-    Ok(map)
 }
 
-/// An object with exactly one key, as the enums with fields are written.
-fn variant<'a>(value: &'a Json, what: &str) -> Decoded<(&'a str, &'a Json)> {
-    match value.as_object() {
-        Some(map) if map.len() == 1 => {
-            let (k, v) = map.iter().next().expect("one entry");
-            Ok((k.as_str(), v))
-        }
-        _ => Err(DecodeError::new(what, "expected an object with one key")),
+fn to_window_wire(w: &Window) -> WindowWire {
+    WindowWire {
+        anchors: match w.anchors() {
+            Anchors::Instant => AnchorsWire::Instant {},
+            Anchors::Grid { origin, step } => AnchorsWire::Grid { origin, step },
+        },
+        body: match w.body_kind() {
+            Body::Point => BodyWire::Point,
+            Body::Bucket => BodyWire::Bucket,
+        },
     }
 }
 
-pub(crate) fn string(value: &Json, what: &str) -> Decoded<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| DecodeError::new(what, "expected a string"))
+fn to_role_wire(r: &RoleSpec) -> RoleWire {
+    RoleWire {
+        reach: match r.reach {
+            Reach::Span { before, after } => ReachWire::Span { before, after },
+            Reach::Latest { max_age } => ReachWire::Latest { max_age },
+        },
+        driving: r.driving,
+        reads: match &r.reads {
+            Reads::Bound => ReadsWire::Bound,
+            Reads::OwnPorts(ports) => ReadsWire::OwnPorts(ports.iter().cloned().collect()),
+        },
+    }
 }
 
-fn integer(value: &Json, what: &str) -> Decoded<i64> {
-    value
-        .as_i64()
-        .ok_or_else(|| DecodeError::new(what, "expected an integer that fits in 64 bits"))
-}
-
-fn boolean(value: &Json, what: &str) -> Decoded<bool> {
-    value
-        .as_bool()
-        .ok_or_else(|| DecodeError::new(what, "expected true or false"))
-}
-
-pub(crate) fn strings(value: &Json, what: &str) -> Decoded<BTreeSet<String>> {
-    let items = value
-        .as_array()
-        .ok_or_else(|| DecodeError::new(what, "expected an array"))?;
-    let set: BTreeSet<String> = items
-        .iter()
-        .map(|v| string(v, what))
-        .collect::<Decoded<_>>()?;
-    if set.len() != items.len() {
+fn unique_names(items: Vec<String>, what: &str) -> Decoded<BTreeSet<String>> {
+    let n = items.len();
+    let set: BTreeSet<String> = items.into_iter().collect();
+    if set.len() != n {
         return Err(DecodeError::new(what, "repeated name"));
     }
     Ok(set)
 }
 
-fn decode_function(value: &Json) -> Decoded<Function> {
-    let map = value
-        .as_object()
-        .ok_or_else(|| DecodeError::new("function", "expected an object"))?;
-    for key in map.keys() {
-        if !matches!(key.as_str(), "module" | "name" | "digest" | "mode") {
-            return Err(DecodeError::new(
-                "function",
-                format!("unknown field {key:?}"),
-            ));
-        }
-    }
-    for req in ["module", "name", "digest"] {
-        if !map.contains_key(req) {
-            return Err(DecodeError::new(
-                "function",
-                format!("missing field {req:?}"),
-            ));
-        }
-    }
-    if let Some(mode) = map.get("mode")
-        && mode.as_str() != Some("per_window")
+fn from_function_wire(w: FunctionWire) -> Decoded<Function> {
+    if let Some(mode) = w.mode
+        && mode != "per_window"
     {
         return Err(DecodeError::new("function.mode", "expected \"per_window\""));
     }
     Ok(Function {
-        module: string(&map["module"], "function.module")?,
-        name: string(&map["name"], "function.name")?,
-        digest: string(&map["digest"], "function.digest")?,
+        module: w.module,
+        name: w.name,
+        digest: w.digest,
     })
 }
 
-fn decode_window(value: &Json) -> Decoded<Window> {
-    let m = object(value, &["anchors", "body"], "window")?;
-    let anchors = match variant(&m["anchors"], "window.anchors")? {
-        ("instant", v) => {
-            object(v, &[], "window.anchors.instant")?;
-            Anchors::Instant
-        }
-        ("grid", v) => {
-            let g = object(v, &["origin", "step"], "window.anchors.grid")?;
-            Anchors::Grid {
-                origin: integer(&g["origin"], "window.anchors.grid.origin")?,
-                step: integer(&g["step"], "window.anchors.grid.step")?,
-            }
-        }
-        (other, _) => {
-            return Err(DecodeError::new(
-                "window.anchors",
-                format!("unknown anchors {other:?}"),
-            ));
-        }
+fn from_window_wire(w: WindowWire) -> Decoded<Window> {
+    let anchors = match w.anchors {
+        AnchorsWire::Instant {} => Anchors::Instant,
+        AnchorsWire::Grid { origin, step } => Anchors::Grid { origin, step },
     };
-    let body = match m["body"].as_str() {
-        Some("point") => Body::Point,
-        Some("bucket") => Body::Bucket,
-        _ => {
-            return Err(DecodeError::new(
-                "window.body",
-                "expected \"point\" or \"bucket\"",
-            ));
-        }
+    let body = match w.body {
+        BodyWire::Point => Body::Point,
+        BodyWire::Bucket => Body::Bucket,
     };
     Window::new(anchors, body).map_err(|e| DecodeError::new("window", e.to_string()))
 }
 
-fn decode_role(value: &Json) -> Decoded<RoleSpec> {
-    let m = object(value, &["reach", "driving", "reads"], "role")?;
-    let reach = match variant(&m["reach"], "reach")? {
-        ("span", v) => {
-            let s = object(v, &["before", "after"], "reach.span")?;
-            Reach::Span {
-                before: integer(&s["before"], "reach.span.before")?,
-                after: integer(&s["after"], "reach.span.after")?,
-            }
-        }
-        ("latest", v) => {
-            let l = object(v, &["max_age"], "reach.latest")?;
-            Reach::Latest {
-                max_age: match &l["max_age"] {
-                    Json::Null => None,
-                    age => Some(integer(age, "reach.latest.max_age")?),
-                },
-            }
-        }
-        (other, _) => {
-            return Err(DecodeError::new(
-                "reach",
-                format!("unknown reach {other:?}"),
-            ));
-        }
+fn from_role_wire(w: RoleWire) -> Decoded<RoleSpec> {
+    let reach = match w.reach {
+        ReachWire::Span { before, after } => Reach::Span { before, after },
+        ReachWire::Latest { max_age } => Reach::Latest { max_age },
     };
-    let reads = match &m["reads"] {
-        Json::String(s) if s == "bound" => Reads::Bound,
-        other => match variant(other, "reads")? {
-            ("own_ports", ports) => Reads::OwnPorts(strings(ports, "reads.own_ports")?),
-            _ => {
-                return Err(DecodeError::new(
-                    "reads",
-                    "expected \"bound\" or {\"own_ports\": [...]}",
-                ));
-            }
-        },
+    let reads = match w.reads {
+        ReadsWire::Bound => Reads::Bound,
+        ReadsWire::OwnPorts(ports) => Reads::OwnPorts(unique_names(ports, "reads.own_ports")?),
     };
     Ok(RoleSpec {
         reach,
-        driving: boolean(&m["driving"], "driving")?,
+        driving: w.driving,
         reads,
+    })
+}
+
+fn to_json<T: Serialize>(value: &T) -> Json {
+    serde_json::to_value(value).expect("plan wire struct serializes to JSON")
+}
+
+pub(crate) fn function(f: &Function) -> Json {
+    to_json(&to_function_wire(f))
+}
+
+pub(crate) fn window(w: &Window) -> Json {
+    to_json(&to_window_wire(w))
+}
+
+pub(crate) fn roles(roles: &BTreeMap<String, RoleSpec>) -> Json {
+    let wire: BTreeMap<&str, RoleWire> = roles
+        .iter()
+        .map(|(k, r)| (k.as_str(), to_role_wire(r)))
+        .collect();
+    to_json(&wire)
+}
+
+/// A template row's `definition`: everything but its id and annotations.
+pub(crate) fn template(t: &Template) -> Json {
+    to_json(&TemplateWire {
+        function: to_function_wire(&t.function),
+        window: to_window_wire(&t.window),
+        roles: t
+            .roles
+            .iter()
+            .map(|(k, r)| (k.clone(), to_role_wire(r)))
+            .collect(),
+        ports: t.ports.iter().cloned().collect(),
+        freshness: match t.freshness {
+            Freshness::Synchronous => FreshnessWire::Synchronous,
+            Freshness::Asynchronous => FreshnessWire::Asynchronous,
+        },
     })
 }
 
 /// A template from its row's `definition` and `annotations`.
 pub(crate) fn decode_template(definition: &Json, annotations: Json) -> Decoded<Template> {
-    let m = object(
-        definition,
-        &["function", "window", "roles", "ports", "freshness"],
-        "definition",
-    )?;
-    let roles = m["roles"]
-        .as_object()
-        .ok_or_else(|| DecodeError::new("roles", "expected an object"))?
-        .iter()
+    let w: TemplateWire = serde_json::from_value(definition.clone())
+        .map_err(|e| DecodeError::new("definition", e.to_string()))?;
+    let roles = w
+        .roles
+        .into_iter()
         .map(|(name, r)| {
             Ok((
                 name.clone(),
-                decode_role(r).map_err(|e| e.within(&format!("role {name:?}")))?,
+                from_role_wire(r).map_err(|e| e.within(&format!("role {name:?}")))?,
             ))
         })
         .collect::<Decoded<_>>()?;
     Ok(Template {
-        function: decode_function(&m["function"])?,
-        window: decode_window(&m["window"])?,
+        function: from_function_wire(w.function)?,
+        window: from_window_wire(w.window)?,
         roles,
-        ports: strings(&m["ports"], "ports")?,
-        freshness: match m["freshness"].as_str() {
-            Some("synchronous") => Freshness::Synchronous,
-            Some("asynchronous") => Freshness::Asynchronous,
-            _ => {
-                return Err(DecodeError::new(
-                    "freshness",
-                    "expected \"synchronous\" or \"asynchronous\"",
-                ));
-            }
+        ports: unique_names(w.ports, "ports")?,
+        freshness: match w.freshness {
+            FreshnessWire::Synchronous => Freshness::Synchronous,
+            FreshnessWire::Asynchronous => Freshness::Asynchronous,
         },
         annotations,
     })
@@ -389,6 +350,7 @@ pub(crate) fn decode_template(definition: &Json, annotations: Json) -> Decoded<T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn canonical_sorts_keys_at_every_depth_and_drops_whitespace() {
@@ -400,39 +362,70 @@ mod tests {
     }
 
     #[test]
+    fn golden_template_canonical_json_is_stable() {
+        let t = Template {
+            function: Function {
+                module: "functions".into(),
+                name: "mean".into(),
+                digest: "abc".into(),
+            },
+            window: Window::buckets(0, 60).unwrap(),
+            roles: [
+                ("temp".into(), RoleSpec::span(10, 0)),
+                ("prev".into(), RoleSpec::latest(None).own_ports(["mean"])),
+            ]
+            .into(),
+            ports: ["mean".into()].into(),
+            freshness: Freshness::Asynchronous,
+            annotations: Json::Null,
+        };
+        let canonical = Canonical::new(&template(&t));
+        assert_eq!(
+            canonical.as_str(),
+            concat!(
+                r#"{"freshness":"asynchronous","#,
+                r#""function":{"digest":"abc","module":"functions","name":"mean"},"#,
+                r#""ports":["mean"],"#,
+                r#""roles":{"#,
+                r#""prev":{"driving":false,"reach":{"latest":{"max_age":null}},"reads":{"own_ports":["mean"]}},"#,
+                r#""temp":{"driving":true,"reach":{"span":{"after":0,"before":10}},"reads":"bound"}"#,
+                r#"},"#,
+                r#""window":{"anchors":{"grid":{"origin":0,"step":60}},"body":"bucket"}}"#,
+            )
+        );
+        assert_eq!(decode_template(&canonical.value(), Json::Null).unwrap(), t);
+    }
+
+    #[test]
     fn times_round_trip_exactly_and_floats_are_refused() {
         for t in [i64::MIN, -1, 0, i64::MAX] {
             let w = Window::grid_points(t, i64::MAX).unwrap();
             let text = Canonical::new(&window(&w));
-            assert_eq!(decode_window(&text.value()).unwrap(), w);
+            let decoded: WindowWire = serde_json::from_value(text.value()).unwrap();
+            assert_eq!(from_window_wire(decoded).unwrap(), w);
         }
         let float = json!({"anchors": {"grid": {"origin": 0.5, "step": 1}}, "body": "point"});
-        let error = decode_window(&float).unwrap_err();
-        assert_eq!(error.field, "window.anchors.grid.origin");
+        assert!(serde_json::from_value::<WindowWire>(float).is_err());
     }
 
     #[test]
     fn unknown_and_missing_fields_are_refused() {
         let extra =
             json!({"module": "m", "name": "f", "digest": "d", "mode": "per_window", "x": 1});
-        assert!(
-            decode_function(&extra)
-                .unwrap_err()
-                .message
-                .contains("\"x\"")
-        );
+        let err = serde_json::from_value::<FunctionWire>(extra).unwrap_err();
+        assert!(err.to_string().contains("x"), "{err}");
         let missing = json!({"module": "m", "name": "f", "mode": "per_window"});
-        assert!(
-            decode_function(&missing)
-                .unwrap_err()
-                .message
-                .contains("\"digest\"")
-        );
+        let err = serde_json::from_value::<FunctionWire>(missing).unwrap_err();
+        assert!(err.to_string().contains("digest"), "{err}");
+        let bad_mode = json!({"module": "m", "name": "f", "digest": "d", "mode": "vectorized"});
+        let parsed: FunctionWire = serde_json::from_value(bad_mode).unwrap();
+        assert!(from_function_wire(parsed).is_err());
     }
 
     #[test]
     fn a_window_geometry_refuses_is_refused() {
         let bucket = json!({"anchors": {"instant": {}}, "body": "bucket"});
-        assert_eq!(decode_window(&bucket).unwrap_err().field, "window");
+        let parsed: WindowWire = serde_json::from_value(bucket).unwrap();
+        assert_eq!(from_window_wire(parsed).unwrap_err().field, "window");
     }
 }
