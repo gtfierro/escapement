@@ -247,14 +247,12 @@ pub trait Store: Send + Sync {
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published
     /// versions its changes list, begins their new ones, activates its
-    /// plan, sets and clears its records, removes the staged refreshes it
-    /// applies and those of every instance its plan removes, marks the
-    /// requests it applies applied and deletes their payloads, and adds the
-    /// epoch's [`EpochRecord`]. An epoch with no changes still publishes.
+    /// plan, sets and clears its records, marks the requests it applies
+    /// applied and deletes their payloads, and adds the epoch's
+    /// [`EpochRecord`]. An epoch with no changes still publishes.
     /// Refuses changes worked out against another snapshot, a plan
     /// [`check_plan`] refuses against the streams as they would be, records
-    /// [`check_records`] refuses, an applied refresh that is not staged, and
-    /// requests [`check_through`] refuses.
+    /// [`check_records`] refuses, and requests [`check_through`] refuses.
     ///
     /// [`check_records`]: crate::series::check_records
     /// [`check_through`]: crate::series::check_through
@@ -273,8 +271,8 @@ pub trait Store: Send + Sync {
 
     /// Deletes the versions that ended at or before `before`, and makes it
     /// the retention point. Current values are untouched, and so are the
-    /// plan, the records and staged refreshes. A point earlier than the
-    /// present one changes nothing.
+    /// plan and the maintenance records. A point earlier than the present
+    /// one changes nothing.
     fn prune(&self, before: Epoch) -> Result<()>;
 
     /// The maintenance records as of `epoch`. Any published epoch can be

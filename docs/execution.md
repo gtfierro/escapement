@@ -86,14 +86,13 @@ The engine then checks [existence](windows.md#existence) for each dirty window:
 
 ## Runs and comparison
 
-The engine batches dirty windows of one template into **runs** sized by a row
+The engine batches an instance's dirty windows into **runs** sized by a row
 budget. Overlapping read intervals are merged so each reading is fetched from
 storage once; each run travels to a Python worker as Arrow IPC tables
 (`windows`, `inputs`, `rows`, `stored`).
 
-The worker calls the function once per window (or once per run in vectorized
-mode) and returns rows tagged by instance and port. Every returned row is
-checked:
+The worker calls the function once per window and returns rows tagged by
+port. Every returned row is checked:
 - declared port, and every declared port present;
 - timestamp inside an evaluated window's body;
 - finite float or string (exactly one), at most one row per `(port, time)`.
@@ -173,22 +172,19 @@ One rule handles every event; only the starting cut varies:
 
 ## Parallelism
 
-Instances are grouped by `(DAG depth, template)` so no instance in a group
-reads another:
+Instances are scheduled individually in DAG order:
 
 ```text
-  depth 0:  [tank_mean/a, tank_mean/b, tank_mean/c] ──► shared run(s) ──► Python pool
-                    │            │
-  depth 1:  [high_alarm/a, high_alarm/b]            ──► shared run(s) ──► Python pool
-                    │
-            deterministic merge (stream, key order) ──► atomic publish
+  upstream:    [tank_mean/a]     [tank_mean/b]     [tank_mean/c] ──► Python pool
+                     │
+  downstream:  [high_alarm/a] ──────────────────────────────────────► Python pool
+                     │
+               deterministic merge (stream, key order) ─────────────► atomic publish
 ```
 
-- A group becomes **ready** once every group it reads from finishes.
-- Ready instances of the same template pack their dirty windows into shared
-  runs up to the row budget.
-- A Rayon thread pool builds runs and diffs results; a pool of long-lived
-  Python worker processes executes functions (loading module bytes by digest).
+- An instance becomes **ready** once every instance it reads from finishes.
+- Ready instances build runs of their own dirty windows up to the row budget
+  and execute concurrently across the Rayon and Python worker pools.
 - Tasks read only the published snapshot plus finished upstream changes and
   write only their own output streams—no locks, deterministic merge.
 

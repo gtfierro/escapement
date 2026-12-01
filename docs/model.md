@@ -89,7 +89,7 @@ A plan for two tanks. Left: template, instance, and binding rows. Right: the str
 ```
 
 Separating templates, instances, and bindings serves two goals:
-1. Instances of one template share code and can be batched together in one run.
+1. Instances of one template share code and execution context.
 2. Rewiring the plant touches only bindings. Moving `probe_2` from `tank_a` to
    `tank_b` on 1 March ends one binding and starts another; nothing before
    1 March is recomputed.

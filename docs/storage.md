@@ -11,7 +11,7 @@ Data:    readings (stream, event_time, value, text, since)   -- current version 
          streams  (id, name, kind)                           -- id -> name, source|derived
 
 Plan:    templates, instances, bindings                      -- versioned by (since, until)
-State:   maintenance (since, until), staging, staged         -- staleness & async checkpoints
+State:   maintenance (since, until)                          -- staleness & failure records
 Control: log, log_state, epochs, store_state                 -- inbox, epoch records, pointers
 Assets:  modules (by digest), catalogs (by digest)           -- immutable Python & catalog bytes
 ```
@@ -52,9 +52,6 @@ Each epoch commits in one database transaction:
 
 `readings` and `history` after epochs 2 and 3. Epoch 3 inserts the late reading and new mean (`since = 3`) and moves the old mean to `history` (`until = 3`).
 ```
-
-Staged async refresh rows live in `staging` / `staged` until a refresh epoch
-installs them with the same steps.
 
 ## Restart
 

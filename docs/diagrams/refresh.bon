@@ -42,9 +42,9 @@ rectangle n_readers use:lane
 label n_readers readers
 
 rectangle pin use:work
-label pin pin epoch 10 · find dirty windows · evaluate · stage rows
+label pin pin epoch 10 · find dirty windows · evaluate · queue IPC payload
 rectangle apply_note fill:none stroke:none color:ink font-size:13 align:left line-height:19
-label apply_note in one transaction:\ninstall staged rows\nset reflects = 10\nre-evaluate the scorer
+label apply_note in one transaction:\ninstall queued rows\nset reflects = 10\nre-evaluate the scorer
 
 rectangle old use:seen
 label old the last published model and its scores

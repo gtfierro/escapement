@@ -57,10 +57,6 @@ A failure isolates to the failing branch—never the epoch:
 Failure isolation and holds. `tank_mean/tank_a` fails and holds its downstream alarm; `tank_b` and all source writes publish normally.
 ```
 
-If a shared run crashes a worker, the engine bisects the run by instance until
-only the failing instances fail; healthy instances in the same batch still
-publish.
-
 A failed database commit is different: nothing becomes visible, and the epoch
 driver retries after an exponential backoff.
 
@@ -106,18 +102,19 @@ instances with errors or held by a behind synchronous input, and respecting
 
 1. Pins the latest published epoch $P$ and applies the dirty rule from
    `reflects` to $P$. (Per-instance epoch limits do not apply to refreshes.)
-2. Evaluates dirty windows and checkpoints results into private `staging` /
-   `staged` tables while live epochs keep publishing. If closed mid-refresh,
-   the checkpoint resumes on reopen if $P$ and the definition still match.
-3. Appends a refresh publication request to the log (at most one pending at a
-   time so refreshes cannot starve writes).
-4. A dedicated epoch installs the staged rows, updates `reflects` to $P$ (or
+2. Evaluates dirty windows in memory while live epochs keep publishing. (If
+   closed or crashed mid-refresh, the next attempt starts fresh from the
+   current published epoch.)
+3. Appends the completed replacement as an Arrow IPC refresh request in the
+   durable `log` (at most one pending at a time so refreshes cannot starve
+   writes).
+4. A dedicated epoch installs the queued rows, updates `reflects` to $P$ (or
    clears the record if nothing it reads changed since $P$), and evaluates
    synchronous readers—all in one transaction.
 
 ```{figure} _generated/diagrams/refresh.svg
 :label: fig-refresh
-:alt: A timeline of epochs 10 through 14 carrying live writes. Below it, a background refresh of an asynchronous trainer pins epoch 10, computes and stages its output while epochs 11, 12 and 13 publish normally, and then appends a publication request. Epoch 14 applies it: the staged model becomes visible, the trainer's record reflects epoch 10, and the synchronous scorer that reads the model is re-evaluated and published in the same epoch.
+:alt: A timeline of epochs 10 through 14 carrying live writes. Below it, a background refresh of an asynchronous trainer pins epoch 10, computes its output while epochs 11, 12 and 13 publish normally, and then appends a publication request. Epoch 14 applies it: the new model becomes visible, the trainer's record reflects epoch 10, and the synchronous scorer that reads the model is re-evaluated and published in the same epoch.
 
 Background refresh. Live epochs 11–13 publish unimpeded while the trainer computes as of epoch 10; epoch 14 installs the new model and re-evaluates its synchronous scorer atomically.
 ```
@@ -126,13 +123,13 @@ Background refresh. Live epochs 11–13 publish unimpeded while the trainer comp
 
 A refresh publishes with its synchronous readers or not at all. If a
 synchronous reader fails on the refreshed output:
-- staged output is not installed; old output and reader outputs stay intact;
+- the refresh's output is not installed; old output and reader outputs stay intact;
 - the asynchronous instance gets a `Rejected { reader, message }` record.
 
 A rejected refresh retries when `retry()` is called, the plan changes the
 instance or rejecting reader, or new inputs dirty the instance. If the plan
-redefines an instance while a refresh is in flight, staged rows are discarded
-and the next refresh uses the new definition.
+redefines an instance while a refresh is in flight, the stale refresh is
+discarded and the next refresh uses the new definition.
 
 ## Staleness for readers
 

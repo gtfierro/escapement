@@ -34,11 +34,6 @@ def mean(rows, context):
         os._exit(3)
     m = rows["value"].mean()
     return {"p0": pl.DataFrame({"time": [context["body"][0]], "value": [0.0 if m is None else m]})}
-
-
-def mean_vectorized(rows, context):
-    out = rows.group_by("instance", "anchor").agg(pl.col("value").mean().fill_null(0.0))
-    return {"p0": out.select("instance", pl.col("anchor").alias("time"), "value")}
 "#;
 
 fn python(args: &[String]) -> PathBuf {

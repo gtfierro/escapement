@@ -21,9 +21,7 @@ epoch 2 again: mean 21.0, alarm 0.0
 
 ## Functions
 
-### Per-window mode
-
-A `per_window` function receives `(frame, ctx)` for one window and returns a
+A function receives `(frame, ctx)` for one window and returns a
 `dict[port, pl.DataFrame]` containing **every** declared port:
 
 ```python
@@ -41,18 +39,6 @@ def mean_temperature(frame, ctx):
   and optional `text` (`String`). Each row sets **exactly one** of `value` and
   `text`; timestamps must lie in `body`; return an empty frame to retract a port.
 
-### Vectorized mode
-
-A `vectorized` function is called once per run with:
-- **`frame`**: columns `instance`, `anchor`, `role`, `stream`, `time`, `value`, `text`.
-- **`ctx`**: `template`, `instances` (`{key: {"parameters": ...}}`), `windows`
-  (Polars frame: `instance`, `anchor`, `body_start`, `body_end`), `inputs`
-  (Polars frame of bound input coverages).
-- **Output frames**: same as per-window plus an `instance` (`String`) column.
-
-Each window must be computed solely from its own rows. Templates with
-`own_ports` roles always run in `per_window` mode.
-
 ## Plans
 
 A plan is a dict (or JSON string) with `templates`, `instances`, and
@@ -64,7 +50,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
     "annotations": None,
     "definition": {
         "function": {"module": "functions", "name": "mean_temperature",
-                     "digest": DIGEST, "mode": "per_window"},
+                     "digest": DIGEST},
         "window": {"anchors": {"grid": {"origin": 0, "step": MINUTE}}, "body": "bucket"},
         "roles": {"temperature": {"reach": {"span": {"before": 0, "after": 0}},
                                   "reads": "bound", "driving": True}},
@@ -76,7 +62,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
 
 | Field | Values |
 | --- | --- |
-| `function.mode` | `"per_window"` or `"vectorized"` |
+| `function.mode` | optional `"per_window"` (omitted on canonical export) |
 | `window.anchors` | `{"grid": {"origin", "step"}}` or `{"instant": {}}` |
 | `window.body` | `"bucket"` or `"point"` |
 | `role.reach` | `{"span": {"before", "after"}}` or `{"latest": {"max_age"}}` (`max_age` may be `None`) |

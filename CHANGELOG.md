@@ -6,6 +6,21 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## Unreleased
+
+- Remove `vectorized` template mode (`Mode` enum in Rust; `"mode": "per_window"`
+  remains accepted on input and omitted on canonical export).
+- Schedule each instance individually in DAG order (`repair::Settings::share_runs`
+  and recursive run-splitting isolation removed).
+- Remove `staging` / `staged` checkpoint tables (layout 8); completed
+  asynchronous refreshes are queued in `log` via Arrow IPC.
+- Remove `Pool::resolve`, `Pool::reload`, `Pool::stats`, `Pool::pids`, and
+  worker-side module resolution.
+- Eliminate internal `arrow::RecordBatch` round-trips across `Store`, `view`,
+  and `exec`.
+- Move `MemoryStore`, the store contract suite, and property/test helpers out
+  of the `escapement` library crate into integration tests.
+
 ## 0.3.0
 
 - `Snapshot.read(..., values="number" | "text")` returns only the readings of

@@ -195,7 +195,7 @@ read the instance's own output ports $O$ via an `own_ports` role:
 - reads strictly before $t$: `[t - L, t)` for `Span(L, 0)` ($L > 0, A = 0$), or
   newest per port in `[t - m, t)` / `(-∞, t)` for `Latest(m)`;
 - never drives;
-- forces sequential evaluation in anchor order (never vectorized).
+- forces sequential evaluation in anchor order.
 
 ```{figure} _generated/diagrams/window-own.svg
 :label: fig-window-own

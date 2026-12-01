@@ -1,11 +1,11 @@
 //! Runs for the Escapement engine.
 //!
 //! The engine never calls a function for a single window. It sends a
-//! [`Run`]: many windows, across many instances of one template, with every
-//! reading those windows read. This module says what each window of a run
-//! receives ([`WindowCall`]), checks what the function returns, and isolates
-//! the instances that fail a run whole ([`run`]). An [`Executor`] evaluates
-//! runs; the Python pool is one, and, behind the `testing` feature,
+//! [`Run`]: many windows of an instance of one template, with every reading
+//! those windows read. This module says what each window of a run receives
+//! ([`WindowCall`]), checks what the function returns, and maps whole-run
+//! failures to per-instance outcomes ([`run`]). An [`Executor`] evaluates
+//! runs; the Python pool is one, and, behind the `bench` feature,
 //! [`reference::Reference`] runs Rust closures by the same rules, as the
 //! oracle the pool is held to.
 //!

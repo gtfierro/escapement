@@ -691,10 +691,10 @@ impl Engine {
     }
 
     /// Deletes the versions that ended at or before `before`, or at or
-    /// before an earlier epoch the engine still needs: one a refresh reads
-    /// or a staged refresh waits on, the epoch a record reflects, or an
-    /// epoch a reader has leased. Returns the retention point once committed.
-    /// With `history_epochs` set the driver does this after every epoch.
+    /// before an earlier epoch the engine still needs: one a refresh reads,
+    /// the epoch a maintenance record reflects, or an epoch a reader has
+    /// leased. Returns the retention point once committed. With
+    /// `history_epochs` set the driver does this after every epoch.
     pub fn prune(&self, before: Epoch) -> Result<Epoch> {
         self.shared.prune(before)
     }
@@ -731,10 +731,10 @@ impl Engine {
 
     /// Stops the engine and lets go of it: with `drain`, once every
     /// pending request is applied, and otherwise after the epoch being
-    /// built. A refresh stops at its next run, and resumes from what it
-    /// staged when the store is next opened. Requests not applied stay
-    /// pending. Waits as long as stopping takes, so the store is free once
-    /// it returns, unless a snapshot still holds it.
+    /// built. An in-flight refresh stops at its next run without being
+    /// queued. Requests not applied stay pending. Waits as long as stopping
+    /// takes, so the store is free once it returns, unless a snapshot still
+    /// holds it.
     pub fn close(self, drain: bool) -> Result<()> {
         self.shutdown(drain, None).map(drop)
     }

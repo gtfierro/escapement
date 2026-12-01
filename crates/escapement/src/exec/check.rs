@@ -1,14 +1,14 @@
 //! The checks on what a function returns, applied per instance.
 //!
-//! The reference executor applies them now; the Python pool will apply
-//! them again to what a worker returns.
-#![cfg_attr(not(feature = "bench"), allow(dead_code))]
+//! The reference executor applies them now; the Python pool applies
+//! `rows` again to what a worker returns.
 
 use crate::exec::{Context, Value};
 use crate::geometry::Time;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Refuses a result whose ports are not exactly the template's.
+#[cfg(feature = "bench")]
 pub(crate) fn ports<'a>(
     context: &Context,
     got: impl IntoIterator<Item = &'a String>,

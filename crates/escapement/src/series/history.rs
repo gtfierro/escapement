@@ -85,7 +85,7 @@ impl PlanHistory {
 
     /// The rows the snapshot at `through` can see, a row that ends after
     /// `through` with no `until`. With `after`, only the rows that began or
-    /// ended in `(after, through]`: what [`Store::plan_versions`] returns.
+    /// ended in `(after, through]`: what [`crate::series::Store::plan_versions`] returns.
     pub fn seen(&self, through: Epoch, after: Option<Epoch>) -> Self {
         fn seen<T: Clone>(
             rows: &[Dated<T>],

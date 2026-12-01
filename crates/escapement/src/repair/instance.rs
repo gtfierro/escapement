@@ -51,7 +51,7 @@ pub(crate) struct Shared<'a> {
 /// What an epoch does with an asynchronous instance's refresh, pinned at
 /// `pinned`, whose plan is among [`Shared::plans`].
 pub(crate) enum Applying {
-    /// Replaces the instance's output in `region` with the staged `rows`.
+    /// Replaces the instance's output in `region` with the queued `rows`.
     Rows {
         id: InstanceId,
         pinned: Number,
@@ -1290,7 +1290,7 @@ impl<'a> Work<'a> {
     }
 
     /// Takes the step of the run of `exists[..end]`'s last windows into the
-    /// epoch: its output applied, and staged when refreshing. `Some` when
+    /// epoch: its output applied, and accumulated when refreshing. `Some` when
     /// the instance stops now.
     ///
     /// After a window raises, an instance that does not read its own output
