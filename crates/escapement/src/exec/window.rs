@@ -5,11 +5,11 @@
 //! changes as the run goes.
 
 use crate::exec::run::Prepared;
-use crate::exec::{Context, Interval, Object, Time, Value};
-use crate::geometry::{Anchors, Reach};
-use crate::plan::Binding;
+use crate::exec::{Context, Value};
+use crate::geometry::{Anchors, Interval, Reach, Time};
 #[cfg(feature = "testing")]
 use crate::plan::RoleSpec;
+use crate::plan::{Binding, Object};
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap;
 

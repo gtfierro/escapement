@@ -1,16 +1,17 @@
 //! The storage interface on a DuckDB file.
 
+use crate::geometry::{Interval, IntervalSet};
+use crate::plan::{InstanceId, Plan};
 use crate::series::batch::{
     EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, feed_schema, readings_schema,
     versions_schema,
 };
-use crate::series::plan::{InstanceId, Plan};
 use crate::series::{
-    Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module,
-    NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result,
-    Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read,
-    check_plan_versions, check_prune, check_publish, check_read, check_records, check_stage,
-    check_through, check_versions, intervals_text, unstaged,
+    Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream, PlanHistory,
+    Publication, Reading, Records, Request, RequestId, Result, Sequence, Staging, Store, StreamId,
+    StreamInfo, StreamKind, check_feed, check_plan_read, check_plan_versions, check_prune,
+    check_publish, check_read, check_records, check_stage, check_through, check_versions,
+    intervals_text, unstaged,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -20,6 +21,7 @@ use crate::store::{
     instance_row, last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
     record_row, seen_through, staging_row, stored_plan, template_row,
 };
+use arrow_array::RecordBatch;
 use duckdb::arrow::array::AsArray;
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};

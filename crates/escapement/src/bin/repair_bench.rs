@@ -17,15 +17,16 @@
 
 #![forbid(unsafe_code)]
 
+use arrow_array::RecordBatch;
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Executor, Pool, Run};
-use escapement::geometry::{Interval, Window};
+use escapement::geometry::{Interval, IntervalSet, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
-use escapement::repair::{Built, Epoch, Refresh, Settings, Timings, build_timed, publish, refresh};
+use escapement::repair::{Built, Epoch, Settings, Timings, build_timed, publish, refresh};
 use escapement::series::view;
-use escapement::series::{Changes, Op, Publication, Store, StreamId, StreamInfo};
+use escapement::series::{Changes, Op, Publication, Refresh, Store, StreamId, StreamInfo};
 use escapement::store::fixture::{MINUTE, Shape, T0, day_of, load, moved, put, show, value};
 use escapement::store::{DAY, DuckStore, Options};
 use std::path::{Path, PathBuf};
@@ -373,18 +374,10 @@ impl Store for Counting<'_> {
     fn stream_ids(&self, names: &[&str]) -> R<Vec<Option<StreamId>>> {
         self.count("stream_ids", || self.inner.stream_ids(names))
     }
-    fn range(
-        &self,
-        epoch: u64,
-        requests: &[(StreamId, Interval)],
-    ) -> R<escapement::series::RecordBatch> {
+    fn range(&self, epoch: u64, requests: &[(StreamId, Interval)]) -> R<RecordBatch> {
         self.count("range", || self.inner.range(epoch, requests))
     }
-    fn edges(
-        &self,
-        epoch: u64,
-        requests: &[escapement::series::Edge],
-    ) -> R<escapement::series::RecordBatch> {
+    fn edges(&self, epoch: u64, requests: &[escapement::series::Edge]) -> R<RecordBatch> {
         self.count("edges", || self.inner.edges(epoch, requests))
     }
     fn extent(
@@ -392,15 +385,10 @@ impl Store for Counting<'_> {
         epoch: u64,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> R<escapement::series::RecordBatch> {
+    ) -> R<RecordBatch> {
         self.count("extent", || self.inner.extent(epoch, streams, interval))
     }
-    fn changed(
-        &self,
-        streams: &[StreamId],
-        after: u64,
-        through: u64,
-    ) -> R<Vec<escapement::series::IntervalSet>> {
+    fn changed(&self, streams: &[StreamId], after: u64, through: u64) -> R<Vec<IntervalSet>> {
         self.count("changed", || self.inner.changed(streams, after, through))
     }
     fn versions(
@@ -409,7 +397,7 @@ impl Store for Counting<'_> {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<u64>,
-    ) -> R<escapement::series::RecordBatch> {
+    ) -> R<RecordBatch> {
         self.count("versions", || {
             self.inner.versions(through, streams, interval, after)
         })
@@ -421,7 +409,7 @@ impl Store for Counting<'_> {
         from: Option<escapement::series::FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> R<escapement::series::RecordBatch> {
+    ) -> R<RecordBatch> {
         self.count("feed", || {
             self.inner.feed(after, through, from, skip, limit)
         })
@@ -448,7 +436,7 @@ impl Store for Counting<'_> {
     fn staging(&self) -> R<std::collections::BTreeMap<InstanceId, escapement::series::Staging>> {
         self.count("staging", || self.inner.staging())
     }
-    fn staged(&self, instance: &InstanceId) -> R<escapement::series::RecordBatch> {
+    fn staged(&self, instance: &InstanceId) -> R<RecordBatch> {
         self.count("staged", || self.inner.staged(instance))
     }
     fn stage(

@@ -6,7 +6,7 @@
 //! `since <= E` and no `until` at or before `E`. A snapshot is an epoch
 //! number.
 //!
-//! This crate holds those rules once, in plain Rust:
+//! This module holds those rules once, in plain Rust:
 //!
 //! - [`Changes`]: the difference an epoch being built makes to the
 //!   published snapshot;
@@ -17,11 +17,8 @@
 //! - [`view`]: reads of the epoch being built, laid over any `Store`;
 //! - [`MemoryStore`]: the reference implementation, slow and obviously
 //!   right;
-//! - `contract` (behind the `contract` feature): the tests every `Store` must
+//! - `contract` (behind the `testing` feature): the tests every `Store` must
 //!   pass.
-//!
-//! The design is `docs/plans/data-processing-model.md` in the Acquirium
-//! repository, sections "Series and time" and "Storage".
 
 pub mod batch;
 mod changes;
@@ -37,7 +34,6 @@ mod write_ipc;
 #[cfg(feature = "testing")]
 pub mod contract;
 
-pub use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 pub use batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 pub use changes::{Change, Changes, Op};
 pub use error::{Error, Result};
@@ -56,9 +52,3 @@ pub use store::{
     check_prune, check_publish, check_read, check_versions, plan_streams,
 };
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
-
-/// Re-exported so that stores and their callers use the same plan types.
-pub use crate::plan;
-
-/// Re-exported so that implementations use the same Arrow types.
-pub use arrow_array::RecordBatch;

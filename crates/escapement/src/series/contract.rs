@@ -1,6 +1,6 @@
 //! The contract every implementation of [`Store`] must pass.
 //!
-//! [`store_contract!`](crate::series::store_contract) expands to one `#[test]` per
+//! [`store_contract!`](crate::store_contract) expands to one `#[test]` per
 //! property, so a failure names the property. It takes an expression of type
 //! `fn() -> Option<Box<dyn Fixture>>` that opens a fresh, empty store, or
 //! returns `None` when no server is available, in which case the tests print
@@ -18,7 +18,7 @@
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::testing::{Edit, apply as edit_plan, edits, fit, plans};
-use crate::plan::{Binding, InstanceId, Plan};
+use crate::plan::{Binding, InstanceId, Json, Plan};
 use crate::series::batch::{
     EdgeRow, Extent, FeedRow, Reading, Version, edges_rows, extent_rows, feed_rows, readings_batch,
     readings_rows, versions_rows,
@@ -2176,7 +2176,7 @@ pub fn log_agrees_with_the_reference(fresh: &Fresh) {
                         let changes = Changes::new(p);
                         let noted = EpochNote {
                             committed: 1_700_000_000_000_000_000 + n as i64,
-                            report: crate::series::plan::Json::from(format!("epoch {}", p + 1)),
+                            report: Json::from(format!("epoch {}", p + 1)),
                         };
                         let mut publication = Publication::new(&[], &changes).through(through);
                         if *note {

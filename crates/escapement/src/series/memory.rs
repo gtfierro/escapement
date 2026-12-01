@@ -1,7 +1,7 @@
 //! The reference store: every version of every key in an ordered map.
 
 use crate::geometry::{Interval, IntervalSet};
-use crate::plan::{BindingRow, InstanceId, InstanceRow, Plan, Rows, TemplateRow, compare};
+use crate::plan::{BindingRow, InstanceId, InstanceRow, Json, Plan, Rows, TemplateRow, compare};
 use crate::series::batch::{
     EdgeRow, Extent, FeedRow, Reading, Version, edges_batch, extent_batch, feed_batch,
     readings_batch, versions_batch,
@@ -62,9 +62,8 @@ pub struct PlanHistory {
 impl PlanHistory {
     /// Plan rows using the same JSON fields as a plan, with each row's
     /// `since` and `until` epochs added.
-    pub fn json(&self) -> crate::series::plan::Json {
+    pub fn json(&self) -> Json {
         use crate::series::log::{binding_row_json, instance_row_json, template_row_json};
-        use crate::series::plan::Json;
 
         fn dated<T>(rows: &[Dated<T>], encode: fn(&T) -> Json) -> Json {
             rows.iter()

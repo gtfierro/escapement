@@ -1,8 +1,9 @@
 //! The plan as rows of the three plan tables, and its definitions.
 
+use crate::geometry::{Interval, Time, UNBOUNDED_END, UNBOUNDED_START};
+use crate::plan::Json;
 use crate::plan::json::{self, Canonical, DecodeError, Decoded};
 use crate::plan::model::{Binding, Instance, InstanceId, Plan, Template};
-use crate::plan::{Interval, Json, Time, UNBOUNDED_END, UNBOUNDED_START};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -7,12 +7,12 @@
 use crate::common::store::{Duck, small_plan, streams};
 #[cfg(feature = "postgres")]
 use crate::common::store::{Pg, postgres};
+use escapement::geometry::{Interval, IntervalSet};
+use escapement::plan::{Binding, Instance, InstanceId, Plan};
 use escapement::series::contract::Fixture;
-use escapement::series::plan::{Binding, Instance, InstanceId, Plan};
 use escapement::series::view::{activate, apply_and_publish};
 use escapement::series::{
-    Changes, Epoch, Interval, IntervalSet, Publication, Reading, Record, RecordChanges,
-    RecordError, Staging, Value,
+    Changes, Epoch, Publication, Reading, Record, RecordChanges, RecordError, Staging, Value,
 };
 #[cfg(feature = "postgres")]
 use escapement::store::Options;

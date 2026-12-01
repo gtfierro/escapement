@@ -23,10 +23,10 @@
 use crate::exec::run::Prepared;
 use crate::exec::window::{self, Input};
 use crate::exec::{
-    Attempt, Failure, FailureKind, Outcome, OutputRow, Result, RunResult, Time, check, invalid,
+    Attempt, Failure, FailureKind, Outcome, OutputRow, Result, RunResult, check, invalid,
     output_batch, output_rows,
 };
-use crate::geometry::{Reach, UNBOUNDED_END, UNBOUNDED_START};
+use crate::geometry::{Reach, Time, UNBOUNDED_END, UNBOUNDED_START};
 use arrow_array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
 };

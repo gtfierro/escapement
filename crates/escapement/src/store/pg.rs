@@ -1,17 +1,18 @@
 //! The storage interface on PostgreSQL, with TimescaleDB where it is
 //! installed.
 
+use crate::geometry::{Interval, IntervalSet, Time};
+use crate::plan::{InstanceId, Plan};
 use crate::series::batch::{
     Extent, edges_schema, extent_batch, feed_schema, readings_batch, readings_schema,
     versions_schema,
 };
-use crate::series::plan::{InstanceId, Plan};
 use crate::series::{
-    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet,
-    Key, Module, NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request,
-    RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value,
-    check_feed, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
-    check_records, check_stage, check_through, check_versions, intervals_text, unstaged,
+    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Key, Module, NewStream,
+    PlanHistory, Publication, Reading, Records, Request, RequestId, Result, Sequence, Staging,
+    Store, StreamId, StreamInfo, StreamKind, Value, check_feed, check_plan_read,
+    check_plan_versions, check_prune, check_publish, check_read, check_records, check_stage,
+    check_through, check_versions, intervals_text, unstaged,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -21,6 +22,7 @@ use crate::store::{
     last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
     seen_through, staging_row, stored_plan, template_row,
 };
+use arrow_array::RecordBatch;
 use duckdb::arrow::array::{
     ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
     UInt64Builder,
@@ -386,7 +388,7 @@ impl PostgresStore {
     /// The store's own reads wait while this runs. Publication does the
     /// same for the chunks `Options::compress_after` makes due; this is for
     /// compressing at another time, or other chunks.
-    pub fn compress(&self, before: crate::series::Time) -> Result<usize> {
+    pub fn compress(&self, before: Time) -> Result<usize> {
         if !self.timescale {
             return Ok(0);
         }

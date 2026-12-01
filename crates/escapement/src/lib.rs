@@ -23,10 +23,6 @@
 //!   [`Error::Closed`]. It then waits, up to an optional timeout, for the
 //!   threads to stop; a close that runs out of time leaves them stopping,
 //!   and a later close waits on them again.
-//!
-//! The design is `docs/plans/data-processing-model.md` in the Acquirium
-//! repository, sections "The log and epochs", "Threads" and "Queries", and
-//! the build plan is `docs/plans/escapement-engine-build-plan.md`.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,12 +42,13 @@ mod query;
 mod refresher;
 
 pub use crate::exec::Settings as PythonSettings;
+pub use crate::geometry::Interval;
 pub use crate::plan::{InstanceId, Plan};
 pub use crate::repair::{InstancePreview, Preview};
 pub use crate::series::Error as StoreError;
 pub use crate::series::{
-    Epoch, EpochRecord, Interval, Module, RecordError, RequestId, Row, Sequence, Value,
-    plan_from_text, plan_json,
+    Epoch, EpochRecord, Module, RecordError, RequestId, Row, Sequence, Value, plan_from_text,
+    plan_json,
 };
 pub use crate::store::Options as StoreOptions;
 pub use arrow_schema as schema;

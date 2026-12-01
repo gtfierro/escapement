@@ -12,12 +12,11 @@
 #![forbid(unsafe_code)]
 
 use escapement::exec::{
-    Context, Executor, InputRow, Mode, Outcome, Plan, Pool, Run, Settings, Time, Value, WindowRef,
-    run,
+    Context, Executor, InputRow, Outcome, Pool, Run, Settings, Value, WindowRef, run,
 };
-use escapement::geometry::Window;
+use escapement::geometry::{Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

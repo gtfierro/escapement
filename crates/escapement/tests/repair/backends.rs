@@ -14,10 +14,10 @@ use escapement::repair::testing::{
     Flavor, History, Interrupting, Step, check_maintenance, epoch, functions, prepare_with,
     prepared_plans, recompute, refreshing_steps, steps, stored, without_work, writes,
 };
-use escapement::repair::{Built, Epoch, Refresh, Settings, Status, refresh};
+use escapement::repair::{Built, Epoch, Settings, Status, refresh};
 use escapement::series::batch::readings_rows;
 use escapement::series::contract::Fixture;
-use escapement::series::{MemoryStore, Record, RecordError, Records, Store, Version};
+use escapement::series::{MemoryStore, Record, RecordError, Records, Refresh, Store, Version};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 

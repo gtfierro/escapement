@@ -3,16 +3,16 @@
 
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::testing::MODULE;
-use escapement::exec::{Failure, FailureKind, Time};
-use escapement::geometry::{Interval, Window};
+use escapement::exec::{Failure, FailureKind};
+use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use escapement::repair::testing::{
     Counting, Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
 };
-use escapement::repair::{Built, Epoch, Limits, Refresh, Refreshed, Settings, Status, refresh};
-use escapement::series::{MemoryStore, Record, RecordError, Store, Value};
+use escapement::repair::{Built, Epoch, Limits, Refreshed, Settings, Status, refresh};
+use escapement::series::{MemoryStore, Record, RecordError, Refresh, Store, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

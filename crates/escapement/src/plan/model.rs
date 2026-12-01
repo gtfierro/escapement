@@ -1,6 +1,7 @@
 //! What a plan holds: templates, instances and bindings.
 
-use crate::plan::{Interval, Json, Object, Reach, Role, Source, Window};
+use crate::geometry::{Interval, Reach, Role, Source, Window};
+use crate::plan::{Json, Object};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 

@@ -1,9 +1,10 @@
 //! The fixture the benchmarks load, shaped like the Benicia plant: a
 //! reading a minute on each source stream, loaded one epoch a day.
 
-use crate::series::plan::{Binding, InstanceId, Plan};
+use crate::geometry::Interval;
+use crate::plan::{Binding, InstanceId, Plan};
 use crate::series::{
-    Changes, Interval, Op, Publication, Result, Store, StreamId, StreamInfo, StreamKind, Value,
+    Changes, Op, Publication, Result, Store, StreamId, StreamInfo, StreamKind, Value,
 };
 use crate::store::DAY;
 use std::time::{Duration, Instant};

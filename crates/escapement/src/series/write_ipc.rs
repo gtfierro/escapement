@@ -1,7 +1,8 @@
 //! The Arrow IPC payload for a pending write.
 
+use crate::geometry::Interval;
 use crate::plan::sha256_hex;
-use crate::series::{Error, Interval, Request, Result, Row, Value};
+use crate::series::{Error, Request, Result, Row, Value};
 use arrow_array::builder::{Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};

@@ -1,17 +1,16 @@
 //! The full-recomputation oracle, test functions, and random plans and
-//! histories, for this crate's tests and the engine's.
+//! histories, for repair and engine tests.
 //!
-//! The oracle shares `exec`'s window semantics, which step 4 tested, and
-//! nothing of this crate: every instance is computed from nothing, every
-//! window that exists in one run, with no dirty rule, no stored
-//! intermediate results and no cutoff.
+//! The oracle shares `exec`'s window semantics and nothing of `repair`: every
+//! instance is computed from nothing, every window that exists in one run,
+//! with no dirty rule, no stored intermediate results and no cutoff.
 
 use crate::exec::reference::{PerWindow, Ports, Raise, Reference, RunPorts, Vectorized};
 use crate::exec::testing::{MODULE, PREV, running, signed, summary};
 use crate::exec::{
-    Context, Executor, Failure, FailureKind, InputRow, Outcome, Run, Time, WindowCall, WindowRef,
+    Context, Executor, Failure, FailureKind, InputRow, Outcome, Run, WindowCall, WindowRef,
 };
-use crate::geometry::{Anchors, Interval};
+use crate::geometry::{Anchors, Interval, Time};
 use crate::plan::testing::{Edit, SOURCES, apply, edits, fit, plans, source};
 use crate::plan::{Freshness, InstanceId, Json, Mode, Plan, Reads};
 use crate::repair::Settings;

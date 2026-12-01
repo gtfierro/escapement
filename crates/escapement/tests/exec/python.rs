@@ -8,12 +8,12 @@ use escapement::exec::testing::{
     Kind, MODULE, Scenario, exact, own_scenarios, reference, scenarios, write_python_functions,
 };
 use escapement::exec::{
-    Context, Error, FailureKind, InputRow, Mode, Outcome, OutputRow, Plan, Pool, Reloaded, Retired,
-    RunResult, Settings, Time, Value, WindowRef, run,
+    Context, Error, FailureKind, InputRow, Outcome, OutputRow, Pool, Reloaded, Retired, RunResult,
+    Settings, Value, WindowRef, run,
 };
-use escapement::geometry::{Interval, Window};
+use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, RoleSpec, Template,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;

@@ -8,7 +8,8 @@
 
 use crate::exec::run::Prepared;
 use crate::exec::wire::{self, Message, PROTOCOL, ReadError};
-use crate::exec::{Attempt, Error, Executor, Failure, FailureKind, Mode, Outcome, Result, Run};
+use crate::exec::{Attempt, Error, Executor, Failure, FailureKind, Outcome, Result, Run};
+use crate::plan::Mode;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

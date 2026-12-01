@@ -21,14 +21,15 @@ use arrow_array::{
     Array, DictionaryArray, Float64Array, Int8Array, RecordBatch, StringArray,
     TimestampNanosecondArray, UInt64Array,
 };
+use escapement::geometry::{Interval, IntervalSet, Time};
 use escapement::plan::testing::plans;
 use escapement::plan::{Freshness, Plan};
 use escapement::repair::testing::{
     Flavor, Series, Step, after, prepare_with, refreshing_steps, step_writes,
 };
 use escapement::series::{
-    Changes, Epoch, Interval, MemoryStore, Op, Publication, Store, StreamId, StreamInfo,
-    StreamKind, Time, Value, view,
+    Changes, Epoch, MemoryStore, Op, Publication, Store, StreamId, StreamInfo, StreamKind, Value,
+    view,
 };
 use escapement::{
     Batches, Description, Engine, Range, Read, Reason, RequestId, Sequence, Snapshot, Values,
@@ -384,7 +385,7 @@ fn queries() -> impl Strategy<Value = Vec<Query>> {
 struct Answer {
     read: Vec<Row>,
     extent: Vec<(String, u64, Time, Time)>,
-    changed: BTreeMap<String, escapement::series::IntervalSet>,
+    changed: BTreeMap<String, IntervalSet>,
     describe: Vec<Description>,
     plan: Plan,
     versions: Vec<Row>,

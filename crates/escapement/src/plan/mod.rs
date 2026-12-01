@@ -10,15 +10,12 @@
 //! - a [`Binding`] feeds a stream to an instance in a role, over a span of
 //!   event time.
 //!
-//! This crate checks plans ([`Plan::validate`]), orders their instances
+//! This module checks plans ([`Plan::validate`]), orders their instances
 //! ([`Dag`]), digests each instance's definition ([`Plan::digest`]),
 //! compares a new plan with the active one ([`compare`]), and turns plans
 //! into the rows of the plan tables and back ([`Plan::rows`],
 //! [`Plan::from_rows`]). It does no I/O, and names streams rather than
 //! numbering them.
-//!
-//! The design is `docs/plans/data-processing-model.md` in the Acquirium
-//! repository, section "Plans".
 
 mod compare;
 mod json;
@@ -28,10 +25,6 @@ mod rows;
 pub mod testing;
 mod validate;
 
-pub use crate::geometry::{
-    Anchors, Body, Interval, IntervalSet, Reach, Role, ShapeError, Source, Time, UNBOUNDED_END,
-    UNBOUNDED_START, Window,
-};
 pub use compare::{Class, Comparison, compare};
 pub use json::{Canonical, DecodeError};
 pub use model::{

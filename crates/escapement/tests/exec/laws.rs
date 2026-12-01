@@ -6,9 +6,11 @@ use escapement::exec::testing::{
     expected_own, own_scenarios, raising, reference, running, scenarios, signed, summary,
 };
 use escapement::exec::{
-    Attempt, Context, Executor, FailureKind, Input, Mode, Outcome, OutputRow, Reading, Result, Run,
-    RunResult, Time, Value, WindowRef, run,
+    Attempt, Context, Executor, FailureKind, Input, Outcome, OutputRow, Reading, Result, Run,
+    RunResult, Value, WindowRef, run,
 };
+use escapement::geometry::{Interval, Time};
+use escapement::plan::Mode;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -253,7 +255,7 @@ proptest! {
     ) {
         let context = s.context();
         let window = s.template().window;
-        let anchors: BTreeSet<Time> = match window.anchors_in(escapement::exec::Interval::new(-40, 140)) {
+        let anchors: BTreeSet<Time> = match window.anchors_in(Interval::new(-40, 140)) {
             Some(range) => range.iter().collect(),
             None => (-5..105).collect(),
         };

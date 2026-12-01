@@ -1,8 +1,8 @@
 //! What every run of one template under one plan shares.
 
-use crate::exec::{Object, Plan, Result, invalid};
+use crate::exec::{Result, invalid};
 use crate::geometry::{Role, UNBOUNDED_END, UNBOUNDED_START};
-use crate::plan::{Binding, Canonical, Json, Reads, RoleSpec, Template};
+use crate::plan::{Binding, Canonical, Json, Object, Plan, Reads, RoleSpec, Template};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 

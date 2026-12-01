@@ -1,7 +1,8 @@
 //! A run, what it returns, and its rows as record batches.
 
 use crate::exec::context::Context;
-use crate::exec::{Interval, Result, Time, invalid};
+use crate::exec::{Result, invalid};
+use crate::geometry::{Interval, Time};
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use std::collections::BTreeMap;

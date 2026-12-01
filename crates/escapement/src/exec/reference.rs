@@ -5,9 +5,11 @@
 use crate::exec::run::Prepared;
 use crate::exec::window::{self, WindowCall};
 use crate::exec::{
-    Attempt, Executor, Failure, FailureKind, Mode, Outcome, OutputRow, Result, Run, RunResult,
-    Time, Value, check, output_batch,
+    Attempt, Executor, Failure, FailureKind, Outcome, OutputRow, Result, Run, RunResult, Value,
+    check, output_batch,
 };
+use crate::geometry::Time;
+use crate::plan::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

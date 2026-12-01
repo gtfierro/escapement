@@ -12,7 +12,7 @@
 //! raced an activation cannot leave the plan it replaced behind. The
 //! streams carry a generation for the same purpose.
 
-use crate::series::plan::Plan;
+use crate::plan::Plan;
 use crate::series::{Epoch, Publication, Result, StreamId, StreamInfo};
 use crate::store::lock;
 use std::collections::HashMap;

@@ -1,9 +1,9 @@
 //! The laws of plans, checked on random valid plans and edits of them.
 
+use escapement::geometry::{Interval, Window};
 use escapement::plan::testing::{apply, edits, plan_and_edit, plans};
 use escapement::plan::{
-    Binding, Canonical, Class, Freshness, InstanceId, Interval, Invalid, Json, Mode, Plan,
-    RoleSpec, Window, compare,
+    Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Mode, Plan, RoleSpec, compare,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};

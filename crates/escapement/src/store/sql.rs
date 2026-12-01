@@ -6,10 +6,8 @@
 //! while planning. The unbounded times are never written: `i64::MIN` has no
 //! literal in either dialect, and neither end is a valid reading time.
 
-use crate::series::{
-    Edge, Epoch, FeedKey, Interval, IntervalSet, Key, StreamId, UNBOUNDED_END, UNBOUNDED_START,
-    by_stream,
-};
+use crate::geometry::{Interval, IntervalSet, UNBOUNDED_END, UNBOUNDED_START};
+use crate::series::{Edge, Epoch, FeedKey, Key, StreamId, by_stream};
 use std::collections::BTreeMap;
 
 /// Beyond this many intervals a selection is no longer written as one

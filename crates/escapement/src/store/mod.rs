@@ -12,7 +12,7 @@
 //! the epoch that added it (`since`) and the one that ended it (`until`).
 //! An epoch that activates a plan ends the rows the new plan lacks and adds
 //! the rows the active plan lacks, in the same transaction as its readings.
-//! Their JSON columns hold the plan crate's canonical text, which both
+//! Their JSON columns hold the plan module's canonical text, which both
 //! databases keep exactly.
 //!
 //! Maintenance records live in `maintenance`, versioned by `since` and
@@ -20,9 +20,9 @@
 //! instance with its progress, and `staged`, their rows; neither is
 //! versioned, and no read of readings looks at them.
 //!
-//! All SQL in the engine lives in this crate. The meaning of every call is
-//! [`crate::series::Store`]'s; the contract suite in that crate checks
-//! both implementations against the reference store.
+//! All SQL in the engine lives in this module. The meaning of every call is
+//! [`crate::series::Store`]'s; the contract suite checks both
+//! implementations against the reference store.
 
 mod current;
 mod duck;
@@ -35,18 +35,17 @@ pub use duck::DuckStore;
 #[cfg(feature = "postgres")]
 pub use pg::PostgresStore;
 
-use crate::series::plan::{
-    BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow, Time,
-};
+use crate::geometry::{IntervalSet, Time};
+use crate::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow};
 use crate::series::{
-    Changes, Entry, Epoch, EpochNote, EpochRecord, Error, IntervalSet, Record, RecordError,
-    Request, RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind,
+    Changes, Dated, Entry, Epoch, EpochNote, EpochRecord, Error, Record, RecordError, Request,
+    RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind,
     changed_from_touched, check_append, intervals_from_text,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The layout version this crate reads and writes.
+/// The layout version this store reads and writes.
 pub const LAYOUT: i32 = 7;
 
 /// Settings for opening a store.
@@ -319,7 +318,7 @@ fn binding_row(names: &Names, stored: StoredBinding) -> Result<BindingRow> {
 /// does not fit the streams.
 fn plan_changes(active: &Plan, plan: &Plan, names: &Names) -> Result<(Rows, Rows)> {
     crate::series::check_plan(plan, |name| names.kind(name))?;
-    let c = crate::series::plan::compare(active, plan);
+    let c = crate::plan::compare(active, plan);
     Ok((c.ended, c.added))
 }
 
@@ -347,13 +346,8 @@ fn seen_through(through: crate::series::Epoch, after: Option<crate::series::Epoc
 }
 
 /// A plan row with its stored epochs, as seen through `through`.
-fn dated<T>(
-    row: T,
-    since: i64,
-    until: Option<i64>,
-    through: crate::series::Epoch,
-) -> crate::series::Dated<T> {
-    crate::series::Dated {
+fn dated<T>(row: T, since: i64, until: Option<i64>, through: crate::series::Epoch) -> Dated<T> {
+    Dated {
         row,
         since: since as u64,
         until: until.map(|u| u as u64).filter(|u| *u <= through),

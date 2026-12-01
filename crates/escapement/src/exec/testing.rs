@@ -1,17 +1,17 @@
 //! Random runs, test functions, and an independent statement of what a
-//! window reads, for property tests here and in the crates that build runs.
+//! window reads, for property tests here and in repair.
 //!
 //! A [`Scenario`] is a plan with one template, `t`, and the readings of its
 //! source streams. Its windows, and the rows they read, are worked out here
-//! by brute force over the readings, without the crate's own selection, so
+//! by brute force over the readings, without the module's own selection, so
 //! that a test can compare the two.
 
 use crate::exec::reference::{PerWindow, Ports, Raise, Reference, RunPorts, Vectorized};
 use crate::exec::{
-    Context, Failure, FailureKind, InputRow, Interval, OutputRow, Run, RunResult, Time, Value,
-    WindowCall, WindowRef,
+    Context, Failure, FailureKind, InputRow, OutputRow, Run, RunResult, Value, WindowCall,
+    WindowRef,
 };
-use crate::geometry::{Anchors, Reach, UNBOUNDED_END, UNBOUNDED_START, Window};
+use crate::geometry::{Anchors, Interval, Reach, Time, UNBOUNDED_END, UNBOUNDED_START, Window};
 use crate::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Object, Plan, Reads, RoleSpec,
     Template,

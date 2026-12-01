@@ -4,7 +4,8 @@
 //! them again to what a worker returns.
 #![cfg_attr(not(feature = "testing"), allow(dead_code))]
 
-use crate::exec::{Context, Time, Value};
+use crate::exec::{Context, Value};
+use crate::geometry::Time;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Refuses a result whose ports are not exactly the template's.

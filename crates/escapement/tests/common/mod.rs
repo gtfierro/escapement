@@ -2,18 +2,17 @@
 //! from `repair`'s random writes, and the model of the source streams that
 //! the log's order defines.
 
-#![allow(dead_code)]
-
 pub mod store;
 
 pub mod faulty;
 pub mod fixture;
 
 use escapement::exec::reference::Reference;
+use escapement::geometry::{Interval, Time};
 use escapement::plan::Plan;
 use escapement::plan::testing::source;
 use escapement::repair::testing::{Series, Write, check_maintenance, functions, stored};
-use escapement::series::{Epoch, Interval, MemoryStore, Request, Store, StreamKind, Time, Value};
+use escapement::series::{Epoch, MemoryStore, Request, Store, StreamKind, Value};
 use escapement::store::{DuckStore, Options};
 use escapement::{Engine, Executors, Module, RequestId, Row, Settings};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};

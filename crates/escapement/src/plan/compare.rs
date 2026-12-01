@@ -1,6 +1,6 @@
 //! Comparing a new plan with the active one.
 
-use crate::plan::IntervalSet;
+use crate::geometry::{IntervalSet, Time};
 use crate::plan::model::{Binding, InstanceId, Plan};
 use crate::plan::rows::Rows;
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,7 +131,7 @@ impl Comparison {
 
 impl Plan {
     /// The bindings of `id` in effect at `t`, as (role, stream, context).
-    pub fn bound_at(&self, id: &InstanceId, t: crate::plan::Time) -> BTreeSet<(&str, &str, &str)> {
+    pub fn bound_at(&self, id: &InstanceId, t: Time) -> BTreeSet<(&str, &str, &str)> {
         self.bindings_of(id)
             .filter(|b: &&Binding| b.span.contains(t))
             .map(|b| (b.role.as_str(), b.stream.as_str(), b.context.as_str()))

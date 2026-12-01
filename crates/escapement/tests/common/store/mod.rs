@@ -11,8 +11,6 @@
 //!
 //! Each fixture uses a new schema, dropped when the fixture is.
 
-#![allow(dead_code)]
-
 #[cfg(feature = "postgres")]
 mod pg;
 // Not every test binary uses the PostgreSQL fixtures.
@@ -20,13 +18,13 @@ mod pg;
 #[allow(unused_imports)]
 pub use pg::*;
 
+use escapement::geometry::{Interval, Window};
+use escapement::plan::{
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+};
 use escapement::series::batch::versions_rows;
 use escapement::series::contract::Fixture;
-use escapement::series::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
-    Window,
-};
-use escapement::series::{Interval, Store, StreamId, StreamInfo, StreamKind, Version};
+use escapement::series::{Store, StreamId, StreamInfo, StreamKind, Version};
 use escapement::store::{DuckStore, Options};
 
 /// `n` source streams, `s0` onwards.

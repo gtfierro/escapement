@@ -2,11 +2,12 @@
 //! storage fault: a failed admission, a failed publication, a failed read
 //! during evaluation.
 
-use escapement::series::plan::{InstanceId, Plan};
+use arrow_array::RecordBatch;
+use escapement::geometry::{Interval, IntervalSet};
+use escapement::plan::{InstanceId, Plan};
 use escapement::series::{
-    Edge, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module, PlanHistory,
-    Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence, Staging,
-    Store, StreamId, StreamInfo,
+    Edge, Entry, Epoch, EpochRecord, Error, FeedKey, Module, PlanHistory, Publication, Reading,
+    Records, Request, RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -48,11 +49,6 @@ impl Faulty {
     /// Fails no call.
     pub fn heal(&self) {
         self.failing.lock().unwrap().clear();
-    }
-
-    /// The failures of `call` still to come.
-    pub fn left(&self, call: &'static str) -> usize {
-        self.failing.lock().unwrap().get(call).copied().unwrap_or(0)
     }
 
     fn check(&self, call: &'static str) -> Result<()> {

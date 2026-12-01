@@ -4,12 +4,13 @@
 use escapement::exec::WindowCall;
 use escapement::exec::reference::{PerWindow, Ports, Raise, Reference};
 use escapement::exec::testing::MODULE;
+use escapement::geometry::Time;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Object, Plan, RoleSpec,
     Template,
 };
-use escapement::series::{Time, Value};
+use escapement::series::Value;
 use escapement::{Engine, Executors, Range, Read, Receipt, RequestId, Row, Snapshot};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

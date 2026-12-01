@@ -1,9 +1,10 @@
 //! Each rule a plan must keep, the design's examples, and the plan cases of
 //! the current engine's tests.
 
+use escapement::geometry::{Interval, IntervalSet, Reach, ShapeError, Window};
 use escapement::plan::{
-    Binding, Class, Freshness, Function, Instance, InstanceId, Interval, IntervalSet, Invalid,
-    Json, Mode, Plan, Reach, Reads, RoleSpec, ShapeError, Template, Window, compare,
+    Binding, Class, Freshness, Function, Instance, InstanceId, Invalid, Json, Mode, Plan, Reads,
+    RoleSpec, Template, compare,
 };
 use serde_json::json;
 

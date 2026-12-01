@@ -7,10 +7,6 @@
 //! compares what comes back with what is stored, and keeps the records that
 //! say how far behind each instance is. It does not publish: [`publish`]
 //! does, with what `build` returned.
-//!
-//! The design is `docs/plans/data-processing-model.md` in the Acquirium
-//! repository, sections "Evaluation" and "Freshness and failure"; the build
-//! plan is `docs/plans/escapement-repair-build-plan.md`.
 
 mod anchors;
 mod instance;
@@ -29,8 +25,8 @@ use crate::geometry::Time;
 use crate::plan::{Class, Comparison, InstanceId, Plan, Rows as PlanRows};
 use crate::series::view::{self, View};
 use crate::series::{
-    Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Store, StreamId,
-    StreamKind, plan_streams,
+    Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Refresh, Store,
+    StreamId, StreamKind, plan_streams,
 };
 use std::sync::OnceLock;
 
@@ -107,10 +103,6 @@ pub struct Epoch<'a> {
     /// applies one has no source changes and activates no plan.
     pub refresh: Option<Refresh>,
 }
-
-/// What [`refresh`] asks an epoch to do with an asynchronous instance's
-/// refresh, as the log carries it.
-pub use crate::series::Refresh;
 
 impl<'a> Epoch<'a> {
     /// An epoch of source changes alone.
@@ -256,7 +248,7 @@ pub enum Error {
     Invalid(String),
 }
 
-/// What this crate returns.
+/// What this module returns.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Where an epoch's time went, summed over its threads, so the parts can

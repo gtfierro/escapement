@@ -19,9 +19,9 @@
 use escapement::exec::reference::{PerWindow, Ports, Reference};
 use escapement::exec::testing::{MODULE, PREV, running};
 use escapement::exec::{
-    Context, InputRow, Interval, Outcome, OutputRow, Run, RunResult, Time, Value, WindowRef, run,
+    Context, InputRow, Outcome, OutputRow, Run, RunResult, Value, WindowRef, run,
 };
-use escapement::geometry::Window;
+use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };

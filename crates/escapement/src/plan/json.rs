@@ -3,8 +3,9 @@
 //! Written by hand rather than with `serde` derives, so that the stored form
 //! is stated here and cannot change with a derive's defaults.
 
+use crate::geometry::{Anchors, Body, Reach, Window};
 use crate::plan::model::{Freshness, Function, Mode, Reads, RoleSpec, Template};
-use crate::plan::{Anchors, Body, Json, Object, Reach, Window};
+use crate::plan::{Json, Object};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

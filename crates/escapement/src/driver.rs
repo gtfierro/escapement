@@ -12,11 +12,12 @@
 //! With `history_epochs` set, each publication is followed by a prune that
 //! keeps that many epochs, on this thread before the next epoch begins.
 
+use crate::geometry::Interval;
 use crate::plan::{InstanceId, Json, Object, Plan};
 use crate::repair::{Built, Status};
 use crate::series::{
-    Changes, Epoch, EpochNote, Interval, NewStream, Op, Request, Sequence, StreamId, StreamInfo,
-    StreamKind, view,
+    Changes, Epoch, EpochNote, NewStream, Op, Request, Sequence, StreamId, StreamInfo, StreamKind,
+    view,
 };
 use crate::{Error, Result, Shared, State, now};
 use std::collections::{BTreeMap, BTreeSet};

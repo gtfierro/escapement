@@ -9,13 +9,14 @@
 //! stream with nothing in it. Only [`Snapshot::describe`], which reports
 //! what a stream is, refuses one.
 
+use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{Freshness, InstanceId, Plan};
 use crate::series::batch::{
     Reading, edges_rows, extent_rows, feed_rows, readings_rows, versions_rows,
 };
 use crate::series::{
-    Edge, End, Epoch, FeedKey, Interval, IntervalSet, PlanHistory, RecordError, Records, Store,
-    StreamId, StreamKind, Time, UNBOUNDED_END, UNBOUNDED_START, Value,
+    Edge, End, Epoch, FeedKey, PlanHistory, RecordError, Records, Store, StreamId, StreamKind,
+    Value,
 };
 use crate::{Error, Lease, Leases, Result, Snapshot};
 use arrow_array::builder::{Float64Builder, Int8Builder, StringBuilder, UInt64Builder};

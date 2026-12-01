@@ -6,10 +6,10 @@ use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use escapement::exec::reference::{PerWindow, Ports, Reference, RunPorts, Vectorized};
 use escapement::exec::testing::{MODULE, PREV, apply, running};
 use escapement::exec::{
-    Attempt, Context, Error, Executor, FailureKind, InputRow, Interval, Outcome, OutputRow, Run,
-    RunResult, Time, Value, WindowRef, input_schema, output_batch, run,
+    Attempt, Context, Error, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult,
+    Value, WindowRef, input_schema, output_batch, run,
 };
-use escapement::geometry::Window;
+use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
 };

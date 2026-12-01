@@ -7,9 +7,10 @@
 //! cycle, and a binding that would overlap an earlier one of the same
 //! stream, instance and role is dropped.
 
+use crate::geometry::{Anchors, Interval, Reach, UNBOUNDED_END, UNBOUNDED_START, Window};
 use crate::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Interval, Json, Mode, Object, Plan, Reach,
-    RoleSpec, Template, UNBOUNDED_END, UNBOUNDED_START, Window,
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Object, Plan, RoleSpec,
+    Template,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -117,7 +118,7 @@ fn port(n: usize) -> String {
 
 /// The template a raw choice describes, repaired to be valid.
 fn template(raw: RawTemplate) -> Template {
-    let grid = !matches!(raw.window.anchors(), crate::plan::Anchors::Instant);
+    let grid = !matches!(raw.window.anchors(), Anchors::Instant);
     let mut roles: BTreeMap<String, RoleSpec> = BTreeMap::new();
     for (i, mut role) in raw.roles.into_iter().enumerate() {
         // The first role drives, so some role does.

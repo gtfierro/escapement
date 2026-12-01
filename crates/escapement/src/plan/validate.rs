@@ -1,7 +1,7 @@
 //! The rules a plan must keep, and the graph of its instances.
 
+use crate::geometry::{Role, ShapeError};
 use crate::plan::model::{InstanceId, Mode, Plan, Reads, Template};
-use crate::plan::{Role, ShapeError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 

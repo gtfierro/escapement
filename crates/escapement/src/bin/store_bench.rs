@@ -15,14 +15,15 @@
 
 #![forbid(unsafe_code)]
 
-use escapement::series::plan::{
+use arrow_array::RecordBatch;
+use escapement::geometry::{Interval, Window};
+use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
-    Window, compare,
+    compare,
 };
 use escapement::series::view::{self, View};
 use escapement::series::{
-    Changes, Epoch, Interval, LatestRequest, NewStream, Op, Publication, Result, Store, StreamId,
-    Value,
+    Changes, Epoch, LatestRequest, NewStream, Op, Publication, Result, Store, StreamId, Value,
 };
 use escapement::store::fixture::{MINUTE, Shape, T0, day_of, load, moved, show, value};
 use escapement::store::{DAY, DuckStore, Options};
@@ -225,8 +226,7 @@ fn rows_written(active: &Plan, new: &Plan) -> usize {
 /// between groups, and reading the plan back.
 fn plans(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -> Result<()> {
     let plan = benicia_plan(shape);
-    let invalid =
-        |e: escapement::series::plan::Invalid| escapement::series::Error::Invalid(e.to_string());
+    let invalid = |e: escapement::plan::Invalid| escapement::series::Error::Invalid(e.to_string());
     let active = store.plan(store.published()?)?;
     if backend == "DuckDB" {
         // Pure computation: the same on every backend.
@@ -297,7 +297,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         .map(|s| (shape.stream(s * 11), day(shape.mid())))
         .collect();
     let all = [(shape.stream(7), Interval::new(T0, shape.end()))];
-    let rows = |b: &escapement::series::RecordBatch| b.num_rows();
+    let rows = |b: &RecordBatch| b.num_rows();
     report.put(
         "`range`: one stream, one day",
         backend,
