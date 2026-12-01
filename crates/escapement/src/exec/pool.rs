@@ -1,10 +1,8 @@
 //! A pool of generic Python workers.
 //!
-//! Any worker can run any function. The pool reads each module's source
-//! once and keeps the bytes under (module, digest), and workers load
-//! modules from those bytes, never from disk: editing a file changes
-//! nothing that runs until [`Pool::reload`] reads it again and a plan
-//! naming the new digest is activated.
+//! Any worker can run any function. The pool fetches each module version once
+//! from its [`Source`] and caches its bytes under `(module, digest)`. Workers
+//! load modules from those bytes, never from disk.
 
 use crate::exec::run::Prepared;
 use crate::exec::wire::{self, Message, PROTOCOL, ReadError};
@@ -117,73 +115,6 @@ impl Settings {
     }
 }
 
-/// A module the pool found.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Resolved {
-    /// Its source file.
-    pub file: PathBuf,
-    /// The lowercase hex SHA-256 of the file's bytes.
-    pub digest: String,
-}
-
-/// A module whose file changed, as [`Pool::reload`] found it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reloaded {
-    /// The module.
-    pub module: String,
-    /// Its source file.
-    pub file: PathBuf,
-    /// The digest `resolve` returned before.
-    pub old: String,
-    /// The digest it returns now; `None` when the module can no longer be
-    /// found, and `resolve` keeps returning the old one.
-    pub new: Option<String>,
-}
-
-/// Why a worker was retired while healthy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Retired {
-    /// It reached `max_runs`.
-    Runs,
-    /// It reached `max_age`.
-    Age,
-    /// It held another version of a module a run needed, and the pool was
-    /// full.
-    Version,
-}
-
-/// What a pool has done.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Stats {
-    /// Workers started.
-    pub started: u64,
-    /// Times an idle worker was taken for a run or a lookup.
-    pub reused: u64,
-    /// Healthy workers retired, by reason.
-    pub retired: BTreeMap<Retired, u64>,
-    /// Workers killed after a failure.
-    pub discarded: u64,
-    /// Runs evaluated.
-    pub runs: u64,
-    /// Failures, by kind: one for a run that failed whole, and one for
-    /// each instance that failed otherwise.
-    pub failures: BTreeMap<FailureKind, u64>,
-    /// Runs and lookups that had to wait for a worker.
-    pub waits: u64,
-    /// How long they waited, in all.
-    pub waited: Duration,
-    /// Waits that ran out.
-    pub wait_timeouts: u64,
-    /// Waiting now.
-    pub waiting: usize,
-    /// Modules and contexts sent to workers.
-    pub modules_sent: u64,
-    /// See `modules_sent`.
-    pub contexts_sent: u64,
-    /// Workers alive now, busy or idle.
-    pub live: usize,
-}
-
 #[derive(Clone, Debug)]
 struct Version {
     file: PathBuf,
@@ -191,31 +122,10 @@ struct Version {
     bytes: Arc<[u8]>,
 }
 
-/// Every version of a module the pool holds, and the one `resolve`
-/// returns. The bytes come from the module's file, read through a worker,
-/// or from the pool's [`Source`].
-#[derive(Default)]
-struct Module {
-    current: String,
-    versions: BTreeMap<String, Version>,
-}
-
-impl Module {
-    /// Holds `version` at `digest`, the current one if it is the first; a
-    /// version already held is kept. The version held.
-    fn insert(&mut self, digest: &str, version: Version) -> &Version {
-        if self.versions.is_empty() {
-            self.current = digest.to_owned();
-        }
-        self.versions.entry(digest.to_owned()).or_insert(version)
-    }
-}
-
 struct State {
     idle: Vec<Worker>,
     live: usize,
-    modules: BTreeMap<String, Module>,
-    stats: Stats,
+    modules: BTreeMap<(String, String), Version>,
 }
 
 /// A bounded pool of Python workers. An [`Executor`].
@@ -227,13 +137,13 @@ pub struct Pool {
     freed: Condvar,
 }
 
-/// What a worker is asked to load or run, so that the pool can pick a
-/// worker that already holds it.
+/// What a worker is asked to run, so that the pool can pick a worker that
+/// already holds its module and context.
 #[derive(Clone, Copy)]
 struct Want<'a> {
     module: &'a str,
     digest: &'a str,
-    context: Option<&'a str>,
+    context: &'a str,
 }
 
 impl Pool {
@@ -281,7 +191,6 @@ impl Pool {
                 idle: Vec::new(),
                 live: 0,
                 modules: BTreeMap::new(),
-                stats: Stats::default(),
             }),
             freed: Condvar::new(),
         })
@@ -291,265 +200,42 @@ impl Pool {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What the pool has done, and holds now.
-    pub fn stats(&self) -> Stats {
-        let state = self.lock();
-        Stats {
-            live: state.live,
-            ..state.stats.clone()
-        }
-    }
-
-    /// The process ids of the workers alive and idle now.
-    pub fn pids(&self) -> Vec<u32> {
-        self.lock().idle.iter().map(|w| w.pid).collect()
-    }
-
-    /// The digest of `module` as the pool holds it, reading its file only
-    /// if the pool holds no version of it yet, for a caller filling in a
-    /// plan's digests. The module is loaded in a worker to check that it
-    /// imports and has the attribute `name`.
-    pub fn resolve(&self, module: &str, name: &str) -> Result<Resolved> {
-        let current = {
-            let state = self.lock();
-            state.modules.get(module).map(|m| {
-                let v = &m.versions[&m.current];
-                (m.current.clone(), v.clone())
-            })
-        };
-        let (digest, version) = match current {
-            Some(found) => found,
-            None => {
-                let found = self
-                    .read(&[(module, None)])?
-                    .remove(module)
-                    .expect("asked for");
-                let (digest, version) = found.map_err(Error::Module)?;
-                let version = version.expect("read with no version held");
-                let mut state = self.lock();
-                let m = state.modules.entry(module.to_owned()).or_default();
-                let v = m.insert(&digest, version).clone();
-                (digest, v)
-            }
-        };
-        let want = Want {
-            module,
-            digest: &digest,
-            context: None,
-        };
-        let mut worker = self.lease(Some(want))?;
-        let deadline = Instant::now() + self.settings.run_allowance;
-        let checked = (|| {
-            self.send_module(&mut worker, module, &digest, &version)?;
-            let header = json!({"type": "check", "module": module, "digest": digest, "name": name});
-            worker.send(header, &[])?;
-            worker.receive(deadline)
-        })();
-        match checked {
-            Ok(reply) if reply.kind() == "checked" && reply.header["error"].is_null() => {
-                self.give_back(worker, true);
-                Ok(Resolved {
-                    file: version.file.clone(),
-                    digest,
-                })
-            }
-            Ok(reply) => {
-                let error = reply.header["error"].as_str().unwrap_or("a broken reply");
-                let error = format!("{module}:{name}: {error}");
-                self.give_back(worker, false);
-                Err(Error::Module(error))
-            }
-            Err(failure) => {
-                let message = worker.discard(failure.message, self.settings.max_log_bytes);
-                self.give_back(worker, false);
-                Err(Error::Module(format!("{module}:{name}: {message}")))
-            }
-        }
-    }
-
-    /// Reads every module the pool holds from disk again, keeps the new
-    /// versions beside the old, and returns the modules whose digest
-    /// changed or that can no longer be found, by module. Afterwards
-    /// `resolve` returns the new digests. Runs are unaffected: each names
-    /// the digest it runs.
-    pub fn reload(&self) -> Result<Vec<Reloaded>> {
-        let held: Vec<(String, String, PathBuf)> = self
-            .lock()
-            .modules
-            .iter()
-            .map(|(name, m)| {
-                (
-                    name.clone(),
-                    m.current.clone(),
-                    m.versions[&m.current].file.clone(),
-                )
-            })
-            .collect();
-        if held.is_empty() {
-            return Ok(Vec::new());
-        }
-        let asked: Vec<(&str, Option<&str>)> = held
-            .iter()
-            .map(|(m, d, _)| (m.as_str(), Some(d.as_str())))
-            .collect();
-        let mut found = self.read(&asked)?;
-        let mut changed = Vec::new();
-        let mut state = self.lock();
-        for (module, old, file) in held {
-            match found.remove(&module).expect("asked for") {
-                Ok((digest, _)) if digest == old => {}
-                Ok((digest, version)) => {
-                    let version = version.expect("a changed module's bytes");
-                    let m = state.modules.get_mut(&module).expect("held");
-                    let file = version.file.clone();
-                    m.versions.entry(digest.clone()).or_insert(version);
-                    m.current = digest.clone();
-                    changed.push(Reloaded {
-                        module,
-                        file,
-                        old,
-                        new: Some(digest),
-                    });
-                }
-                Err(_) => changed.push(Reloaded {
-                    module,
-                    file,
-                    old,
-                    new: None,
-                }),
-            }
-        }
-        Ok(changed)
-    }
-
-    /// Reads modules' files through a worker: each module's digest, and its
-    /// bytes unless the digest is the one given. A module that cannot be
-    /// found is an `Err` with the reason.
-    #[allow(clippy::type_complexity)]
-    fn read(
-        &self,
-        modules: &[(&str, Option<&str>)],
-    ) -> Result<BTreeMap<String, std::result::Result<(String, Option<Version>), String>>> {
-        let mut worker = self.lease(None)?;
-        let deadline = Instant::now() + self.settings.run_allowance;
-        let asked: Vec<_> = modules
-            .iter()
-            .map(|(m, have)| json!({"module": m, "have": have}))
-            .collect();
-        let reply = worker
-            .send(json!({"type": "resolve", "modules": asked}), &[])
-            .and_then(|()| worker.receive(deadline));
-        let reply = match reply {
-            Ok(reply) if reply.kind() == "resolved" => reply,
-            Ok(reply) => {
-                let message = format!("a {:?} reply to resolve", reply.kind());
-                let message = worker.discard(message, self.settings.max_log_bytes);
-                self.give_back(worker, false);
-                return Err(Error::Worker(message));
-            }
-            Err(failure) => {
-                let message = worker.discard(failure.message, self.settings.max_log_bytes);
-                self.give_back(worker, false);
-                return Err(Error::Worker(message));
-            }
-        };
-        self.give_back(worker, true);
-        let broken = || Error::Worker("a malformed reply to resolve".into());
-        let entries = reply.header["modules"].as_array().ok_or_else(broken)?;
-        let mut payloads = reply.payloads.into_iter();
-        let mut found = BTreeMap::new();
-        for ((module, _), entry) in modules.iter().zip(entries) {
-            let result = match entry["error"].as_str() {
-                Some(error) => Err(error.to_owned()),
-                None => {
-                    let digest = entry["digest"].as_str().ok_or_else(broken)?.to_owned();
-                    let version = if entry["sent"].as_bool() == Some(true) {
-                        Some(Version {
-                            file: PathBuf::from(entry["file"].as_str().ok_or_else(broken)?),
-                            package: entry["package"].as_bool().ok_or_else(broken)?,
-                            bytes: payloads.next().ok_or_else(broken)?.into(),
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((digest, version))
-                }
-            };
-            found.insert((*module).to_owned(), result);
-        }
-        if found.len() != modules.len() {
-            return Err(broken());
-        }
-        Ok(found)
-    }
-
-    /// The version of `module` at `digest`, reading the file if the pool
-    /// holds no such version, or the `Load` failure if it cannot be had.
+    /// The version of `module` at `digest` from the pool's cache or [`Source`],
+    /// or a `Load` failure if it is missing.
     fn version(&self, module: &str, digest: &str) -> Result<std::result::Result<Version, Failure>> {
-        if let Some(v) = self
-            .lock()
-            .modules
-            .get(module)
-            .and_then(|m| m.versions.get(digest))
-        {
+        let key = (module.to_owned(), digest.to_owned());
+        if let Some(v) = self.lock().modules.get(&key) {
             return Ok(Ok(v.clone()));
         }
-        if let Some(Sourced(source)) = &self.settings.source {
-            let Some(held) = source.version(module, digest).map_err(Error::Worker)? else {
-                return Ok(Err(Failure::new(
-                    FailureKind::Load,
-                    format!("no version of {module} at digest {digest} is stored"),
-                )));
-            };
-            let version = Version {
-                file: held.file,
-                package: held.package,
-                bytes: held.bytes.into(),
-            };
-            let mut state = self.lock();
-            let m = state.modules.entry(module.to_owned()).or_default();
-            return Ok(Ok(m.insert(digest, version).clone()));
-        }
-        let found = self
-            .read(&[(module, None)])?
-            .remove(module)
-            .expect("asked for");
-        let (read, version) = match found {
-            Ok(found) => found,
-            Err(error) => return Ok(Err(Failure::new(FailureKind::Load, error))),
-        };
-        let version = version.expect("read with no version held");
-        let mut state = self.lock();
-        let m = state.modules.entry(module.to_owned()).or_default();
-        m.insert(&read, version.clone());
-        Ok(if read == digest {
-            Ok(version)
-        } else {
-            Err(Failure::new(
+        let Some(Sourced(source)) = &self.settings.source else {
+            return Ok(Err(Failure::new(
                 FailureKind::Load,
-                format!(
-                    "the file of {module}, {}, has changed since the plan named it: its digest is {read}, the plan's {digest}",
-                    version.file.display()
-                ),
-            ))
-        })
+                format!("no module source configured for {module} at digest {digest}"),
+            )));
+        };
+        let Some(held) = source.version(module, digest).map_err(Error::Worker)? else {
+            return Ok(Err(Failure::new(
+                FailureKind::Load,
+                format!("no version of {module} at digest {digest} is stored"),
+            )));
+        };
+        let version = Version {
+            file: held.file,
+            package: held.package,
+            bytes: held.bytes.into(),
+        };
+        let mut state = self.lock();
+        Ok(Ok(state.modules.entry(key).or_insert(version).clone()))
     }
 
     /// An idle worker, the best for `want`; or a new one; or one freed
     /// within `queue_wait`.
-    fn lease(&self, want: Option<Want>) -> Result<Worker> {
-        let started = Instant::now();
-        let deadline = started + self.settings.queue_wait;
-        let mut waited = false;
+    fn lease(&self, want: Want) -> Result<Worker> {
+        let deadline = Instant::now() + self.settings.queue_wait;
         let mut state = self.lock();
         loop {
             if let Some(i) = best(&state.idle, want) {
-                let worker = state.idle.swap_remove(i);
-                state.stats.reused += 1;
-                if waited {
-                    state.stats.waited += started.elapsed();
-                }
-                return Ok(worker);
+                return Ok(state.idle.swap_remove(i));
             }
             let mut retired = None;
             if state.live >= self.settings.workers
@@ -557,13 +243,9 @@ impl Pool {
             {
                 retired = Some(state.idle.swap_remove(i));
                 state.live -= 1;
-                *state.stats.retired.entry(Retired::Version).or_default() += 1;
             }
             if state.live < self.settings.workers {
                 state.live += 1;
-                if waited {
-                    state.stats.waited += started.elapsed();
-                }
                 drop(state);
                 drop(retired);
                 return self.start().inspect_err(|_| {
@@ -573,21 +255,13 @@ impl Pool {
             }
             let now = Instant::now();
             if now >= deadline {
-                state.stats.wait_timeouts += 1;
-                state.stats.waited += started.elapsed();
                 return Err(Error::Busy(self.settings.queue_wait));
             }
-            if !waited {
-                waited = true;
-                state.stats.waits += 1;
-            }
-            state.stats.waiting += 1;
             state = self
                 .freed
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
-            state.stats.waiting -= 1;
         }
     }
 
@@ -595,31 +269,23 @@ impl Pool {
     /// otherwise gone.
     fn give_back(&self, worker: Worker, healthy: bool) {
         let mut state = self.lock();
-        let retired = if !healthy {
-            state.stats.discarded += 1;
-            Some(worker)
-        } else if worker.runs >= self.settings.max_runs {
-            *state.stats.retired.entry(Retired::Runs).or_default() += 1;
-            Some(worker)
-        } else if worker.born.elapsed() >= self.settings.max_age {
-            *state.stats.retired.entry(Retired::Age).or_default() += 1;
+        let retired = if !healthy
+            || worker.runs >= self.settings.max_runs
+            || worker.born.elapsed() >= self.settings.max_age
+        {
+            state.live -= 1;
             Some(worker)
         } else {
             state.idle.push(worker);
             None
         };
-        if retired.is_some() {
-            state.live -= 1;
-        }
         drop(state);
         self.freed.notify_one();
         drop(retired);
     }
 
     fn start(&self) -> Result<Worker> {
-        let worker = Worker::start(&self.settings, &self.script)?;
-        self.lock().stats.started += 1;
-        Ok(worker)
+        Worker::start(&self.settings, &self.script)
     }
 
     fn send_module(
@@ -641,7 +307,6 @@ impl Pool {
         });
         worker.send(header, &[&version.bytes])?;
         worker.modules.insert(module.to_owned(), digest.to_owned());
-        self.lock().stats.modules_sent += 1;
         Ok(())
     }
 
@@ -666,7 +331,6 @@ impl Pool {
             let header = json!({"type": "context", "digest": context.digest()});
             worker.send(header, &[context.json().as_bytes()])?;
             worker.contexts.insert(context.digest().to_owned());
-            self.lock().stats.contexts_sent += 1;
         }
         let header = json!({
             "type": "run",
@@ -696,17 +360,14 @@ impl Executor for Pool {
         let function = &context.template().function;
         let version = match self.version(&function.module, &function.digest)? {
             Ok(version) => version,
-            Err(failure) => {
-                self.count(&Attempt::Failed(failure.clone()));
-                return Ok(Attempt::Failed(failure));
-            }
+            Err(failure) => return Ok(Attempt::Failed(failure)),
         };
         let want = Want {
             module: &function.module,
             digest: &function.digest,
-            context: Some(context.digest()),
+            context: context.digest(),
         };
-        let mut worker = self.lease(Some(want))?;
+        let mut worker = self.lease(want)?;
         let mut attempt = match self.attempt(&mut worker, &prepared, run, &version) {
             Ok(attempt) => attempt,
             Err(failure) => Attempt::Failed(failure),
@@ -723,26 +384,7 @@ impl Executor for Pool {
             append_log(&mut attempt, &log);
         }
         self.give_back(worker, healthy);
-        self.count(&attempt);
         Ok(attempt)
-    }
-}
-
-impl Pool {
-    fn count(&self, attempt: &Attempt) {
-        let mut state = self.lock();
-        state.stats.runs += 1;
-        let mut add = |kind| *state.stats.failures.entry(kind).or_default() += 1;
-        match attempt {
-            Attempt::Failed(failure) => add(failure.kind),
-            Attempt::Finished(result) => {
-                for outcome in result.instances.values() {
-                    if let Outcome::Failed { failure, .. } = outcome {
-                        add(failure.kind);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -768,19 +410,19 @@ fn append_log(attempt: &mut Attempt, log: &str) {
 /// How well an idle worker suits `want`: holding its module and context,
 /// then its module, then not holding the module at all. `None` for a
 /// worker that holds another version of the module.
-fn score(worker: &Worker, want: Option<Want>) -> Option<u8> {
-    let Some(want) = want else { return Some(1) };
+fn score(worker: &Worker, want: Want) -> Option<u8> {
     match worker.modules.get(want.module) {
         Some(d) if d != want.digest => None,
-        Some(_) => Some(match want.context {
-            Some(c) if worker.contexts.contains(c) => 3,
-            _ => 2,
+        Some(_) => Some(if worker.contexts.contains(want.context) {
+            3
+        } else {
+            2
         }),
         None => Some(1),
     }
 }
 
-fn best(idle: &[Worker], want: Option<Want>) -> Option<usize> {
+fn best(idle: &[Worker], want: Want) -> Option<usize> {
     // The most recently returned first among equals, so that the others
     // age and retire.
     (0..idle.len())
@@ -790,7 +432,7 @@ fn best(idle: &[Worker], want: Option<Want>) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-fn conflicts(worker: &Worker, want: Option<Want>) -> bool {
+fn conflicts(worker: &Worker, want: Want) -> bool {
     score(worker, want).is_none()
 }
 

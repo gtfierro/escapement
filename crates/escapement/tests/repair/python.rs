@@ -8,7 +8,7 @@
 
 use escapement::exec::reference::Reference;
 use escapement::exec::testing::{MODULE, write_python_functions};
-use escapement::exec::{Executor, Pool};
+use escapement::exec::{Executor, Held, Pool, Source, Sourced};
 use escapement::geometry::Window;
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
@@ -34,17 +34,39 @@ fn python() -> PathBuf {
     path
 }
 
+struct OneFile {
+    file: PathBuf,
+    digest: String,
+    bytes: Vec<u8>,
+}
+
+impl Source for OneFile {
+    fn version(&self, module: &str, digest: &str) -> Result<Option<Held>, String> {
+        Ok((module == MODULE && digest == self.digest).then(|| Held {
+            file: self.file.clone(),
+            package: false,
+            bytes: self.bytes.clone(),
+        }))
+    }
+}
+
 /// A pool of four workers with the twins on its path, and their digest:
 /// the twins are one module.
 fn pool(edit: impl FnOnce(&mut escapement::exec::Settings)) -> (tempfile::TempDir, Pool, String) {
     let directory = tempfile::tempdir().unwrap();
-    write_python_functions(directory.path()).unwrap();
+    let file = write_python_functions(directory.path()).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let digest = escapement::plan::sha256_hex(&bytes);
     let mut settings = escapement::exec::Settings::new(python());
     settings.path = vec![directory.path().to_owned()];
+    settings.source = Some(Sourced(std::sync::Arc::new(OneFile {
+        file,
+        digest: digest.clone(),
+        bytes,
+    })));
     settings.workers = 4;
     edit(&mut settings);
     let pool = Pool::new(settings).unwrap();
-    let digest = pool.resolve(MODULE, "summary").unwrap().digest;
     (directory, pool, digest)
 }
 

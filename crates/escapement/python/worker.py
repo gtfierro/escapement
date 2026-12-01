@@ -36,7 +36,6 @@ if sys.path and os.path.abspath(sys.path[0] or ".") == os.path.dirname(os.path.a
     del sys.path[0]
 
 import copy
-import hashlib
 import importlib
 import importlib.machinery
 import importlib.util
@@ -113,40 +112,6 @@ loaded = {}
 contexts = {}
 
 
-def find(name):
-    """The source file of module `name`, whether it is a package, and its
-    bytes, without running the module itself (its parent packages are
-    imported)."""
-    spec = importlib.util.find_spec(name)
-    if spec is None:
-        raise LookupError(f"no module named {q(name)}")
-    if not isinstance(spec.loader, importlib.machinery.SourceFileLoader) or not spec.origin:
-        raise LookupError(f"module {q(name)} has no Python source file")
-    with open(spec.origin, "rb") as f:
-        source = f.read()
-    return spec.origin, spec.submodule_search_locations is not None, source
-
-
-def resolve(header):
-    # A new file can leave its directory's cached mtime unchanged.
-    importlib.invalidate_caches()
-    entries, payloads = [], []
-    for asked in header["modules"]:
-        name = asked["module"]
-        try:
-            file, package, source = find(name)
-        except Exception as e:
-            entries.append({"module": name, "error": f"{type(e).__name__}: {e}"})
-            continue
-        digest = hashlib.sha256(source).hexdigest()
-        sent = digest != asked.get("have")
-        entries.append({"module": name, "file": file, "package": package, "digest": digest,
-                        "sent": sent})
-        if sent:
-            payloads.append(source)
-    send({"type": "resolved", "modules": entries}, payloads)
-
-
 def load(name, digest):
     """Run the bytes the pool sent for `name` at `digest`.
 
@@ -181,16 +146,6 @@ def load(name, digest):
         setattr(parent_module, child, module)
     loaded[name] = module
     return module
-
-
-def check(header):
-    try:
-        module = load(header["module"], header["digest"])
-        getattr(module, header["name"])
-        error = None
-    except BaseException as e:
-        error = excerpt("".join(traceback.format_exception(e)))
-    send({"type": "checked", "error": error})
 
 
 class Invalid(Exception):
@@ -460,9 +415,7 @@ def serve():
             return
         header, payloads = message
         kind = header["type"]
-        if kind == "resolve":
-            resolve(header)
-        elif kind == "module":
+        if kind == "module":
             name = header["module"]
             if name in versions and versions[name]["digest"] != header["digest"]:
                 raise RuntimeError(f"{name} is already held at another digest")
@@ -470,8 +423,6 @@ def serve():
                               "package": header["package"], "source": payloads[0]}
         elif kind == "context":
             contexts[header["digest"]] = json.loads(payloads[0])
-        elif kind == "check":
-            check(header)
         elif kind == "run":
             run(header, payloads)
             sys.stdout.flush()

@@ -8,10 +8,10 @@ use escapement::exec::testing::{
     Kind, MODULE, Scenario, exact, own_scenarios, reference, scenarios, write_python_functions,
 };
 use escapement::exec::{
-    Context, Error, FailureKind, InputRow, Outcome, OutputRow, Pool, Reloaded, Retired, RunResult,
-    Settings, Value, WindowRef, run,
+    Context, Error, FailureKind, Held, InputRow, Outcome, OutputRow, Pool, RunResult, Settings,
+    Source, Sourced, Value, WindowRef, run,
 };
-use escapement::geometry::{Interval, Time, Window};
+use escapement::geometry::{Time, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
@@ -19,7 +19,7 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,33 @@ struct Lab {
     directory: tempfile::TempDir,
 }
 
+struct DirSource(PathBuf);
+
+impl Source for DirSource {
+    fn version(&self, module: &str, digest: &str) -> Result<Option<Held>, String> {
+        let mut path = self.0.clone();
+        for part in module.split('.') {
+            path.push(part);
+        }
+        let (file, package) = if path.with_extension("py").is_file() {
+            (path.with_extension("py"), false)
+        } else if path.join("__init__.py").is_file() {
+            (path.join("__init__.py"), true)
+        } else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+        if escapement::plan::sha256_hex(&bytes) != digest {
+            return Ok(None);
+        }
+        Ok(Some(Held {
+            file,
+            package,
+            bytes,
+        }))
+    }
+}
+
 impl Lab {
     fn new() -> Self {
         let lab = Self {
@@ -47,6 +74,15 @@ impl Lab {
         };
         write_python_functions(lab.directory.path()).unwrap();
         lab
+    }
+
+    fn digest(&self, module: &str) -> String {
+        let mut path = self.directory.path().to_owned();
+        for part in module.split('.') {
+            path.push(part);
+        }
+        let file = path.with_extension("py");
+        escapement::plan::sha256_hex(&std::fs::read(file).unwrap())
     }
 
     /// Writes `module`'s source, as a file under the directory.
@@ -69,6 +105,9 @@ impl Lab {
     fn settings(&self) -> Settings {
         let mut settings = Settings::new(python());
         settings.path = vec![self.directory.path().to_owned()];
+        settings.source = Some(Sourced(std::sync::Arc::new(DirSource(
+            self.directory.path().to_owned(),
+        ))));
         settings.workers = 2;
         settings
     }
@@ -86,7 +125,7 @@ fn shared() -> &'static (Pool, String, Lab) {
     SHARED.get_or_init(|| {
         let lab = Lab::new();
         let pool = lab.pool(|s| s.workers = 4);
-        let digest = pool.resolve(MODULE, "summary").unwrap().digest;
+        let digest = lab.digest(MODULE);
         (pool, digest, lab)
     })
 }
@@ -300,10 +339,6 @@ fn constant(value: f64) -> String {
     )
 }
 
-fn sha(path: &Path) -> String {
-    escapement::plan::sha256_hex(&std::fs::read(path).unwrap())
-}
-
 #[cfg(unix)]
 fn assert_gone(pid: u32) {
     let alive = || {
@@ -333,7 +368,7 @@ fn crashes_timeouts_and_floods_discard_the_worker_and_kill_subprocesses() {
         s.run_allowance = Duration::from_millis(1500);
         s.max_output_bytes = 1 << 20;
     });
-    let digest = pool.resolve(MODULE, "summary").unwrap().digest;
+    let digest = lab.digest(MODULE);
     std::fs::write(&pids, "").unwrap();
     let pids_json = Json::from(pids.to_string_lossy().into_owned());
     for (param, value, kind) in [
@@ -367,9 +402,6 @@ fn crashes_timeouts_and_floods_discard_the_worker_and_kill_subprocesses() {
     for pid in std::fs::read_to_string(&pids).unwrap().lines() {
         assert_gone(pid.parse().unwrap());
     }
-    let stats = pool.stats();
-    assert!(stats.discarded >= 3, "{stats:?}");
-    assert!(stats.failures[&FailureKind::TimedOut] >= 1, "{stats:?}");
 }
 
 #[test]
@@ -380,7 +412,7 @@ fn any_worker_runs_any_function() {
     for k in 0..6 {
         let module = format!("generic.m{k}");
         lab.write(&module, &constant(k as f64));
-        digests.push(pool.resolve(&module, "f").unwrap().digest);
+        digests.push(lab.digest(&module));
     }
     for k in (0..6).chain([0]) {
         let p = plan(&format!("generic.m{k}"), "f", &digests[k], &["a"]);
@@ -396,110 +428,9 @@ fn any_worker_runs_any_function() {
         "import polars as pl\nfrom .helper import VALUE\n\n\ndef f(rows, context):\n    return {\"p0\": pl.DataFrame({\"time\": [context[\"body\"][0]], \"value\": [VALUE]})}\n",
     );
     for (module, value) in [("shapes", 7.0), ("pkg.inner", 8.0)] {
-        let digest = pool.resolve(module, "f").unwrap().digest;
+        let digest = lab.digest(module);
         let p = plan(module, "f", &digest, &["a"]);
         assert_eq!(values(&go(&pool, &p), "a"), vec![value; 2], "{module}");
-    }
-    let stats = pool.stats();
-    assert_eq!(stats.started, 1, "{stats:?}");
-    assert_eq!(stats.modules_sent, 8, "{stats:?}");
-}
-
-#[test]
-fn editing_a_file_changes_nothing_until_reload_and_a_new_plan() {
-    let lab = Lab::new();
-    let files: Vec<PathBuf> = [("pin.a", 1.0), ("pin.b", 2.0), ("pin.c", 3.0)]
-        .iter()
-        .map(|(m, v)| lab.write(m, &constant(*v)))
-        .collect();
-    let warm = lab.pool(|s| s.workers = 1);
-    let fresh = lab.pool(|s| {
-        s.workers = 1;
-        s.max_runs = 1;
-    });
-    let mut old = BTreeMap::new();
-    for (module, file) in ["pin.a", "pin.b", "pin.c"].iter().zip(&files) {
-        let resolved = warm.resolve(module, "f").unwrap();
-        assert_eq!(resolved.digest, sha(file));
-        assert_eq!(
-            resolved.file.canonicalize().unwrap(),
-            file.canonicalize().unwrap()
-        );
-        assert_eq!(fresh.resolve(module, "f").unwrap(), resolved);
-        old.insert(*module, resolved.digest);
-    }
-    let value = |pool: &Pool, module: &str, digest: &str| {
-        values(&go(pool, &plan(module, "f", digest, &["a"])), "a")
-    };
-    assert_eq!(value(&warm, "pin.a", &old["pin.a"]), vec![1.0; 2]);
-    lab.write("pin.a", &constant(10.0));
-    lab.write("pin.b", &constant(20.0));
-    for pool in [&warm, &fresh] {
-        assert_eq!(value(pool, "pin.a", &old["pin.a"]), vec![1.0; 2]);
-        assert_eq!(value(pool, "pin.b", &old["pin.b"]), vec![2.0; 2]);
-    }
-    // The second run was on a worker started after the edit.
-    assert_eq!(fresh.stats().started, 2, "{:?}", fresh.stats());
-    let started = Pool::new(lab.settings()).unwrap();
-    let r = go(&started, &plan("pin.a", "f", &old["pin.a"], &["a"]));
-    let (kind, message) = failed(&r, "a");
-    assert_eq!(kind, FailureKind::Load);
-    assert!(message.contains("has changed"), "{message}");
-
-    let reloaded = warm.reload().unwrap();
-    let new: BTreeMap<String, String> = reloaded
-        .iter()
-        .map(|r| (r.module.clone(), r.new.clone().unwrap()))
-        .collect();
-    assert_eq!(
-        reloaded,
-        ["pin.a", "pin.b"]
-            .iter()
-            .zip(&files)
-            .map(|(m, f)| Reloaded {
-                module: m.to_string(),
-                file: f.clone(),
-                old: old[m].clone(),
-                new: Some(sha(f)),
-            })
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(warm.resolve("pin.a", "f").unwrap().digest, new["pin.a"]);
-    assert_eq!(value(&warm, "pin.a", &old["pin.a"]), vec![1.0; 2]);
-    assert_eq!(value(&warm, "pin.a", &new["pin.a"]), vec![10.0; 2]);
-    assert_eq!(value(&warm, "pin.b", &new["pin.b"]), vec![20.0; 2]);
-    assert_eq!(value(&warm, "pin.a", &old["pin.a"]), vec![1.0; 2]);
-    assert!(
-        warm.stats().retired.get(&Retired::Version) >= Some(&2),
-        "{:?}",
-        warm.stats()
-    );
-    assert_eq!(warm.reload().unwrap(), vec![]);
-
-    std::fs::remove_file(&files[2]).unwrap();
-    let gone = warm.reload().unwrap();
-    assert_eq!(gone.len(), 1);
-    assert_eq!(
-        (gone[0].module.as_str(), gone[0].new.as_ref()),
-        ("pin.c", None)
-    );
-    assert_eq!(value(&warm, "pin.c", &old["pin.c"]), vec![3.0; 2]);
-
-    assert!(matches!(
-        warm.resolve("pin.nonesuch", "f"),
-        Err(Error::Module(_))
-    ));
-    assert!(matches!(warm.resolve("pin.a", "g"), Err(Error::Module(_))));
-    for (module, name) in [("pin.nonesuch", "f"), ("pin.a", "g")] {
-        let digest = if module == "pin.a" {
-            &new["pin.a"]
-        } else {
-            "0"
-        };
-        let r = go(&warm, &plan(module, name, digest, &["a", "b"]));
-        for k in ["a", "b"] {
-            assert_eq!(failed(&r, k).0, FailureKind::Load, "{module}:{name}");
-        }
     }
 }
 
@@ -551,29 +482,6 @@ fn a_source_gives_the_bytes_and_no_file_is_read() {
 }
 
 #[test]
-fn contexts_and_modules_are_sent_once() {
-    let lab = Lab::new();
-    lab.write("cache", &constant(1.0));
-    let pool = lab.pool(|s| s.workers = 1);
-    let digest = pool.resolve("cache", "f").unwrap().digest;
-    let mut p = plan("cache", "f", &digest, &["a", "b"]);
-    go(&pool, &p);
-    go(&pool, &p);
-    assert_eq!(pool.stats().contexts_sent, 1);
-    let a = InstanceId::new("t", "a");
-    p.bindings.remove(&Binding::new(a.clone(), "r0", "s0"));
-    p.bindings
-        .insert(Binding::new(a, "r0", "s0").during(Interval::new(0, 100 * SECOND)));
-    go(&pool, &p);
-    let stats = pool.stats();
-    assert_eq!(
-        (stats.contexts_sent, stats.modules_sent),
-        (2, 1),
-        "{stats:?}"
-    );
-}
-
-#[test]
 fn prints_do_not_corrupt_the_protocol() {
     let lab = Lab::new();
     lab.write(
@@ -602,7 +510,7 @@ def f(rows, context):
         s.max_runs = 1;
         s.max_log_bytes = 2000;
     });
-    let digest = pool.resolve("noisy", "f").unwrap().digest;
+    let digest = lab.digest("noisy");
     let ok = plan("noisy", "f", &digest, &["a"]);
     assert_eq!(values(&go(&pool, &ok), "a"), vec![5.0; 2]);
     let mut p = plan("noisy", "f", &digest, &["a", "b"]);
@@ -638,7 +546,7 @@ fn the_memory_ceiling_holds() {
         s.workers = 1;
         s.memory = Some(2 << 30);
     });
-    let digest = pool.resolve("hungry", "f").unwrap().digest;
+    let digest = lab.digest("hungry");
     let r = go(&pool, &plan("hungry", "f", &digest, &["b"]));
     let (kind, message) = failed(&r, "b");
     assert!(
@@ -653,28 +561,21 @@ fn the_memory_ceiling_holds() {
 fn workers_retire_by_runs_and_age() {
     let lab = Lab::new();
     lab.write("old", &constant(1.0));
-    for (edit, reason) in [
-        (
-            Box::new(|s: &mut Settings| s.max_runs = 2) as Box<dyn Fn(&mut Settings)>,
-            Retired::Runs,
-        ),
-        (
-            Box::new(|s: &mut Settings| s.max_age = Duration::from_nanos(1)),
-            Retired::Age,
-        ),
+    let digest = lab.digest("old");
+    for edit in [
+        Box::new(|s: &mut Settings| s.max_runs = 2) as Box<dyn Fn(&mut Settings)>,
+        Box::new(|s: &mut Settings| s.max_age = Duration::from_nanos(1)),
     ] {
         let pool = lab.pool(|s| {
             s.workers = 1;
             edit(s);
         });
-        let digest = pool.resolve("old", "f").unwrap().digest;
         for _ in 0..4 {
-            go(&pool, &plan("old", "f", &digest, &["a"]));
+            assert_eq!(
+                values(&go(&pool, &plan("old", "f", &digest, &["a"])), "a"),
+                vec![1.0; 2]
+            );
         }
-        let stats = pool.stats();
-        // By age, the workers that read and checked the module retire too.
-        let expected = if reason == Retired::Runs { 2 } else { 6 };
-        assert_eq!(stats.retired.get(&reason), Some(&expected), "{stats:?}");
     }
 }
 
@@ -689,7 +590,7 @@ fn a_run_waits_for_a_worker_and_then_gives_up() {
         s.workers = 1;
         s.queue_wait = Duration::from_millis(200);
     });
-    let digest = pool.resolve("slow", "f").unwrap().digest;
+    let digest = lab.digest("slow");
     let p = plan("slow", "f", &digest, &["a"]);
     std::thread::scope(|scope| {
         let busy = scope.spawn(|| go(&pool, &p));
@@ -710,8 +611,6 @@ fn a_run_waits_for_a_worker_and_then_gives_up() {
         assert!(matches!(run(&pool, &r), Err(Error::Busy(_))));
         assert_eq!(values(&busy.join().unwrap(), "a"), vec![1.0; 2]);
     });
-    let stats = pool.stats();
-    assert_eq!((stats.waiting, stats.wait_timeouts), (0, 1), "{stats:?}");
 }
 
 #[test]
@@ -750,7 +649,7 @@ def f(rows, context):
 "#,
     );
     let pool = lab.pool(|s| s.workers = 2);
-    let digest = pool.resolve("bad", "f").unwrap().digest;
+    let digest = lab.digest("bad");
     for (case, says) in [
         ("extra", "\"zz\", which is not declared"),
         ("missing", "did not return port \"p0\""),
@@ -780,7 +679,7 @@ def f(rows, context):
 fn concurrent_runs_get_the_references_results() {
     let lab = Lab::new();
     let pool = lab.pool(|s| s.workers = 3);
-    let digest = pool.resolve(MODULE, "summary").unwrap().digest;
+    let digest = lab.digest(MODULE);
     std::thread::scope(|scope| {
         for thread in 0..8u32 {
             let (pool, digest) = (&pool, &digest);
@@ -812,7 +711,6 @@ fn concurrent_runs_get_the_references_results() {
             });
         }
     });
-    assert!(pool.stats().started <= 3);
 }
 
 #[test]

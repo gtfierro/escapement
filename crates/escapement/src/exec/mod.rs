@@ -27,7 +27,7 @@ mod wire;
 pub use crate::series::Value;
 pub use context::{Context, InstanceContext};
 pub use isolate::run;
-pub use pool::{Held, Pool, Reloaded, Resolved, Retired, Settings, Source, Sourced, Stats};
+pub use pool::{Held, Pool, Settings, Source, Sourced};
 pub use run::{
     Attempt, Executor, Failure, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult,
     WindowRef,
@@ -48,9 +48,6 @@ pub enum Error {
     /// No worker became free in time.
     #[error("no worker became free within {0:?}")]
     Busy(std::time::Duration),
-    /// A module, or its function, could not be found or loaded.
-    #[error("module: {0}")]
-    Module(String),
 }
 
 /// What this module returns.

@@ -484,14 +484,43 @@ fn python() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+struct OneFile {
+    file: PathBuf,
+    digest: String,
+    bytes: Vec<u8>,
+}
+
+impl escapement::exec::Source for OneFile {
+    fn version(
+        &self,
+        module: &str,
+        digest: &str,
+    ) -> std::result::Result<Option<escapement::exec::Held>, String> {
+        Ok(
+            (module == MODULE && digest == self.digest).then(|| escapement::exec::Held {
+                file: self.file.clone(),
+                package: false,
+                bytes: self.bytes.clone(),
+            }),
+        )
+    }
+}
+
 /// A pool of 4 workers with the Python twin on its path, and its digest.
 fn pool(directory: &Path, python: &Path) -> Result<(Pool, String)> {
-    std::fs::write(directory.join(format!("{MODULE}.py")), PYTHON)?;
+    let file = directory.join(format!("{MODULE}.py"));
+    std::fs::write(&file, PYTHON)?;
+    let bytes = PYTHON.as_bytes().to_vec();
+    let digest = escapement::plan::sha256_hex(&bytes);
     let mut settings = escapement::exec::Settings::new(python);
     settings.path = vec![directory.to_owned()];
+    settings.source = Some(escapement::exec::Sourced(std::sync::Arc::new(OneFile {
+        file,
+        digest: digest.clone(),
+        bytes,
+    })));
     settings.workers = 4;
     let pool = Pool::new(settings)?;
-    let digest = pool.resolve(MODULE, "mean")?.digest;
     Ok((pool, digest))
 }
 

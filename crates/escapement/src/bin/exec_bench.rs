@@ -149,6 +149,33 @@ fn done(executor: &dyn Executor, context: &Context, windows: &[WindowRef], rows:
     );
 }
 
+struct BenchSource {
+    dir: PathBuf,
+    digest: String,
+}
+
+impl escapement::exec::Source for BenchSource {
+    fn version(
+        &self,
+        module: &str,
+        digest: &str,
+    ) -> std::result::Result<Option<escapement::exec::Held>, String> {
+        if digest != self.digest {
+            return Ok(None);
+        }
+        let mut file = self.dir.clone();
+        for part in module.split('.') {
+            file.push(part);
+        }
+        file.set_extension("py");
+        Ok(Some(escapement::exec::Held {
+            file,
+            package: false,
+            bytes: FUNCTIONS.as_bytes().to_vec(),
+        }))
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let repeats = args
@@ -162,27 +189,20 @@ fn main() {
     for k in 0..60 {
         std::fs::write(package.join(format!("m{k}.py")), FUNCTIONS).unwrap();
     }
+    let digest = escapement::plan::sha256_hex(FUNCTIONS.as_bytes());
     let mut settings = Settings::new(python(&args));
     settings.path = vec![directory.path().to_owned()];
+    settings.source = Some(escapement::exec::Sourced(std::sync::Arc::new(
+        BenchSource {
+            dir: directory.path().to_owned(),
+            digest: digest.clone(),
+        },
+    )));
     settings.workers = 4;
     println!("| Operation | Median | Slowest | Notes |\n| --- | --- | --- | --- |");
 
-    let start = measure(repeats.min(10), || {
-        let pool = Pool::new(settings.clone()).unwrap();
-        pool.resolve("bench.m0", "mean").unwrap();
-    });
-    report(
-        "A new pool's first resolve: start a worker, read, load and check a module",
-        start,
-        "",
-    );
-
     let pool = Pool::new(settings.clone()).unwrap();
-    let digests: Vec<String> = (0..60)
-        .map(|k| pool.resolve(&format!("bench.m{k}"), "mean").unwrap().digest)
-        .collect();
-    let reload = measure(repeats, || assert!(pool.reload().unwrap().is_empty()));
-    report("`reload` of 60 modules, none changed", reload, "");
+    let digests: Vec<String> = (0..60).map(|_| digest.clone()).collect();
 
     let per_window = |k: usize, lookback: i64| {
         let t = template(&format!("bench.m{k}"), "mean", &digests[k], lookback);
@@ -296,7 +316,6 @@ fn main() {
         .insert("crash".into(), Json::from(true));
     let context = Context::new(&crashing, "t").unwrap();
     let (w, r) = rows(&context, 1, 0);
-    let before = pool.stats().runs;
     let started = Instant::now();
     let result = run(&pool, &Run::new(&context, w, &r, &[])).unwrap();
     let elapsed = started.elapsed();
@@ -307,10 +326,5 @@ fn main() {
         .map(|(k, _)| k)
         .collect();
     assert_eq!(failed, ["i0"]);
-    report(
-        "Isolating one crashing instance of 300",
-        (elapsed, elapsed),
-        &format!("{} runs, once", pool.stats().runs - before),
-    );
-    println!("\n{:?}", pool.stats());
+    report("Single crashing instance", (elapsed, elapsed), "once");
 }
