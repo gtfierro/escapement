@@ -10,7 +10,7 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -266,7 +266,7 @@ impl NativeEngine {
         })
     }
 
-    #[pyo3(signature = (source, request_id, rows=None, *, deletes=None, catalog_revision=None))]
+    #[pyo3(signature = (source, request_id, rows=None, *, deletes=None))]
     fn write(
         &self,
         py: Python<'_>,
@@ -274,7 +274,6 @@ impl NativeEngine {
         request_id: String,
         rows: Option<&Bound<'_, PyAny>>,
         deletes: Option<Vec<Delete<'_>>>,
-        catalog_revision: Option<String>,
     ) -> PyResult<Receipt> {
         let inner = self.engine()?;
         let deletes = deletes
@@ -291,12 +290,9 @@ impl NativeEngine {
             None => Vec::new(),
         };
         let id = RequestId::new(source, request_id);
-        py.detach(|| match catalog_revision {
-            Some(revision) => inner.write_catalog(id, deletes, rows, revision),
-            None => inner.write(id, deletes, rows),
-        })
-        .map(Into::into)
-        .map_err(error)
+        py.detach(|| inner.write(id, deletes, rows))
+            .map(Into::into)
+            .map_err(error)
     }
 
     fn write_group(
@@ -400,21 +396,12 @@ impl NativeEngine {
         .map_err(error)
     }
 
-    /// A snapshot of an epoch with a lease that prevents it being pruned.
-    #[pyo3(signature = (epoch=None))]
-    fn pinned_snapshot(&self, py: Python<'_>, epoch: Option<u64>) -> PyResult<Snapshot> {
-        let inner = self.engine()?;
-        py.detach(|| inner.pinned_snapshot(epoch))
-            .map(|inner| Snapshot { inner })
-            .map_err(error)
-    }
-
     fn publish_catalog(
         &self,
         py: Python<'_>,
         source: String,
         request_id: String,
-        revision: String,
+        catalog: Vec<u8>,
         text: Option<&str>,
         modules: Vec<Captured>,
     ) -> PyResult<Receipt> {
@@ -432,7 +419,7 @@ impl NativeEngine {
         py.detach(|| {
             let plan = text.map(plan).transpose()?;
             inner
-                .publish_catalog(RequestId::new(source, request_id), revision, plan, modules)
+                .publish_catalog(RequestId::new(source, request_id), catalog, plan, modules)
                 .map(Into::into)
                 .map_err(error)
         })
@@ -542,7 +529,8 @@ impl NativeEngine {
 /// A published epoch to read as of.
 ///
 /// Every read on a snapshot sees its epoch, however many are published
-/// meanwhile, and no read waits for an epoch being built. Times are UTC
+/// meanwhile, and no read waits for an epoch being built. Each snapshot holds
+/// a retention lease on its epoch until it is dropped. Times are UTC
 /// nanoseconds. A `start` or `end` is an integer or a timezone-aware
 /// `datetime`; the start is included, the end excluded, and `None` leaves
 /// that side open.
@@ -575,10 +563,16 @@ impl Snapshot {
         self.inner.applied()
     }
 
-    /// The application's catalog revision published at this epoch, if any.
+    /// The SHA-256 digest of the application catalog published at this epoch, if any.
     #[getter]
     fn catalog_revision(&self, py: Python<'_>) -> PyResult<Option<String>> {
         py.detach(|| self.inner.catalog_revision()).map_err(error)
+    }
+
+    /// The opaque application catalog bytes published at this epoch, if any.
+    fn catalog<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let bytes = py.detach(|| self.inner.catalog()).map_err(error)?;
+        Ok(bytes.map(|b| PyBytes::new(py, &b)))
     }
 
     /// The readings of each named stream in the range.

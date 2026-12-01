@@ -134,7 +134,7 @@ fn plan_added(store: &dyn Store) -> Vec<NewStream> {
 
 fn stop(store: &dyn Store, publish_with: &PublishWith<'_>, before: bool) {
     apply_and_publish(store, &streams(2), &first()).unwrap();
-    store.append(&entries(), &[], 100).unwrap();
+    store.append(&entries(), &[], &[], 100).unwrap();
     let mut changes = Changes::new(1);
     apply(store, &mut changes, &second()).unwrap();
     let (plan, added) = (small_plan(), plan_added(store));
@@ -169,7 +169,7 @@ fn run_child(target: &str, schema: Option<&str>, at: &str) {
 fn check(store: &dyn Store, at: &str) {
     let reference = MemoryStore::new();
     apply_and_publish(&reference, &streams(2), &first()).unwrap();
-    reference.append(&entries(), &[], 100).unwrap();
+    reference.append(&entries(), &[], &[], 100).unwrap();
     if at == "after" {
         let mut changes = Changes::new(1);
         apply(&reference, &mut changes, &second()).unwrap();

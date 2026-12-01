@@ -192,8 +192,8 @@ def test_arrow_round_trip_and_buffer_ownership(tmp_path):
 def test_prune_respects_snapshot_and_reader_leases(tmp_path):
     with Engine.open(tmp_path / "leases.duckdb", batch_rows=1) as engine:
         first = engine.write("probe", "first", rows(("a", 10, 1.0), ("a", 20, 2.0)))
-        initial = engine.snapshot(after=first).epoch
-        snapshot = engine.pinned_snapshot(initial)
+        snapshot = engine.snapshot(after=first)
+        initial = snapshot.epoch
         later = engine.write("probe", "later", rows(("a", 10, 3.0), ("a", 20, 4.0)))
         head = engine.snapshot(after=later).epoch
 
@@ -206,7 +206,7 @@ def test_prune_respects_snapshot_and_reader_leases(tmp_path):
             assert reader.read_next_batch()["number"].to_pylist() == [2.0]
         assert engine.prune(head) == head
         with pytest.raises(Refused, match="retention"):
-            engine.pinned_snapshot(initial)
+            engine.snapshot(initial)
 
 
 def test_grouped_write_has_one_receipt_and_survives_reopen(tmp_path):
@@ -228,24 +228,31 @@ def test_grouped_write_has_one_receipt_and_survives_reopen(tmp_path):
         engine.acknowledge_group("probe", "group", group)
 
 
-def test_catalog_revision_is_published_with_writes_and_survives_restart(tmp_path):
+def test_catalog_payload_is_published_and_survives_restart(tmp_path):
     path = tmp_path / "catalog.duckdb"
+    first_payload = b'{"v":1}'
+    second_payload = b'{"v":2}'
     with Engine.open(path, epoch_requests=1) as engine:
-        admitted = engine.publish_catalog("plant", "one")
+        assert engine.snapshot().catalog() is None
+        assert engine.snapshot().catalog_revision is None
+        admitted = engine.publish_catalog("plant-1", first_payload)
         first = engine.snapshot(after=admitted).epoch
-        values = rows(("a", 10, 1.0))
-        written = engine.write("probe", "first-value", values, catalog_revision="two")
-        epoch = engine.snapshot(after=written).epoch
-        assert engine.snapshot(first).catalog_revision == "one"
-        assert engine.snapshot(epoch).catalog_revision == "two"
-        assert table(engine.snapshot(epoch).read(["a"]))["number"].to_pylist() == [1.0]
-        assert engine.write("probe", "first-value", values).sequence == written.sequence
+        second_admitted = engine.publish_catalog("plant-2", second_payload)
+        second = engine.snapshot(after=second_admitted).epoch
+        assert engine.snapshot(first).catalog() == first_payload
+        assert engine.snapshot(first).catalog_revision == sha256(first_payload).hexdigest()
+        assert engine.snapshot(second).catalog() == second_payload
+        assert engine.snapshot(second).catalog_revision == sha256(second_payload).hexdigest()
+        # Resending the same catalog request returns the first receipt.
+        assert engine.publish_catalog("plant-2", second_payload).sequence == second_admitted.sequence
+        with pytest.raises(Refused):
+            engine.publish_catalog("empty", b"")
 
     with Engine.open(path) as engine:
-        assert engine.snapshot().catalog_revision == "two"
+        assert engine.snapshot().catalog() == second_payload
         ordinary = engine.write("probe", "second-value", rows(("a", 20, 2.0)))
-        assert engine.snapshot(after=ordinary).catalog_revision == "two"
-        assert engine.snapshot(first).catalog_revision == "one"
+        assert engine.snapshot(after=ordinary).catalog() == second_payload
+        assert engine.snapshot(first).catalog() == first_payload
 
 
 def test_minute_mean_alarm_late_correction_and_feeds(tmp_path):
@@ -344,9 +351,11 @@ def test_time_bounds_and_arrow_validation(tmp_path):
                                deletes=[("a", None, epoch + timedelta(microseconds=1))])
         final = engine.snapshot(after=deleted)
         assert table(final.read(["a"]))["number"].to_pylist() == [11.0]
+        old_epoch = snapshot.epoch
+        del snapshot
         assert engine.prune(final.epoch) == final.epoch
         with pytest.raises(Refused, match="retention"):
-            snapshot.read(["a"])
+            engine.snapshot(old_epoch)
 
 
 def test_concurrent_writers_share_admission(tmp_path):
@@ -519,7 +528,7 @@ def test_close_without_draining_wakes_a_waiter_and_keeps_the_request(tmp_path):
         assert table(later.read(["out"]))["number"].to_pylist() == [1.0, 2.0]
 
 
-@pytest.mark.parametrize("entrypoint", ["activate_modules", "publish_catalog"])
+@pytest.mark.parametrize("entrypoint", ["activate", "publish_catalog"])
 def test_activation_captures_inline_module_bytes(tmp_path, entrypoint):
     file = "<generated>"
     code = f"assert __file__ == {file!r}\n{FUNCTIONS}".encode()
@@ -529,10 +538,10 @@ def test_activation_captures_inline_module_bytes(tmp_path, entrypoint):
     module = (name, digest, file, False, code)
     with Engine.open(tmp_path / "inline.duckdb", module_paths=[]) as engine:
         engine.snapshot(after=engine.write("src", "seed", rows(("probe", 10, 21.0))))
-        if entrypoint == "activate_modules":
-            receipt = engine.activate_modules("plan", plan, [module])
+        if entrypoint == "activate":
+            receipt = engine.activate("plan", plan, modules=[module])
         else:
-            receipt = engine.publish_catalog("plan", "one", plan, modules=[module])
+            receipt = engine.publish_catalog("plan", b'{"v":1}', plan, modules=[module])
         assert value(engine.snapshot(after=receipt), "mean") == 21.0
     with Engine.open(tmp_path / "inline.duckdb", module_paths=[]) as engine:
         reading = engine.write("src", "correct", rows(("probe", 10, 25.0)))
@@ -600,7 +609,7 @@ def test_history_epochs_prune_as_epochs_publish_and_spare_pins(tmp_path):
 
         first = publish(1)
         eventually(lambda: engine.status()["retention"] == first)
-        pinned = engine.pinned_snapshot()
+        pinned = engine.snapshot()
         for n in (2, 3):
             publish(n)
         assert engine.status()["retention"] == first

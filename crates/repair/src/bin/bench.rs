@@ -471,9 +471,10 @@ impl Store for Counting<'_> {
         &self,
         entries: &[escapement_series::Entry],
         modules: &[escapement_series::Module],
+        catalogs: &[escapement_series::Catalog],
         keep: u64,
     ) -> R<u64> {
-        self.inner.append(entries, modules, keep)
+        self.inner.append(entries, modules, catalogs, keep)
     }
     fn pending(&self, after: u64, limit: usize) -> R<Vec<(u64, escapement_series::Request)>> {
         self.inner.pending(after, limit)
@@ -489,6 +490,9 @@ impl Store for Counting<'_> {
     }
     fn module(&self, module: &str, digest: &str) -> R<Option<escapement_series::Module>> {
         self.inner.module(module, digest)
+    }
+    fn catalog(&self, digest: &str) -> R<Option<Vec<u8>>> {
+        self.inner.catalog(digest)
     }
 }
 

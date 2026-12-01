@@ -374,7 +374,7 @@ impl Snapshot {
     /// as the stream has, up to the limit, however many of the other kind
     /// lie between them.
     pub fn read(&self, read: &Read) -> Result<Batches> {
-        let lease = Leases::acquire(&self.leases, &*self.store, Some(self.epoch))?;
+        let lease = Arc::clone(&self.lease);
         self.readable()?;
         let streams = self.known(read.streams)?;
         let interval = read.range.interval();

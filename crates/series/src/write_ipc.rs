@@ -19,10 +19,11 @@ fn schema() -> Schema {
     ])
 }
 
-/// Build the five Arrow columns once so a catalog-tagged write can serialize
-/// both the stored payload and the revision-free retry digest without
-/// rebuilding or re-validating every row.
-fn build_columns(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Vec<ArrayRef>> {
+/// Encode a write request as an Arrow IPC stream and compute its retry digest.
+pub(super) fn encode_with_digest(
+    deletes: &[(String, Interval)],
+    rows: &[Row],
+) -> Result<(Vec<u8>, String)> {
     let len = deletes.len() + rows.len();
     let mut stream = StringBuilder::new();
     let mut time = Int64Builder::with_capacity(len);
@@ -50,63 +51,26 @@ fn build_columns(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Vec<Arr
         number.append_option(numeric);
         text.append_option(value.and_then(Value::as_text));
     }
-    Ok(vec![
+    let schema = Arc::new(schema());
+    let columns: Vec<ArrayRef> = vec![
         Arc::new(stream.finish()),
         Arc::new(time.finish()),
         Arc::new(end.finish()),
         Arc::new(number.finish()),
         Arc::new(text.finish()),
-    ])
-}
-
-fn write_stream(columns: Vec<ArrayRef>, revision: Option<&str>) -> Result<Vec<u8>> {
-    let mut schema = schema();
-    if let Some(revision) = revision {
-        schema.metadata.insert("catalog_revision", revision);
-    }
-    let schema = Arc::new(schema);
+    ];
     let batch = RecordBatch::try_new(schema.clone(), columns).map_err(Error::backend)?;
     let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(Error::backend)?;
     writer.write(&batch).map_err(Error::backend)?;
-    writer.into_inner().map_err(Error::backend)
-}
-
-/// Encode a write request as an Arrow IPC stream and compute its retry digest.
-/// For catalog writes the payload carries `catalog_revision` while the retry
-/// digest hashes the revision-free stream so retries remain idempotent after
-/// the catalog advances.
-pub(super) fn encode_with_digest(
-    deletes: &[(String, Interval)],
-    rows: &[Row],
-    revision: Option<&str>,
-) -> Result<(Vec<u8>, String)> {
-    let columns = build_columns(deletes, rows)?;
-    match revision {
-        Some(rev) => {
-            let payload = write_stream(columns.clone(), Some(rev))?;
-            let retry_bytes = write_stream(columns, None)?;
-            Ok((payload, sha256_hex(&retry_bytes)))
-        }
-        None => {
-            let payload = write_stream(columns, None)?;
-            let digest = sha256_hex(&payload);
-            Ok((payload, digest))
-        }
-    }
+    let payload = writer.into_inner().map_err(Error::backend)?;
+    let digest = sha256_hex(&payload);
+    Ok((payload, digest))
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Request> {
     let malformed = || Error::Invalid("a pending Arrow write is malformed".into());
     let mut reader = StreamReader::try_new(bytes, None).map_err(Error::backend)?;
-    let actual = reader.schema();
-    let mut expected = schema();
-    let revision = actual.metadata().get("catalog_revision").cloned();
-    if let Some(revision) = &revision {
-        expected
-            .metadata
-            .insert("catalog_revision", revision.as_str());
-    }
-    if actual.as_ref() != &expected {
+    if reader.schema().as_ref() != &schema() {
         return Err(malformed());
     }
     let batch = reader
@@ -146,12 +110,5 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Request> {
             value,
         });
     }
-    Ok(match revision {
-        Some(revision) => Request::WriteCatalog {
-            deletes,
-            rows,
-            revision,
-        },
-        None => Request::Write { deletes, rows },
-    })
+    Ok(Request::Write { deletes, rows })
 }

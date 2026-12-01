@@ -254,9 +254,7 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
     let rows_batch = batch(vec![
         (
             "window",
-            Arc::new(UInt32Array::from_iter_values(
-                rows.iter().map(|(n, _)| *n),
-            )),
+            Arc::new(UInt32Array::from_iter_values(rows.iter().map(|(n, _)| *n))),
         ),
         (
             "role",

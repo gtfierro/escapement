@@ -20,11 +20,11 @@ use escapement_series::batch::{
 };
 use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
-    Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Key,
-    Module, NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId,
-    Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value, check_feed,
-    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
-    check_stage, check_through, check_versions, intervals_text, unstaged,
+    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet,
+    Key, Module, NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request,
+    RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, Value,
+    check_feed, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
+    check_records, check_stage, check_through, check_versions, intervals_text, unstaged,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -156,6 +156,8 @@ fn tables(timescale: bool, options: &Options) -> String {
          CREATE TABLE modules (module TEXT COLLATE \"C\" NOT NULL, digest TEXT NOT NULL,
                                file TEXT NOT NULL, package BOOLEAN NOT NULL,
                                bytes BYTEA NOT NULL, PRIMARY KEY (module, digest));
+         -- Opaque application catalog payloads, content-addressed by digest.
+         CREATE TABLE catalogs (digest TEXT PRIMARY KEY, bytes BYTEA NOT NULL);
          -- The plan, each row with the epoch that added it and the one that
          -- ended it. JSON, not JSONB: JSONB rewrites numbers.
          CREATE TABLE templates (id TEXT COLLATE \"C\" NOT NULL, definition JSON NOT NULL,
@@ -1133,10 +1135,7 @@ fn identities_in(
     let mut found: HashMap<(String, String), (Sequence, String)> =
         HashMap::with_capacity(rows.len());
     for r in rows {
-        found.insert(
-            (r.get(0), r.get(1)),
-            (epoch_of(r.get(2))?, r.get(3)),
-        );
+        found.insert((r.get(0), r.get(1)), (epoch_of(r.get(2))?, r.get(3)));
     }
     Ok(ids
         .iter()
@@ -1576,7 +1575,13 @@ impl Store for PostgresStore {
         identities_in(self.reader()?.client(), ids)
     }
 
-    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[Catalog],
+        keep: u64,
+    ) -> Result<Sequence> {
         let mut client = lock(&self.logger);
         let mut tx = client.transaction().map_err(Error::backend)?;
         // Taken first, so that two appends cannot number from one point.
@@ -1613,6 +1618,13 @@ impl Store for PostgresStore {
             tx.execute(
                 "INSERT INTO modules VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
                 &[&m.module, &m.digest, &m.file, &m.package, &m.bytes],
+            )
+            .map_err(Error::backend)?;
+        }
+        for c in catalogs {
+            tx.execute(
+                "INSERT INTO catalogs VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                &[&c.digest, &c.bytes],
             )
             .map_err(Error::backend)?;
         }
@@ -1723,6 +1735,15 @@ impl Store for PostgresStore {
             package: r.get(1),
             bytes: r.get(2),
         }))
+    }
+
+    fn catalog(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        let found = self
+            .reader()?
+            .client()
+            .query_opt("SELECT bytes FROM catalogs WHERE digest = $1", &[&digest])
+            .map_err(Error::backend)?;
+        Ok(found.map(|r| r.get(0)))
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

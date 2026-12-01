@@ -654,9 +654,8 @@ impl<'a> Prepared<'a> {
         let bindings = &instance.bindings;
         let lo = bindings
             .partition_point(|b| (b.role.as_str(), b.stream.as_str()) < (&row.role, &row.stream));
-        let hi = lo
-            + bindings[lo..]
-                .partition_point(|b| b.role == row.role && b.stream == row.stream);
+        let hi =
+            lo + bindings[lo..].partition_point(|b| b.role == row.role && b.stream == row.stream);
         let slice = &bindings[lo..hi];
         if slice.is_empty() {
             return Err(invalid(format!(

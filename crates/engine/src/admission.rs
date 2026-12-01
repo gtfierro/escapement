@@ -12,7 +12,8 @@
 use crate::{Error, Receipt, Result, Shared};
 use escapement_plan::{Plan, sha256_hex};
 use escapement_series::{
-    Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind, plan_streams,
+    Catalog, Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind,
+    plan_streams,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -39,6 +40,7 @@ struct Waiting {
     entry: Entry,
     bytes: usize,
     modules: Vec<Module>,
+    catalog: Option<Catalog>,
 }
 
 type Answers = Vec<(u64, Result<Receipt>)>;
@@ -83,7 +85,7 @@ impl Book {
         given: &[Module],
     ) -> std::result::Result<Vec<Module>, String> {
         match request {
-            Request::Write { rows, .. } | Request::WriteCatalog { rows, .. } => {
+            Request::Write { rows, .. } => {
                 for stream in request.streams_written() {
                     if self.kinds.get(stream) == Some(&StreamKind::Derived) {
                         return Err(format!(
@@ -235,12 +237,17 @@ impl Shared {
         state.closing = Some(state.closing.unwrap_or(true) && drain);
     }
 
-    /// Admits `request` under `id`, with the module bytes an activation
-    /// needs: its receipt once it is durable.
-    pub fn submit(&self, id: RequestId, request: Request, modules: Vec<Module>) -> Result<Receipt> {
+    /// Admits `request` under `id`, with the module and catalog bytes an
+    /// activation needs: its receipt once it is durable.
+    pub fn submit(
+        &self,
+        id: RequestId,
+        request: Request,
+        modules: Vec<Module>,
+        catalog: Option<Catalog>,
+    ) -> Result<Receipt> {
         let settings = &self.settings;
-        if let Request::Write { deletes, rows } | Request::WriteCatalog { deletes, rows, .. } =
-            &request
+        if let Request::Write { deletes, rows } = &request
             && deletes.len() + rows.len() > settings.max_request_rows
         {
             return Err(Error::Refused(format!(
@@ -251,11 +258,16 @@ impl Shared {
         }
         // Apply the size limit and calculate the retry digest on the stored format.
         let entry = Entry::new(id, request).map_err(|e| Error::Refused(e.to_string()))?;
-        self.submit_entry(entry, modules)
+        self.submit_entry(entry, modules, catalog)
     }
 
     /// Enforce the byte bounds and queue a request with its durable encoding.
-    pub(crate) fn submit_entry(&self, entry: Entry, modules: Vec<Module>) -> Result<Receipt> {
+    pub(crate) fn submit_entry(
+        &self,
+        entry: Entry,
+        modules: Vec<Module>,
+        catalog: Option<Catalog>,
+    ) -> Result<Receipt> {
         let settings = &self.settings;
         let size = entry.payload().len();
         if size > settings.max_request_bytes {
@@ -264,7 +276,9 @@ impl Shared {
                 size, settings.max_request_bytes
             )));
         }
-        let bytes = size + modules.iter().map(|m| m.bytes.len()).sum::<usize>();
+        let bytes = size
+            + modules.iter().map(|m| m.bytes.len()).sum::<usize>()
+            + catalog.as_ref().map_or(0, |c| c.bytes.len());
         let ticket = {
             let mut queue = self.admission.queue();
             let ticket = queue.next;
@@ -274,6 +288,7 @@ impl Shared {
                 entry,
                 bytes,
                 modules,
+                catalog,
             });
             ticket
         };
@@ -355,6 +370,8 @@ impl Shared {
         let mut fresh: BTreeMap<RequestId, usize> = BTreeMap::new();
         let mut entries: Vec<Entry> = Vec::new();
         let mut modules: Vec<Module> = Vec::new();
+        let mut catalogs: Vec<Catalog> = Vec::new();
+        let mut seen_catalogs: BTreeSet<String> = BTreeSet::new();
         // Tickets answered by the append: the index of their entry.
         let mut by_append: Vec<(u64, usize)> = Vec::new();
         for (w, known) in group.into_iter().zip(known) {
@@ -383,9 +400,26 @@ impl Shared {
                 answers.push((w.ticket, Err(Error::Capacity { pending })));
                 continue;
             }
+            let catalog_to_store = match w.catalog {
+                Some(catalog) if !seen_catalogs.contains(&catalog.digest) => {
+                    match store.catalog(&catalog.digest) {
+                        Ok(None) => Some(catalog),
+                        Ok(Some(_)) => None,
+                        Err(error) => {
+                            answers.push((w.ticket, Err(Error::from(error))));
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
             let loads = self.executors.loads_modules;
             match book.settle(store, loads, w.entry.request(), &w.modules) {
                 Ok(stored) => {
+                    if let Some(catalog) = catalog_to_store {
+                        seen_catalogs.insert(catalog.digest.clone());
+                        catalogs.push(catalog);
+                    }
                     modules.extend(stored);
                     fresh.insert(w.entry.id().clone(), entries.len());
                     by_append.push((w.ticket, entries.len()));
@@ -397,7 +431,7 @@ impl Shared {
         if entries.is_empty() {
             return answers;
         }
-        match store.append(&entries, &modules, self.settings.identities) {
+        match store.append(&entries, &modules, &catalogs, self.settings.identities) {
             Ok(last) => {
                 let first = last + 1 - entries.len() as u64;
                 answers.extend(by_append.into_iter().map(|(ticket, index)| {

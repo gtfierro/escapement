@@ -70,7 +70,7 @@ fn history_epochs_keeps_the_last_epochs_on_postgres() {
 fn pins_and_open_reads_hold_retention_until_released() {
     let engine = Backend::memory().engine(keeping(1, true));
     publish(&engine, 1);
-    let pinned = engine.pinned_snapshot(None).unwrap();
+    let pinned = engine.snapshot();
     let reading = engine
         .snapshot_at(publish(&engine, 2))
         .unwrap()

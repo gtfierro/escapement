@@ -31,12 +31,12 @@ fn failed_prune_preserves_snapshots_and_allows_a_retry() {
     assert!(engine.prune(head).is_err());
     assert_eq!(numbers_of(&first, "a"), [(10, 1.0)]);
     assert_eq!(engine.status().retention, store.retention().unwrap());
-    let pinned = engine.pinned_snapshot(Some(first.epoch())).unwrap();
-    assert_eq!(engine.prune(head).unwrap(), first.epoch());
-    drop(pinned);
+    let first_epoch = first.epoch();
+    assert_eq!(engine.prune(head).unwrap(), first_epoch);
+    drop(first);
 
     assert_eq!(engine.prune(head).unwrap(), head);
-    assert!(engine.snapshot_at(first.epoch()).is_err());
+    assert!(engine.snapshot_at(first_epoch).is_err());
 }
 
 #[test]

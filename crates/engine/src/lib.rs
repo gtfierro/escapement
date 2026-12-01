@@ -55,7 +55,8 @@ pub use query::{
 };
 
 use escapement_exec::{Executor, Held, Pool, Source, Sourced};
-use escapement_series::{Request, Store};
+use escapement_plan::sha256_hex;
+use escapement_series::{Catalog, Request, Store};
 use leases::{Lease, Leases};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -224,7 +225,8 @@ impl Status {
     }
 }
 
-/// A published epoch to read as of.
+/// A published epoch to read as of. Holds a retention lease on its epoch
+/// until it and its clones are dropped.
 #[derive(Clone)]
 pub struct Snapshot {
     epoch: Epoch,
@@ -232,7 +234,7 @@ pub struct Snapshot {
     store: Arc<dyn Store>,
     batch_rows: usize,
     leases: Arc<Mutex<Leases>>,
-    lease: Option<Arc<Lease>>,
+    lease: Arc<Lease>,
 }
 
 impl Snapshot {
@@ -252,21 +254,22 @@ impl Snapshot {
         Ok(self.store.plan(self.epoch)?)
     }
 
-    /// The application's opaque catalog revision active at this epoch.
+    /// The SHA-256 digest of the application catalog active at this epoch, if any.
     pub fn catalog_revision(&self) -> Result<Option<String>> {
         catalog_revision(&*self.store, self.epoch)
     }
 
-    /// Holds the epoch against pruning until this handle and its clones go away.
-    pub fn pin(mut self) -> Result<Self> {
-        if self.lease.is_none() {
-            self.lease = Some(Leases::acquire(
-                &self.leases,
-                &*self.store,
-                Some(self.epoch),
-            )?);
-        }
-        Ok(self)
+    /// The opaque application catalog payload active at this epoch, if any.
+    pub fn catalog(&self) -> Result<Option<Vec<u8>>> {
+        let Some(revision) = catalog_revision(&*self.store, self.epoch)? else {
+            return Ok(None);
+        };
+        let bytes = self.store.catalog(&revision)?.ok_or_else(|| {
+            Error::Fault(format!(
+                "catalog payload for revision {revision} is missing"
+            ))
+        })?;
+        Ok(Some(bytes))
     }
 }
 
@@ -520,31 +523,7 @@ impl Engine {
         rows: Vec<Row>,
     ) -> Result<Receipt> {
         self.shared
-            .submit(id, Request::Write { deletes, rows }, Vec::new())
-    }
-
-    /// Admits a write and publishes it with the catalog revision interpreting it.
-    pub fn write_catalog(
-        &self,
-        id: RequestId,
-        deletes: Vec<(String, Interval)>,
-        rows: Vec<Row>,
-        revision: String,
-    ) -> Result<Receipt> {
-        if revision.is_empty() {
-            return Err(Error::Refused(
-                "a catalog revision must not be empty".into(),
-            ));
-        }
-        self.shared.submit(
-            id,
-            Request::WriteCatalog {
-                deletes,
-                rows,
-                revision,
-            },
-            Vec::new(),
-        )
+            .submit(id, Request::Write { deletes, rows }, Vec::new(), None)
     }
 
     /// Admits a bounded batch as one request. Its identity is kept until acknowledged.
@@ -556,7 +535,7 @@ impl Engine {
         }
         let entry = escapement_series::Entry::grouped_write(id, Vec::new(), rows)
             .map_err(|error| Error::Refused(error.to_string()))?;
-        self.shared.submit_entry(entry, Vec::new())
+        self.shared.submit_entry(entry, Vec::new(), None)
     }
 
     /// Releases extended retry protection after the caller durably finalizes a group.
@@ -567,24 +546,36 @@ impl Engine {
     /// Admits an activation of `plan`, with the bytes of the modules it
     /// names that the store does not hold.
     pub fn activate(&self, id: RequestId, plan: Plan, modules: Vec<Module>) -> Result<Receipt> {
-        self.shared.submit(id, Request::Activate(plan), modules)
+        self.shared
+            .submit(id, Request::Activate(plan), modules, None)
     }
 
-    /// Publishes a catalog revision at an epoch boundary, with an optional new plan.
+    /// Publishes an opaque application catalog payload at an epoch boundary,
+    /// optionally beside a new plan. The catalog is content-addressed by its
+    /// SHA-256 digest and stored durably in the engine's store.
     pub fn publish_catalog(
         &self,
         id: RequestId,
-        revision: String,
+        catalog: Vec<u8>,
         plan: Option<Plan>,
         modules: Vec<Module>,
     ) -> Result<Receipt> {
-        if revision.is_empty() {
-            return Err(Error::Refused(
-                "a catalog revision must not be empty".into(),
-            ));
+        if catalog.is_empty() {
+            return Err(Error::Refused("a catalog must not be empty".into()));
         }
-        self.shared
-            .submit(id, Request::Catalog { revision, plan }, modules)
+        let digest = sha256_hex(&catalog);
+        self.shared.submit(
+            id,
+            Request::Catalog {
+                revision: digest.clone(),
+                plan,
+            },
+            modules,
+            Some(Catalog {
+                digest,
+                bytes: catalog,
+            }),
+        )
     }
 
     /// Names and digests of the plan's module versions absent from storage.
@@ -601,45 +592,32 @@ impl Engine {
     /// Admits a retry of failed instances, or of every one when empty.
     pub fn retry(&self, id: RequestId, instances: BTreeSet<InstanceId>) -> Result<Receipt> {
         self.shared
-            .submit(id, Request::Retry(instances), Vec::new())
+            .submit(id, Request::Retry(instances), Vec::new(), None)
     }
 
-    /// The latest published epoch.
+    /// The latest published epoch, pinned against pruning until dropped.
     pub fn snapshot(&self) -> Snapshot {
-        // Read together: the driver sets both at once.
-        let (published, applied) = {
-            let status = &self.shared.state().status;
-            (status.published, status.applied)
-        };
-        self.snapshot_of(published, applied)
-    }
-
-    /// A snapshot with a retention lease. Without an epoch, pins the latest one.
-    pub fn pinned_snapshot(&self, epoch: Option<Epoch>) -> Result<Snapshot> {
-        if let Some(epoch) = epoch {
-            return self.snapshot_at(epoch)?.pin();
-        }
-        // Holding state until the lease is registered prevents prune from
-        // advancing beyond the epoch chosen here.
+        // Holding state while pinning prevents prune from advancing past this epoch.
         let state = self.shared.state();
-        self.snapshot_of(state.status.published, state.status.applied)
-            .pin()
+        let (published, applied) = (state.status.published, state.status.applied);
+        let lease = Leases::pin(&self.shared.leases, published);
+        self.snapshot_of(published, applied, lease)
     }
 
-    /// Epoch `epoch`, refused if it is not published or is before the
-    /// retention point.
+    /// Epoch `epoch`, pinned against pruning until dropped; refused if it is
+    /// not published or is before the retention point.
     pub fn snapshot_at(&self, epoch: Epoch) -> Result<Snapshot> {
-        let (published, retention) = {
-            let status = &self.shared.state().status;
-            (status.published, status.retention)
+        let lease = {
+            let state = self.shared.state();
+            escapement_series::check_read(epoch, state.status.published, state.status.retention)?;
+            Leases::pin(&self.shared.leases, epoch)
         };
-        escapement_series::check_read(epoch, published, retention)?;
         let applied = self.shared.store.applied_at(epoch)?;
-        Ok(self.snapshot_of(epoch, applied))
+        Ok(self.snapshot_of(epoch, applied, lease))
     }
 
     /// The first epoch that applies `receipt`'s request, waiting up to
-    /// `timeout` for it.
+    /// `timeout` for it, pinned against pruning until dropped.
     pub fn snapshot_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
         let seq = receipt.sequence;
         if seq == 0 || seq > self.shared.state().status.accepted {
@@ -659,21 +637,25 @@ impl Engine {
             }
             return Err(Error::Timeout);
         }
+        // Hold the current retention floor across the epoch lookup so pruning
+        // cannot overtake the epoch we are about to pin.
+        let hold = Leases::pin(&self.shared.leases, state.status.retention);
         drop(state);
         let epoch = self.shared.store.epochs_of(&[receipt.sequence])?[0]
             .ok_or_else(|| Error::Fault(format!("request {} has no epoch", receipt.sequence)))?;
-        let applied = self.shared.store.applied_at(epoch)?;
-        Ok(self.snapshot_of(epoch, applied))
+        let snapshot = self.snapshot_at(epoch)?;
+        drop(hold);
+        Ok(snapshot)
     }
 
-    fn snapshot_of(&self, epoch: Epoch, applied: Sequence) -> Snapshot {
+    fn snapshot_of(&self, epoch: Epoch, applied: Sequence, lease: Arc<Lease>) -> Snapshot {
         Snapshot {
             epoch,
             applied,
             store: self.shared.store.clone(),
             batch_rows: self.shared.settings.batch_rows,
             leases: Arc::clone(&self.shared.leases),
-            lease: None,
+            lease,
         }
     }
 

@@ -50,7 +50,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this crate reads and writes.
-pub const LAYOUT: i32 = 6;
+pub const LAYOUT: i32 = 7;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -487,10 +487,7 @@ fn limit(rows: usize) -> i64 {
 }
 
 /// Check `entries` against the identities already held by the store in O(n).
-fn check_append_identities(
-    entries: &[Entry],
-    held: &[Option<(Sequence, String)>],
-) -> Result<()> {
+fn check_append_identities(entries: &[Entry], held: &[Option<(Sequence, String)>]) -> Result<()> {
     let existing: HashSet<&RequestId> = entries
         .iter()
         .zip(held)

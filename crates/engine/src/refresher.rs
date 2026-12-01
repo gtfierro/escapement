@@ -139,7 +139,7 @@ pub(crate) fn refresh_once(shared: &Shared) -> Result<Option<Receipt>> {
         shared.changed.notify_all();
         let identity = RequestId::new(SOURCE, format!("{id} at {published} after {accepted}"));
         return shared
-            .submit(identity, Request::Refresh(request), Vec::new())
+            .submit(identity, Request::Refresh(request), Vec::new(), None)
             .map(Some);
     }
 }

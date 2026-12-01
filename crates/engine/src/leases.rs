@@ -15,6 +15,17 @@ impl Leases {
         leases.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Registers a lease on `epoch` that the caller has already verified
+    /// against retention while holding `Shared::state`.
+    pub(crate) fn pin(leases: &Arc<Mutex<Self>>, epoch: Epoch) -> Arc<Lease> {
+        let mut registry = Self::lock(leases);
+        *registry.epochs.entry(epoch).or_default() += 1;
+        Arc::new(Lease {
+            epoch,
+            registry: Arc::clone(leases),
+        })
+    }
+
     /// Registers a lease against the store's committed retention point.
     /// Without an epoch, holds all history the store still has.
     pub(crate) fn acquire(

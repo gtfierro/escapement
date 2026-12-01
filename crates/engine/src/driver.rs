@@ -100,7 +100,7 @@ fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
                 }
                 break;
             }
-            Request::Activate(_) | Request::Catalog { .. } | Request::WriteCatalog { .. } => {
+            Request::Activate(_) | Request::Catalog { .. } => {
                 taken.push((seq, request));
                 break;
             }
@@ -136,10 +136,7 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence, Option<
     let mut refresh = None;
     for (_, request) in &taken {
         match request {
-            Request::Write { deletes, rows } | Request::WriteCatalog { deletes, rows, .. } => {
-                if let Request::WriteCatalog { revision, .. } = request {
-                    catalog = Some(revision.clone());
-                }
+            Request::Write { deletes, rows } => {
                 // A delete of a stream that does not exist deletes nothing.
                 for (stream, interval) in deletes {
                     if let Some(&stream) = ids.get(stream.as_str()) {

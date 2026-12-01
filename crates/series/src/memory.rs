@@ -6,7 +6,8 @@ use crate::batch::{
 };
 use crate::error::{Error, Result};
 use crate::log::{
-    Entry, EpochRecord, Module, Request, RequestId, Sequence, check_append, check_through, epoch_of,
+    Catalog, Entry, EpochRecord, Module, Request, RequestId, Sequence, check_append, check_through,
+    epoch_of,
 };
 use crate::maintenance::{
     Record, RecordChanges, Records, Staging, check_records, check_stage, unstaged,
@@ -196,6 +197,7 @@ struct Log {
     /// Every epoch's record, in order.
     epochs: Vec<EpochRecord>,
     modules: BTreeMap<(String, String), Module>,
+    catalogs: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -669,7 +671,13 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[Catalog],
+        keep: u64,
+    ) -> Result<Sequence> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let log = &mut inner.log;
         check_append(entries, |id| log.requests.values().any(|l| l.id == *id))?;
@@ -689,6 +697,11 @@ impl Store for MemoryStore {
             log.modules
                 .entry((m.module.clone(), m.digest.clone()))
                 .or_insert_with(|| m.clone());
+        }
+        for c in catalogs {
+            log.catalogs
+                .entry(c.digest.clone())
+                .or_insert_with(|| c.bytes.clone());
         }
         let (accepted, applied) = (log.accepted, log.applied);
         log.requests
@@ -760,6 +773,10 @@ impl Store for MemoryStore {
             .modules
             .get(&(module.to_owned(), digest.to_owned()))
             .cloned())
+    }
+
+    fn catalog(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.read().log.catalogs.get(digest).cloned())
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {

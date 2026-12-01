@@ -55,14 +55,14 @@ Open the store at `target` and start the epoch driver and refresher.
   asynchronous instance.
 - `history_epochs`: keep the last this many published epochs
   readable. As each epoch publishes, the driver prunes the history
-  before them, as `prune` would, never past an epoch a pinned
+  before them, as `prune` would, never past an epoch a live
   snapshot, an unfinished read or a refresh still needs. `None`
   keeps every epoch until `prune` is called.
 
 ### `Engine.write`
 
 ```python
-Engine.write(source, request_id, rows=None, *, deletes=None, catalog_revision=None)
+Engine.write(source, request_id, rows=None, *, deletes=None)
 ```
 
 Admit a write, and return its `Receipt`.
@@ -78,10 +78,6 @@ first time is created.
 the same contents returns the first receipt, and with other contents
 raises `Refused`, for as long as the store keeps the identity: at
 least the 100,000 most recent requests.
-
-If given, `catalog_revision` is an opaque application metadata
-identifier published with the write. A retry retains the original
-revision.
 
 ### `Engine.write_group`
 
@@ -105,31 +101,19 @@ Release a finalized write group's retry identity for normal compaction.
 ### `Engine.activate`
 
 ```python
-Engine.activate(request_id, plan, *, source='admin')
+Engine.activate(request_id, plan, *, source='admin', modules=())
 ```
 
 Admit an activation of `plan`, and return its `Receipt`.
 
 `plan` is plan JSON, as a dictionary or text, with `templates`,
-`instances` and `bindings`. Each module a template names is found on
-`module_paths`, checked against the template's digest, and its source
-saved in the store, so workers run that source even if the file
-changes later. The epoch that applies the activation evaluates what
-the plan changes, and publishes it with the new plan.
-
-### `Engine.activate_modules`
-
-```python
-Engine.activate_modules(request_id, plan, modules, *, source='admin')
-```
-
-Admit a plan with durable module bytes supplied by its compiler.
-
-Each module is a tuple of its name, digest, file name, package flag,
-and Python source bytes. The file name is used for `__file__` and
-tracebacks and can be a virtual label. Missing modules can still be
-captured from the module paths. The engine verifies each digest before
-admission.
+`instances` and `bindings`. Each module a template names is taken
+from `modules` (tuples of name, digest, file name, package flag, and
+Python source bytes) or else found on `module_paths`, checked
+against the template's digest, and its source saved in the store, so
+workers run that source even if the file changes later. The epoch
+that applies the activation evaluates what the plan changes, and
+publishes it with the new plan.
 
 ### `Engine.retry`
 
@@ -151,25 +135,22 @@ Engine.snapshot(epoch=None, *, after=None, timeout=30.0)
 A snapshot of the latest epoch, of epoch `epoch`, or of the epoch
 that applies the request of receipt `after`.
 
-With `after`, waits up to `timeout` seconds for that epoch, raising
-`Timeout` if it is not published by then. An epoch not yet published
-raises `NotFound`; one before the retention point raises `Refused`.
-
-### `Engine.pinned_snapshot`
-
-```python
-Engine.pinned_snapshot(epoch=None)
-```
-
-Hold a snapshot's epoch against pruning until it is released.
+The snapshot holds a retention lease on its epoch until it is
+dropped. With `after`, waits up to `timeout` seconds for that epoch,
+raising `Timeout` if it is not published by then. An epoch not yet
+published raises `NotFound`; one before the retention point raises
+`Refused`.
 
 ### `Engine.publish_catalog`
 
 ```python
-Engine.publish_catalog(request_id, revision, plan=None, *, source='admin', modules=())
+Engine.publish_catalog(request_id, catalog, plan=None, *, source='admin', modules=())
 ```
 
-Publish a durable application catalog identifier, optionally beside a new plan.
+Publish durable opaque application catalog bytes, optionally beside a new plan.
+
+`catalog` is non-empty `bytes`, stored content-addressed by its
+SHA-256 digest and readable from `Snapshot.catalog()`.
 
 ### `Engine.preview`
 
@@ -246,7 +227,7 @@ Delete the versions that ended at or before epoch `before`.
 
 The retention point moves to `before`, or to an earlier epoch the
 engine still needs: one a refresh reads, one a stale instance's
-output reflects, or one a pinned snapshot or unfinished read holds.
+output reflects, or one a live snapshot or unfinished read holds.
 Snapshots before the point raise `Refused`. Returns the new retention
 point. An engine opened with `history_epochs` does this itself.
 
@@ -281,7 +262,8 @@ class Snapshot
 A published epoch to read as of.
 
 Every read on a snapshot sees its epoch, however many are published
-meanwhile, and no read waits for an epoch being built. Times are UTC
+meanwhile, and no read waits for an epoch being built. Each snapshot holds
+a retention lease on its epoch until it is dropped. Times are UTC
 nanoseconds. A `start` or `end` is an integer or a timezone-aware
 `datetime`; the start is included, the end excluded, and `None` leaves
 that side open.
@@ -306,7 +288,7 @@ requests refreshes submit.
 Snapshot.catalog_revision
 ```
 
-The application's catalog revision published at this epoch, if any.
+The SHA-256 digest of the application catalog published at this epoch, if any.
 
 ### `Snapshot.epoch`
 
@@ -315,6 +297,14 @@ Snapshot.epoch
 ```
 
 The epoch every read on the snapshot is as of.
+
+### `Snapshot.catalog`
+
+```python
+Snapshot.catalog()
+```
+
+The opaque application catalog bytes published at this epoch, if any.
 
 ### `Snapshot.read`
 

@@ -125,14 +125,16 @@ pub(crate) fn bound(prepared: &Prepared, instance: &str, t: Time) -> (Vec<Readin
                         latest = Some((time, value));
                     }
                 } else {
-                    rows.extend(readings.range(cover.start..cover.end).map(|(&time, value)| {
-                        Reading {
-                            role: name.to_owned(),
-                            stream: b.stream.clone(),
-                            time,
-                            value: value.clone(),
-                        }
-                    }));
+                    rows.extend(
+                        readings
+                            .range(cover.start..cover.end)
+                            .map(|(&time, value)| Reading {
+                                role: name.to_owned(),
+                                stream: b.stream.clone(),
+                                time,
+                                value: value.clone(),
+                            }),
+                    );
                 }
             }
             if let Some((time, value)) = latest {

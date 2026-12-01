@@ -168,9 +168,15 @@ impl Store for Faulty {
     fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
         self.inner.identities(ids)
     }
-    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[escapement_series::Catalog],
+        keep: u64,
+    ) -> Result<Sequence> {
         self.check("append")?;
-        self.inner.append(entries, modules, keep)
+        self.inner.append(entries, modules, catalogs, keep)
     }
     fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {
         self.inner.pending(after, limit)
@@ -186,5 +192,8 @@ impl Store for Faulty {
     }
     fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {
         self.inner.module(module, digest)
+    }
+    fn catalog(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.catalog(digest)
     }
 }

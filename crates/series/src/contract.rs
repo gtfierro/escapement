@@ -1402,8 +1402,8 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                 .map(|i| Entry::new(identity(i), Request::Retry(Default::default())))
                 .collect::<crate::Result<_>>()
                 .map_err(fail)?;
-            let accepted = store.append(&entries, &[], 0).map_err(fail)?;
-            reference.append(&entries, &[], 0).map_err(fail)?;
+            let accepted = store.append(&entries, &[], &[], 0).map_err(fail)?;
+            reference.append(&entries, &[], &[], 0).map_err(fail)?;
             let publication = |changes| {
                 Publication::new(&extra, changes)
                     .activating(&plan)
@@ -2160,8 +2160,8 @@ pub fn log_agrees_with_the_reference(fresh: &Fresh) {
                             .collect::<Checked<_>>()?;
                         let modules: Vec<Module> =
                             modules.iter().map(|&(m, d)| module(m, d)).collect();
-                        let got = store.append(&entries, &modules, *keep);
-                        let want = reference.append(&entries, &modules, *keep);
+                        let got = store.append(&entries, &modules, &[], *keep);
+                        let want = reference.append(&entries, &modules, &[], *keep);
                         prop_assert_eq!(
                             got.as_ref().map_err(refusal),
                             want.as_ref().map_err(refusal),

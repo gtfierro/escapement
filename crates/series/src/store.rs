@@ -3,7 +3,7 @@
 use crate::batch::Reading;
 use crate::changes::Changes;
 use crate::error::{Error, Result};
-use crate::log::{Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence};
+use crate::log::{Catalog, Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence};
 use crate::maintenance::{RecordChanges, Records, Staging};
 use crate::memory::PlanHistory;
 use crate::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
@@ -325,15 +325,21 @@ pub trait Store: Send + Sync {
     fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>>;
 
     /// Appends `entries` in one transaction, numbered in order from the last
-    /// accepted sequence plus one, with `modules`. Uses each entry's
-    /// encoded payload and digest. A module already held is
-    /// kept as it is. Then forgets the identities of applied requests more
+    /// accepted sequence plus one, with `modules` and `catalogs`. Uses each
+    /// entry's encoded payload and digest. A module or catalog already held
+    /// is kept as it is. Then forgets the identities of applied requests more
     /// than `keep` sequences before the last accepted one. Refuses what
     /// [`check_append`] refuses, and appends nothing then. Returns the last
     /// accepted sequence.
     ///
     /// [`check_append`]: crate::check_append
-    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence>;
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[Catalog],
+        keep: u64,
+    ) -> Result<Sequence>;
 
     /// Allows normal identity compaction after an application durably finalizes
     /// the grouped write at this sequence. Repeating an acknowledgment is safe.
@@ -360,6 +366,9 @@ pub trait Store: Send + Sync {
 
     /// The version of `module` at `digest`, if the store holds it.
     fn module(&self, module: &str, digest: &str) -> Result<Option<Module>>;
+
+    /// The opaque catalog payload at `digest`, if the store holds it.
+    fn catalog(&self, digest: &str) -> Result<Option<Vec<u8>>>;
 }
 
 /// Refuses a read as of `epoch` that is not published, or is before the

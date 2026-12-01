@@ -119,7 +119,7 @@ class Engine:
           asynchronous instance.
         - `history_epochs`: keep the last this many published epochs
           readable. As each epoch publishes, the driver prunes the history
-          before them, as `prune` would, never past an epoch a pinned
+          before them, as `prune` would, never past an epoch a live
           snapshot, an unfinished read or a refresh still needs. `None`
           keeps every epoch until `prune` is called.
         """
@@ -135,7 +135,7 @@ class Engine:
         )
         return cls(inner, paths)
 
-    def write(self, source, request_id, rows=None, *, deletes=None, catalog_revision=None):
+    def write(self, source, request_id, rows=None, *, deletes=None):
         """Admit a write, and return its `Receipt`.
 
         `rows` is any Arrow table, record batch or stream, such as a PyArrow
@@ -149,14 +149,8 @@ class Engine:
         the same contents returns the first receipt, and with other contents
         raises `Refused`, for as long as the store keeps the identity: at
         least the 100,000 most recent requests.
-
-        If given, `catalog_revision` is an opaque application metadata
-        identifier published with the write. A retry retains the original
-        revision.
         """
-        return self._inner.write(
-            source, request_id, rows, deletes=deletes, catalog_revision=catalog_revision,
-        )
+        return self._inner.write(source, request_id, rows, deletes=deletes)
 
     def write_group(self, source, request_id, rows):
         """Admit up to 100,000 Arrow rows as one request and return its receipt.
@@ -170,17 +164,21 @@ class Engine:
         """Release a finalized write group's retry identity for normal compaction."""
         return self._inner.acknowledge_group(source, request_id, receipt)
 
-    def activate(self, request_id, plan, *, source="admin"):
+    def activate(self, request_id, plan, *, source="admin", modules=()):
         """Admit an activation of `plan`, and return its `Receipt`.
 
         `plan` is plan JSON, as a dictionary or text, with `templates`,
-        `instances` and `bindings`. Each module a template names is found on
-        `module_paths`, checked against the template's digest, and its source
-        saved in the store, so workers run that source even if the file
-        changes later. The epoch that applies the activation evaluates what
-        the plan changes, and publishes it with the new plan.
+        `instances` and `bindings`. Each module a template names is taken
+        from `modules` (tuples of name, digest, file name, package flag, and
+        Python source bytes) or else found on `module_paths`, checked
+        against the template's digest, and its source saved in the store, so
+        workers run that source even if the file changes later. The epoch
+        that applies the activation evaluates what the plan changes, and
+        publishes it with the new plan.
         """
-        return self.activate_modules(request_id, plan, (), source=source)
+        text = _plan_text(plan)
+        modules = self._activation_modules(text, modules)
+        return self._inner.activate(source, request_id, text, modules)
 
     def _activation_modules(self, text, supplied):
         by_name = {(item[0], item[1]): item for item in supplied}
@@ -188,19 +186,6 @@ class Engine:
             by_name[(name, digest)] if (name, digest) in by_name else _capture(name, digest, self._paths)
             for name, digest in self._inner.missing_modules(text)
         ]
-
-    def activate_modules(self, request_id, plan, modules, *, source="admin"):
-        """Admit a plan with durable module bytes supplied by its compiler.
-
-        Each module is a tuple of its name, digest, file name, package flag,
-        and Python source bytes. The file name is used for `__file__` and
-        tracebacks and can be a virtual label. Missing modules can still be
-        captured from the module paths. The engine verifies each digest before
-        admission.
-        """
-        text = _plan_text(plan)
-        modules = self._activation_modules(text, modules)
-        return self._inner.activate(source, request_id, text, modules)
 
     def retry(self, request_id, instances=None, *, source="admin"):
         """Admit a retry of failed instances, and return its `Receipt`.
@@ -214,21 +199,25 @@ class Engine:
         """A snapshot of the latest epoch, of epoch `epoch`, or of the epoch
         that applies the request of receipt `after`.
 
-        With `after`, waits up to `timeout` seconds for that epoch, raising
-        `Timeout` if it is not published by then. An epoch not yet published
-        raises `NotFound`; one before the retention point raises `Refused`.
+        The snapshot holds a retention lease on its epoch until it is
+        dropped. With `after`, waits up to `timeout` seconds for that epoch,
+        raising `Timeout` if it is not published by then. An epoch not yet
+        published raises `NotFound`; one before the retention point raises
+        `Refused`.
         """
         return self._inner.snapshot(epoch, after=after, timeout=timeout)
 
-    def pinned_snapshot(self, epoch=None):
-        """Hold a snapshot's epoch against pruning until it is released."""
-        return self._inner.pinned_snapshot(epoch)
+    def publish_catalog(self, request_id, catalog, plan=None, *, source="admin", modules=()):
+        """Publish durable opaque application catalog bytes, optionally beside a new plan.
 
-    def publish_catalog(self, request_id, revision, plan=None, *, source="admin", modules=()):
-        """Publish a durable application catalog identifier, optionally beside a new plan."""
+        `catalog` is non-empty `bytes`, stored content-addressed by its
+        SHA-256 digest and readable from `Snapshot.catalog()`.
+        """
+        if not isinstance(catalog, (bytes, bytearray)):
+            raise Refused("catalog must be bytes")
         text = _plan_text(plan) if plan is not None else None
         modules = [] if text is None else self._activation_modules(text, modules)
-        return self._inner.publish_catalog(source, request_id, revision, text, modules)
+        return self._inner.publish_catalog(source, request_id, bytes(catalog), text, modules)
 
     def preview(self, plan):
         """What activating `plan` now would do, without admitting it.
@@ -287,7 +276,7 @@ class Engine:
 
         The retention point moves to `before`, or to an earlier epoch the
         engine still needs: one a refresh reads, one a stale instance's
-        output reflects, or one a pinned snapshot or unfinished read holds.
+        output reflects, or one a live snapshot or unfinished read holds.
         Snapshots before the point raise `Refused`. Returns the new retention
         point. An engine opened with `history_epochs` does this itself.
         """

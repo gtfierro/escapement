@@ -270,8 +270,14 @@ impl Store for Compressed {
     fn identities(&self, ids: &[RequestId]) -> R<Vec<Option<(Sequence, String)>>> {
         self.0.pg().identities(ids)
     }
-    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> R<Sequence> {
-        self.0.pg().append(entries, modules, keep)
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[escapement_series::Catalog],
+        keep: u64,
+    ) -> R<Sequence> {
+        self.0.pg().append(entries, modules, catalogs, keep)
     }
     fn pending(&self, after: Sequence, limit: usize) -> R<Vec<(Sequence, Request)>> {
         self.0.pg().pending(after, limit)
@@ -287,6 +293,9 @@ impl Store for Compressed {
     }
     fn module(&self, module: &str, digest: &str) -> R<Option<Module>> {
         self.0.pg().module(module, digest)
+    }
+    fn catalog(&self, digest: &str) -> R<Option<Vec<u8>>> {
+        self.0.pg().catalog(digest)
     }
 }
 

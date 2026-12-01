@@ -90,15 +90,6 @@ pub enum Request {
         /// Values written and keys deleted.
         rows: Vec<Row>,
     },
-    /// Source readings and the catalog revision that interprets them.
-    WriteCatalog {
-        /// Streams by name and interval to delete.
-        deletes: Vec<(String, Interval)>,
-        /// Values written and keys deleted.
-        rows: Vec<Row>,
-        /// An opaque reference to durable application metadata.
-        revision: String,
-    },
     /// A plan to activate, whole.
     Activate(Plan),
     /// An application catalog revision, optionally with a new plan.
@@ -130,13 +121,8 @@ impl Entry {
     pub fn new(id: RequestId, request: Request) -> Result<Self> {
         let (payload, digest) = match &request {
             Request::Write { deletes, rows } => {
-                crate::write_ipc::encode_with_digest(deletes, rows, None)?
+                crate::write_ipc::encode_with_digest(deletes, rows)?
             }
-            Request::WriteCatalog {
-                deletes,
-                rows,
-                revision,
-            } => crate::write_ipc::encode_with_digest(deletes, rows, Some(revision))?,
             _ => {
                 let payload = request.encode()?.into_bytes();
                 let digest = sha256_hex(&payload);
@@ -217,6 +203,15 @@ pub struct Module {
     /// Whether it is a package, read from its `__init__.py`.
     pub package: bool,
     /// The module's source.
+    pub bytes: Vec<u8>,
+}
+
+/// Opaque application catalog bytes, content-addressed by SHA-256 digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    /// The SHA-256 hex digest of `bytes`.
+    pub digest: String,
+    /// The opaque catalog payload.
     pub bytes: Vec<u8>,
 }
 
@@ -504,7 +499,7 @@ impl Request {
     /// `activate`, `catalog`, `retry` or `refresh`.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Write { .. } | Self::WriteCatalog { .. } => "write",
+            Self::Write { .. } => "write",
             Self::Activate(_) => "activate",
             Self::Catalog { .. } => "catalog",
             Self::Retry(_) => "retry",
@@ -516,7 +511,7 @@ impl Request {
     /// control requests. Refuses a number that is not finite.
     pub fn encode(&self) -> Result<String> {
         let json = match self {
-            Self::Write { deletes, rows } | Self::WriteCatalog { deletes, rows, .. } => object([(
+            Self::Write { deletes, rows } => object([(
                 "write",
                 object([
                     (
@@ -571,10 +566,6 @@ impl Request {
                 )]),
             )]),
         };
-        let mut json = json;
-        if let Self::WriteCatalog { revision, .. } = self {
-            json["write"]["catalog_revision"] = Json::from(revision.as_str());
-        }
         Ok(Canonical::new(&json).as_str().to_owned())
     }
 
@@ -617,15 +608,7 @@ impl Request {
                         _ => Err(malformed("write")),
                     })
                     .collect::<Result<_>>()?;
-                if let Some(revision) = o.get("catalog_revision") {
-                    Ok(Self::WriteCatalog {
-                        deletes,
-                        rows,
-                        revision: r.string(revision)?,
-                    })
-                } else {
-                    Ok(Self::Write { deletes, rows })
-                }
+                Ok(Self::Write { deletes, rows })
             }
             "activate" => Ok(Self::Activate(plan_from_json(body)?)),
             "catalog" => {
@@ -678,7 +661,7 @@ impl Request {
     /// other request, none.
     pub fn streams_written(&self) -> BTreeSet<&str> {
         match self {
-            Self::Write { deletes, rows } | Self::WriteCatalog { deletes, rows, .. } => deletes
+            Self::Write { deletes, rows } => deletes
                 .iter()
                 .map(|(s, _)| s.as_str())
                 .chain(rows.iter().map(|r| r.stream.as_str()))

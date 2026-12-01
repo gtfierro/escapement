@@ -18,9 +18,9 @@ use escapement_series::batch::{
 };
 use escapement_series::plan::{InstanceId, Plan};
 use escapement_series::{
-    Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module, NewStream,
-    PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result, Sequence,
-    Staging, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read,
+    Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Interval, IntervalSet, Module,
+    NewStream, PlanHistory, Publication, Reading, RecordBatch, Records, Request, RequestId, Result,
+    Sequence, Staging, Store, StreamId, StreamInfo, StreamKind, check_feed, check_plan_read,
     check_plan_versions, check_prune, check_publish, check_read, check_records, check_stage,
     check_through, check_versions, intervals_text, unstaged,
 };
@@ -79,6 +79,8 @@ CREATE TABLE epochs (epoch BIGINT NOT NULL, first_request BIGINT, last_request B
 -- The bytes of each version of a module a plan names.
 CREATE TABLE modules (module VARCHAR NOT NULL, digest VARCHAR NOT NULL, file VARCHAR NOT NULL,
                       package BOOLEAN NOT NULL, bytes BLOB NOT NULL);
+-- Opaque application catalog payloads, content-addressed by digest.
+CREATE TABLE catalogs (digest VARCHAR NOT NULL, bytes BLOB NOT NULL);
 ";
 
 /// A DuckDB file that holds an Escapement store.
@@ -1153,10 +1155,9 @@ impl Store for DuckStore {
                                 *slot += 1;
                             }
                         }
-                        if narrowed
-                            .iter()
-                            .all(|&(i, edge)| counts[i] >= edge.limit || edge.interval == requests[i].interval)
-                        {
+                        if narrowed.iter().all(|&(i, edge)| {
+                            counts[i] >= edge.limit || edge.interval == requests[i].interval
+                        }) {
                             return Ok(result);
                         }
                         first_round = false;
@@ -1454,7 +1455,13 @@ impl Store for DuckStore {
         identities_in(&*self.reader()?, ids)
     }
 
-    fn append(&self, entries: &[Entry], modules: &[Module], keep: u64) -> Result<Sequence> {
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[Catalog],
+        keep: u64,
+    ) -> Result<Sequence> {
         let mut conn = lock(&self.logger);
         let tx = conn.transaction().map_err(Error::backend)?;
         let (accepted, applied): (i64, i64) = tx
@@ -1496,6 +1503,17 @@ impl Store for DuckStore {
                     m.module, m.digest, m.file, m.package, m.bytes, m.module, m.digest
                 ])
                 .map_err(Error::backend)?;
+            }
+            let mut add_catalog = tx
+                .prepare(
+                    "INSERT INTO catalogs SELECT ?, ? WHERE NOT EXISTS \
+                     (SELECT 1 FROM catalogs WHERE digest = ?)",
+                )
+                .map_err(Error::backend)?;
+            for c in catalogs {
+                add_catalog
+                    .execute(params![c.digest, c.bytes, c.digest])
+                    .map_err(Error::backend)?;
             }
         }
         tx.execute(
@@ -1617,6 +1635,18 @@ impl Store for DuckStore {
                 package: r.get(1).map_err(Error::backend)?,
                 bytes: r.get(2).map_err(Error::backend)?,
             })),
+            None => Ok(None),
+        }
+    }
+
+    fn catalog(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare("SELECT bytes FROM catalogs WHERE digest = ?")
+            .map_err(Error::backend)?;
+        let mut found = statement.query(params![digest]).map_err(Error::backend)?;
+        match found.next().map_err(Error::backend)? {
+            Some(r) => Ok(Some(r.get(0).map_err(Error::backend)?)),
             None => Ok(None),
         }
     }

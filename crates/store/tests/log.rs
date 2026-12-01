@@ -73,7 +73,7 @@ fn queue_requests(store: &dyn Store) -> [Entry; 2] {
     )
     .unwrap();
     let entries = [new_write(), entry(2)];
-    store.append(&entries, &[], KEEP).unwrap();
+    store.append(&entries, &[], &[], KEEP).unwrap();
     entries
 }
 
@@ -192,7 +192,7 @@ fn concurrently(store: &dyn Store) {
                     .map(entry)
                     .collect();
                 next += batch.len() as u64;
-                store.append(&batch, &[], KEEP).unwrap();
+                store.append(&batch, &[], &[], KEEP).unwrap();
             }
             done.store(true, Ordering::Release);
         });

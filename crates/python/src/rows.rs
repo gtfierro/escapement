@@ -158,7 +158,9 @@ impl<'a> Numbers<'a> {
             if value as i128 == x {
                 Ok(value)
             } else {
-                Err(bad("integer number cannot be represented exactly as float64"))
+                Err(bad(
+                    "integer number cannot be represented exactly as float64",
+                ))
             }
         }
         match *self {
