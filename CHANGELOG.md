@@ -8,6 +8,8 @@ release notes.
 
 ## Unreleased
 
+## 0.4.0
+
 - Remove `vectorized` template mode (`Mode` enum in Rust; `"mode": "per_window"`
   remains accepted on input and omitted on canonical export).
 - Schedule each instance individually in DAG order (`repair::Settings::share_runs`
@@ -20,6 +22,7 @@ release notes.
   and `exec`.
 - Move `MemoryStore`, the store contract suite, and property/test helpers out
   of the `escapement` library crate into integration tests.
+- Replace hand-written JSON codecs with serde wire structs and golden tests.
 
 ## 0.3.0
 
