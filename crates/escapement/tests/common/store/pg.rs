@@ -164,12 +164,11 @@ impl Drop for Pg {
 pub struct Compressed(pub Pg);
 
 type R<T> = escapement::series::Result<T>;
-use arrow_array::RecordBatch;
 use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
-    Edge, Entry, EpochRecord, FeedKey, Module, Publication, Request, RequestId, Sequence, StreamId,
-    StreamInfo,
+    Edge, EdgeRow, Entry, EpochRecord, Extent, FeedKey, FeedRow, Module, Publication, Reading,
+    Request, RequestId, Sequence, StreamId, StreamInfo, Version,
 };
 
 impl Store for Compressed {
@@ -185,10 +184,10 @@ impl Store for Compressed {
     fn stream_ids(&self, names: &[&str]) -> R<Vec<Option<StreamId>>> {
         self.0.pg().stream_ids(names)
     }
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> R<RecordBatch> {
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> R<Vec<Reading>> {
         self.0.pg().range(epoch, requests)
     }
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> R<RecordBatch> {
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> R<Vec<EdgeRow>> {
         self.0.pg().edges(epoch, requests)
     }
     fn extent(
@@ -196,7 +195,7 @@ impl Store for Compressed {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> R<RecordBatch> {
+    ) -> R<Vec<Extent>> {
         self.0.pg().extent(epoch, streams, interval)
     }
     fn changed(&self, streams: &[StreamId], after: Epoch, through: Epoch) -> R<Vec<IntervalSet>> {
@@ -208,7 +207,7 @@ impl Store for Compressed {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<Epoch>,
-    ) -> R<RecordBatch> {
+    ) -> R<Vec<Version>> {
         self.0.pg().versions(through, streams, interval, after)
     }
     fn feed(
@@ -218,7 +217,7 @@ impl Store for Compressed {
         from: Option<FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> R<RecordBatch> {
+    ) -> R<Vec<FeedRow>> {
         self.0.pg().feed(after, through, from, skip, limit)
     }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> R<()> {

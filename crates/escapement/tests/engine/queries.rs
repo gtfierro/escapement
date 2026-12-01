@@ -1179,7 +1179,7 @@ fn newest_readings_at_benicia_scale() {
             assert_eq!(rows, names.len() * limit);
         });
         let edges_time = median(&mut || {
-            let rows = black_box(store.edges(snapshot.epoch(), &edges).unwrap()).num_rows();
+            let rows = black_box(store.edges(snapshot.epoch(), &edges).unwrap()).len();
             assert_eq!(rows, names.len() * limit);
         });
         println!(
@@ -1190,7 +1190,7 @@ fn newest_readings_at_benicia_scale() {
         if interval != Interval::ALL {
             let requests: Vec<_> = edges.iter().map(|e| (e.stream, e.interval)).collect();
             let range_time = median(&mut || {
-                let rows = black_box(store.range(snapshot.epoch(), &requests).unwrap()).num_rows();
+                let rows = black_box(store.range(snapshot.epoch(), &requests).unwrap()).len();
                 assert_eq!(rows, names.len() * 1440);
             });
             println!("Store::range for the same day: {}", show(range_time));

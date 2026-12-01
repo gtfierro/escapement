@@ -1,7 +1,7 @@
 //! Evaluating a run and turning a whole-run failure into a per-instance
 //! `Outcome::Failed`.
 
-use crate::exec::{Attempt, Executor, Outcome, Result, Run, RunResult, output_batch};
+use crate::exec::{Attempt, Executor, Outcome, Result, Run, RunResult};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Evaluates `run` once. A whole-run failure (crash, timeout, output limit,
@@ -33,7 +33,7 @@ pub fn run(executor: &dyn Executor, run: &Run) -> Result<RunResult> {
         })
         .collect();
     Ok(RunResult {
-        outputs: output_batch(&[]),
+        outputs: Vec::new(),
         instances,
     })
 }

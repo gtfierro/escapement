@@ -17,7 +17,6 @@
 
 #![forbid(unsafe_code)]
 
-use arrow_array::RecordBatch;
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Executor, Pool, Run};
 use escapement::geometry::{Interval, IntervalSet, Window};
@@ -72,7 +71,9 @@ fn mean() -> PerWindow {
         let fragile = call.parameters.contains_key("fragile");
         let (mut total, mut count) = (0.0, 0usize);
         for r in &call.rows {
-            let Some(v) = r.value.number() else { continue };
+            let Some(v) = r.value.as_number() else {
+                continue;
+            };
             if fragile && v == MAGIC {
                 return Err(Raise::Raised(format!(
                     "a fragile reading at {}",
@@ -373,10 +374,18 @@ impl Store for Counting<'_> {
     fn stream_ids(&self, names: &[&str]) -> R<Vec<Option<StreamId>>> {
         self.count("stream_ids", || self.inner.stream_ids(names))
     }
-    fn range(&self, epoch: u64, requests: &[(StreamId, Interval)]) -> R<RecordBatch> {
+    fn range(
+        &self,
+        epoch: u64,
+        requests: &[(StreamId, Interval)],
+    ) -> R<Vec<escapement::series::Reading>> {
         self.count("range", || self.inner.range(epoch, requests))
     }
-    fn edges(&self, epoch: u64, requests: &[escapement::series::Edge]) -> R<RecordBatch> {
+    fn edges(
+        &self,
+        epoch: u64,
+        requests: &[escapement::series::Edge],
+    ) -> R<Vec<escapement::series::EdgeRow>> {
         self.count("edges", || self.inner.edges(epoch, requests))
     }
     fn extent(
@@ -384,7 +393,7 @@ impl Store for Counting<'_> {
         epoch: u64,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> R<RecordBatch> {
+    ) -> R<Vec<escapement::series::Extent>> {
         self.count("extent", || self.inner.extent(epoch, streams, interval))
     }
     fn changed(&self, streams: &[StreamId], after: u64, through: u64) -> R<Vec<IntervalSet>> {
@@ -396,7 +405,7 @@ impl Store for Counting<'_> {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<u64>,
-    ) -> R<RecordBatch> {
+    ) -> R<Vec<escapement::series::Version>> {
         self.count("versions", || {
             self.inner.versions(through, streams, interval, after)
         })
@@ -408,7 +417,7 @@ impl Store for Counting<'_> {
         from: Option<escapement::series::FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> R<RecordBatch> {
+    ) -> R<Vec<escapement::series::FeedRow>> {
         self.count("feed", || {
             self.inner.feed(after, through, from, skip, limit)
         })

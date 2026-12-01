@@ -125,7 +125,11 @@ fn functions() -> Reference {
     let ports: BTreeSet<String> = ["p".to_string()].into();
     let total: PerWindow = Arc::new(move |call| Ok(running(call, &ports)));
     let mean: PerWindow = Arc::new(|call| {
-        let xs: Vec<f64> = call.rows.iter().filter_map(|r| r.value.number()).collect();
+        let xs: Vec<f64> = call
+            .rows
+            .iter()
+            .filter_map(|r| r.value.as_number())
+            .collect();
         let mean = xs.iter().sum::<f64>() / xs.len().max(1) as f64;
         let ports: Ports = [("p".to_string(), vec![(call.anchor, Value::Number(mean))])].into();
         Ok(ports)
@@ -224,7 +228,7 @@ fn applied(context: &Context, out: &Series, result: &RunResult) -> Series {
         }
     }
     for r in result.rows() {
-        out.insert(r.time, r.value);
+        out.insert(r.time, r.value.clone());
     }
     out
 }

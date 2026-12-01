@@ -19,7 +19,7 @@ fn carry(call: &WindowCall<'_>) -> f64 {
         .iter()
         .filter(|r| r.role == "prev")
         .filter(|r| reset.is_none_or(|p| r.time.div_euclid(p) == call.anchor.div_euclid(p)))
-        .filter_map(|r| r.value.number())
+        .filter_map(|r| r.value.as_number())
         .next_back()
         .unwrap_or(0.0)
 }
@@ -38,7 +38,7 @@ fn open(backend: &Backend, threads: usize) -> Engine {
             .rows
             .iter()
             .filter(|r| r.role == "x")
-            .filter_map(|r| r.value.number())
+            .filter_map(|r| r.value.as_number())
             .collect();
         Ok(answer(
             c.anchor,
@@ -50,12 +50,12 @@ fn open(backend: &Backend, threads: usize) -> Engine {
             .rows
             .iter()
             .find(|r| r.role == "x")
-            .and_then(|r| r.value.number());
+            .and_then(|r| r.value.as_number());
         let previous = c
             .rows
             .iter()
             .filter(|r| r.role == "history" && r.time < c.anchor)
-            .filter_map(|r| Some((r.time, r.value.number()?)))
+            .filter_map(|r| Some((r.time, r.value.as_number()?)))
             .max_by_key(|r| r.0);
         let area = current.map(|x| {
             carry(c) + previous.map_or(0.0, |(t, y)| (x + y) * (c.anchor - t) as f64 / 2.0)

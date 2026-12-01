@@ -4,7 +4,6 @@
 use crate::geometry::{Anchors, Interval, IntervalSet, Reach, UNBOUNDED_END, Window};
 use crate::plan::{Class, InstanceId, Plan, Reads, compare};
 use crate::repair::{Limits, Number, Result, anchors};
-use crate::series::batch::extent_rows;
 use crate::series::{Store, StreamId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,7 +169,7 @@ impl Counter<'_> {
         let Some(stream) = stream.filter(|_| !interval.is_empty()) else {
             return Ok(None);
         };
-        let found = extent_rows(&self.store.extent(self.base, Some(&[stream]), interval)?)?;
+        let found = self.store.extent(self.base, Some(&[stream]), interval)?;
         Ok(found
             .first()
             .map(|e| (e.count, Interval::new(e.first, e.last.saturating_add(1)))))

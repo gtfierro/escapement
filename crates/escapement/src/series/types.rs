@@ -110,6 +110,14 @@ impl Value {
         Self::Text(s.into())
     }
 
+    /// Whether the value may be stored: text, or a finite number.
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Self::Number(x) => x.is_finite(),
+            Self::Text(_) => true,
+        }
+    }
+
     /// Refuses a number that is not finite.
     pub fn check(&self) -> Result<()> {
         match self {
@@ -151,6 +159,17 @@ impl PartialEq for Value {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number(x) => write!(f, "{x}"),
+            Self::Text(t) => write!(f, "{t:?}"),
         }
     }
 }

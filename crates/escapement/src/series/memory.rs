@@ -2,10 +2,7 @@
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{BindingRow, InstanceId, InstanceRow, Json, Plan, Rows, TemplateRow, compare};
-use crate::series::batch::{
-    EdgeRow, Extent, FeedRow, Reading, Version, edges_batch, extent_batch, feed_batch,
-    readings_batch, versions_batch,
-};
+use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::error::{Error, Result};
 use crate::series::log::{
     Catalog, Entry, EpochRecord, Module, Request, RequestId, Sequence, check_append, check_through,
@@ -17,7 +14,6 @@ use crate::series::store::{
     check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_versions,
 };
 use crate::series::types::{Epoch, Key, StreamId, StreamInfo, Value};
-use arrow_array::RecordBatch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
@@ -307,7 +303,7 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
         let inner = self.checked(epoch)?;
         let mut rows: BTreeMap<Key, Value> = BTreeMap::new();
         for &(stream, interval) in requests {
@@ -315,11 +311,10 @@ impl Store for MemoryStore {
                 rows.insert(r.key(), r.value);
             }
         }
-        let rows: Vec<Reading> = rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect();
-        Ok(readings_batch(&rows))
+        Ok(rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect())
     }
 
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
         let inner = self.checked(epoch)?;
         let mut rows = Vec::new();
         for (i, edge) in requests.iter().enumerate() {
@@ -336,7 +331,7 @@ impl Store for MemoryStore {
                     .map(|reading| EdgeRow { request, reading }),
             );
         }
-        Ok(edges_batch(&rows))
+        Ok(rows)
     }
 
     fn extent(
@@ -344,13 +339,13 @@ impl Store for MemoryStore {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Extent>> {
         let inner = self.checked(epoch)?;
         let streams: BTreeSet<StreamId> = match streams {
             Some(s) => s.iter().copied().collect(),
             None => inner.all_streams(),
         };
-        let rows: Vec<Extent> = streams
+        Ok(streams
             .into_iter()
             .filter_map(|stream| {
                 let found = inner.readings(epoch, stream, interval);
@@ -361,8 +356,7 @@ impl Store for MemoryStore {
                     last: found.last()?.time,
                 })
             })
-            .collect();
-        Ok(extent_batch(&rows))
+            .collect())
     }
 
     fn changed(
@@ -397,7 +391,7 @@ impl Store for MemoryStore {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<Epoch>,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Version>> {
         let inner = self.read();
         check_versions(through, after, inner.published, inner.retention)?;
         let wanted: Option<BTreeSet<StreamId>> = streams.map(|s| s.iter().copied().collect());
@@ -428,7 +422,7 @@ impl Store for MemoryStore {
                 }
             }
         }
-        Ok(versions_batch(&rows))
+        Ok(rows)
     }
 
     fn feed(
@@ -438,7 +432,7 @@ impl Store for MemoryStore {
         from: Option<FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<FeedRow>> {
         let inner = self.read();
         check_feed(after, through, inner.published, inner.retention)?;
         let within = |e: Epoch| after < e && e <= through;
@@ -462,13 +456,12 @@ impl Store for MemoryStore {
             }
         }
         rows.sort_by_key(FeedRow::key);
-        let rows: Vec<FeedRow> = rows
+        Ok(rows
             .into_iter()
             .filter(|r| from.is_none_or(|f| r.key() > f))
             .skip(usize::try_from(skip).unwrap_or(usize::MAX))
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .collect();
-        Ok(feed_batch(&rows))
+            .collect())
     }
 
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {

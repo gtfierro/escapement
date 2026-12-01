@@ -22,7 +22,6 @@ use escapement::geometry::{Interval, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
-use escapement::series::batch::versions_rows;
 use escapement::series::contract::Fixture;
 use escapement::series::{Store, StreamId, StreamInfo, StreamKind, Version};
 use escapement::store::{DuckStore, Options};
@@ -74,7 +73,7 @@ pub fn small_plan() -> Plan {
 /// Every version `store` holds through its published epoch.
 pub fn all_versions(store: &dyn Store) -> Vec<Version> {
     let p = store.published().unwrap();
-    versions_rows(&store.versions(p, None, Interval::ALL, None).unwrap()).unwrap()
+    store.versions(p, None, Interval::ALL, None).unwrap()
 }
 
 /// TimescaleDB with chunks `chunk_interval` wide, compressed only when a

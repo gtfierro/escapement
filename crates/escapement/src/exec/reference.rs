@@ -6,7 +6,7 @@ use crate::exec::run::Prepared;
 use crate::exec::window::{self, WindowCall};
 use crate::exec::{
     Attempt, Executor, Failure, FailureKind, Outcome, OutputRow, Result, Run, RunResult, Value,
-    check, output_batch,
+    check,
 };
 use crate::geometry::Time;
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,8 +226,5 @@ fn own_instance(
 
 fn finish(instances: BTreeMap<String, Outcome>, mut outputs: Vec<OutputRow>) -> Attempt {
     outputs.sort_by(|a, b| (&a.instance, &a.port, a.time).cmp(&(&b.instance, &b.port, b.time)));
-    Attempt::Finished(RunResult {
-        outputs: output_batch(&outputs),
-        instances,
-    })
+    Attempt::Finished(RunResult { outputs, instances })
 }

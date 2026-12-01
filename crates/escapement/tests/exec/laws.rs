@@ -44,8 +44,9 @@ fn all_done(result: &RunResult) -> bool {
 fn rows_of(result: &RunResult, instance: &str) -> Vec<OutputRow> {
     result
         .rows()
-        .into_iter()
+        .iter()
         .filter(|r| r.instance == instance)
+        .cloned()
         .collect()
 }
 
@@ -113,10 +114,10 @@ proptest! {
             }
             let result = evaluate(&functions, &s, &context, part, &[]);
             prop_assert!(all_done(&result));
-            parts.extend(result.rows());
+            parts.extend(result.outputs);
         }
         parts.sort_by(|a, b| (&a.instance, &a.port, a.time).cmp(&(&b.instance, &b.port, b.time)));
-        prop_assert_eq!(parts, whole.rows());
+        prop_assert_eq!(parts.as_slice(), whole.rows());
     }
 
     /// Each window receives exactly the inputs and readings that geometry
@@ -185,10 +186,10 @@ proptest! {
                 "what {}/{} read of its own output", &w.instance, w.anchor
             );
             prop_assert!(all_done(&result));
-            singles.extend(result.rows());
+            singles.extend(result.rows().iter().cloned());
             state = apply(&context, &state, &result);
         }
-        prop_assert_eq!(exact(&singles), exact(&whole.rows()));
+        prop_assert_eq!(exact(&singles), exact(whole.rows()));
         prop_assert_eq!(exact(&state), exact(&apply(&context, &s.stored, &whole)));
     }
 
@@ -365,7 +366,7 @@ fn signed_zeros_are_compared_as_storage_compares_them() {
         value: Value::Number(value),
     };
     // Window 10 reads the stored 0.0, not the -0.0 window 0 wrote.
-    assert_eq!(exact(&whole.rows()), exact(&[row(0, -0.0), row(10, -0.0)]));
+    assert_eq!(exact(whole.rows()), exact(&[row(0, -0.0), row(10, -0.0)]));
     assert_eq!(
         exact(&apply(&context, &s.stored, &whole)),
         exact(&[row(0, 0.0), row(10, -0.0)])

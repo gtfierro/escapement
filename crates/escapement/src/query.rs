@@ -11,9 +11,7 @@
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{Freshness, InstanceId, Plan};
-use crate::series::batch::{
-    Reading, edges_rows, extent_rows, feed_rows, readings_rows, versions_rows,
-};
+use crate::series::batch::Reading;
 use crate::series::{
     Edge, End, Epoch, FeedKey, PlanHistory, RecordError, Records, Store, StreamId, StreamKind,
     Value,
@@ -396,11 +394,9 @@ impl Snapshot {
     pub fn extent(&self, streams: Option<&[&str]>, range: Range) -> Result<Vec<Extent>> {
         let streams = self.known_or_all(streams)?;
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
-        let found = extent_rows(
-            &self
-                .store
-                .extent(self.epoch, Some(&ids), range.interval())?,
-        )?;
+        let found = self
+            .store
+            .extent(self.epoch, Some(&ids), range.interval())?;
         let names: BTreeMap<StreamId, &str> =
             streams.iter().map(|(n, id)| (*id, n.as_str())).collect();
         let mut out: Vec<Extent> = found
@@ -521,7 +517,7 @@ impl Snapshot {
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         // One stream at a time, so that a long history is never held whole.
         let pages = ids.into_iter().enumerate().map(move |(k, id)| {
-            let found = versions_rows(&store.versions(epoch, Some(&[id]), interval, after)?)?;
+            let found = store.versions(epoch, Some(&[id]), interval, after)?;
             Ok(found
                 .into_iter()
                 .map(|v| Row {
@@ -701,7 +697,7 @@ impl Snapshot {
         Box::new(groups.into_iter().map(move |group| {
             let requests: Vec<Edge> = group.iter().map(|(_, stream)| edge(*stream)).collect();
             let mut found: Vec<Vec<Reading>> = vec![Vec::new(); group.len()];
-            for r in edges_rows(&store.edges(epoch, &requests)?, &requests)? {
+            for r in store.edges(epoch, &requests)? {
                 found[r.request as usize].push(r.reading);
             }
             let mut rows = Vec::new();
@@ -743,7 +739,7 @@ impl Snapshot {
         let found = if ids.is_empty() || interval.is_empty() {
             Vec::new()
         } else {
-            extent_rows(&store.extent(epoch, Some(&ids), interval)?)?
+            store.extent(epoch, Some(&ids), interval)?
         };
         let extents: BTreeMap<StreamId, (u64, Interval)> = found
             .into_iter()
@@ -809,7 +805,7 @@ impl Snapshot {
             Box::new(std::iter::once_with(move || {
                 let requests: Vec<(StreamId, Interval)> =
                     call.iter().map(|(_, s, i)| (*s, *i)).collect();
-                let found = readings_rows(&store.range(epoch, &requests)?)?;
+                let found = store.range(epoch, &requests)?;
                 let mut by_stream: BTreeMap<StreamId, Vec<Row>> = BTreeMap::new();
                 let index: BTreeMap<StreamId, usize> =
                     call.iter().map(|(k, s, _)| (*s, *k)).collect();
@@ -872,14 +868,13 @@ impl Feed {
         // The first window is the first epoch alone, which `skip` is in.
         let to = self.after.saturating_add(self.width).min(self.through);
         let want = self.page.min(self.left);
-        let batch = self.store.feed(
+        let found = self.store.feed(
             self.after,
             to,
             self.from,
             std::mem::take(&mut self.skip),
             want,
         )?;
-        let found = feed_rows(&batch)?;
         let n = found.len() as u64;
         // The rows are ordered, so the first and last bound them.
         let inside = found
@@ -1045,10 +1040,7 @@ impl Iterator for EdgePages {
             limit: ask,
             ..self.edge
         };
-        let found = self
-            .store
-            .edges(self.epoch, &[page])
-            .and_then(|batch| edges_rows(&batch, &[page]));
+        let found = self.store.edges(self.epoch, &[page]);
         match found {
             Ok(rows) => Some(Ok(
                 self.keep(rows.into_iter().map(|r| r.reading).collect(), ask)

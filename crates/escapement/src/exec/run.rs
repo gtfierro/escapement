@@ -1,72 +1,11 @@
-//! A run, what it returns, and its rows as record batches.
+//! A run and what it returns.
 
 use crate::exec::context::Context;
 use crate::exec::{Result, invalid};
 use crate::geometry::{Interval, Time};
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use crate::series::Value;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
-
-/// A reading's value: a finite number, or text.
-#[derive(Clone, Debug)]
-pub enum Value {
-    /// A finite number.
-    Number(f64),
-    /// Text.
-    Text(String),
-}
-
-/// Numbers are equal by `==`, as the store compares a write with the
-/// stored value: `-0.0` equals `0.0`. Values are finite, so equality is an
-/// equivalence.
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Number(a), Self::Number(b)) => a == b,
-            (Self::Text(a), Self::Text(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for Value {}
-
-impl Value {
-    /// Whether the value may be stored: text, or a finite number.
-    pub fn is_finite(&self) -> bool {
-        match self {
-            Self::Number(x) => x.is_finite(),
-            Self::Text(_) => true,
-        }
-    }
-
-    /// The number, if it is one.
-    pub fn number(&self) -> Option<f64> {
-        match self {
-            Self::Number(x) => Some(*x),
-            Self::Text(_) => None,
-        }
-    }
-
-    /// The text, if it is text.
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Number(_) => None,
-            Self::Text(t) => Some(t),
-        }
-    }
-}
-
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Number(x) => write!(f, "{x}"),
-            Self::Text(t) => write!(f, "{t:?}"),
-        }
-    }
-}
 
 /// A reading that a run's windows read through a bound role.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,26 +66,20 @@ impl WindowRef {
     }
 }
 
-/// Many windows, across instances of one template, in one call.
+/// Many windows of a template, in one call.
 #[derive(Clone, Debug)]
 pub struct Run<'a> {
     /// The template, and its instances' parameters, outputs and bindings.
     pub context: &'a Context,
     /// In any order. No window twice.
     pub windows: Vec<WindowRef>,
-    /// Every reading the windows read through bound roles, once each, in
-    /// the columns of [`input_schema`]. Each row lies in what some window of
-    /// its instance reads through a binding of its stream in its role.
-    pub rows: RecordBatch,
+    /// Every reading the windows read through bound roles, once each. Each
+    /// row lies in what some window of its instance reads through a binding
+    /// of its stream in its role.
+    pub rows: Vec<InputRow>,
     /// For a template with own-ports roles, the instance's stored output
-    /// those roles read and the run compares with, in the columns of
-    /// [`output_schema`]. For every port an own-ports role reads, it must
-    /// hold: for a `Span` role, every stored row in the windows' read
-    /// intervals and bodies; for a `Latest` role, every stored row from the
-    /// first window's anchor to the last window's body end, and the latest
-    /// stored row before the first anchor within `max_age`. Nothing can
-    /// check that here. Empty for other templates.
-    pub stored: RecordBatch,
+    /// those roles read and the run compares with. Empty for other templates.
+    pub stored: Vec<OutputRow>,
 }
 
 impl<'a> Run<'a> {
@@ -160,59 +93,62 @@ impl<'a> Run<'a> {
         Self {
             context,
             windows,
-            rows: input_batch(rows),
-            stored: output_batch(stored),
+            rows: rows.to_vec(),
+            stored: stored.to_vec(),
         }
     }
 }
 
-/// What a run returns.
-#[derive(Clone, Debug, PartialEq)]
+/// What a run returned, after every failure has been isolated.
+#[derive(Clone, Debug)]
 pub struct RunResult {
-    /// The output of the instances that succeeded, in the columns of
-    /// [`output_schema`], sorted by instance, port and time.
-    pub outputs: RecordBatch,
-    /// Every instance of the run.
+    /// The output of every instance that finished, ordered by
+    /// `(instance, port, time)`. Failed instances have no rows here.
+    pub outputs: Vec<OutputRow>,
+    /// One entry for every instance that had a window in the run.
     pub instances: BTreeMap<String, Outcome>,
 }
 
 impl RunResult {
     /// The output rows.
-    pub fn rows(&self) -> Vec<OutputRow> {
-        output_rows(&self.outputs).expect("a result's own batch")
+    pub fn rows(&self) -> &[OutputRow] {
+        &self.outputs
     }
 }
 
-/// How one instance of a run fared.
-#[derive(Clone, Debug, PartialEq)]
+/// What happened to one instance in a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The windows evaluated, in anchor order. Their bodies are what the
-    /// output replaces: every window of the run, unless early cutoff
-    /// skipped some.
+    /// Every window of the instance that needed evaluation succeeded.
     Done {
-        /// Anchors.
+        /// The anchors evaluated, in order. For a template that reads its
+        /// own output, windows that were not direct and saw no change are
+        /// omitted; for any other template, this is every window the
+        /// instance had in the run.
         evaluated: Vec<Time>,
     },
-    /// The instance failed. None of its output is returned.
+    /// The instance failed; it has no rows in [`RunResult::outputs`].
     Failed {
-        /// Why.
+        /// What failed.
         failure: Failure,
-        /// The windows it failed on, in anchor order.
+        /// The anchors that failed, in order. Every window the instance had
+        /// in the run when the failure cannot be pinned on a single window.
         windows: Vec<Time>,
     },
 }
 
-/// Why an instance, or a whole run, failed.
+/// Why a function failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
-    /// The kind.
+    /// The kind of failure.
     pub kind: FailureKind,
-    /// What the function or the worker said.
+    /// Human-readable detail, such as a Python traceback or what a check
+    /// refused.
     pub message: String,
 }
 
 impl Failure {
-    /// A failure of `kind`.
+    /// A failure of `kind` with `message`.
     pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -221,21 +157,21 @@ impl Failure {
     }
 }
 
-/// The kinds of failure.
+/// Kinds of function failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FailureKind {
-    /// The function raised.
+    /// The function raised an exception.
     Raised,
-    /// The function returned something the checks refuse.
+    /// What it returned broke the output rules.
     Invalid,
-    /// The module could not be found or imported, its function is missing,
-    /// or it no longer has the plan's digest.
+    /// Its module did not import, or had no such function, or the file
+    /// had changed since the plan named its digest.
     Load,
-    /// The worker died, hit its memory ceiling or broke the protocol.
+    /// The worker exited, or broke the protocol.
     Crashed,
     /// The run took longer than its allowance.
     TimedOut,
-    /// The run returned more than the output limit.
+    /// The worker sent more bytes than its limit.
     OutputLimit,
 }
 
@@ -243,8 +179,8 @@ impl fmt::Display for FailureKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Raised => "raised",
-            Self::Invalid => "invalid output",
-            Self::Load => "could not load",
+            Self::Invalid => "invalid",
+            Self::Load => "load",
             Self::Crashed => "crashed",
             Self::TimedOut => "timed out",
             Self::OutputLimit => "output limit",
@@ -253,200 +189,20 @@ impl fmt::Display for FailureKind {
 }
 
 /// One evaluation of a run.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Attempt {
-    /// Each instance's outcome.
+    /// The run finished; each instance has its own [`Outcome`].
     Finished(RunResult),
-    /// The run failed whole, and no instance can be blamed: a crash, a
-    /// timeout, the output limit, or a vectorized call that raised.
+    /// The whole run failed (a crash, a timeout, the output limit, or a
+    /// module that did not load).
     Failed(Failure),
 }
 
-/// Anything that evaluates runs: the Python pool, or the reference.
+/// Evaluates runs.
 pub trait Executor: Send + Sync {
-    /// Evaluates `run` once, without isolating failures: [`crate::exec::run`]
-    /// does that.
+    /// Evaluates `run` once: [`crate::exec::run`] converts a whole-run
+    /// failure into per-instance [`Outcome::Failed`].
     fn evaluate(&self, run: &Run) -> Result<Attempt>;
-}
-
-fn string_field(name: &str) -> Field {
-    Field::new(name, DataType::Utf8, false)
-}
-
-/// The columns of [`Run::rows`]: instance, role, stream, time, value, text.
-/// Exactly one of value and text is set.
-pub fn input_schema() -> SchemaRef {
-    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
-    SCHEMA
-        .get_or_init(|| {
-            Arc::new(Schema::new(vec![
-                string_field("instance"),
-                string_field("role"),
-                string_field("stream"),
-                Field::new("time", DataType::Int64, false),
-                Field::new("value", DataType::Float64, true),
-                Field::new("text", DataType::Utf8, true),
-            ]))
-        })
-        .clone()
-}
-
-/// The columns of [`Run::stored`] and [`RunResult::outputs`]: instance,
-/// port, time, value, text.
-pub fn output_schema() -> SchemaRef {
-    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
-    SCHEMA
-        .get_or_init(|| {
-            Arc::new(Schema::new(vec![
-                string_field("instance"),
-                string_field("port"),
-                Field::new("time", DataType::Int64, false),
-                Field::new("value", DataType::Float64, true),
-                Field::new("text", DataType::Utf8, true),
-            ]))
-        })
-        .clone()
-}
-
-fn value_columns<'a>(values: impl Iterator<Item = &'a Value>) -> (Float64Array, StringArray) {
-    let (numbers, texts): (Vec<_>, Vec<_>) = values.map(|v| (v.number(), v.text())).unzip();
-    (Float64Array::from(numbers), StringArray::from(texts))
-}
-
-/// `rows` as a batch of [`input_schema`].
-pub fn input_batch(rows: &[InputRow]) -> RecordBatch {
-    let strings = |f: fn(&InputRow) -> &str| -> Arc<dyn Array> {
-        Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
-    };
-    let (value, text) = value_columns(rows.iter().map(|r| &r.value));
-    RecordBatch::try_new(
-        input_schema(),
-        vec![
-            strings(|r| &r.instance),
-            strings(|r| &r.role),
-            strings(|r| &r.stream),
-            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.time))),
-            Arc::new(value),
-            Arc::new(text),
-        ],
-    )
-    .expect("columns of the schema")
-}
-
-/// `rows` as a batch of [`output_schema`].
-pub fn output_batch(rows: &[OutputRow]) -> RecordBatch {
-    let strings = |f: fn(&OutputRow) -> &str| -> Arc<dyn Array> {
-        Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
-    };
-    let (value, text) = value_columns(rows.iter().map(|r| &r.value));
-    RecordBatch::try_new(
-        output_schema(),
-        vec![
-            strings(|r| &r.instance),
-            strings(|r| &r.port),
-            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.time))),
-            Arc::new(value),
-            Arc::new(text),
-        ],
-    )
-    .expect("columns of the schema")
-}
-
-fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
-    let column = batch
-        .column_by_name(name)
-        .ok_or_else(|| invalid(format!("no column {name:?}")))?;
-    column
-        .as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| invalid(format!("column {name:?} has type {}", column.data_type())))
-}
-
-fn strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
-    let column: &StringArray = column(batch, name)?;
-    if column.null_count() > 0 {
-        return Err(invalid(format!("column {name:?} has nulls")));
-    }
-    Ok(column)
-}
-
-/// The values of a batch's value and text columns: exactly one set, and a
-/// number finite.
-fn values(batch: &RecordBatch) -> Result<(&Int64Array, Vec<Value>)> {
-    let time: &Int64Array = column(batch, "time")?;
-    let value: &Float64Array = column(batch, "value")?;
-    let text: &StringArray = column(batch, "text")?;
-    if time.null_count() > 0 {
-        return Err(invalid("column \"time\" has nulls"));
-    }
-    let values = (0..batch.num_rows())
-        .map(|i| match (value.is_valid(i), text.is_valid(i)) {
-            (true, false) if value.value(i).is_finite() => Ok(Value::Number(value.value(i))),
-            (true, false) => Err(invalid(format!(
-                "row {i}: {} is not finite",
-                value.value(i)
-            ))),
-            (false, true) => Ok(Value::Text(text.value(i).to_owned())),
-            _ => Err(invalid(format!(
-                "row {i}: needs exactly one of value and text"
-            ))),
-        })
-        .collect::<Result<_>>()?;
-    Ok((time, values))
-}
-
-fn check_schema(batch: &RecordBatch, expected: &SchemaRef) -> Result<()> {
-    let names =
-        |s: &Schema| -> Vec<String> { s.fields().iter().map(|f| f.name().clone()).collect() };
-    if names(&batch.schema()) != names(expected) {
-        return Err(invalid(format!(
-            "expected the columns {:?}, got {:?}",
-            names(expected),
-            names(&batch.schema())
-        )));
-    }
-    Ok(())
-}
-
-/// The rows of a batch of [`input_schema`], refusing nulls where they are
-/// not allowed and numbers that are not finite.
-pub fn input_rows(batch: &RecordBatch) -> Result<Vec<InputRow>> {
-    check_schema(batch, &input_schema())?;
-    let (instance, role, stream) = (
-        strings(batch, "instance")?,
-        strings(batch, "role")?,
-        strings(batch, "stream")?,
-    );
-    let (time, values) = values(batch)?;
-    Ok(values
-        .into_iter()
-        .enumerate()
-        .map(|(i, value)| InputRow {
-            instance: instance.value(i).to_owned(),
-            role: role.value(i).to_owned(),
-            stream: stream.value(i).to_owned(),
-            time: time.value(i),
-            value,
-        })
-        .collect())
-}
-
-/// The rows of a batch of [`output_schema`], refusing nulls where they are
-/// not allowed and numbers that are not finite.
-pub fn output_rows(batch: &RecordBatch) -> Result<Vec<OutputRow>> {
-    check_schema(batch, &output_schema())?;
-    let (instance, port) = (strings(batch, "instance")?, strings(batch, "port")?);
-    let (time, values) = values(batch)?;
-    Ok(values
-        .into_iter()
-        .enumerate()
-        .map(|(i, value)| OutputRow {
-            instance: instance.value(i).to_owned(),
-            port: port.value(i).to_owned(),
-            time: time.value(i),
-            value,
-        })
-        .collect())
 }
 
 type StreamRows = BTreeMap<String, BTreeMap<Time, Value>>;
@@ -487,6 +243,9 @@ impl Context {
             stored: BTreeMap::new(),
         };
         for row in &rows {
+            if !row.value.is_finite() {
+                return Err(invalid("a number that is not finite"));
+            }
             prepared.read(row)?;
             prepared.insert(row.clone())?;
         }
@@ -521,12 +280,18 @@ impl<'a> Prepared<'a> {
             rows: BTreeMap::new(),
             stored: BTreeMap::new(),
         };
-        for row in input_rows(&run.rows)? {
-            prepared.check_row(&row)?;
-            prepared.insert(row)?;
+        for row in &run.rows {
+            if !row.value.is_finite() {
+                return Err(invalid("a number that is not finite"));
+            }
+            prepared.check_row(row)?;
+            prepared.insert(row.clone())?;
         }
         let read_ports = context.read_ports();
-        for row in output_rows(&run.stored)? {
+        for row in &run.stored {
+            if !row.value.is_finite() {
+                return Err(invalid("a number that is not finite"));
+            }
             if !prepared.windows.contains_key(&row.instance) {
                 return Err(invalid(format!(
                     "stored output of {:?}, which has no window in the run",
@@ -543,7 +308,7 @@ impl<'a> Prepared<'a> {
                 .stored
                 .entry((row.instance.clone(), row.port.clone()))
                 .or_default()
-                .insert(row.time, row.value)
+                .insert(row.time, row.value.clone())
                 .is_some()
             {
                 return Err(invalid(format!(

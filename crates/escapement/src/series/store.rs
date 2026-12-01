@@ -2,6 +2,7 @@
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::Plan;
+use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::changes::Changes;
 use crate::series::error::{Error, Result};
 use crate::series::log::{
@@ -10,7 +11,6 @@ use crate::series::log::{
 use crate::series::maintenance::{RecordChanges, Records};
 use crate::series::memory::PlanHistory;
 use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
-use arrow_array::RecordBatch;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Up to this many touched keys, [`Store::changed`] returns them exactly.
@@ -187,24 +187,24 @@ pub trait Store: Send + Sync {
     /// The id of each named stream, or `None` for a name not in the store.
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>>;
 
-    /// The readings of each stream in its intervals, as of `epoch`. A
-    /// readings batch; a reading several requests cover appears once.
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch>;
+    /// The readings of each stream in its intervals, as of `epoch`, ordered
+    /// by `(stream, time)`. A reading several requests cover appears once.
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>>;
 
     /// For each request, the first or last `limit` readings of its stream in
-    /// its interval, as of `epoch`. An edges batch; a request with no
-    /// readings has no rows.
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch>;
+    /// its interval, as of `epoch`, ordered by `request` then from the
+    /// requested end. A request with no readings has no rows.
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>>;
 
     /// For each stream with a reading in `interval` as of `epoch`: the
-    /// count, and the first and last time. With no streams named, every
-    /// stream. An extent batch.
+    /// count, and the first and last time, ordered by `stream`. With no
+    /// streams named, every stream.
     fn extent(
         &self,
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> Result<RecordBatch>;
+    ) -> Result<Vec<Extent>>;
 
     /// For each stream, a set of times that holds every key whose value
     /// differs between epochs `after` and `through`. It holds exactly the
@@ -219,23 +219,22 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<IntervalSet>>;
 
     /// Every version the snapshot at `through` can see, with keys in
-    /// `interval`. A version that ends after `through` is reported with no
-    /// `until`. With `after`, only versions that began or ended in
-    /// `(after, through]`: the change feed. A versions batch.
+    /// `interval`, ordered by `(stream, time, since)`. A version that ends
+    /// after `through` is reported with no `until`. With `after`, only
+    /// versions that began or ended in `(after, through]`.
     fn versions(
         &self,
         through: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<Epoch>,
-    ) -> Result<RecordBatch>;
+    ) -> Result<Vec<Version>>;
 
     /// The change feed of the epochs `(after, through]`: a row for each
     /// version that began in them and one for each that ended in them, so
     /// that a version that did both has two. Ordered by [`FeedKey`]. With
     /// `from`, only the rows after it; then `skip` rows are passed over,
-    /// and at most `limit` returned. A feed batch. Refuses what
-    /// [`check_feed`] refuses.
+    /// and at most `limit` returned. Refuses what [`check_feed`] refuses.
     fn feed(
         &self,
         after: Epoch,
@@ -243,7 +242,7 @@ pub trait Store: Send + Sync {
         from: Option<FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> Result<RecordBatch>;
+    ) -> Result<Vec<FeedRow>>;
 
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published

@@ -52,19 +52,19 @@ fn open(backend: &Backend, threads: usize) -> Engine {
             .rows
             .iter()
             .filter(|r| r.role == "x")
-            .filter_map(|r| r.value.number())
+            .filter_map(|r| r.value.as_number())
             .sum();
         let mut k = c
             .rows
             .iter()
             .filter(|r| r.role == "k")
-            .filter_map(|r| r.value.number())
+            .filter_map(|r| r.value.as_number())
             .peekable();
         let prior = c
             .rows
             .iter()
             .find(|r| r.role == "prev")
-            .and_then(|r| r.value.number())
+            .and_then(|r| r.value.as_number())
             .unwrap_or(0.0);
         let rows = if k.peek().is_some() {
             vec![(

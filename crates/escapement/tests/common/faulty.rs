@@ -2,12 +2,12 @@
 //! storage fault: a failed admission, a failed publication, a failed read
 //! during evaluation.
 
-use arrow_array::RecordBatch;
 use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
-    Edge, Entry, Epoch, EpochRecord, Error, FeedKey, Module, PlanHistory, Publication, Records,
-    Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo,
+    Edge, EdgeRow, Entry, Epoch, EpochRecord, Error, Extent, FeedKey, FeedRow, Module, PlanHistory,
+    Publication, Reading, Records, Request, RequestId, Result, Sequence, Store, StreamId,
+    StreamInfo, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -76,11 +76,11 @@ impl Store for Faulty {
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
         self.inner.stream_ids(names)
     }
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
         self.check("range")?;
         self.inner.range(epoch, requests)
     }
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
         self.check("edges")?;
         self.inner.edges(epoch, requests)
     }
@@ -89,7 +89,7 @@ impl Store for Faulty {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Extent>> {
         self.check("extent")?;
         self.inner.extent(epoch, streams, interval)
     }
@@ -108,7 +108,7 @@ impl Store for Faulty {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<Epoch>,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Version>> {
         self.inner.versions(through, streams, interval, after)
     }
     fn feed(
@@ -118,7 +118,7 @@ impl Store for Faulty {
         from: Option<FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<FeedRow>> {
         self.check("feed")?;
         self.inner.feed(after, through, from, skip, limit)
     }

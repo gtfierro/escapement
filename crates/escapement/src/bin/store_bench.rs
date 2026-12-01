@@ -15,7 +15,6 @@
 
 #![forbid(unsafe_code)]
 
-use arrow_array::RecordBatch;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template, compare,
@@ -295,21 +294,20 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         .map(|s| (shape.stream(s * 11), day(shape.mid())))
         .collect();
     let all = [(shape.stream(7), Interval::new(T0, shape.end()))];
-    let rows = |b: &RecordBatch| b.num_rows();
     report.put(
         "`range`: one stream, one day",
         backend,
-        show(median(20, || store.range(p, &one).map(|b| rows(&b)))?),
+        show(median(20, || store.range(p, &one).map(|b| b.len()))?),
     );
     report.put(
         "`range`: ten streams, one day",
         backend,
-        show(median(20, || store.range(p, &ten).map(|b| rows(&b)))?),
+        show(median(20, || store.range(p, &ten).map(|b| b.len()))?),
     );
     report.put(
         "`range`: one stream, 90 days",
         backend,
-        show(median(5, || store.range(p, &all).map(|b| rows(&b)))?),
+        show(median(5, || store.range(p, &all).map(|b| b.len()))?),
     );
     // Thirty of the live minutes of this day were revised after epoch p - 30.
     let recent = [(shape.stream(7), Interval::new(now(shape) - DAY, now(shape)))];
@@ -317,7 +315,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         "`range` at an earlier epoch: one stream, one day",
         backend,
         show(median(20, || {
-            store.range(p - 30, &recent).map(|b| rows(&b))
+            store.range(p - 30, &recent).map(|b| b.len())
         })?),
     );
     let at = now(shape);
@@ -326,7 +324,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         "`latest`: one stream",
         backend,
         show(median(20, || {
-            view::latest(store, &View::published(p), &latest_one).map(|b| rows(&b))
+            view::latest(store, &View::published(p), &latest_one).map(|b| b.len())
         })?),
     );
     let latest_all: Vec<LatestRequest> = (0..shape.streams)
@@ -339,14 +337,14 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         "`latest`: every stream, looking back a day",
         backend,
         show(median(20, || {
-            view::latest(store, &View::published(p), &latest_all).map(|b| rows(&b))
+            view::latest(store, &View::published(p), &latest_all).map(|b| b.len())
         })?),
     );
     report.put(
         "`extent`: every stream, one day",
         backend,
         show(median(20, || {
-            store.extent(p, None, day(shape.mid())).map(|b| rows(&b))
+            store.extent(p, None, day(shape.mid())).map(|b| b.len())
         })?),
     );
     report.put(
@@ -367,7 +365,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         show(median(10, || {
             store
                 .versions(p, None, Interval::ALL, Some(p - LIVE))
-                .map(|b| rows(&b))
+                .map(|b| b.len())
         })?),
     );
     Ok(())
@@ -411,9 +409,9 @@ fn corrections(
 fn replaced_read(store: &dyn Store, shape: &Shape, before: Epoch) -> Result<Duration> {
     let day = T0 + shape.mid() * DAY;
     let request = [(shape.stream(4), Interval::new(day, day + DAY))];
-    let n = store.range(before, &request)?.num_rows();
+    let n = store.range(before, &request)?.len();
     assert_eq!(n, 1440);
-    median(20, || store.range(before, &request).map(|b| b.num_rows()))
+    median(20, || store.range(before, &request).map(|b| b.len()))
 }
 
 fn duckdb(shape: &Shape, report: &mut Report) -> Result<()> {
@@ -625,7 +623,7 @@ mod pg {
         let feed = || {
             store
                 .versions(p, None, Interval::ALL, Some(p - LIVE))
-                .map(|x| x.num_rows())
+                .map(|x| x.len())
         };
         if !timescale {
             // Open point: a BRIN index on readings (since) for the feed.
@@ -684,7 +682,7 @@ mod pg {
             let feed = || {
                 store
                     .versions(p, None, Interval::ALL, Some(after))
-                    .map(|x| x.num_rows())
+                    .map(|x| x.len())
             };
             let without = median(5, feed)?;
             bench.exec(
@@ -771,7 +769,7 @@ mod pg {
                     while !done.load(std::sync::atomic::Ordering::Acquire) {
                         let started = Instant::now();
                         let p = store.published()?;
-                        let n = store.range(p, &request)?.num_rows();
+                        let n = store.range(p, &request)?.len();
                         reads.push(started.elapsed());
                         wrong += usize::from(n != expected);
                     }

@@ -191,7 +191,7 @@ fn sum_fn(raising: Arc<AtomicBool>) -> PerWindow {
         if raising.load(Ordering::Relaxed) {
             return Err(Raise::Raised("raising".into()));
         }
-        let total: f64 = call.rows.iter().filter_map(|r| r.value.number()).sum();
+        let total: f64 = call.rows.iter().filter_map(|r| r.value.as_number()).sum();
         Ok([(
             "p".to_string(),
             vec![(call.body.start, escapement::exec::Value::Number(total))],

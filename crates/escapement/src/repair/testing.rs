@@ -14,7 +14,6 @@ use crate::geometry::{Anchors, Interval, Time};
 use crate::plan::testing::{Edit, SOURCES, apply, edits, fit, plans, source};
 use crate::plan::{Freshness, InstanceId, Json, Plan, Reads};
 use crate::repair::Settings;
-use crate::series::batch::readings_rows;
 use crate::series::view::{self, apply_and_publish};
 use crate::series::{Changes, Epoch, Op, Store, StreamId, StreamInfo, StreamKind, Value};
 use proptest::prelude::*;
@@ -76,7 +75,7 @@ fn raises(call: &WindowCall) -> Option<Raise> {
 /// from a derived stream, about one in `m` of them.
 fn fragile(row: &crate::exec::Reading, m: i64) -> bool {
     let derived = !(0..SOURCES).any(|n| source(n) == row.stream);
-    let n = row.value.number().map(|x| (x * 8.0).round() as i64);
+    let n = row.value.as_number().map(|x| (x * 8.0).round() as i64);
     derived && n.is_some_and(|n| n.rem_euclid(m) == 1)
 }
 
@@ -354,11 +353,9 @@ pub fn stored(store: &dyn Store, epoch: Epoch, name: &str) -> Series {
     let Some(id) = store.stream_ids(&[name]).expect("stream ids")[0] else {
         return Series::new();
     };
-    let batch = store
+    store
         .range(epoch, &[(id, Interval::ALL)])
-        .expect("a range read");
-    readings_rows(&batch)
-        .expect("readings")
+        .expect("a range read")
         .into_iter()
         .map(|r| (r.time, r.value))
         .collect()
@@ -432,13 +429,9 @@ pub fn evaluate(
     }
     for row in result.rows() {
         let stream = &instance.outputs[&row.port];
-        let value = match row.value {
-            crate::exec::Value::Number(x) => Value::Number(x),
-            crate::exec::Value::Text(t) => Value::Text(t),
-        };
         out.get_mut(stream)
             .expect("an output")
-            .insert(row.time, value);
+            .insert(row.time, row.value.clone());
     }
     Ok(out)
 }

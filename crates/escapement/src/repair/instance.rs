@@ -10,7 +10,6 @@ use crate::repair::anchors;
 use crate::repair::{
     Clock, Error, InstanceReport, Number, Part, Result, Settings, Status, building,
 };
-use crate::series::batch::{edges_rows, extent_rows, readings_rows};
 use crate::series::view;
 use crate::series::{
     Changes, Edge, End, Key, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
@@ -306,20 +305,6 @@ fn kind_name(kind: FailureKind) -> &'static str {
     }
 }
 
-fn to_exec(value: &Value) -> crate::exec::Value {
-    match value {
-        Value::Number(x) => crate::exec::Value::Number(*x),
-        Value::Text(t) => crate::exec::Value::Text(t.clone()),
-    }
-}
-
-fn to_series(value: crate::exec::Value) -> Value {
-    match value {
-        crate::exec::Value::Number(x) => Value::Number(x),
-        crate::exec::Value::Text(t) => Value::Text(t),
-    }
-}
-
 /// `[start, end)` computed exactly and saturated into `Time`.
 fn interval(start: i128, end: i128) -> Interval {
     let clamp = |x: i128| x.clamp(UNBOUNDED_START as i128, UNBOUNDED_END as i128) as Time;
@@ -603,7 +588,7 @@ impl<'a> Work<'a> {
                 Some(&[b.id]),
                 b.span,
             )?;
-            for e in extent_rows(&found)? {
+            for e in found {
                 let readings = interval(e.first as i128, e.last as i128 + 1);
                 hull.insert(self.window.readers(&b.geometry, readings));
             }
@@ -640,7 +625,7 @@ impl<'a> Work<'a> {
             }
             let found = view::range(self.store(), &building(&self.changes), &requests)?;
             let mut times: Vec<Time> = Vec::new();
-            for r in readings_rows(&found)? {
+            for r in found {
                 let driving = self
                     .bound
                     .iter()
@@ -702,7 +687,7 @@ impl<'a> Work<'a> {
             if !requests.is_empty() {
                 // `found` is strictly sorted by `(stream, time)`, so binary-search
                 // directly to each binding's stream slice and preserve time order.
-                let found = readings_rows(&view::range(self.store(), &view, &requests)?)?;
+                let found = view::range(self.store(), &view, &requests)?;
                 for (k, (b, set)) in self.bound.iter().zip(&spans).enumerate() {
                     if set.is_empty() {
                         continue;
@@ -720,7 +705,7 @@ impl<'a> Work<'a> {
             }
             if !edges.is_empty() {
                 let found = view::edges(self.store(), &view, &edges)?;
-                for row in edges_rows(&found, &edges)? {
+                for row in found {
                     rows[owners[row.request as usize]].push((row.reading.time, row.reading.value));
                 }
                 for (k, b) in self.bound.iter().enumerate() {
@@ -741,7 +726,7 @@ impl<'a> Work<'a> {
             role: b.role.clone(),
             stream: b.stream.clone(),
             time,
-            value: to_exec(value),
+            value: value.clone(),
         }
     }
 
@@ -842,11 +827,7 @@ impl<'a> Work<'a> {
                             let view = building(&self.changes);
                             let mut kept: BTreeSet<Time> = BTreeSet::new();
                             let span = interval(first as i128, last as i128 + 1);
-                            for r in readings_rows(&view::range(
-                                self.store(),
-                                &view,
-                                &[(*stream, span)],
-                            )?)? {
+                            for r in view::range(self.store(), &view, &[(*stream, span)])? {
                                 if !changed.contains(&r.time) {
                                     kept.insert(r.time);
                                 }
@@ -858,9 +839,7 @@ impl<'a> Work<'a> {
                                 end: End::Oldest,
                             };
                             let found = view::edges(self.store(), &view, &[next])?;
-                            kept.extend(
-                                edges_rows(&found, &[next])?.iter().map(|r| r.reading.time),
-                            );
+                            kept.extend(found.iter().map(|r| r.reading.time));
                             // A window at w reads the latest row before w, in
                             // [w - max_age, w): the changed row c is that row
                             // for w in (c, n], n the next kept row.
@@ -901,17 +880,17 @@ impl<'a> Work<'a> {
                 let reads = self.window.reads(&own.geometry, first);
                 for (port, stream) in &own.ports {
                     let found = match own.reach {
-                        Reach::Span { .. } => readings_rows(&view::range(
+                        Reach::Span { .. } => view::range(
                             self.store(),
                             &view,
                             &[(*stream, Interval::new(reads.start, end))],
-                        )?)?,
+                        )?,
                         Reach::Latest { .. } => {
-                            let mut found = readings_rows(&view::range(
+                            let mut found = view::range(
                                 self.store(),
                                 &view,
                                 &[(*stream, Interval::new(first, end))],
-                            )?)?;
+                            )?;
                             let before = Edge {
                                 stream: *stream,
                                 interval: reads,
@@ -919,11 +898,7 @@ impl<'a> Work<'a> {
                                 end: End::Newest,
                             };
                             let latest = view::edges(self.store(), &view, &[before])?;
-                            found.extend(
-                                edges_rows(&latest, &[before])?
-                                    .into_iter()
-                                    .map(|r| r.reading),
-                            );
+                            found.extend(latest.into_iter().map(|r| r.reading));
                             found
                         }
                     };
@@ -952,7 +927,7 @@ impl<'a> Work<'a> {
                         &crate::series::view::View::published(self.shared.base),
                         &requests,
                     )?;
-                    for r in readings_rows(&base)? {
+                    for r in base {
                         rows.insert((port.clone(), r.time), r.value);
                     }
                 }
@@ -963,7 +938,7 @@ impl<'a> Work<'a> {
                     instance: self.id.key.clone(),
                     port,
                     time,
-                    value: to_exec(&value),
+                    value,
                 })
                 .collect())
         })
@@ -1050,7 +1025,7 @@ impl<'a> Work<'a> {
             let result =
                 (self.shared.clock).time(Part::Executor, || crate::exec::run(executor, &run))?;
             let outcome = result.instances.get(&self.id.key);
-            if let Some(step) = self.answer(outcome, result.rows(), rows.len())? {
+            if let Some(step) = self.answer(outcome, result.outputs, rows.len())? {
                 return Ok(step);
             }
         }
@@ -1348,7 +1323,7 @@ impl<'a> Work<'a> {
             .map(|row| Reading {
                 stream: self.outputs[&row.port],
                 time: row.time,
-                value: to_series(row.value),
+                value: row.value,
             })
             .collect();
         if let Some(stage) = &mut self.stage {

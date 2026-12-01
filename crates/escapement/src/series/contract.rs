@@ -19,10 +19,7 @@
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::testing::{Edit, apply as edit_plan, edits, fit, plans};
 use crate::plan::{Binding, InstanceId, Json, Plan};
-use crate::series::batch::{
-    EdgeRow, Extent, FeedRow, Reading, Version, edges_rows, extent_rows, feed_rows, readings_batch,
-    readings_rows, versions_rows,
-};
+use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::changes::{Changes, Op};
 use crate::series::error::Error;
 use crate::series::log::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
@@ -570,10 +567,6 @@ impl PartialEq for Outcome {
 
 type Checked<T> = Result<T, TestCaseError>;
 
-fn malformed(e: Error) -> TestCaseError {
-    TestCaseError::fail(format!("malformed batch: {e}"))
-}
-
 /// Runs `probe` on `store` as of `epoch`, checking the shape of what comes
 /// back.
 fn run(store: &dyn Store, epoch: Epoch, probe: &Probe) -> Checked<Outcome> {
@@ -585,33 +578,25 @@ fn run(store: &dyn Store, epoch: Epoch, probe: &Probe) -> Checked<Outcome> {
 fn run_view(store: &dyn Store, view: &View, probe: &Probe, epoch: Epoch) -> Checked<Outcome> {
     let pick = |x: u64| x % (epoch + 1);
     let result = match probe {
-        Probe::Range(requests) => {
-            view::range(store, view, requests).map(|b| readings_rows(&b).map(Outcome::Readings))
-        }
-        Probe::Edges(requests) => {
-            view::edges(store, view, requests).map(|b| edges_rows(&b, requests).map(Outcome::Edges))
-        }
-        Probe::Latest(requests) => {
-            let asked: Vec<Edge> = requests.iter().map(LatestRequest::edge).collect();
-            view::latest(store, view, requests).map(|b| edges_rows(&b, &asked).map(Outcome::Edges))
-        }
+        Probe::Range(requests) => view::range(store, view, requests).map(Outcome::Readings),
+        Probe::Edges(requests) => view::edges(store, view, requests).map(Outcome::Edges),
+        Probe::Latest(requests) => view::latest(store, view, requests).map(Outcome::Edges),
         Probe::Extent(streams, interval) => {
-            view::extent(store, view, streams.as_deref(), *interval)
-                .map(|b| extent_rows(&b).map(Outcome::Extents))
+            view::extent(store, view, streams.as_deref(), *interval).map(Outcome::Extents)
         }
         Probe::Changed(streams, after) => {
             if view.changes.is_some() {
                 view::changed(store, view, streams, pick(*after).min(view.epoch))
-                    .map(|s| Ok(Outcome::Changed(s)))
+                    .map(Outcome::Changed)
             } else {
                 store
                     .changed(streams, pick(*after), epoch)
-                    .map(|s| Ok(Outcome::Changed(s)))
+                    .map(Outcome::Changed)
             }
         }
         Probe::Versions(streams, interval, after) => store
             .versions(epoch, streams.as_deref(), *interval, after.map(pick))
-            .map(|b| versions_rows(&b).map(Outcome::Versions)),
+            .map(Outcome::Versions),
         Probe::Feed(after, from, skip, limit) => {
             let from = from.map(|k| FeedKey {
                 epoch: pick(k.epoch),
@@ -619,12 +604,11 @@ fn run_view(store: &dyn Store, view: &View, probe: &Probe, epoch: Epoch) -> Chec
             });
             store
                 .feed(pick(*after), epoch, from, *skip, *limit)
-                .map(|b| feed_rows(&b).map(Outcome::Feed))
+                .map(Outcome::Feed)
         }
     };
     match result {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(e)) => Err(malformed(e)),
+        Ok(outcome) => Ok(outcome),
         Err(e) => Ok(Outcome::Refused(refusal(&e))),
     }
 }
@@ -1065,12 +1049,9 @@ pub fn changed_is_sound_and_tight(fresh: &Fresh) {
                         }
                     }
                     for (stream, set) in streams.iter().zip(&got) {
-                        let feed = versions_rows(
-                            &reference
-                                .versions(through, Some(&[*stream]), Interval::ALL, Some(after))
-                                .map_err(fail)?,
-                        )
-                        .map_err(malformed)?;
+                        let feed = reference
+                            .versions(through, Some(&[*stream]), Interval::ALL, Some(after))
+                            .map_err(fail)?;
                         let touched = changed_from_touched(feed.iter().map(|v| v.time));
                         prop_assert_eq!(set, &touched);
                     }
@@ -1119,12 +1100,9 @@ pub fn feed_rebuilds_the_store(fresh: &Fresh) {
             let mut cursor = 0;
             let mut pull = |copy: &mut BTreeMap<_, _>| -> Checked<()> {
                 let through = store.published().map_err(fail)?;
-                let rows = versions_rows(
-                    &store
-                        .versions(through, None, Interval::ALL, Some(cursor))
-                        .map_err(fail)?,
-                )
-                .map_err(malformed)?;
+                let rows = store
+                    .versions(through, None, Interval::ALL, Some(cursor))
+                    .map_err(fail)?;
                 for v in rows {
                     copy.insert((v.key(), v.since), (v.value, v.until));
                 }
@@ -1191,12 +1169,9 @@ pub fn feed_pages_the_versions(fresh: &Fresh) {
             let published = store.published().map_err(fail)?;
             for through in 0..=published {
                 for after in 0..=through {
-                    let versions = versions_rows(
-                        &store
-                            .versions(through, None, Interval::ALL, Some(after))
-                            .map_err(fail)?,
-                    )
-                    .map_err(malformed)?;
+                    let versions = store
+                        .versions(through, None, Interval::ALL, Some(after))
+                        .map_err(fail)?;
                     let mut expected = Vec::new();
                     for v in versions {
                         let row = |epoch, began| FeedRow {
@@ -1216,12 +1191,7 @@ pub fn feed_pages_the_versions(fresh: &Fresh) {
                     }
                     expected.sort_by_key(FeedRow::key);
                     let feed = |from, skip, limit| -> Checked<Vec<FeedRow>> {
-                        feed_rows(
-                            &store
-                                .feed(after, through, from, skip, limit)
-                                .map_err(fail)?,
-                        )
-                        .map_err(malformed)
+                        store.feed(after, through, from, skip, limit).map_err(fail)
                     };
                     let whole = feed(None, 0, u64::MAX)?;
                     prop_assert_eq!(
@@ -1362,7 +1332,7 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                 }
             };
             changes
-                .apply(std::slice::from_ref(&lie.0), &readings_batch(&lie.1))
+                .apply(std::slice::from_ref(&lie.0), &lie.1)
                 .map_err(fail)?;
             // The false publication also adds streams and activates a plan.
             let mut extra = vec![StreamInfo {

@@ -2,15 +2,12 @@
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{InstanceId, Plan};
-use crate::series::batch::{
-    EdgeRow, edges_batch, edges_rows, edges_schema, extent_schema, feed_schema, readings_schema,
-    versions_schema,
-};
+use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream, PlanHistory,
     Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo,
-    StreamKind, check_feed, check_plan_read, check_plan_versions, check_prune, check_publish,
-    check_read, check_records, check_through, check_versions,
+    StreamKind, Value, check_feed, check_plan_read, check_plan_versions, check_prune,
+    check_publish, check_read, check_records, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -20,10 +17,8 @@ use crate::store::{
     instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
     seen_through, stored_plan, template_row,
 };
-use arrow_array::RecordBatch;
-use duckdb::arrow::array::AsArray;
-use duckdb::arrow::compute::concat_batches;
-use duckdb::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};
+use duckdb::arrow::array::{Array, AsArray, Float64Array, StringArray};
+use duckdb::arrow::datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type};
 use duckdb::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -210,9 +205,9 @@ fn fill_requests(
 
 /// The first `limit` readings of each request from its requested end, in
 /// one query. Requests are numbered by their index in the call.
-fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Result<RecordBatch> {
-    if let Some(batch) = uniform_edges(conn, epoch, asked)? {
-        return Ok(batch);
+fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Result<Vec<EdgeRow>> {
+    if let Some(rows) = uniform_edges(conn, epoch, asked)? {
+        return Ok(rows);
     }
     let merged = sql::merge(
         &asked
@@ -244,7 +239,7 @@ fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Resu
              AND s.event_time >= q.lo AND s.event_time < q.hi) x \
          WHERE rn <= lim ORDER BY request, rn"
     );
-    batch(conn, &query, edges_schema())
+    query_edges(conn, &query)
 }
 
 /// A top-N aggregate can keep just N candidates per stream when all
@@ -253,7 +248,7 @@ fn uniform_edges(
     conn: &Connection,
     epoch: Epoch,
     asked: &[(usize, Edge)],
-) -> Result<Option<RecordBatch>> {
+) -> Result<Option<Vec<EdgeRow>>> {
     let Some((_, first)) = asked.first() else {
         return Ok(None);
     };
@@ -294,7 +289,7 @@ fn uniform_edges(
          FROM picked p JOIN (VALUES {values}) q(request, stream) USING (stream) \
          ORDER BY q.request, p.r.t {order}"
     );
-    batch(conn, &query, edges_schema()).map(Some)
+    query_edges(conn, &query).map(Some)
 }
 
 /// Tightens a search that starts at an unbounded end. Both tables count:
@@ -342,24 +337,124 @@ fn bound_edges(conn: &Connection, requests: &[Edge]) -> Result<Vec<Edge>> {
         .collect())
 }
 
-/// Combines Arrow batches returned by DuckDB into a single batch with `schema`.
-/// Skips `concat_batches` when DuckDB already produced a single batch.
-fn collect_batches(batches: Vec<RecordBatch>, schema: SchemaRef) -> Result<RecordBatch> {
-    let whole = match batches.len() {
-        0 => return Ok(RecordBatch::new_empty(schema)),
-        1 => batches.into_iter().next().expect("one batch"),
-        _ => concat_batches(&batches[0].schema(), &batches).map_err(Error::backend)?,
-    };
-    RecordBatch::try_new(schema, whole.columns().to_vec())
-        .map_err(|e| Error::Invalid(format!("DuckDB returned columns of unexpected types: {e}")))
+fn value_at(value: &Float64Array, text: &StringArray, i: usize) -> Result<Value> {
+    match (value.is_valid(i), text.is_valid(i)) {
+        (true, false) => Value::number(value.value(i)),
+        (false, true) => Ok(Value::Text(text.value(i).to_owned())),
+        _ => Err(Error::Invalid(
+            "a stored row must set exactly one of value and text".into(),
+        )),
+    }
 }
 
-/// Runs a query and returns its result as one batch with `schema`, whose
-/// columns the query must produce in order and with the same types.
-fn batch(conn: &Connection, sql: &str, schema: SchemaRef) -> Result<RecordBatch> {
+fn query_readings(conn: &Connection, sql: &str) -> Result<Vec<Reading>> {
     let mut statement = conn.prepare(sql).map_err(Error::backend)?;
-    let batches: Vec<RecordBatch> = statement.query_arrow([]).map_err(Error::backend)?.collect();
-    collect_batches(batches, schema)
+    let mut out = Vec::new();
+    for b in statement.query_arrow([]).map_err(Error::backend)? {
+        let stream = b.column(0).as_primitive::<UInt32Type>();
+        let time = b.column(1).as_primitive::<Int64Type>();
+        let value = b.column(2).as_primitive::<Float64Type>();
+        let text = b.column(3).as_string::<i32>();
+        for i in 0..b.num_rows() {
+            out.push(Reading {
+                stream: StreamId(stream.value(i)),
+                time: time.value(i),
+                value: value_at(value, text, i)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn query_edges(conn: &Connection, sql: &str) -> Result<Vec<EdgeRow>> {
+    let mut statement = conn.prepare(sql).map_err(Error::backend)?;
+    let mut out = Vec::new();
+    for b in statement.query_arrow([]).map_err(Error::backend)? {
+        let req = b.column(0).as_primitive::<UInt32Type>();
+        let stream = b.column(1).as_primitive::<UInt32Type>();
+        let time = b.column(2).as_primitive::<Int64Type>();
+        let value = b.column(3).as_primitive::<Float64Type>();
+        let text = b.column(4).as_string::<i32>();
+        for i in 0..b.num_rows() {
+            out.push(EdgeRow {
+                request: req.value(i),
+                reading: Reading {
+                    stream: StreamId(stream.value(i)),
+                    time: time.value(i),
+                    value: value_at(value, text, i)?,
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn query_extents(conn: &Connection, sql: &str) -> Result<Vec<Extent>> {
+    let mut statement = conn.prepare(sql).map_err(Error::backend)?;
+    let mut out = Vec::new();
+    for b in statement.query_arrow([]).map_err(Error::backend)? {
+        let stream = b.column(0).as_primitive::<UInt32Type>();
+        let count = b.column(1).as_primitive::<UInt64Type>();
+        let first = b.column(2).as_primitive::<Int64Type>();
+        let last = b.column(3).as_primitive::<Int64Type>();
+        for i in 0..b.num_rows() {
+            out.push(Extent {
+                stream: StreamId(stream.value(i)),
+                count: count.value(i),
+                first: first.value(i),
+                last: last.value(i),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn query_versions(conn: &Connection, sql: &str) -> Result<Vec<Version>> {
+    let mut statement = conn.prepare(sql).map_err(Error::backend)?;
+    let mut out = Vec::new();
+    for b in statement.query_arrow([]).map_err(Error::backend)? {
+        let stream = b.column(0).as_primitive::<UInt32Type>();
+        let time = b.column(1).as_primitive::<Int64Type>();
+        let value = b.column(2).as_primitive::<Float64Type>();
+        let text = b.column(3).as_string::<i32>();
+        let since = b.column(4).as_primitive::<UInt64Type>();
+        let until = b.column(5).as_primitive::<UInt64Type>();
+        for i in 0..b.num_rows() {
+            out.push(Version {
+                stream: StreamId(stream.value(i)),
+                time: time.value(i),
+                value: value_at(value, text, i)?,
+                since: since.value(i),
+                until: until.is_valid(i).then(|| until.value(i)),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn query_feed(conn: &Connection, sql: &str) -> Result<Vec<FeedRow>> {
+    let mut statement = conn.prepare(sql).map_err(Error::backend)?;
+    let mut out = Vec::new();
+    for b in statement.query_arrow([]).map_err(Error::backend)? {
+        let epoch = b.column(0).as_primitive::<UInt64Type>();
+        let stream = b.column(1).as_primitive::<UInt32Type>();
+        let time = b.column(2).as_primitive::<Int64Type>();
+        let value = b.column(3).as_primitive::<Float64Type>();
+        let text = b.column(4).as_string::<i32>();
+        let since = b.column(5).as_primitive::<UInt64Type>();
+        let began = b.column(6).as_boolean();
+        for i in 0..b.num_rows() {
+            out.push(FeedRow {
+                epoch: epoch.value(i),
+                stream: StreamId(stream.value(i)),
+                time: time.value(i),
+                value: value_at(value, text, i)?,
+                since: since.value(i),
+                began: began.value(i),
+            });
+        }
+    }
+    Ok(out)
 }
 
 impl DuckStore {
@@ -1008,13 +1103,13 @@ impl Store for DuckStore {
         self.current.stream_ids(names, || self.load_streams())
     }
 
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
                 let merged = sql::merge(requests);
                 if merged.is_empty() {
-                    return Ok(RecordBatch::new_empty(readings_schema()));
+                    return Ok(Vec::new());
                 }
                 let selection = sql::select(&merged);
                 let inner = sql::as_of(
@@ -1046,7 +1141,7 @@ impl Store for DuckStore {
                      WHERE x.event_time < q.hi ORDER BY 1, 2"
                     )
                 };
-                batch(conn, &query, readings_schema())
+                query_readings(conn, &query)
             },
         )
     }
@@ -1055,7 +1150,7 @@ impl Store for DuckStore {
     /// request has its rows or has covered its interval: a row group holds
     /// every stream, so only time prunes, and the newest reading of a stream
     /// would otherwise mean ranking every reading it has.
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
@@ -1066,32 +1161,12 @@ impl Store for DuckStore {
                     .collect();
                 let mut found: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
                 let mut width = FIRST_WINDOW;
-                let mut first_round = true;
                 while !pending.is_empty() {
                     let narrowed: Vec<(usize, Edge)> = pending
                         .iter()
                         .map(|&i| (i, window(&requests[i], width)))
                         .collect();
-                    let result = edges_query(conn, epoch, &narrowed)?;
-                    if first_round {
-                        // Fast path: when every request finishes on the first
-                        // window, return the Arrow batch directly without
-                        // unpacking to `Vec<EdgeRow>` and rebuilding it.
-                        let req_col = result.column(0).as_primitive::<UInt32Type>();
-                        let mut counts = vec![0u64; requests.len()];
-                        for i in 0..result.num_rows() {
-                            if let Some(slot) = counts.get_mut(req_col.value(i) as usize) {
-                                *slot += 1;
-                            }
-                        }
-                        if narrowed.iter().all(|&(i, edge)| {
-                            counts[i] >= edge.limit || edge.interval == requests[i].interval
-                        }) {
-                            return Ok(result);
-                        }
-                        first_round = false;
-                    }
-                    let rows = edges_rows(&result, requests)?;
+                    let rows = edges_query(conn, epoch, &narrowed)?;
                     let mut got: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
                     for row in rows {
                         got.entry(row.request).or_default().push(row);
@@ -1112,8 +1187,7 @@ impl Store for DuckStore {
                         .collect();
                     width *= WINDOW_GROWTH;
                 }
-                let rows: Vec<EdgeRow> = found.into_values().flatten().collect();
-                Ok(edges_batch(&rows))
+                Ok(found.into_values().flatten().collect())
             },
         )
     }
@@ -1123,7 +1197,7 @@ impl Store for DuckStore {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Extent>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
@@ -1133,7 +1207,7 @@ impl Store for DuckStore {
                     "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), max(event_time) \
                  FROM ({inner}) x GROUP BY stream ORDER BY stream"
                 );
-                batch(conn, &query, extent_schema())
+                query_extents(conn, &query)
             },
         )
     }
@@ -1181,7 +1255,7 @@ impl Store for DuckStore {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<Epoch>,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Version>> {
         self.read(
             |p, r| check_versions(through, after, p, r),
             |conn| {
@@ -1191,7 +1265,7 @@ impl Store for DuckStore {
                         until::UBIGINT \
                  FROM ({inner}) x ORDER BY stream, event_time, since"
                 );
-                batch(conn, &query, versions_schema())
+                query_versions(conn, &query)
             },
         )
     }
@@ -1203,7 +1277,7 @@ impl Store for DuckStore {
         from: Option<FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<FeedRow>> {
         self.read(
             |p, r| check_feed(after, through, p, r),
             |conn| {
@@ -1212,7 +1286,7 @@ impl Store for DuckStore {
                     "SELECT epoch::UBIGINT, stream::UINTEGER, event_time, value, text, \
                         since::UBIGINT, began FROM ({inner}) x ORDER BY epoch, stream, event_time, began"
                 );
-                batch(conn, &query, feed_schema())
+                query_feed(conn, &query)
             },
         )
     }

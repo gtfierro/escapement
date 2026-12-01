@@ -70,7 +70,7 @@ impl Raising {
 }
 
 fn numbers<'a>(call: &'a WindowCall<'_>) -> impl Iterator<Item = f64> + 'a {
-    call.rows.iter().filter_map(|r| r.value.number())
+    call.rows.iter().filter_map(|r| r.value.as_number())
 }
 
 fn one(port: &str, time: Time, x: f64) -> Ports {
@@ -142,7 +142,10 @@ pub fn executors(raising: &Raising) -> Executors {
                     .iter()
                     .filter(|r| c.body.contains(r.time))
                     .filter_map(|r| {
-                        Some((r.time, escapement::exec::Value::Number(r.value.number()?)))
+                        Some((
+                            r.time,
+                            escapement::exec::Value::Number(r.value.as_number()?),
+                        ))
                     })
                     .collect();
                 [("p".to_string(), rows)].into()
@@ -156,14 +159,14 @@ pub fn executors(raising: &Raising) -> Executors {
                     .rows
                     .iter()
                     .filter(|r| r.role == "prev")
-                    .filter_map(|r| r.value.number())
+                    .filter_map(|r| r.value.as_number())
                     .next_back()
                     .unwrap_or(0.0);
                 let own: f64 = c
                     .rows
                     .iter()
                     .filter(|r| r.role != "prev")
-                    .filter_map(|r| r.value.number())
+                    .filter_map(|r| r.value.as_number())
                     .sum();
                 one("p", c.anchor, prev + own)
             }),

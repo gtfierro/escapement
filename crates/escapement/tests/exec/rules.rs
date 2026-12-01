@@ -2,12 +2,11 @@
 //! validation of runs, the context's digest, and early cutoff on a known
 //! case.
 
-use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use escapement::exec::reference::{PerWindow, Ports, Reference};
 use escapement::exec::testing::{MODULE, PREV, apply, running};
 use escapement::exec::{
     Attempt, Context, Error, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult,
-    Value, WindowRef, input_schema, output_batch, run,
+    Value, WindowRef, run,
 };
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
@@ -328,45 +327,6 @@ fn runs_that_break_the_rules_are_refused() {
 }
 
 #[test]
-fn batches_with_the_wrong_shape_are_refused() {
-    let plan = plan("f");
-    let context = Context::new(&plan, "t").unwrap();
-    let functions = returning(Ports::new());
-    let strings = |s: &str| Arc::new(StringArray::from(vec![s])) as Arc<dyn arrow_array::Array>;
-    let neither = RecordBatch::try_new(
-        input_schema(),
-        vec![
-            strings("a"),
-            strings("r0"),
-            strings("s0"),
-            Arc::new(Int64Array::from(vec![1])),
-            Arc::new(Float64Array::from(vec![None])),
-            Arc::new(StringArray::from(vec![None::<&str>])),
-        ],
-    )
-    .unwrap();
-    let run_of = |rows: RecordBatch| Run {
-        context: &context,
-        windows: vec![WindowRef::new("a", 0)],
-        rows,
-        stored: output_batch(&[]),
-    };
-    let message = match run(&functions, &run_of(neither)) {
-        Err(Error::Invalid(m)) => m,
-        other => panic!("{other:?}"),
-    };
-    assert!(
-        message.contains("exactly one of value and text"),
-        "{message}"
-    );
-    let message = match run(&functions, &run_of(output_batch(&[]))) {
-        Err(Error::Invalid(m)) => m,
-        other => panic!("{other:?}"),
-    };
-    assert!(message.contains("expected the columns"), "{message}");
-}
-
-#[test]
 fn the_context_digest_follows_what_workers_receive() {
     let base = plan("f");
     let digest = |p: &Plan| Context::new(p, "t").unwrap().digest().to_owned();
@@ -480,7 +440,10 @@ fn cutoff_stops_at_the_first_unchanged_window() {
     let before: Vec<InputRow> = anchors.iter().map(|t| flow(*t, 1.0)).collect();
     let first = run(&functions, &Run::new(&context, all.clone(), &before, &[])).unwrap();
     let stored = apply(&context, &[], &first);
-    let totals: Vec<f64> = stored.iter().map(|r| r.value.number().unwrap()).collect();
+    let totals: Vec<f64> = stored
+        .iter()
+        .map(|r| r.value.as_number().unwrap())
+        .collect();
     assert_eq!(&totals[..6], &[1.0, 2.0, 3.0, 4.0, 5.0, 5.0]);
 
     // The reading at 20 becomes 3: the totals at 20 and 30 change, the one
@@ -506,7 +469,7 @@ fn cutoff_stops_at_the_first_unchanged_window() {
         .iter()
         .zip(&stored)
         .filter(|(new, old)| new != old)
-        .map(|(new, _)| (new.time, new.value.number().unwrap()))
+        .map(|(new, _)| (new.time, new.value.as_number().unwrap()))
         .collect();
     assert_eq!(changed, vec![(20, 5.0), (30, 5.0)]);
 }

@@ -1,11 +1,10 @@
 //! The epoch being built: its difference from the published snapshot.
 
 use crate::geometry::{Interval, IntervalSet, Time};
-use crate::series::batch::{Reading, readings_rows};
+use crate::series::batch::Reading;
 use crate::series::error::{Error, Result};
 use crate::series::store::by_stream;
 use crate::series::types::{Epoch, Key, StreamId, Value};
-use arrow_array::RecordBatch;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One mutation of a request.
@@ -192,12 +191,12 @@ impl Changes {
     /// Applies `ops` in order, a later one winning. `published` must hold
     /// every published reading, as of the base epoch, in the intervals
     /// [`touched`](Self::touched) returns for `ops`; readings outside them
-    /// are ignored. A readings batch, as `Store::range` returns.
+    /// are ignored.
     ///
     /// Refuses the whole batch, changing nothing, if a put is not finite or
     /// is at an unbounded time.
-    pub fn apply(&mut self, ops: &[Op], published: &RecordBatch) -> Result<()> {
-        self.apply_rows(ops, &readings_rows(published)?)
+    pub fn apply(&mut self, ops: &[Op], published: &[Reading]) -> Result<()> {
+        self.apply_rows(ops, published)
     }
 
     /// [`apply`](Self::apply), with the published readings as rows.

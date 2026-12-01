@@ -12,7 +12,6 @@ use crate::common::store::{Pg, postgres, timescale_options, timescale_or_skip};
 use escapement::geometry::Interval;
 use escapement::plan::testing::{apply as edit, edits, fit, plans};
 use escapement::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, TemplateRow};
-use escapement::series::batch::{edges_rows, readings_rows, versions_rows};
 use escapement::series::contract::Fixture;
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{
@@ -438,7 +437,7 @@ fn check_tables(fixture: &dyn Fixture, sql: &Sql) {
 /// already wrote to. An epoch activates its plan when it differs from the
 /// one before, which writes the same rows.
 fn reference_history(store: &dyn Store, through: u64) -> Vec<Step> {
-    let rows = versions_rows(&store.versions(through, None, Interval::ALL, None).unwrap()).unwrap();
+    let rows = store.versions(through, None, Interval::ALL, None).unwrap();
     (1..=through)
         .map(|e| {
             let mut ops = Vec::new();
@@ -553,12 +552,12 @@ fn many_requests(store: &dyn Store) {
         .collect();
     for epoch in [1, 2] {
         assert_eq!(
-            readings_rows(&store.range(epoch, &requests).unwrap()).unwrap(),
-            readings_rows(&reference.range(epoch, &requests).unwrap()).unwrap()
+            store.range(epoch, &requests).unwrap(),
+            reference.range(epoch, &requests).unwrap()
         );
         assert_eq!(
-            edges_rows(&store.edges(epoch, &edges).unwrap(), &edges).unwrap(),
-            edges_rows(&reference.edges(epoch, &edges).unwrap(), &edges).unwrap()
+            store.edges(epoch, &edges).unwrap(),
+            reference.edges(epoch, &edges).unwrap()
         );
     }
 }

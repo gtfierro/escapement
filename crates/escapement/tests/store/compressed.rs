@@ -10,7 +10,6 @@
 
 use crate::common::store::{Pg, streams, timescale_options, timescale_or_skip};
 use escapement::geometry::Interval;
-use escapement::series::batch::{readings_rows, versions_rows};
 use escapement::series::contract::Fixture;
 use escapement::series::view::apply_and_publish;
 use escapement::series::{Changes, Error, MemoryStore, Op, Publication, Store, StreamId, Value};
@@ -71,14 +70,11 @@ impl Case {
         let all = [(StreamId(0), Interval::ALL), (StreamId(1), Interval::ALL)];
         for epoch in [p - 1, p] {
             assert!(
-                readings_rows(&store.range(epoch, &all).unwrap()).unwrap()
-                    == readings_rows(&self.reference.range(epoch, &all).unwrap()).unwrap(),
+                store.range(epoch, &all).unwrap() == self.reference.range(epoch, &all).unwrap(),
                 "{what}: the readings as of epoch {epoch} differ"
             );
         }
-        let feed = |s: &dyn Store| {
-            versions_rows(&s.versions(p, None, Interval::ALL, Some(p - 1)).unwrap()).unwrap()
-        };
+        let feed = |s: &dyn Store| s.versions(p, None, Interval::ALL, Some(p - 1)).unwrap();
         assert!(
             feed(store) == feed(&self.reference),
             "{what}: the feed of epoch {p} differs"
@@ -320,7 +316,7 @@ fn reads_during_corrections_of_compressed_chunks() {
                     let n = store
                         .range(p, &[(StreamId(0), Interval::ALL)])
                         .unwrap()
-                        .num_rows();
+                        .len();
                     reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n != expected {
                         wrong.lock().unwrap().push((p, n));

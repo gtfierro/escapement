@@ -174,7 +174,7 @@ proptest! {
         prop_assume!(!windows.is_empty());
         let (got, expected) = both(&s, windows, &s.stored);
         prop_assert_eq!(outcomes(&got), outcomes(&expected));
-        prop_assert_eq!(exact(&got.rows()), exact(&expected.rows()));
+        prop_assert_eq!(exact(got.rows()), exact(expected.rows()));
     }
 }
 
@@ -199,11 +199,11 @@ proptest! {
                 .map(|(_, w)| w.clone())
                 .collect();
             if !part.is_empty() {
-                parts.extend(both(&s, part, &[]).0.rows());
+                parts.extend(both(&s, part, &[]).0.outputs);
             }
         }
         parts.sort_by(|a, b| (&a.instance, &a.port, a.time).cmp(&(&b.instance, &b.port, b.time)));
-        prop_assert_eq!(parts, whole.rows());
+        prop_assert_eq!(parts.as_slice(), whole.rows());
     }
 }
 
@@ -282,7 +282,7 @@ fn values(result: &RunResult, instance: &str) -> Vec<f64> {
         .rows()
         .iter()
         .filter(|r| r.instance == instance)
-        .map(|r| r.value.number().unwrap())
+        .map(|r| r.value.as_number().unwrap())
         .collect()
 }
 

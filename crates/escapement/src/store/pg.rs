@@ -3,13 +3,11 @@
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{InstanceId, Plan};
-use crate::series::batch::{
-    Extent, edges_schema, extent_batch, feed_schema, readings_schema, versions_schema,
-};
+use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::{
     Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream,
     PlanHistory, Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, check_feed, check_plan_read, check_plan_versions, check_prune,
+    StreamInfo, StreamKind, Value, check_feed, check_plan_read, check_plan_versions, check_prune,
     check_publish, check_read, check_records, check_through, check_versions,
 };
 use crate::store::current::Current;
@@ -20,19 +18,13 @@ use crate::store::{
     lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
     stored_plan, template_row,
 };
-use arrow_array::RecordBatch;
-use duckdb::arrow::array::{
-    ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
-    UInt64Builder,
-};
-use duckdb::arrow::datatypes::SchemaRef;
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Type;
 use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The advisory lock class held by the store's owner; the key is derived
@@ -941,39 +933,25 @@ fn add_streams(tx: &mut Transaction<'_>, streams: &[NewStream]) -> Result<()> {
 }
 
 /// Builds the columns of readings, from `offset` in each row.
-#[derive(Default)]
-struct ReadingColumns {
-    stream: UInt32Builder,
-    time: Int64Builder,
-    value: Float64Builder,
-    text: StringBuilder,
-}
-
-impl ReadingColumns {
-    fn push(&mut self, row: &BinaryCopyOutRow, offset: usize) -> Result<()> {
-        let stream: i32 = row.try_get(offset).map_err(Error::backend)?;
-        self.stream.append_value(stream as u32);
-        self.time
-            .append_value(row.try_get(offset + 1).map_err(Error::backend)?);
-        self.value.append_option(
-            row.try_get::<Option<f64>>(offset + 2)
-                .map_err(Error::backend)?,
-        );
-        self.text.append_option(
-            row.try_get::<Option<&str>>(offset + 3)
-                .map_err(Error::backend)?,
-        );
-        Ok(())
-    }
-
-    fn finish(mut self) -> Vec<ArrayRef> {
-        vec![
-            Arc::new(self.stream.finish()),
-            Arc::new(self.time.finish()),
-            Arc::new(self.value.finish()),
-            Arc::new(self.text.finish()),
-        ]
-    }
+fn reading_at(row: &BinaryCopyOutRow, offset: usize) -> Result<Reading> {
+    let stream: i32 = row.try_get(offset).map_err(Error::backend)?;
+    let time: i64 = row.try_get(offset + 1).map_err(Error::backend)?;
+    let number: Option<f64> = row.try_get(offset + 2).map_err(Error::backend)?;
+    let text: Option<String> = row.try_get(offset + 3).map_err(Error::backend)?;
+    let value = match (number, text) {
+        (Some(x), None) => Value::number(x)?,
+        (None, Some(s)) => Value::Text(s),
+        _ => {
+            return Err(Error::Invalid(
+                "a stored row must set exactly one of value and text".into(),
+            ));
+        }
+    };
+    Ok(Reading {
+        stream: StreamId(stream as u32),
+        time,
+        value,
+    })
 }
 
 /// Runs `query` through `COPY ... TO STDOUT BINARY`, calling `each` on each
@@ -996,10 +974,13 @@ fn copy_out(
 
 const READING_TYPES: [Type; 4] = [Type::INT4, Type::INT8, Type::FLOAT8, Type::TEXT];
 
-fn readings(client: &mut Client, query: &str, schema: SchemaRef) -> Result<RecordBatch> {
-    let mut columns = ReadingColumns::default();
-    copy_out(client, query, &READING_TYPES, |row| columns.push(row, 0))?;
-    Ok(RecordBatch::try_new(schema, columns.finish())?)
+fn readings(client: &mut Client, query: &str) -> Result<Vec<Reading>> {
+    let mut out = Vec::new();
+    copy_out(client, query, &READING_TYPES, |row| {
+        out.push(reading_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Publishes `epoch` in `store_state`, unless another publisher has, marks
@@ -1126,13 +1107,13 @@ impl Store for PostgresStore {
         self.current.stream_ids(names, || self.load_streams())
     }
 
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<RecordBatch> {
+    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |client| {
                 let merged = sql::merge(requests);
                 if merged.is_empty() {
-                    return Ok(RecordBatch::new_empty(readings_schema()));
+                    return Ok(Vec::new());
                 }
                 let selection = sql::select(&merged);
                 let columns = "stream, event_time, value, text";
@@ -1153,12 +1134,12 @@ impl Store for PostgresStore {
                      CROSS JOIN LATERAL ({inner}) x ORDER BY x.stream, x.event_time"
                     )
                 };
-                readings(client, &query, readings_schema())
+                readings(client, &query)
             },
         )
     }
 
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<RecordBatch> {
+    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
         self.read(|p, r| check_read(epoch, p, r), |client| {
             let mut blocks = Vec::new();
             for (end, order, ord) in [
@@ -1198,22 +1179,22 @@ impl Store for PostgresStore {
                 ));
             }
             if blocks.is_empty() {
-                return Ok(RecordBatch::new_empty(edges_schema()));
+                return Ok(Vec::new());
             }
             let query = format!(
                 "SELECT request, stream, event_time, value, text FROM ({}) z ORDER BY request, ord",
                 blocks.join(" UNION ALL ")
             );
-            let mut request = UInt32Builder::new();
-            let mut columns = ReadingColumns::default();
+            let mut out = Vec::new();
             let types = [Type::INT4, Type::INT4, Type::INT8, Type::FLOAT8, Type::TEXT];
             copy_out(client, &query, &types, |row| {
-                request.append_value(row.try_get::<i32>(0).map_err(Error::backend)? as u32);
-                columns.push(row, 1)
+                out.push(EdgeRow {
+                    request: row.try_get::<i32>(0).map_err(Error::backend)? as u32,
+                    reading: reading_at(row, 1)?,
+                });
+                Ok(())
             })?;
-            let mut all: Vec<ArrayRef> = vec![Arc::new(request.finish())];
-            all.extend(columns.finish());
-            Ok(RecordBatch::try_new(edges_schema(), all)?)
+            Ok(out)
         })
     }
 
@@ -1222,7 +1203,7 @@ impl Store for PostgresStore {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Extent>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |client| {
@@ -1237,7 +1218,7 @@ impl Store for PostgresStore {
                         &[],
                     )
                     .map_err(Error::backend)?;
-                let rows: Vec<Extent> = rows
+                Ok(rows
                     .iter()
                     .map(|r| Extent {
                         stream: StreamId(r.get::<_, i32>(0) as u32),
@@ -1245,8 +1226,7 @@ impl Store for PostgresStore {
                         first: r.get(2),
                         last: r.get(3),
                     })
-                    .collect();
-                Ok(extent_batch(&rows))
+                    .collect())
             },
         )
     }
@@ -1291,12 +1271,10 @@ impl Store for PostgresStore {
         streams: Option<&[StreamId]>,
         interval: Interval,
         after: Option<Epoch>,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<Version>> {
         let inner = sql::versions(through, &sql::streams_within(streams, interval), after);
         let query = format!("SELECT * FROM ({inner}) x ORDER BY stream, event_time, since");
-        let mut columns = ReadingColumns::default();
-        let mut since = UInt64Builder::new();
-        let mut until = UInt64Builder::new();
+        let mut out = Vec::new();
         let types = [
             Type::INT4,
             Type::INT8,
@@ -1309,21 +1287,24 @@ impl Store for PostgresStore {
             |p, r| check_versions(through, after, p, r),
             |client| {
                 copy_out(client, &query, &types, |row| {
-                    columns.push(row, 0)?;
-                    since.append_value(row.try_get::<i64>(4).map_err(Error::backend)? as u64);
-                    until.append_option(
-                        row.try_get::<Option<i64>>(5)
-                            .map_err(Error::backend)?
-                            .map(|u| u as u64),
-                    );
+                    let r = reading_at(row, 0)?;
+                    let since = row.try_get::<i64>(4).map_err(Error::backend)? as u64;
+                    let until = row
+                        .try_get::<Option<i64>>(5)
+                        .map_err(Error::backend)?
+                        .map(|u| u as u64);
+                    out.push(Version {
+                        stream: r.stream,
+                        time: r.time,
+                        value: r.value,
+                        since,
+                        until,
+                    });
                     Ok(())
                 })
             },
         )?;
-        let mut all = columns.finish();
-        all.push(Arc::new(since.finish()));
-        all.push(Arc::new(until.finish()));
-        Ok(RecordBatch::try_new(versions_schema(), all)?)
+        Ok(out)
     }
 
     fn feed(
@@ -1333,12 +1314,9 @@ impl Store for PostgresStore {
         from: Option<FeedKey>,
         skip: u64,
         limit: u64,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<FeedRow>> {
         let query = sql::feed(after, through, from, skip, limit);
-        let mut epoch = UInt64Builder::new();
-        let mut columns = ReadingColumns::default();
-        let mut since = UInt64Builder::new();
-        let mut began = BooleanBuilder::new();
+        let mut out = Vec::new();
         let types = [
             Type::INT8,
             Type::INT4,
@@ -1352,19 +1330,23 @@ impl Store for PostgresStore {
             |p, r| check_feed(after, through, p, r),
             |client| {
                 copy_out(client, &query, &types, |row| {
-                    epoch.append_value(row.try_get::<i64>(0).map_err(Error::backend)? as u64);
-                    columns.push(row, 1)?;
-                    since.append_value(row.try_get::<i64>(5).map_err(Error::backend)? as u64);
-                    began.append_value(row.try_get(6).map_err(Error::backend)?);
+                    let epoch = row.try_get::<i64>(0).map_err(Error::backend)? as u64;
+                    let r = reading_at(row, 1)?;
+                    let since = row.try_get::<i64>(5).map_err(Error::backend)? as u64;
+                    let began = row.try_get(6).map_err(Error::backend)?;
+                    out.push(FeedRow {
+                        epoch,
+                        stream: r.stream,
+                        time: r.time,
+                        value: r.value,
+                        since,
+                        began,
+                    });
                     Ok(())
                 })
             },
         )?;
-        let mut all: Vec<ArrayRef> = vec![Arc::new(epoch.finish())];
-        all.extend(columns.finish());
-        all.push(Arc::new(since.finish()));
-        all.push(Arc::new(began.finish()));
-        Ok(RecordBatch::try_new(feed_schema(), all)?)
+        Ok(out)
     }
 
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {

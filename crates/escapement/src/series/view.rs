@@ -7,15 +7,11 @@
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::Plan;
-use crate::series::batch::{
-    EdgeRow, Extent, Reading, edges_batch, edges_rows, extent_batch, extent_rows, readings_batch,
-    readings_rows,
-};
+use crate::series::batch::{EdgeRow, Extent, Reading};
 use crate::series::changes::{Changes, Op};
 use crate::series::error::{Error, Result};
 use crate::series::store::{Edge, End, LatestRequest, Publication, Store, by_stream, plan_streams};
 use crate::series::types::{Epoch, Key, NewStream, StreamId, Value};
-use arrow_array::RecordBatch;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A snapshot to read: a published epoch, or the epoch being built on top of
@@ -63,7 +59,7 @@ pub fn range(
     store: &dyn Store,
     view: &View,
     requests: &[(StreamId, Interval)],
-) -> Result<RecordBatch> {
+) -> Result<Vec<Reading>> {
     let stored = store.range(view.epoch, requests)?;
     let Some(changes) = view.overlay()? else {
         return Ok(stored);
@@ -74,10 +70,7 @@ pub fn range(
     {
         return Ok(stored);
     }
-    let mut rows: BTreeMap<Key, Value> = readings_rows(&stored)?
-        .into_iter()
-        .map(|r| (r.key(), r.value))
-        .collect();
+    let mut rows: BTreeMap<Key, Value> = stored.into_iter().map(|r| (r.key(), r.value)).collect();
     for &(stream, interval) in requests {
         for (key, change) in changes.range(stream, interval) {
             match &change.after {
@@ -86,12 +79,11 @@ pub fn range(
             };
         }
     }
-    let rows: Vec<Reading> = rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect();
-    Ok(readings_batch(&rows))
+    Ok(rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect())
 }
 
 /// [`Store::edges`] through a view.
-pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<RecordBatch> {
+pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
     let Some(changes) = view.overlay()?.filter(|c| {
         requests
             .iter()
@@ -131,7 +123,7 @@ pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<Record
             ..*edge
         });
     }
-    let stored = edges_rows(&store.edges(view.epoch, &asked)?, &asked)?;
+    let stored = store.edges(view.epoch, &asked)?;
     let mut by_request: Vec<Vec<Reading>> = vec![Vec::new(); requests.len()];
     for row in stored {
         if changes.get(&row.reading.key()).is_none() {
@@ -155,12 +147,12 @@ pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<Record
             reading,
         }));
     }
-    Ok(edges_batch(&rows))
+    Ok(rows)
 }
 
-/// The latest reading for each request, through a view. An edges batch with
-/// at most one row per request.
-pub fn latest(store: &dyn Store, view: &View, requests: &[LatestRequest]) -> Result<RecordBatch> {
+/// The latest reading for each request, through a view, with at most one row
+/// per request.
+pub fn latest(store: &dyn Store, view: &View, requests: &[LatestRequest]) -> Result<Vec<EdgeRow>> {
     let edges_asked: Vec<Edge> = requests.iter().map(LatestRequest::edge).collect();
     edges(store, view, &edges_asked)
 }
@@ -171,15 +163,13 @@ pub fn extent(
     view: &View,
     streams: Option<&[StreamId]>,
     interval: Interval,
-) -> Result<RecordBatch> {
+) -> Result<Vec<Extent>> {
     let stored = store.extent(view.epoch, streams, interval)?;
     let Some(changes) = view.overlay()? else {
         return Ok(stored);
     };
-    let mut extents: BTreeMap<StreamId, Extent> = extent_rows(&stored)?
-        .into_iter()
-        .map(|e| (e.stream, e))
-        .collect();
+    let mut extents: BTreeMap<StreamId, Extent> =
+        stored.into_iter().map(|e| (e.stream, e)).collect();
     let wanted: Option<BTreeSet<StreamId>> = streams.map(|s| s.iter().copied().collect());
     let altered: Vec<StreamId> = changes
         .streams()
@@ -200,7 +190,7 @@ pub fn extent(
             });
         }
     }
-    let ends = edges_rows(&edges(store, view, &asked)?, &asked)?;
+    let ends = edges(store, view, &asked)?;
     let mut first_last: BTreeMap<StreamId, (Option<i64>, Option<i64>)> = BTreeMap::new();
     for row in ends {
         let entry = first_last.entry(row.reading.stream).or_default();
@@ -235,8 +225,7 @@ pub fn extent(
             }
         }
     }
-    let rows: Vec<Extent> = extents.into_values().collect();
-    Ok(extent_batch(&rows))
+    Ok(extents.into_values().collect())
 }
 
 /// The times of each stream whose readings differ between the view and

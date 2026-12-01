@@ -507,10 +507,10 @@ pub fn apply(context: &Context, stored: &[OutputRow], result: &RunResult) -> Vec
         }
     }
     for r in result.rows() {
-        let key = (r.instance, r.port, r.time);
+        let key = (r.instance.clone(), r.port.clone(), r.time);
         let value = match before.get(&key) {
             Some(old) if *old == r.value => old.clone(),
-            _ => r.value,
+            _ => r.value.clone(),
         };
         rows.insert(key, value);
     }
@@ -642,7 +642,7 @@ pub fn signed(call: &WindowCall, ports: &BTreeSet<String>) -> Ports {
     let count = call.rows.iter().filter(|r| r.role != PREV).count();
     let latest = call.rows.iter().rfind(|r| r.role == PREV);
     let negative_zero = latest
-        .and_then(|r| r.value.number())
+        .and_then(|r| r.value.as_number())
         .is_some_and(|x| x == 0.0 && x.is_sign_negative());
     let v = if negative_zero {
         1.0

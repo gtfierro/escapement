@@ -30,13 +30,13 @@ fn mean() -> PerWindow {
             .rows
             .iter()
             .filter(|r| r.role != "prev")
-            .filter_map(|r| r.value.number())
+            .filter_map(|r| r.value.as_number())
             .collect();
         let previous: f64 = call
             .rows
             .iter()
             .filter(|r| r.role == "prev")
-            .filter_map(|r| r.value.number())
+            .filter_map(|r| r.value.as_number())
             .sum();
         let m = xs.iter().sum::<f64>() / xs.len().max(1) as f64 + previous;
         Ok([(

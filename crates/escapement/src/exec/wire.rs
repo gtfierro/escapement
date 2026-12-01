@@ -23,19 +23,116 @@
 use crate::exec::run::Prepared;
 use crate::exec::window::{self, Input};
 use crate::exec::{
-    Attempt, Failure, FailureKind, Outcome, OutputRow, Result, RunResult, check, invalid,
-    output_batch, output_rows,
+    Attempt, Failure, FailureKind, Outcome, OutputRow, Result, RunResult, Value, check, invalid,
 };
 use crate::geometry::{Reach, Time, UNBOUNDED_END, UNBOUNDED_START};
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
 };
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn output_schema() -> SchemaRef {
+    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            Arc::new(Schema::new(vec![
+                Field::new("instance", DataType::Utf8, false),
+                Field::new("port", DataType::Utf8, false),
+                Field::new("time", DataType::Int64, false),
+                Field::new("value", DataType::Float64, true),
+                Field::new("text", DataType::Utf8, true),
+            ]))
+        })
+        .clone()
+}
+
+fn output_batch(rows: &[OutputRow]) -> RecordBatch {
+    let instance = StringArray::from_iter_values(rows.iter().map(|r| r.instance.as_str()));
+    let port = StringArray::from_iter_values(rows.iter().map(|r| r.port.as_str()));
+    let time = Int64Array::from_iter_values(rows.iter().map(|r| r.time));
+    let number = Float64Array::from_iter(rows.iter().map(|r| r.value.as_number()));
+    let text = StringArray::from_iter(rows.iter().map(|r| r.value.as_text()));
+    RecordBatch::try_new(
+        output_schema(),
+        vec![
+            Arc::new(instance),
+            Arc::new(port),
+            Arc::new(time),
+            Arc::new(number),
+            Arc::new(text),
+        ],
+    )
+    .expect("columns match the output schema")
+}
+
+fn output_rows(batch: &RecordBatch) -> std::result::Result<Vec<OutputRow>, String> {
+    let expected = output_schema();
+    let matches = batch.schema().fields().len() == expected.fields().len()
+        && batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(expected.fields().iter())
+            .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
+    if !matches {
+        return Err("output batch does not match the output schema".into());
+    }
+    let instance = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("missing instance column")?;
+    let port = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("missing port column")?;
+    let time = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("missing time column")?;
+    let number = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or("missing value column")?;
+    let text = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("missing text column")?;
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        if instance.is_null(i) || port.is_null(i) || time.is_null(i) {
+            return Err("output row has a null key column".into());
+        }
+        let value = match (number.is_valid(i), text.is_valid(i)) {
+            (true, false) => {
+                let x = number.value(i);
+                if !x.is_finite() {
+                    return Err("output row holds a non-finite number".into());
+                }
+                Value::Number(x)
+            }
+            (false, true) => Value::Text(text.value(i).to_owned()),
+            _ => return Err("output row must set exactly one of value and text".into()),
+        };
+        rows.push(OutputRow {
+            instance: instance.value(i).to_owned(),
+            port: port.value(i).to_owned(),
+            time: time.value(i),
+            value,
+        });
+    }
+    Ok(rows)
+}
 
 /// The protocol's version. Bump it whenever a message changes.
 pub(crate) const PROTOCOL: u64 = 1;
@@ -151,7 +248,7 @@ struct Columns {
 }
 
 /// The tables of a prepared run.
-pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encoded> {
+pub(crate) fn encode(prepared: &Prepared, stored: &[OutputRow]) -> Result<Encoded> {
     let context = prepared.context;
     let template = context.template();
     let mut w = Columns::default();
@@ -277,13 +374,13 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
         (
             "value",
             Arc::new(Float64Array::from_iter(
-                rows.iter().map(|(_, r)| r.value.number()),
+                rows.iter().map(|(_, r)| r.value.as_number()),
             )),
         ),
         (
             "text",
             Arc::new(StringArray::from_iter(
-                rows.iter().map(|(_, r)| r.value.text()),
+                rows.iter().map(|(_, r)| r.value.as_text()),
             )),
         ),
     ]);
@@ -292,7 +389,7 @@ pub(crate) fn encode(prepared: &Prepared, stored: &RecordBatch) -> Result<Encode
             ipc(&windows),
             ipc(&inputs_batch),
             ipc(&rows_batch),
-            ipc(stored),
+            ipc(&output_batch(stored)),
         ],
         windows: window_count,
     })
@@ -398,7 +495,7 @@ pub(crate) fn decode(
     };
     let mut rows: BTreeMap<String, Vec<OutputRow>> = BTreeMap::new();
     for batch in batches(payload)? {
-        for row in output_rows(&batch).map_err(|e| e.to_string())? {
+        for row in output_rows(&batch)? {
             rows.entry(row.instance.clone()).or_default().push(row);
         }
     }
@@ -432,7 +529,7 @@ pub(crate) fn decode(
     }
     outputs.sort_by(|a, b| (&a.instance, &a.port, a.time).cmp(&(&b.instance, &b.port, b.time)));
     Ok(Attempt::Finished(RunResult {
-        outputs: output_batch(&outputs),
+        outputs,
         instances: outcomes,
     }))
 }

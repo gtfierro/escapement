@@ -24,12 +24,13 @@ pub mod testing;
 mod window;
 mod wire;
 
+pub use crate::series::Value;
 pub use context::{Context, InstanceContext};
 pub use isolate::run;
 pub use pool::{Held, Pool, Reloaded, Resolved, Retired, Settings, Source, Sourced, Stats};
 pub use run::{
-    Attempt, Executor, Failure, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult, Value,
-    WindowRef, input_batch, input_rows, input_schema, output_batch, output_rows, output_schema,
+    Attempt, Executor, Failure, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult,
+    WindowRef,
 };
 pub use window::{Input, Reading, WindowCall};
 
