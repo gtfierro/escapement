@@ -79,14 +79,15 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
         Err(e) => status.fault = Some(e.to_string()),
     }
     drop(state);
-    shared.changed.notify_all();
-    // Retention follows publication. Readers waiting on the epoch were
-    // woken first: the epoch just published is never pruned, so they need
-    // not wait for this. Holding `stepping` through it keeps the next epoch
-    // from starting until the history the last one ended is gone.
+    // Retention follows publication before waking waiters so a caller
+    // waiting on `snapshot_after` does not pin the pre-prune retention floor
+    // across its lookup and prevent this epoch from pruning. Holding
+    // `stepping` through it keeps the next epoch from starting until the
+    // history the last one ended is gone.
     if matches!(result, Ok(Some(_))) {
         shared.retain();
     }
+    shared.changed.notify_all();
     result.map(|r| r.map(|(epoch, _, _)| epoch))
 }
 

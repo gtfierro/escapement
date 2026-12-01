@@ -43,8 +43,8 @@ pub fn postgres() -> Arc<Server> {
         Err(_) => {
             let settings = postgresql_embedded::Settings {
                 version: VersionReq::parse(EMBEDDED_VERSION).unwrap(),
-                // initdb can exceed the default five seconds on busy CI runners.
-                timeout: Some(Duration::from_secs(30)),
+                // initdb can exceed 30 seconds on busy Windows CI runners.
+                timeout: Some(Duration::from_secs(120)),
                 ..Default::default()
             };
             let mut server = PostgreSQL::new(settings);
