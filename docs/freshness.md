@@ -2,151 +2,140 @@
 
 ## Falling behind
 
-So far every instance has kept up: its output always matched the published
-inputs. Two things break this:
+Normally every instance's output matches the latest published inputs. An
+instance falls **behind** when:
 
-- a function fails;
-- a function is too slow to run inside an epoch.
+- its function fails;
+- an upstream synchronous instance it reads is behind;
+- its template is asynchronous and refreshes in the background.
 
-In both cases the instance falls **behind**: its output matches its inputs
-as of some earlier epoch. The engine records which epoch.
+In every case the engine tracks which earlier epoch the instance's stored
+output reflects.
 
 ## Maintenance records
 
-A **maintenance record** describes an instance that is behind:
+An instance that is behind carries a **maintenance record**:
 
 ```text
 Maintenance { definition, reflects, error }
 
-error = Failed   { message, windows }   the function failed on these windows
-      | Rejected { reader, message }    a reader failed on a refreshed output
+error = None
+      | Failed   { kind, message, windows }   function failed on these anchors
+      | Rejected { reader, message }          a sync reader failed on a refresh
 ```
 
-`reflects` is the epoch the instance's output matches. The rule: at every
-published epoch, an instance's stored output equals its function applied to
-its inputs as of `reflects`, under `definition`.
+**Invariant:** at every published epoch, an instance's stored output equals
+its function applied to its inputs as of `reflects`, under `definition`.
 
-An instance with no record is current. A synchronous instance in steady
-state has no record.
+Current instances have no record. The reason an instance is behind is derived
+in order:
 
-## Why an instance is behind
-
-The record does not store the reason. The engine derives it from the plan and
-the other records, taking the first case that applies:
-
-| Case | Reason |
+| Condition | Reason |
 | --- | --- |
-| The record has an error | Its function failed, or a reader rejected its refresh |
-| It reads a synchronous instance that is behind | It is held |
-| It is asynchronous | Its refresh has not finished |
+| `error` is `Failed` or `Rejected` | Own failure, or refresh rejected by a reader |
+| Reads a synchronous instance with a record | Held |
+| Template is asynchronous | Refreshing (not yet up to date) |
 
-## Failures
+## Failures and holds
 
-A function fails when it raises, returns a row outside its windows, runs out
-of memory, or times out.
+A function fails if it raises, returns invalid rows/ports, fails to load,
+crashes, times out, or exceeds a limit (`kind`: `raised`, `invalid`, `load`,
+`crashed`, `timed_out`, `output_limit`, `limit`).
 
-A failure fails the instance, not the epoch:
+A failure isolates to the failing branch—never the epoch:
+- The failing instance discards its new output, keeps its prior stored output,
+  and publishes a `Failed` record.
+- **Held** downstream synchronous readers are skipped, keep their prior output,
+  and record `reflects` with `error = None` so they never mix current and
+  stale inputs.
+- Source writes and independent branches publish normally.
 
-- the instance's new results are discarded;
-- its stored output is kept;
-- a record with the error is published with the epoch.
+```{figure} _generated/diagrams/failure-holds.svg
+:label: fig-failure-holds
+:alt: A two-branch DAG in one epoch. On the top branch, probe_1 publishes, tank_mean/tank_a fails and records Failed while keeping its old output, and high_alarm/tank_a is held and skipped with error None. On the bottom branch, probe_3, tank_mean/tank_b, and high_alarm/tank_b evaluate and publish normally.
 
-Source data and independent instances publish as usual.
+Failure isolation and holds. `tank_mean/tank_a` fails and holds its downstream alarm; `tank_b` and all source writes publish normally.
+```
 
-A whole run can fail at once, for example when a worker crashes. The engine
-then splits the run by instance and retries each half until it finds the
-failing instances. One failing tank does not fail the other tanks in its
-run.
+If a shared run crashes a worker, the engine bisects the run by instance until
+only the failing instances fail; healthy instances in the same batch still
+publish.
 
-A failed database commit is different. Nothing from the epoch becomes
-visible. The epoch driver waits and builds the epoch again.
-
-## Holds
-
-An instance is **held** while any synchronous instance it reads from is
-behind. A held instance is not evaluated. It keeps its output and gets a
-record with no error.
-
-Holding guarantees that no instance computes on a mix of current inputs and
-stale ones.
+A failed database commit is different: nothing becomes visible, and the epoch
+driver retries after an exponential backoff.
 
 ## Retries
 
-Functions are deterministic, so the same inputs fail the same way. The engine
-therefore retries a failed instance only when something relevant changes:
+Because functions are deterministic, a failed instance is not retried every
+epoch. It retries only when:
 
-- an input to a window it failed on changes;
-- an activation changes its definition or bindings;
-- someone calls `retry`.
+- an input to one of its failed `windows` changes (or any earlier window, if
+  it reads its own output);
+- a plan activation changes its definition or bindings;
+- `engine.retry(...)` is called.
 
-Two exceptions:
+Transient failures (`crashed`, `timed_out`) are retried once immediately on a
+solo run before recording a failure.
 
-- A timeout or crash may be transient, so it is retried once immediately.
-- An instance that reads its own output is retried on any change before the
-  failing window, because that change may carry forward into it.
+```text
+  Current ──(fn fails)──► Failed ──(input/plan change or retry())──► Current
+     │                                                                  ▲
+     └──(upstream fails)──► Held ──(upstream recovers in same epoch)────┘
+```
 
-A retry applies the
-[dirty rule](execution.md#other-kinds-of-change) from the record's cut to the
-current epoch. If it succeeds, the record is cleared, and the instances it
-held are evaluated in the same epoch. A retry costs only what changed while
-the instance was behind.
+A retry applies the [dirty rule](execution.md#other-kinds-of-change) from the
+record's cut to the current epoch—paying only for what changed while behind.
+On success, its record clears and any held downstream instances evaluate in
+the same epoch.
 
 ## Asynchronous templates
 
-Some functions are too slow to run inside an epoch. Retraining a model on
-thirty days of data takes minutes, and every write in the plant would wait for
-it.
+Slow work (e.g. retraining a model over 30 days) would stall live writes if
+run synchronously. A template's `freshness` controls this:
 
-A template's **freshness** controls when it runs:
-
-- **Synchronous** (the default): the instance is evaluated in every epoch
-  that dirties it, and the epoch waits for it.
-- **Asynchronous**: the instance is never evaluated in an epoch. A separate
-  thread, the **refresher**, updates it in the background with its own
-  Python workers. Instances that read it treat its published output as a
-  source stream.
+- **`synchronous`** (default): evaluated in every epoch that dirties it.
+- **`asynchronous`**: never evaluated inside an epoch; updated by a background
+  **refresher** thread with its own Python worker pool. Downstream instances
+  treat its published output like a source stream (it never holds them).
 
 ## Refreshes
 
-A **refresh** brings an asynchronous instance up to date:
+The refresher picks the asynchronous instance furthest behind (excluding
+instances with errors or held by a behind synchronous input, and respecting
+`refresh_interval`):
 
-1. The refresher picks the asynchronous instance furthest behind and pins
-   the latest epoch, P. It applies the dirty rule from `reflects` to P.
-2. It evaluates the dirty windows and stores the results in a private table.
-   Epochs keep publishing. Readers keep seeing the instance's last published
-   output.
-3. When done, it appends a publication request to the log. Only one such
-   request may be pending at a time, so finished refreshes cannot crowd out
-   live writes.
-4. The epoch that applies the request installs the staged rows, sets
-   `reflects` to P, and evaluates the synchronous instances that read the
-   refreshed output, all in one transaction.
+1. Pins the latest published epoch $P$ and applies the dirty rule from
+   `reflects` to $P$. (Per-instance epoch limits do not apply to refreshes.)
+2. Evaluates dirty windows and checkpoints results into private `staging` /
+   `staged` tables while live epochs keep publishing. If closed mid-refresh,
+   the checkpoint resumes on reopen if $P$ and the definition still match.
+3. Appends a refresh publication request to the log (at most one pending at a
+   time so refreshes cannot starve writes).
+4. A dedicated epoch installs the staged rows, updates `reflects` to $P$ (or
+   clears the record if nothing it reads changed since $P$), and evaluates
+   synchronous readers—all in one transaction.
 
 ```{figure} _generated/diagrams/refresh.svg
 :label: fig-refresh
 :alt: A timeline of epochs 10 through 14 carrying live writes. Below it, a background refresh of an asynchronous trainer pins epoch 10, computes and stages its output while epochs 11, 12 and 13 publish normally, and then appends a publication request. Epoch 14 applies it: the staged model becomes visible, the trainer's record reflects epoch 10, and the synchronous scorer that reads the model is re-evaluated and published in the same epoch.
 
-A refresh of a model trainer. It reads as of epoch 10 while epochs 11 to 13 publish live writes. Epoch 14 publishes the new model and the scores computed from it.
+Background refresh. Live epochs 11–13 publish unimpeded while the trainer computes as of epoch 10; epoch 14 installs the new model and re-evaluates its synchronous scorer atomically.
 ```
 
 ## Rejected refreshes
 
-A refresh publishes with its synchronous readers, or not at all. If a reader
-fails on the new output, the epoch publishes none of it:
+A refresh publishes with its synchronous readers or not at all. If a
+synchronous reader fails on the refreshed output:
+- staged output is not installed; old output and reader outputs stay intact;
+- the asynchronous instance gets a `Rejected { reader, message }` record.
 
-- the old output stays;
-- the readers keep their results;
-- the refreshed instance gets a `Rejected` record naming the reader.
-
-A source write is never refused this way, because it is a fact about the
-plant. A refresh is the engine's own result, so the engine can refuse it.
-
-If the plan redefines an instance during a refresh, the staged rows are
-discarded and the next refresh uses the new definition.
+A rejected refresh retries when `retry()` is called, the plan changes the
+instance or rejecting reader, or new inputs dirty the instance. If the plan
+redefines an instance while a refresh is in flight, staged rows are discarded
+and the next refresh uses the new definition.
 
 ## Staleness for readers
 
-A read returns data as of an epoch. `describe` also reports, for each derived
-stream, whether it is current. If not, it reports the epoch the stream
-reflects and the reason: the instance's own error, the upstream instance
-holding it, or an unfinished refresh.
+`snapshot.describe()` reports for every derived stream whether it is current
+(`behind = None`) or behind (`reflects` plus `reason`: `"failed"`,
+`"rejected"`, `"held"`, or `"refreshing"`).

@@ -1,0 +1,140 @@
+//! Comparing a new plan with the active one.
+
+use crate::plan::IntervalSet;
+use crate::plan::model::{Binding, InstanceId, Plan};
+use crate::plan::rows::Rows;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a new plan does to one instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    /// Only in the new plan.
+    New,
+    /// In both, with different definitions.
+    Redefined,
+    /// In both, with the same definition and different bindings.
+    Rebound,
+    /// In both, with the same definition and bindings. Its annotations or
+    /// its template's freshness or annotations may differ.
+    Unchanged,
+    /// Only in the active plan.
+    Removed,
+}
+
+/// How a new plan differs from the active one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comparison {
+    /// Every instance of either plan.
+    pub instances: BTreeMap<InstanceId, Class>,
+    /// Rows of the active plan that the new one lacks, which activation
+    /// ends.
+    pub ended: Rows,
+    /// Rows of the new plan that the active one lacks, which activation
+    /// adds.
+    pub added: Rows,
+}
+
+/// Compares `new` with `active`. Neither needs to be valid, but an
+/// instance whose template is missing has no definition, so it counts as
+/// redefined when it is in both plans.
+pub fn compare(active: &Plan, new: &Plan) -> Comparison {
+    let (before, after) = (active.rows(), new.rows());
+    let ended = before.difference(&after);
+    let added = after.difference(&before);
+
+    let mut changed_bindings: BTreeSet<InstanceId> = BTreeSet::new();
+    for row in ended.bindings.iter().chain(&added.bindings) {
+        changed_bindings.insert(row.instance_id());
+    }
+    let ids: BTreeSet<&InstanceId> = active
+        .instances
+        .keys()
+        .chain(new.instances.keys())
+        .collect();
+    let instances = ids
+        .into_iter()
+        .map(|id| {
+            let class = if !active.instances.contains_key(id) {
+                Class::New
+            } else if !new.instances.contains_key(id) {
+                Class::Removed
+            } else {
+                match (active.digest(id), new.digest(id)) {
+                    (Some(a), Some(b)) if a == b && changed_bindings.contains(id) => Class::Rebound,
+                    (Some(a), Some(b)) if a == b => Class::Unchanged,
+                    _ => Class::Redefined,
+                }
+            };
+            (id.clone(), class)
+        })
+        .collect();
+    Comparison {
+        instances,
+        ended,
+        added,
+    }
+}
+
+impl Comparison {
+    /// Whether activation would change no row.
+    pub fn is_empty(&self) -> bool {
+        self.ended.is_empty() && self.added.is_empty()
+    }
+
+    /// The instances of one class.
+    pub fn of(&self, class: Class) -> impl Iterator<Item = &InstanceId> {
+        self.instances
+            .iter()
+            .filter(move |(_, c)| **c == class)
+            .map(|(id, _)| id)
+    }
+
+    /// For each role of `id`, the event times at which its bound streams or
+    /// their contexts differ between the plans, when both plans are valid.
+    /// At those times and no others the role's (stream, context) pairs
+    /// differ. Roles whose bindings did not change are left out.
+    ///
+    /// For each (role, stream, context), the times are the symmetric
+    /// difference of the spans of its ended rows and of its added rows. The
+    /// rows the plans share do not change it: a valid plan's bindings of one
+    /// stream to one role never overlap, so a shared row's span meets no
+    /// ended or added row with the same stream.
+    pub fn rebound_spans(&self, id: &InstanceId) -> BTreeMap<String, IntervalSet> {
+        type Key<'a> = (&'a str, &'a str, &'a str);
+        let mut ended: BTreeMap<Key, IntervalSet> = BTreeMap::new();
+        let mut added: BTreeMap<Key, IntervalSet> = BTreeMap::new();
+        for (rows, spans) in [(&self.ended, &mut ended), (&self.added, &mut added)] {
+            for row in &rows.bindings {
+                if row.template == id.template && row.instance == id.key {
+                    let key = (row.role.as_str(), row.stream.as_str(), row.context.as_str());
+                    spans.entry(key).or_default().insert(row.span());
+                }
+            }
+        }
+        let keys: BTreeSet<Key> = ended.keys().chain(added.keys()).copied().collect();
+        let mut changed: BTreeMap<String, IntervalSet> = BTreeMap::new();
+        let none = IntervalSet::new();
+        for key in keys {
+            let (e, a) = (
+                ended.get(&key).unwrap_or(&none),
+                added.get(&key).unwrap_or(&none),
+            );
+            let differ = e.subtract(a).union(&a.subtract(e));
+            if !differ.is_empty() {
+                let role = changed.entry(key.0.to_owned()).or_default();
+                *role = role.union(&differ);
+            }
+        }
+        changed
+    }
+}
+
+impl Plan {
+    /// The bindings of `id` in effect at `t`, as (role, stream, context).
+    pub fn bound_at(&self, id: &InstanceId, t: crate::plan::Time) -> BTreeSet<(&str, &str, &str)> {
+        self.bindings_of(id)
+            .filter(|b: &&Binding| b.span.contains(t))
+            .map(|b| (b.role.as_str(), b.stream.as_str(), b.context.as_str()))
+            .collect()
+    }
+}

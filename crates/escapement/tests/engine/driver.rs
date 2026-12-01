@@ -1,0 +1,559 @@
+//! Epoch driver background execution, retries, fault backoff, and shutdown/drain.
+
+use crate::common::faulty::Faulty;
+use crate::common::fixture::{Raising, activate, executors, numbers_of, put, sums, write};
+use crate::common::{Backend, eventually, settings};
+use escapement::exec::reference::{PerWindow, Raise, Reference};
+use escapement::exec::testing::MODULE;
+use escapement::exec::{Attempt, Executor, Run};
+use escapement::geometry::Window;
+use escapement::plan::{
+    Binding, Freshness, Function, Instance, InstanceId, Json, Mode, Plan, RoleSpec, Template,
+};
+use escapement::repair::testing::stored;
+use escapement::series::{MemoryStore, Store, Value};
+use escapement::{Engine, Error, Executors, RequestId, Row, Settings};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(10);
+const SHORT: Option<Duration> = Some(Duration::from_millis(50));
+
+// ---------------------------------------------------------------------------
+// Driver replay, faults & timing reports
+
+#[test]
+fn background_replays_pending_requests_and_drains_bounded_epochs() {
+    let mut backend = Backend::duckdb();
+    let mut settings = settings(true);
+    settings.epoch_requests = 1;
+    let raising = Raising::default();
+    let open = |backend: &Backend, manual| {
+        let mut settings = settings.clone();
+        settings.manual = manual;
+        Engine::open(backend.store(), executors(&raising), settings).unwrap()
+    };
+
+    let engine = open(&backend, true);
+    activate(&engine, "plan", sums());
+    let initial = write(&engine, "initial", vec![put("src", 1, 20.0)]);
+    assert_eq!(engine.status().pending(), 2);
+    engine.close(false).unwrap();
+    backend.reopen();
+
+    let engine = open(&backend, false);
+    let pinned = engine.snapshot_after(initial, WAIT).unwrap();
+    assert_eq!(pinned.epoch(), 2);
+    assert_eq!(numbers_of(&pinned, "out"), vec![(0, 20.0)]);
+    write(&engine, "correct", vec![put("src", 1, 25.0)]);
+    let last = write(&engine, "late", vec![put("src", 2, 40.0)]);
+    engine.close(true).unwrap();
+    assert_eq!(numbers_of(&pinned, "out"), vec![(0, 20.0)]);
+    drop(pinned);
+    backend.reopen();
+
+    let engine = open(&backend, false);
+    assert_eq!(engine.status().pending(), 0);
+    assert_eq!(engine.status().applied, last.sequence);
+    assert_eq!(engine.snapshot().epoch(), 4);
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 65.0)]);
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn failed_prefix_pauses_without_publication_and_retries_after_repair() {
+    let backend = Backend::memory();
+    let faulty = Faulty::new(backend.store());
+    faulty.fail("publish", usize::MAX);
+    let engine = Engine::open(
+        faulty.clone(),
+        executors(&Raising::default()),
+        settings(false),
+    )
+    .unwrap();
+    let receipt = write(&engine, "initial", vec![put("src", 1, 20.0)]);
+    assert!(eventually(10, || engine.status().fault.is_some()));
+    assert!(engine.status().fault.unwrap().contains("publish failed"));
+    assert_eq!(engine.snapshot().epoch(), 0);
+    assert_eq!(engine.status().pending(), 1);
+    assert!(engine.epochs(0, 10).unwrap().is_empty());
+    assert!(matches!(
+        engine.snapshot_after(receipt, Duration::ZERO),
+        Err(Error::Timeout)
+    ));
+
+    faulty.heal();
+    let snapshot = engine.snapshot_after(receipt, WAIT).unwrap();
+    assert_eq!(numbers_of(&snapshot, "src"), vec![(1, 20.0)]);
+    assert_eq!(engine.status().fault, None);
+    assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(1)]);
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn timing_reports_are_bounded_monotonic_and_independent_of_counters() {
+    let backend = Backend::memory();
+    let mut settings = settings(true);
+    settings.epoch_requests = 1;
+    let engine = Engine::open(backend.store(), executors(&Raising::default()), settings).unwrap();
+    activate(&engine, "plan", sums());
+    write(
+        &engine,
+        "initial",
+        vec![put("src", 1, 20.0), put("src", 2, 30.0)],
+    );
+    write(&engine, "correct", vec![put("src", 1, 25.0)]);
+    engine.close(true).unwrap();
+
+    let engine = backend.engine(crate::common::settings(true));
+    let records = engine.epochs(1, 2).unwrap();
+    assert_eq!(records.iter().map(|r| r.epoch).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(records[0].requests, Some((2, 2)));
+    assert_eq!(records[1].requests, Some((3, 3)));
+    let notes: Vec<_> = records.iter().map(|r| r.note.as_ref().unwrap()).collect();
+    assert!(notes[0].committed > 0 && notes[1].committed >= notes[0].committed);
+    for note in notes {
+        let instances = note.report.as_object().unwrap()["instances"]
+            .as_object()
+            .unwrap();
+        let id = InstanceId::new("t", "a").to_string();
+        let report = instances[&id].as_object().unwrap();
+        assert_eq!(report["evaluated"].as_u64(), Some(1));
+        assert_eq!(report["input_rows"].as_u64(), Some(2));
+    }
+    assert_eq!(engine.epochs(0, 1).unwrap()[0].epoch, 1);
+    assert_eq!(engine.epochs(1, 2).unwrap(), records);
+    assert_eq!(engine.status().applied, 3);
+    assert_eq!(engine.status().pending(), 0);
+}
+
+#[test]
+fn failed_drain_joins_worker_and_keeps_pending_work_for_restart() {
+    let mut backend = Backend::duckdb();
+    let faulty = Faulty::new(backend.store());
+    faulty.fail("publish", usize::MAX);
+    let raising = Raising::default();
+    let engine = Engine::open(faulty.clone(), executors(&raising), settings(false)).unwrap();
+    activate(&engine, "plan", sums());
+    let receipt = write(&engine, "initial", vec![put("src", 1, 20.0)]);
+    assert!(matches!(engine.close(true), Err(Error::Fault(why)) if why.contains("publish failed")));
+    assert_eq!(faulty.inner.published().unwrap(), 0);
+    assert_eq!(faulty.inner.applied().unwrap(), 0);
+    drop(faulty);
+    backend.reopen();
+
+    let engine = Engine::open(backend.store(), executors(&raising), settings(false)).unwrap();
+    let snapshot = engine.snapshot_after(receipt, WAIT).unwrap();
+    assert_eq!(numbers_of(&snapshot, "out"), vec![(0, 20.0)]);
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn retry_reaches_a_repair_accepted_beyond_one_epoch() {
+    let backend = Backend::memory();
+    let faulty = Faulty::new(backend.store());
+    let raising = Raising::default();
+    let mut settings = settings(false);
+    settings.epoch_requests = 2;
+    let engine = Engine::open(faulty.clone(), executors(&raising), settings).unwrap();
+    faulty.fail("publish", usize::MAX);
+    let first = write(&engine, "first", vec![put("src", 1, 20.0)]);
+    assert!(eventually(10, || engine.status().fault.is_some()));
+    for i in 0..5 {
+        write(
+            &engine,
+            &format!("more-{i}"),
+            vec![put("src", 2, f64::from(i))],
+        );
+    }
+    let repair = activate(&engine, "deploy", sums());
+    let last = write(&engine, "last", vec![put("src", 2, 40.0)]);
+    assert_eq!(engine.status().pending(), 8);
+    faulty.heal();
+    let snapshot = engine.snapshot_after(last, WAIT).unwrap();
+    assert_eq!(numbers_of(&snapshot, "out"), vec![(0, 60.0)]);
+    assert_eq!(
+        engine.epochs_of(&[first, repair, last]).unwrap(),
+        [Some(1), Some(4), Some(5)]
+    );
+    assert_eq!(engine.status().pending(), 0);
+    engine.close(true).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Explicit retry & executor faults
+
+fn sum_fn(raising: Arc<AtomicBool>) -> PerWindow {
+    Arc::new(move |call| {
+        if raising.load(Ordering::Relaxed) {
+            return Err(Raise::Raised("raising".into()));
+        }
+        let total: f64 = call.rows.iter().filter_map(|r| r.value.number()).sum();
+        Ok([(
+            "p".to_string(),
+            vec![(call.body.start, escapement::exec::Value::Number(total))],
+        )]
+        .into())
+    })
+}
+
+fn ref_executors(raising: Arc<AtomicBool>) -> Executors {
+    Executors::shared(Arc::new(Reference::new().per_window(
+        MODULE,
+        "sum",
+        sum_fn(raising),
+    )))
+}
+
+fn single_bucket_plan() -> Plan {
+    let mut plan = Plan::default();
+    plan.templates.insert(
+        "t".into(),
+        Template {
+            function: Function {
+                module: MODULE.into(),
+                name: "sum".into(),
+                digest: "0".into(),
+                mode: Mode::PerWindow,
+            },
+            window: Window::buckets(0, 10).unwrap(),
+            roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
+            ports: ["p".to_string()].into(),
+            freshness: Freshness::Synchronous,
+            annotations: Json::Null,
+        },
+    );
+    let id = InstanceId::new("t", "a");
+    plan.instances.insert(
+        id.clone(),
+        Instance {
+            outputs: [("p".to_string(), "out".to_string())].into(),
+            ..Instance::default()
+        },
+    );
+    plan.bindings.insert(Binding::new(id, "x", "src"));
+    plan
+}
+
+fn row(stream: &str, time: i64, x: f64) -> Row {
+    Row {
+        stream: stream.into(),
+        time,
+        value: Some(Value::Number(x)),
+    }
+}
+
+fn req_id(n: &str) -> RequestId {
+    RequestId::new("test", n)
+}
+
+#[test]
+fn an_empty_retry_retries_every_failed_instance() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let raising = Arc::new(AtomicBool::new(true));
+    let engine = Engine::open(
+        store.clone(),
+        ref_executors(raising.clone()),
+        settings(true),
+    )
+    .unwrap();
+    engine
+        .activate(req_id("plan"), single_bucket_plan(), Vec::new())
+        .unwrap();
+    engine
+        .write(req_id("w1"), vec![], vec![row("src", 1, 2.0)])
+        .unwrap();
+    engine.step().unwrap();
+    let n = engine.step().unwrap().unwrap();
+    let a = InstanceId::new("t", "a");
+    assert!(store.maintenance(n).unwrap()[&a].error.is_some(), "failed");
+    raising.store(false, Ordering::Relaxed);
+    // An unrelated write leaves the failure kept.
+    engine
+        .write(req_id("w2"), vec![], vec![row("elsewhere", 1, 2.0)])
+        .unwrap();
+    let n = engine.step().unwrap().unwrap();
+    assert!(store.maintenance(n).unwrap().contains_key(&a), "kept");
+    engine.retry(req_id("r"), BTreeSet::new()).unwrap();
+    let n = engine.step().unwrap().unwrap();
+    assert!(store.maintenance(n).unwrap().is_empty(), "retried");
+    assert_eq!(stored(&*store, n, "out"), [(0, Value::Number(2.0))].into());
+}
+
+struct Broken {
+    inner: Reference,
+    failing: Arc<AtomicBool>,
+}
+
+impl Executor for Broken {
+    fn evaluate(&self, run: &Run) -> escapement::exec::Result<Attempt> {
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(escapement::exec::Error::Worker("no workers".into()));
+        }
+        self.inner.evaluate(run)
+    }
+}
+
+#[test]
+fn a_fault_keeps_requests_pending_until_an_epoch_can_be_built() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let failing = Arc::new(AtomicBool::new(true));
+    let raising = Arc::new(AtomicBool::new(false));
+    let broken = Broken {
+        inner: Reference::new().per_window(MODULE, "sum", sum_fn(raising)),
+        failing: failing.clone(),
+    };
+    let engine = Engine::open(
+        store.clone(),
+        Executors::shared(Arc::new(broken)),
+        settings(false),
+    )
+    .unwrap();
+    engine
+        .activate(req_id("plan"), single_bucket_plan(), Vec::new())
+        .unwrap();
+    let w = engine
+        .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
+        .unwrap();
+    assert!(
+        eventually(10, || engine.status().fault.is_some()),
+        "a fault"
+    );
+    let status = engine.status();
+    assert!(status.pending() >= 1, "{status:?}");
+    assert!(matches!(
+        engine.snapshot_after(w, Duration::from_millis(20)),
+        Err(Error::Timeout)
+    ));
+    failing.store(false, Ordering::Relaxed);
+    let snapshot = engine.snapshot_after(w, WAIT).unwrap();
+    assert_eq!(engine.status().fault, None);
+    assert_eq!(
+        stored(&*store, snapshot.epoch(), "out"),
+        [(0, Value::Number(2.0))].into()
+    );
+    engine.close(true).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Closing & draining
+
+struct Gated {
+    inner: Arc<dyn Executor>,
+    open: Arc<(Mutex<bool>, Condvar)>,
+    entered: Mutex<mpsc::Sender<()>>,
+}
+
+impl Executor for Gated {
+    fn evaluate(&self, run: &Run<'_>) -> escapement::exec::Result<Attempt> {
+        let _ = self.entered.lock().unwrap().send(());
+        let (open, opened) = &*self.open;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = opened.wait(open).unwrap();
+        }
+        drop(open);
+        self.inner.evaluate(run)
+    }
+}
+
+struct Gate {
+    open: Arc<(Mutex<bool>, Condvar)>,
+    entered: mpsc::Receiver<()>,
+}
+
+impl Gate {
+    fn new() -> (Self, Executors) {
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let (send, entered) = mpsc::channel();
+        let gated = Gated {
+            inner: executors(&Raising::default()).epochs,
+            open: open.clone(),
+            entered: Mutex::new(send),
+        };
+        (Self { open, entered }, Executors::shared(Arc::new(gated)))
+    }
+
+    fn open(&self) {
+        let (open, opened) = &*self.open;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    }
+
+    fn entered(&self) {
+        self.entered.recv_timeout(WAIT).unwrap();
+    }
+}
+
+fn held(backend: &Backend) -> (Gate, Engine) {
+    let (gate, executors) = Gate::new();
+    let engine = Engine::open(backend.store(), executors, settings(false)).unwrap();
+    let plan = activate(&engine, "plan", sums());
+    engine.snapshot_after(plan, WAIT).unwrap();
+    write(&engine, "first", vec![put("src", 1, 20.0)]);
+    gate.entered();
+    write(&engine, "second", vec![put("src", 2, 22.0)]);
+    (gate, engine)
+}
+
+#[test]
+fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
+    let backend = Backend::memory();
+    let (gate, engine) = held(&backend);
+    assert!(!engine.shutdown(true, SHORT).unwrap());
+    assert!(matches!(
+        engine.write(
+            RequestId::new("probe", "late"),
+            vec![],
+            vec![put("src", 3, 1.0)]
+        ),
+        Err(Error::Closed)
+    ));
+    assert_eq!(engine.status().pending(), 2);
+    assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
+    gate.open();
+    assert!(engine.shutdown(true, None).unwrap());
+    let status = engine.status();
+    assert_eq!((status.pending(), status.applied), (0, 3));
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 42.0)]);
+    assert!(engine.shutdown(true, Some(Duration::ZERO)).unwrap());
+}
+
+#[test]
+fn a_close_without_drain_gives_up_a_drain_after_the_epoch_being_built() {
+    let backend = Backend::memory();
+    let (gate, engine) = held(&backend);
+    assert!(!engine.shutdown(true, SHORT).unwrap());
+    assert!(!engine.shutdown(false, SHORT).unwrap());
+    gate.open();
+    assert!(engine.shutdown(false, None).unwrap());
+    let status = engine.status();
+    assert_eq!((status.published, status.pending()), (2, 1));
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 20.0)]);
+}
+
+#[test]
+fn dropping_an_engine_after_a_close_ran_out_of_time_does_not_wait() {
+    let backend = Backend::memory();
+    let (gate, engine) = held(&backend);
+    assert!(!engine.shutdown(false, SHORT).unwrap());
+    let (dropped, done) = mpsc::channel();
+    thread::spawn(move || {
+        drop(engine);
+        dropped.send(()).unwrap();
+    });
+    done.recv_timeout(Duration::from_secs(5))
+        .expect("the drop returned while the epoch was held");
+    gate.open();
+}
+
+#[test]
+fn concurrent_requests_are_admitted_before_close_or_refused() {
+    let engine = Backend::memory().engine(settings(false));
+    let receipts = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for sender in 0..8 {
+            let (engine, receipts) = (&engine, &receipts);
+            scope.spawn(move || {
+                for n in 0.. {
+                    let id = RequestId::new(format!("sender-{sender}"), n.to_string());
+                    match engine.write(id, vec![], vec![put("src", n, 1.0)]) {
+                        Ok(receipt) => receipts.lock().unwrap().push(receipt.sequence),
+                        Err(Error::Closed) => return,
+                        Err(Error::Capacity { .. }) => thread::yield_now(),
+                        Err(other) => panic!("{other}"),
+                    }
+                }
+            });
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert!(engine.shutdown(true, None).unwrap());
+    });
+    let receipts: BTreeSet<u64> = receipts.into_inner().unwrap().into_iter().collect();
+    let status = engine.status();
+    assert!(!receipts.is_empty());
+    assert_eq!(receipts, (1..=status.accepted).collect());
+    assert_eq!(status.applied, status.accepted);
+}
+
+#[test]
+fn a_manual_engine_drains_on_the_closing_thread_between_epochs() {
+    let engine = Backend::memory().engine(Settings {
+        epoch_requests: 1,
+        ..settings(true)
+    });
+    for n in 0..3 {
+        write(&engine, &format!("w{n}"), vec![put("src", n, 1.0)]);
+    }
+    assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
+    assert!(matches!(engine.step(), Err(Error::Closed)));
+    assert!(matches!(engine.refresh_once(), Err(Error::Closed)));
+    assert!(engine.shutdown(true, None).unwrap());
+    let status = engine.status();
+    assert_eq!((status.published, status.pending()), (3, 0));
+}
+
+#[test]
+fn closing_without_draining_keeps_requests_pending() {
+    let mut backend = Backend::duckdb();
+    let raising = Arc::new(AtomicBool::new(false));
+    let engine = Engine::open(
+        backend.store(),
+        ref_executors(raising.clone()),
+        settings(true),
+    )
+    .unwrap();
+    engine
+        .activate(req_id("plan"), single_bucket_plan(), Vec::new())
+        .unwrap();
+    engine.step().unwrap();
+    let w = engine
+        .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
+        .unwrap();
+    assert!(matches!(
+        engine.snapshot_after(w, Duration::ZERO),
+        Err(Error::Timeout)
+    ));
+    engine.close(false).unwrap();
+    backend.reopen();
+    let engine = Engine::open(backend.store(), ref_executors(raising), settings(true)).unwrap();
+    assert_eq!(engine.status().pending(), 1);
+    engine.close(true).unwrap();
+    backend.reopen();
+    let engine = backend.engine(settings(false));
+    let snapshot = engine.snapshot_after(w, WAIT).unwrap();
+    assert_eq!(engine.status().pending(), 0);
+    assert_eq!(numbers_of(&snapshot, "out"), vec![(0, 2.0)]);
+    assert!(engine.step().is_err(), "the threads build epochs");
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn draining_tries_a_paused_epoch_again() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let failing = Arc::new(AtomicBool::new(true));
+    let broken = Broken {
+        inner: Reference::new().per_window(MODULE, "sum", sum_fn(Arc::new(AtomicBool::new(false)))),
+        failing: failing.clone(),
+    };
+    let mut s = settings(false);
+    s.fault_backoff = Duration::from_secs(3600);
+    let engine = Engine::open(store.clone(), Executors::shared(Arc::new(broken)), s).unwrap();
+    engine
+        .activate(req_id("plan"), single_bucket_plan(), Vec::new())
+        .unwrap();
+    engine
+        .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
+        .unwrap();
+    assert!(
+        eventually(10, || engine.status().fault.is_some()),
+        "a fault"
+    );
+    // Paused for an hour; a drain tries at once.
+    failing.store(false, Ordering::Relaxed);
+    engine.close(true).unwrap();
+    assert_eq!(store.applied().unwrap(), store.accepted().unwrap());
+}

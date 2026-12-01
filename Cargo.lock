@@ -698,114 +698,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "escapement-bindings"
-version = "0.3.0"
-dependencies = [
- "arrow-array",
- "escapement-engine",
- "pyo3",
- "pyo3-build-config",
-]
-
-[[package]]
-name = "escapement-engine"
-version = "0.3.0"
-dependencies = [
- "arrow-array",
- "arrow-schema",
- "escapement-exec",
- "escapement-geometry",
- "escapement-plan",
- "escapement-repair",
- "escapement-series",
- "escapement-store",
- "postgres",
- "postgresql_embedded",
- "proptest",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "escapement-exec"
+name = "escapement"
 version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
- "escapement-exec",
- "escapement-geometry",
- "escapement-plan",
+ "duckdb",
+ "escapement",
  "libc",
- "proptest",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "escapement-geometry"
-version = "0.3.0"
-dependencies = [
- "proptest",
-]
-
-[[package]]
-name = "escapement-plan"
-version = "0.3.0"
-dependencies = [
- "escapement-geometry",
- "escapement-plan",
- "proptest",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "escapement-repair"
-version = "0.3.0"
-dependencies = [
- "arrow-array",
- "escapement-exec",
- "escapement-geometry",
- "escapement-plan",
- "escapement-repair",
- "escapement-series",
- "escapement-store",
  "postgres",
  "postgresql_embedded",
  "proptest",
  "rayon",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
 ]
 
 [[package]]
-name = "escapement-series"
+name = "escapement-bindings"
 version = "0.3.0"
 dependencies = [
  "arrow-array",
- "arrow-ipc",
- "arrow-schema",
- "escapement-geometry",
- "escapement-plan",
- "escapement-series",
- "proptest",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "escapement-store"
-version = "0.3.0"
-dependencies = [
- "duckdb",
- "escapement-series",
- "postgres",
- "postgresql_embedded",
- "proptest",
- "serde_json",
- "tempfile",
+ "escapement",
+ "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

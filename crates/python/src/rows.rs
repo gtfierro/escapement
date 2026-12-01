@@ -7,7 +7,7 @@ use arrow_array::{
     StringArray, StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt32Array, UInt64Array,
 };
-use escapement_engine::{Row, Value, schema::DataType};
+use escapement::{Row, Value, schema::DataType};
 use pyo3::{PyErr, PyResult};
 
 fn bad(why: impl std::fmt::Display) -> PyErr {
@@ -69,7 +69,7 @@ enum Times<'a> {
 
 impl<'a> Times<'a> {
     fn new(array: &'a dyn Array) -> PyResult<Self> {
-        use escapement_engine::schema::TimeUnit::*;
+        use escapement::schema::TimeUnit::*;
         if array.null_count() != 0 {
             return Err(bad("time cannot be null"));
         }

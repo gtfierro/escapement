@@ -2,139 +2,132 @@
 
 ## Readings
 
-A **stream** is a named sequence of readings. A **reading** is a number or
-a piece of text at a key. The key is the stream name plus an event time in
-UTC nanoseconds, so a stream holds at most one reading at each instant.
+A **stream** is a named sequence of readings. A **reading** is either a finite
+64-bit float or a UTF-8 string at a key `(stream, time)`, where `time` is an
+event time in UTC nanoseconds. A stream holds at most one reading per instant.
 
-A **request** changes readings. It can write a key, replacing any reading
-already there, delete a key, or delete a range of time. Writing the value a
-key already holds changes nothing.
+Streams have two kinds:
+- **source** streams, written by requests;
+- **derived** streams, written only by the engine.
 
-Streams come in two kinds. Requests write **source** streams. The engine
-writes **derived** streams.
+A **write request** puts keys (replacing existing values), deletes keys, or
+deletes time ranges `[start, end)`. Writing a key's current value changes
+nothing. Other requests activate plans, publish catalogs, or retry failed
+instances.
 
 ## Event time and epochs
 
-Every reading has two times:
+Every reading has two independent clocks:
 
-- **Event time** is when the plant measured it. It decides which
-  computations read the reading.
-- **Epoch** is when the engine applied it. An epoch is one batch of requests
-  applied together. Epochs are numbered in the order they are published.
+- **Event time** ($\tau$): when the plant measured it. Decides which windows
+  read it.
+- **Epoch** ($e$): when the engine published it. Epochs are numbered
+  monotonically as batches of requests commit.
 
-The two are independent. A reading measured at 09:00 can arrive in epoch 3,
-after readings measured at 10:00 arrived in epoch 2. The engine never drops a
-reading for being late. The reading takes its place at its event time, and
-results that read that time are recomputed.
-
-## Versions
-
-The engine keeps every value a key has held. Each one is a **version**:
+Late readings are never dropped. A reading measured at 09:00:50 can arrive in
+epoch 3 after 10:00:00 arrived in epoch 2; it lands at its event time and
+dirties whatever reads that time.
 
 ```text
-(stream, time, since, until) -> number or text
+epoch 2:  ──[09:00:10 = 20]──────────────────[10:00:00 = 24]──► event time
+epoch 3:  ──[09:00:10 = 20]──[09:00:50 = 33]─[10:00:00 = 24]──►
+                               ▲ late arrival
 ```
 
-`since` is the epoch that wrote the version. `until` is the epoch that
-replaced or deleted it, and is empty while the version is current. A version
-never changes after it is written.
+## Versions and snapshots
 
-## Snapshots
+The store keeps every value a key has held as an immutable **version**:
 
-A **snapshot** is an epoch number. Reading a key as of epoch E returns the
-version with `since <= E` and no `until` at or before E.
+```text
+(stream, time, since, until) -> number | text
+```
 
-A reader holding epoch 7 keeps seeing epoch 7 however many epochs publish
-after it. Nothing is locked or copied.
+`since` is the epoch that wrote the version; `until` is the epoch that
+replaced or deleted it (`NULL` while current).
+
+A **snapshot** pins an epoch $E$. Reading a key as of $E$ returns the unique
+version with `since <= E` and (`until IS NULL` or `E < until`):
+
+```text
+epoch:      1         2         3         4
+key k:      |--- 20 --|--- 21 --|--- 25 --------►
+           since=1   since=2   since=3
+           until=2   until=3   until=NULL
+
+snapshot(2) ──► 21   (since <= 2 < until)
+snapshot(3) ──► 25   (since <= 3, until is NULL)
+```
+
+A reader holding epoch 2 keeps seeing epoch 2 regardless of later epochs.
+Nothing is locked or copied.
 
 ## Plans
 
-A **plan** says what to compute. It has three parts.
-
-A **template** is one calculation, written once. It names:
-
-- a Python **function**, pinned by a digest of its source;
-- a **window**, the span of time one call of the function covers (the
-  [next chapter](windows.md) defines windows precisely);
-- its **roles**, the named inputs the function reads;
-- its **ports**, the named outputs the function writes.
-
-An **instance** applies a template to one group, such as one tank. It has
-its own parameters. It **owns** one derived stream per port, and every
-derived stream has exactly one owner.
-
-A **binding** connects a stream to one role of one instance, for event times
-in `[valid_from, valid_to)`.
+A **plan** declares what to compute in three relations:
 
 ```text
-Template { id, function, window, roles, ports, freshness }
-Instance { template, key, parameters, outputs }
+Template { id, function, window, roles, ports, freshness, annotations }
+Instance { template, key, parameters, outputs, annotations }
 Binding  { template, instance, role, stream, valid_from, valid_to, context }
 ```
+
+- **Template**: one calculation, written once. Names a Python **function**
+  (pinned by source SHA-256 digest), a **window** shape
+  ([next chapter](windows.md)), input **roles**, output **ports**, and
+  **freshness** (`synchronous` or `asynchronous`).
+- **Instance**: applies a template to one group (e.g. one tank) with its own
+  `parameters`. **Owns** one derived stream per port; every derived stream has
+  exactly one owner.
+- **Binding**: connects a stream to one role of one instance over event times
+  `[valid_from, valid_to)` (either end may be open), with free-form `context`.
 
 ```{figure} _generated/diagrams/plan-relations.svg
 :label: fig-plan-relations
 :alt: One template, tank_mean, is applied by two instances, tank_a and tank_b. Four binding rows feed probes into the instances. Probe 2 has two bindings: to tank_a until 1 March and to tank_b from 1 March. Each instance owns one output stream. The high_alarm instance for tank_a reads tank_a's mean stream through a fifth binding.
 
-A plan for two tanks. Left: the template, instance and binding rows. Right: the graph of streams and instances they define.
+A plan for two tanks. Left: template, instance, and binding rows. Right: the stream and instance graph they define.
 ```
 
-## Why plans have three parts
-
-Splitting a plan this way serves two purposes.
-
-First, the engine can call one function for many instances at once, because
-instances of a template share code and differ only in data.
-
-Second, the plant changes more often than the code. When probe 2 moves from
-tank A to tank B on 1 March, only bindings change: the binding to tank A gets
-an end date, and a new binding to tank B begins. Tank A keeps using probe 2
-before 1 March, and nothing before that date is recomputed.
+Separating templates, instances, and bindings serves two goals:
+1. Instances of one template share code and can be batched together in one run.
+2. Rewiring the plant touches only bindings. Moving `probe_2` from `tank_a` to
+   `tank_b` on 1 March ends one binding and starts another; nothing before
+   1 March is recomputed.
 
 ## Definitions
 
-An instance's **definition** is everything that determines how it computes:
-its template's function, window, roles and ports, plus its own parameters
-and outputs. Bindings are not part of the definition.
+An instance's **definition** is what determines its computation: its template's
+`function`, `window`, `roles`, and `ports`, plus its own `parameters` and
+`outputs`. Bindings, `freshness`, and `annotations` are excluded.
 
-The distinction controls how much work a change causes:
-
-- A new definition means the calculation itself is different. The engine
-  recomputes the instance's whole history.
-- A new binding means the inputs are different over the binding's span. The
-  engine recomputes only that span.
+```text
+definition changed ──► recompute the instance's whole history
+binding changed    ──► recompute only windows reading the changed span
+freshness / notes  ──► recompute nothing
+```
 
 ## The graph
 
-An instance can read a stream that another instance owns. The tank alarm
-reads the tank mean, which reads the probes. The instances therefore form a
-directed graph, and the engine refuses a plan with a cycle.
-
-A plan takes effect through a request, so it is applied in an epoch like any
-other change. Every past plan stays readable by epoch.
+An instance can read a stream another instance owns (`probes -> tank_mean ->
+high_alarm`). Instances therefore form a DAG; plans with cycles are refused.
+Plans activate via requests in an epoch, and past plans remain readable by
+epoch.
 
 ## Notation
-
-The rest of the book uses this notation.
 
 | Symbol | Meaning |
 | --- | --- |
 | $s$ | a stream |
-| $\tau$ | an event time |
-| $(s, \tau)$ | the key of a reading |
-| $[a, b)$ | the event times from $a$ up to, but not including, $b$ |
+| $\tau$ | an event time (UTC nanoseconds) |
+| $(s, \tau)$ | a reading's key |
+| $[a, b)$ | event times from $a$ inclusive to $b$ exclusive |
 | $e$ | an epoch |
-| $I^r(\tau)$ | the **input set** of role $r$: the streams bound to role $r$ at event time $\tau$ |
-| $I(\tau)$ | all of an instance's input sets, $\bigcup_r I^r(\tau)$ |
-| $O$ | the **output set**: the streams the instance owns, one per port |
+| $I^r(\tau)$ | **input set** of role $r$: streams bound to $r$ at $\tau$ |
+| $I(\tau)$ | all input sets of an instance, $\bigcup_r I^r(\tau)$ |
+| $O$ | **output set**: derived streams the instance owns (one per port) |
 
-When it matters which instance is meant, a subscript names it: $I_i(\tau)$,
-$O_i$.
+A subscript names a specific instance ($I_i(\tau)$, $O_i$). Input sets vary
+with $\tau$ because bindings have spans; output sets do not.
 
-The input set depends on event time, because bindings have spans. If probe 2
-moves from tank A to tank B on 1 March, then $I_A(\tau)$ contains probe 2 only
-for $\tau$ before 1 March. The output set does not depend on event time.
-
-Figures draw an instance as a matrix: event time runs across, and streams run
-down. The rows of $I$ hold what the instance can read; the rows of $O$ hold
-what it writes.
+Figures draw an instance as a matrix: event time runs right, streams run down.
+Rows of $I$ are readable inputs; rows of $O$ are owned outputs.

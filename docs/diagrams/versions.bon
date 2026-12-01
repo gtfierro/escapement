@@ -42,7 +42,7 @@ table ra {
 }
 label ra_0_0 stream
 style ra_0_0 use:hcell
-label ra_0_1 time
+label ra_0_1 event_time
 style ra_0_1 use:hcell
 label ra_0_2 value
 style ra_0_2 use:hcell
@@ -93,7 +93,7 @@ table rb {
 }
 label rb_0_0 stream
 style rb_0_0 use:hcell
-label rb_0_1 time
+label rb_0_1 event_time
 style rb_0_1 use:hcell
 label rb_0_2 value
 style rb_0_2 use:hcell
@@ -146,7 +146,7 @@ table hb {
 }
 label hb_0_0 stream
 style hb_0_0 use:hcell
-label hb_0_1 time
+label hb_0_1 event_time
 style hb_0_1 use:hcell
 label hb_0_2 value
 style hb_0_2 use:hcell

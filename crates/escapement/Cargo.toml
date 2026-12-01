@@ -1,0 +1,64 @@
+[package]
+name = "escapement"
+description = "An engine that keeps derived time series correct as readings, plans and code change"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# The versions DuckDB uses, so record batches pass without conversion.
+arrow-array = "=60.1.0"
+arrow-ipc = "=60.1.0"
+arrow-schema = "=60.1.0"
+# `json`: the plan tables' JSON columns. Linked in, so DuckDB never
+# downloads the extension.
+duckdb = { version = "=1.20000.2", features = ["bundled", "json"] }
+postgres = { version = "0.19", optional = true }
+# Only for property generators, the contract suite and the test oracle.
+proptest = { version = "1", optional = true }
+rayon = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+# To kill a worker's process group: std cannot signal a group.
+libc = "0.2"
+
+[features]
+default = ["postgres"]
+# A PostgreSQL store, opened with a postgres:// URL.
+postgres = ["dep:postgres"]
+# Test helpers: random generators, store contract suite, and reference oracle.
+testing = ["dep:proptest"]
+# Enables `escapement-repair-bench`.
+bench = ["testing"]
+
+[dev-dependencies]
+proptest = "1"
+escapement = { path = ".", features = ["testing"] }
+# Starts a throwaway PostgreSQL server when ESCAPEMENT_TEST_POSTGRES does not
+# name one.
+postgres = "0.19"
+postgresql_embedded = { version = "=0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
+
+[[bin]]
+name = "escapement-store-bench"
+path = "src/bin/store_bench.rs"
+
+[[bin]]
+name = "escapement-exec-bench"
+path = "src/bin/exec_bench.rs"
+
+[[bin]]
+name = "escapement-repair-bench"
+path = "src/bin/repair_bench.rs"
+required-features = ["bench"]
+
+[[bin]]
+name = "escapement-engine-bench"
+path = "src/bin/engine_bench.rs"

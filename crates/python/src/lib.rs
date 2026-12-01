@@ -4,8 +4,8 @@
 mod arrow;
 mod rows;
 
-use engine::{Error, InstanceId, Module, Plan, Range, RequestId, StoreError};
-use escapement_engine as engine;
+use escapement as engine;
+use escapement::{Error, InstanceId, Module, Plan, Range, RequestId, StoreError};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;

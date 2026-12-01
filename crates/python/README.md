@@ -1,8 +1,8 @@
 # Escapement
 
-`escapement-db` is the Python interface to Escapement's epoch engine,
-imported as `escapement`. It uses DuckDB for a database path or
-PostgreSQL for a database URL. It runs on CPython 3.11 and later.
+`escapement-db` is the Python binding for Escapement (imported as
+`escapement`), backed by DuckDB (file path) or PostgreSQL (`postgres://` URL).
+Requires CPython 3.11+.
 
 ```sh
 pip install escapement-db
@@ -28,66 +28,42 @@ with Engine.open("plant.duckdb", workers=4) as engine:
 
 ## Writes and snapshots
 
-A write accepts a PyArrow table, reader or record batch, a Polars data
-frame, or another producer of an Arrow C stream or record batch. The
-columns are `stream`, `time`, `number`, and `text`. A row sets at most
-one of `number` and `text`. When both are null, it deletes that key.
-Range deletes supplied as `(stream, start, end)` tuples apply first.
+- `write(source, request_id, rows=None, *, deletes=None)` accepts any Arrow C
+  stream/table/batch (PyArrow, Polars) with columns `stream`, `time`,
+  `number`, `text` (at most one of `number`/`text` set; both null deletes the
+  key). Range deletes `(stream, start, end)` apply first.
+- `write_group(source, request_id, rows)` admits up to 100,000 rows atomically
+  and keeps its retry identity across log compaction until
+  `acknowledge_group(source, request_id, receipt)`.
+- Times are UTC nanoseconds (Arrow time columns and Python range arguments
+  also accept timezone-aware datetimes). Ranges are `[start, end)` with `None`
+  for open ends.
+- Every `Snapshot` holds a retention lease on its epoch until dropped (release
+  snapshots and streams before reopening the same DuckDB file). Each returned
+  `Batches` stream is single-use.
+- `snapshot.read(streams, ..., values="number" | "text")` filters by value
+  kind before `limit`. Unknown stream names read as empty; only `describe`
+  raises `NotFound`.
+- Other snapshot reads: `extent`, `describe`, `plan`, `changed_since`,
+  `versions`, `changes(after, skip=0, limit=None)` (signed `+1`/`-1` change
+  feed resumable via `changes(e - 1, skip=k + 1)`), `plan_versions`,
+  `catalog()`, `catalog_revision`, and `applied`.
+- Engine management: `preview`, `retry`, `status`, `epochs`, `epochs_of`,
+  `prune`, `history_epochs=N` (automatic pruning on `Engine.open`), and
+  `close(drain=True, timeout=None)`.
 
-Times are UTC nanoseconds. Arrow time columns also accept timezone-aware
-timestamps. Python range arguments accept integer nanoseconds or
-timezone-aware datetimes. The start is inclusive and the end is exclusive,
-and either may be `None`.
+## Plans and catalogs
 
-A receipt identifies the request by sequence. Keep its `sequence` to
-reconstruct a `Receipt(sequence)` after reopening. A snapshot and any
-streams it produces retain the store until they are released. Release
-them before reopening the same DuckDB file. Each Arrow stream is
-consumed once. To read the same snapshot again, call `snapshot.read` again.
+- `activate(request_id, plan, *, source="admin", modules=())` deploys plan
+  JSON (`templates`, `instances`, `bindings`). Module source bytes are taken
+  from `modules` or resolved on `module_paths`, verified against each
+  template's SHA-256 digest, and saved in storage so later file edits do not
+  affect workers.
+- `publish_catalog(request_id, catalog, plan=None, ...)` stores opaque `bytes`
+  content-addressed by SHA-256 (optionally alongside a plan activation),
+  readable via `snapshot.catalog()`.
 
-Snapshot methods include `extent`, `describe`, `plan`, `changed_since`,
-`versions`, `changes`, and `plan_versions`. The version feeds accept an
-epoch cursor and give each row its `since` and `until` epochs. A name no
-stream has reads as a stream with no readings; only `describe` refuses it.
-`read(..., values="number")` or `values="text"` returns one kind of reading,
-and `limit` counts only those. A snapshot's `applied` is the sequence of the
-last request it reflects.
-
-`snapshot.changes(after, skip=0, limit=None)` is the change feed from
-epoch `after` through the snapshot, as one Arrow stream: a row with
-weight 1 for each version that began and -1 for each that ended, with its
-`epoch` and its `ordinal` within that epoch. To resume after the change
-numbered `k` in epoch `e`, call `changes(e - 1, skip=k + 1)`. The stream
-reads storage a page at a time, so taking only the first rows reads only
-those.
-
-The engine also exposes `preview`, `retry`, `status`, `epochs`,
-`epochs_of`, and `prune`. `Engine.open(..., history_epochs=N)` prunes after
-each epoch to keep the last N, never past a pinned snapshot.
-`close(drain=True, timeout=None)` returns whether the engine stopped within
-the timeout; a later call waits on the same stop.
-
-The [Python API reference](../../docs/api.md) documents every class, method
-and argument. It is generated from the package's docstrings by
-`make docs-api`.
-
-## Deploying a plan
-
-`engine.activate("deploy-1", plan)` accepts the canonical plan JSON as a
-dictionary or string. The top-level keys are `templates`, `instances`,
-and `bindings`. Each is a list of plan rows. `snapshot.plan()` returns
-the same shape.
-
-A template names a Python module, a function in that module, and the
-SHA-256 digest of the module's source bytes. The binding searches
-`module_paths`, which defaults to the caller's Python path at open time.
-It saves the function module's bytes when first deployed. A worker loads
-that source from storage even if the file is edited or removed.
-
-Parent package initializers, sibling modules, and libraries are part of
-the worker's Python environment. Keep that environment stable for
-reproducible results. A standalone module has no parent initializer.
-
-Calls raise `Refused`, `Capacity`, `Closed`, `Timeout`, `NotFound`, or
-`Fault`, all subclasses of `EscapementError`. Errors encountered after
-an Arrow stream starts are delivered through the consuming Arrow library.
+All errors subclass `EscapementError`: `Refused`, `Capacity`, `Closed`,
+`Timeout`, `NotFound`, `Fault`. See the
+[Python API reference](../../docs/api.md) for every class, method, and
+argument.

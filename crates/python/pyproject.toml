@@ -37,7 +37,7 @@ cache-keys = [
     { file = "src/**/*.rs" },
     { file = "../../Cargo.lock" },
     { file = "../../Cargo.toml" },
-    { file = "../*/Cargo.toml" },
-    { file = "../*/src/**/*.rs" },
-    { file = "../exec/python/worker.py" },
+    { file = "../escapement/Cargo.toml" },
+    { file = "../escapement/src/**/*.rs" },
+    { file = "../escapement/python/worker.py" },
 ]

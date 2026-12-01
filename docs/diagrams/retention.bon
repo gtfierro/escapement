@@ -1,0 +1,99 @@
+// Retention and pins on the epoch line. prune(7) was requested, but a live
+// snapshot (or refresh / stale instance) pins epoch 5. Retention H stops at 5:
+// history rows with until <= 5 are deleted and reads before 5 are refused,
+// while epochs 5 through 9 remain readable.
+canvas page 1120 330
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param pruned_fill: Color = #f1f3f5
+param live_fill: Color = #e8f2ef
+param pin_fill: Color = #fdf3e1
+param req_fill: Color = #e5eff9
+param muted: Color = #6c7a89
+param cell_w: Length = 96
+param cell_h: Length = 52
+style_set pruned fill:pruned_fill stroke:line stroke-width:1 color:muted font-size:15 font-family:monospace
+style_set live fill:live_fill stroke:ink stroke-width:1.4 color:ink font-size:15 font-family:monospace font-weight:bold
+style_set pinned fill:pin_fill stroke:ink stroke-width:2 color:ink font-size:15 font-family:monospace font-weight:bold
+style_set badge fill:req_fill stroke:ink stroke-width:1.4 corner-radius:8 color:ink font-size:14 line-height:19
+style_set pin_badge fill:pin_fill stroke:ink stroke-width:1.6 corner-radius:8 color:ink font-size:14 line-height:19
+style_set region fill:none stroke:none color:ink font-size:14 align:center line-height:19
+style_set title fill:none stroke:none color:ink font-size:16 font-weight:bold align:left
+style_set edge_note color:ink font-size:13
+
+rectangle heading use:title
+label heading Published epochs (published = 9)
+
+rectangle e1 use:pruned
+label e1 1
+rectangle e2 use:pruned
+label e2 2
+rectangle e3 use:pruned
+label e3 3
+rectangle e4 use:pruned
+label e4 4
+rectangle e5 use:pinned
+label e5 5 (H)
+rectangle e6 use:live
+label e6 6
+rectangle e7 use:live
+label e7 7
+rectangle e8 use:live
+label e8 8
+rectangle e9 use:live
+label e9 9
+
+row timeline {
+  items e1 e2 e3 e4 e5 e6 e7 e8 e9
+  gap 10
+}
+
+rectangle pin_box use:pin_badge
+label pin_box pin at epoch 5\n(live snapshot, refresh, or stale reflects)
+
+rectangle req_box use:badge
+label req_box prune(7) requested\nretention stops at H = 5
+
+rectangle pruned_note use:region color:muted
+label pruned_note deleted: history with until ≤ 5\nsnapshot(1..4) → Refused
+
+rectangle live_note use:region
+label live_note readable: snapshot(5..9) works\nH advances to 7 once the pin drops
+
+edge e_pin pin_box.south -> e5.north
+edge e_req req_box.south -> e7.north
+
+constraint layout {
+  same_size(e1, e2, e3, e4, e5, e6, e7, e8, e9)
+  e1.width == cell_w
+  e1.height == cell_h
+
+  heading.left == timeline.left
+  heading.top == page.top + 18
+  heading.width == 360
+  heading.height == 26
+
+  pin_box.width == 320
+  pin_box.height == 52
+  pin_box.right == e6.left - 8
+  pin_box.top == heading.bottom + 14
+
+  req_box.width == 260
+  req_box.height == 52
+  req_box.left == e7.left
+  req_box.top == pin_box.top
+
+  timeline.center.x == page.center.x
+  timeline.top == pin_box.bottom + 42
+
+  pruned_note.left == e1.left
+  pruned_note.right == e4.right
+  pruned_note.height == 46
+  pruned_note.top == timeline.bottom + 24
+
+  live_note.left == e5.left
+  live_note.right == e9.right
+  live_note.height == 46
+  live_note.top == pruned_note.top
+}

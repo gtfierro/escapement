@@ -38,7 +38,7 @@ text ex2 in s2.box "anchors 09:01\nthrough 09:10" use:example
 text sig3 in s3.box "a driving reading\nstill in the window?" use:sig
 text ex3 in s3.box "10 evaluated\n0 removed" use:example
 text sig4 in s4.box "one Arrow batch;\nf per window" use:sig
-text ex4 in s4.box "10 windows\neach reading sent once" use:example
+text ex4 in s4.box "10 windows\nreadings fetched once" use:example
 text sig5 in s5.box "result vs stored\nkeep what differs" use:sig
 text ex5 in s5.box "4 rows changed" use:example
 

@@ -17,7 +17,7 @@ def diagrams(command):
     if executable is None:
         raise RuntimeError(f"Benitoite command {command!r} was not found. "
                            "Install bon or set BON to its executable path. "
-                           "See docs/how-to/build-the-book.md.")
+                           "See docs/python.md.")
     sources = sorted(SOURCES.glob("*.bon"))
     if not sources:
         raise RuntimeError("no Benitoite source diagrams found")

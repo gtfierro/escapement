@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/geometry", "crates/plan", "crates/series", "crates/store", "crates/exec", "crates/repair", "crates/engine", "crates/python"]
+members = ["crates/escapement", "crates/python"]
 resolver = "3"
 
 # One version for every crate and the Python wheel; maturin reads it from

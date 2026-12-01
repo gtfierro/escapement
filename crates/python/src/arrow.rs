@@ -10,7 +10,7 @@ use arrow_array::{
     Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, make_array,
 };
 use engine::schema::ArrowError;
-use escapement_engine as engine;
+use escapement as engine;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyTuple};
 use std::sync::Mutex;

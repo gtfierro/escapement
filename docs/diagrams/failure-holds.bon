@@ -1,0 +1,103 @@
+// Failure isolation and holds in one epoch. A failing instance keeps its old
+// output and records an error; synchronous readers downstream are held so they
+// never mix current and stale inputs; independent branches publish normally.
+canvas page 1160 390
+param paper: Color = #ffffff
+param ink: Color = #243447
+param line: Color = #8595a6
+param ok_fill: Color = #e8f2ef
+param run_fill: Color = #e5eff9
+param hold_fill: Color = #fdf3e1
+param fail_fill: Color = #fdecea
+param fail_ink: Color = #9e2a2b
+param col_gap: Length = 85
+style_set level fill:none stroke:none color:#5b6b7c font-size:14 font-weight:bold align:left
+style_set stream fill:ok_fill stroke:line stroke-width:1.25 corner-radius:16 color:ink font-size:14 font-family:monospace
+style_set ok fill:run_fill stroke:ink stroke-width:1.5 corner-radius:8
+style_set failed fill:fail_fill stroke:fail_ink stroke-width:2 corner-radius:8
+style_set held fill:hold_fill stroke:ink stroke-width:1.75 corner-radius:8
+style_set name color:ink font-size:15 font-weight:bold anchor:top padding:8 font-family:monospace
+style_set detail color:ink font-size:14 line-height:20 anchor:bottom padding:10
+style_set edge_note color:ink font-size:13
+style_set legend fill:none stroke:none color:ink font-size:14 align:left
+
+rectangle l0 use:level
+label l0 source writes
+rectangle l1 use:level
+label l1 tank_mean
+rectangle l2 use:level
+label l2 high_alarm
+
+rectangle p1 use:stream
+label p1 probe_1  (published)
+rectangle p3 use:stream
+label p3 probe_3  (published)
+
+rectangle ma use:failed
+text ma_name in ma "tank_mean/tank_a" use:name color:fail_ink
+text ma_detail in ma "function raised\nkeeps old output · records Failed" use:detail
+
+rectangle al_a use:held
+text al_a_name in al_a "high_alarm/tank_a" use:name
+text al_a_detail in al_a "held · not evaluated\nkeeps old output · error = None" use:detail
+
+rectangle mb use:ok
+text mb_name in mb "tank_mean/tank_b" use:name
+text mb_detail in mb "evaluated · current\npublishes normally" use:detail
+
+rectangle al_b use:ok
+text al_b_name in al_b "high_alarm/tank_b" use:name
+text al_b_detail in al_b "evaluated · current\npublishes normally" use:detail
+
+rectangle note use:legend
+label note Failure never aborts the epoch. Source writes and independent branches publish; downstream readers wait until the failed instance recovers.
+
+edge e1 p1.east -> ma.west
+edge e2 ma.east -> al_a.west
+label e2 behind
+label_side e2 above
+style e2 use:edge_note
+edge e3 p3.east -> mb.west
+edge e4 mb.east -> al_b.west
+label e4 current
+label_side e4 above
+style e4 use:edge_note
+
+constraint layout {
+  l0.left == page.left + 28
+  l0.top == page.top + 22
+  same_size(l0, l1, l2)
+  l0.width == 220
+  l0.height == 24
+
+  same_size(p1, p3)
+  p1.width == 220
+  p1.height == 36
+  p1.left == l0.left
+  p3.left == l0.left
+
+  same_size(ma, al_a, mb, al_b)
+  ma.width == 320
+  ma.height == 92
+
+  ma.left == p1.right + col_gap
+  ma.top == l0.bottom + 24
+  al_a.left == ma.right + col_gap
+  al_a.top == ma.top
+  p1.center.y == ma.center.y
+
+  mb.left == ma.left
+  mb.top == ma.bottom + 42
+  al_b.left == al_a.left
+  al_b.top == mb.top
+  p3.center.y == mb.center.y
+
+  l1.left == ma.left
+  l2.left == al_a.left
+  align(top, l0, l1, l2)
+
+  note.left == l0.left
+  note.right == al_b.right
+  note.height == 36
+  note.top == mb.bottom + 36
+}

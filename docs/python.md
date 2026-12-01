@@ -1,13 +1,13 @@
 # Python API
 
-The `escapement` package wraps the engine. It runs on CPython 3.11 and
-later. Data goes in and out as Arrow, so PyArrow and Polars objects pass
+The `escapement` package (`escapement-db` on PyPI) wraps the Rust engine for
+CPython 3.11+. Data moves as Arrow C streams, so PyArrow and Polars pass
 without copies.
 
 ## Example
 
-[`examples/tanks/`](../examples/tanks/main.py) runs the example from
-[Execution](execution.md). From the repository root:
+[`examples/tanks/`](../examples/tanks/main.py) runs the two-probe tank
+example from [Execution](execution.md):
 
 ```sh
 uv run --project crates/python python examples/tanks/main.py
@@ -19,50 +19,44 @@ epoch 3: mean 25.0, alarm 0.0
 epoch 2 again: mean 21.0, alarm 0.0
 ```
 
-The late reading raised the mean. The alarm was evaluated and did not change.
-A snapshot of epoch 2 still reads the old mean.
-
 ## Functions
 
-In per-window mode a function receives one window's readings as a Polars
-frame, plus a context dictionary. It returns one frame per port:
+### Per-window mode
+
+A `per_window` function receives `(frame, ctx)` for one window and returns a
+`dict[port, pl.DataFrame]` containing **every** declared port:
 
 ```python
 def mean_temperature(frame, ctx):
-    time = pl.Series([ctx["anchor_ns"]]).cast(pl.Datetime("ns", "UTC"))
+    time = pl.Series([ctx["anchor_ns"]], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
     return {"mean": pl.DataFrame({"time": time, "value": [frame["value"].mean()]})}
 ```
 
-The frame has one row per reading the window reads, with columns `role`,
-`stream`, `time`, `value` and `text`.
+- **Input `frame`**: columns `role`, `stream`, `time` (UTC ns), `value` (`Float64`), `text` (`String`).
+- **Context `ctx`**: `template`, `instance`, `parameters`, `anchor` / `anchor_ns`,
+  `body` / `body_ns`, and `inputs` (each a dict of `role`, `stream`, `context`,
+  `reads` / `reads_ns`, `covers` / `covers_ns`, and `port` for `own_ports` roles).
+  Datetime fields are UTC microsecond-rounded; `*_ns` fields are exact int64 nanoseconds.
+- **Output frames**: columns `time` (tz-aware `Datetime`), `value` (`Float64`),
+  and optional `text` (`String`). Each row sets **exactly one** of `value` and
+  `text`; timestamps must lie in `body`; return an empty frame to retract a port.
 
-The context contains:
+### Vectorized mode
 
-- `instance` and its `parameters`;
-- the window's `anchor` and `body`;
-- `inputs`: for each input, its `role`, `stream`, binding `context`, the
-  interval it `reads`, and the part its binding `covers`.
+A `vectorized` function is called once per run with:
+- **`frame`**: columns `instance`, `anchor`, `role`, `stream`, `time`, `value`, `text`.
+- **`ctx`**: `template`, `instances` (`{key: {"parameters": ...}}`), `windows`
+  (Polars frame: `instance`, `anchor`, `body_start`, `body_end`), `inputs`
+  (Polars frame of bound input coverages).
+- **Output frames**: same as per-window plus an `instance` (`String`) column.
 
-Times appear both as UTC datetimes and as nanoseconds (`anchor_ns`,
-`body_ns`, ...).
-
-Returned times must lie in the window's body. Returning no rows for a port
-removes what the window owned on that port.
-
-## Vectorized functions
-
-In `vectorized` mode the function is called once per run. Its frame holds
-every window's rows, each tagged with `instance` and `anchor`. It returns
-rows tagged with `instance`, and must compute each window from that window's
-rows alone. A template that reads its own output is always called per
-window.
+Each window must be computed solely from its own rows. Templates with
+`own_ports` roles always run in `per_window` mode.
 
 ## Plans
 
-A plan is a dictionary with three lists: `templates`, `instances` and
-`bindings`. `snapshot.plan()` returns the same shape. A template names its
-function by module, function name, and the SHA-256 digest of the module's
-source:
+A plan is a dict (or JSON string) with `templates`, `instances`, and
+`bindings`—the same shape `snapshot.plan()` returns:
 
 ```python
 {
@@ -82,23 +76,25 @@ source:
 
 | Field | Values |
 | --- | --- |
+| `function.mode` | `"per_window"` or `"vectorized"` |
 | `window.anchors` | `{"grid": {"origin", "step"}}` or `{"instant": {}}` |
 | `window.body` | `"bucket"` or `"point"` |
-| role `reach` | `{"span": {"before", "after"}}` or `{"latest": {"max_age"}}` |
-| role `reads` | `"bound"`, or `{"own_ports": [...]}` to read the template's own output |
+| `role.reach` | `{"span": {"before", "after"}}` or `{"latest": {"max_age"}}` (`max_age` may be `None`) |
+| `role.reads` | `"bound"` or `{"own_ports": [...]}` |
 | `freshness` | `"synchronous"` or `"asynchronous"` |
-| binding `valid_from`, `valid_to` | nanoseconds, or `None` for unbounded |
+| `valid_from`, `valid_to` | UTC nanoseconds or `None` (unbounded) |
 
-## Activation
+## Lifecycle
 
-`engine.activate(request_id, plan)` admits a plan. It saves the source of
-each named module under its digest. Workers load the saved source even if the
-file is later edited, so a running plan never changes under its results.
-
-`engine.preview(plan)` reports the work an activation would cause without
-admitting it.
-
-## Writes and reads
+```text
+  Engine.open(target)
+     ├── activate(id, plan, modules=...)        deploy plan + store module bytes
+     ├── publish_catalog(id, bytes, plan=...)   store opaque catalog (+ optional plan)
+     ├── write / write_group                    admit readings -> Receipt
+     ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / changes / catalog
+     ├── preview / status / epochs / retry / prune
+     └── close(drain=True, timeout=None)        stop admission, drain, join workers
+```
 
 ```python
 with Engine.open("plant.duckdb", workers=4) as engine:
@@ -107,43 +103,46 @@ with Engine.open("plant.duckdb", workers=4) as engine:
     frame = pl.DataFrame(snapshot.read(["tank_a.mean"]))
 ```
 
-- `Engine.open` takes a DuckDB path or a `postgres://` URL.
-- `write(source, request_id, rows, deletes=...)` takes any Arrow table,
-  batch or stream with columns `stream`, `time`, `number` and `text`. A row
-  with both values null deletes its key. `deletes` is a list of
-  `(stream, start, end)` ranges, applied before the rows.
-- `snapshot()`, `snapshot(epoch)` and `snapshot(after=receipt)` select an
-  epoch. A snapshot offers `read`, `extent`, `describe`, `plan`,
-  `changed_since`, `versions`, `changes` and `plan_versions`, and `applied`,
-  the sequence of the last request it reflects. Each returned Arrow stream
-  can be consumed once.
-- `snapshot.read(streams, values="number")` returns only numbers, and
-  `values="text"` only text; `limit` counts only those. A name no stream has
-  reads as an empty stream.
-- `status`, `epochs`, `epochs_of`, `retry` and `prune` report on and manage
-  the engine. `Engine.open(..., history_epochs=N)` prunes after each epoch to
-  keep the last N.
-- `close(drain=True, timeout=None)` returns whether the engine stopped in
-  time. A request racing the close is either admitted and drained, or raises
-  `Closed`.
+Key calls:
 
-The [Python API reference](api.md) documents every class, method and
-argument.
+- **`Engine.open(target, ...)`**: accepts a DuckDB path or `postgres://` URL.
+  Use as a context manager (`drain=True` on clean exit, `drain=False` on exception).
+  `history_epochs=N` enables automatic retention pruning after each epoch.
+- **`activate(request_id, plan, *, source="admin", modules=())`**: verifies
+  each template module's SHA-256 digest and stores its source bytes from
+  `modules` (tuples of `(name, digest, file, is_package, source_bytes)`) or
+  `module_paths`. Workers load stored bytes, so later edits on disk cannot
+  mutate a running plan. Use `preview(plan)` to inspect blast radius first.
+- **`write(source, request_id, rows=None, *, deletes=None)`**: accepts any
+  Arrow table/batch/stream with columns `stream`, `time`, `number`, `text`
+  (both null deletes the key); `deletes` lists `(stream, start, end)` ranges
+  applied first.
+- **`write_group(source, request_id, rows)` / `acknowledge_group(...)`**:
+  admits up to 100,000 rows atomically with a retry identity pinned across log
+  compaction until acknowledged.
+- **`publish_catalog(request_id, catalog, plan=None, ...)`**: stores opaque
+  `bytes` content-addressed by SHA-256 (optionally alongside a plan
+  activation), readable via `snapshot.catalog()` and `snapshot.catalog_revision`.
+- **`snapshot(epoch=None, *, after=None, timeout=30.0)`**: pins an epoch with
+  a retention lease until dropped. Methods: `read`, `extent`, `describe`,
+  `plan`, `changed_since`, `versions`, `changes`, `plan_versions`, `catalog`,
+  `catalog_revision`, `applied`. Each returned `Batches` stream is single-use
+  and keeps the store open until released.
+- **`close(drain=True, timeout=None)`**: closes admission first so racing
+  requests either drain or raise `Closed`; returns whether threads stopped in
+  time.
 
 ## Errors
 
 All errors subclass `EscapementError`: `Refused`, `Capacity`, `Closed`,
-`Timeout`, `NotFound` and `Fault`. The [reference](api.md#errors) says when
-each is raised, and lists the settings `Engine.open` accepts.
+`Timeout`, `NotFound`, `Fault`. See the [API reference](api.md#errors) for
+exact conditions and all `Engine.open` parameters.
 
 ## Building the docs
 
-Install `uv`, Node.js and the Benitoite `bon` CLI. Run `make docs` from the
-repository root, or `make docs-serve` for a live preview. Figures are
-Benitoite sources in `docs/diagrams/`. The build checks that each one solves
-uniquely with no overflowing labels, then renders it into
-`docs/_generated/diagrams/`.
+Install `uv`, Node.js, and the Benitoite `bon` CLI. Run `make docs` to check
+and render `docs/diagrams/*.bon` and build the book, or `make docs-serve` for
+a live preview.
 
-The [Python API reference](api.md) is generated from the docstrings of
-`escapement` and committed. After changing a docstring or signature, run
-`make docs-api`; the binding tests fail while `docs/api.md` is out of date.
+`docs/api.md` is generated from `escapement` docstrings via `make docs-api`
+and checked by the binding tests.
