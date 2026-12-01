@@ -6,18 +6,19 @@
 //! builds, or an interpreter named by `ESCAPEMENT_PYTHON`, with polars and
 //! pyarrow.
 
+use crate::support::MemoryStore;
+use crate::support::exec::{MODULE, write_python_functions};
+use crate::support::repair::{
+    Write, changes, epoch, functions, prepared_plans, sources, with_parameter, without_work, writes,
+};
 use escapement::exec::reference::Reference;
-use escapement::exec::testing::{MODULE, write_python_functions};
 use escapement::exec::{Executor, Held, Pool, Source, Sourced};
 use escapement::geometry::Window;
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
-use escapement::repair::testing::{
-    Write, changes, epoch, functions, prepared_plans, sources, with_parameter, without_work, writes,
-};
 use escapement::repair::{Built, Epoch, Settings, Status};
-use escapement::series::{MemoryStore, RecordError, Store, Value};
+use escapement::series::{RecordError, Store, Value};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
 use std::collections::BTreeSet;
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn python() -> PathBuf {
-    let path = escapement::exec::testing::python();
+    let path = crate::support::exec::python();
     assert!(
         path.is_file(),
         "no Python at {}: run `uv sync --project crates/python`, or set ESCAPEMENT_PYTHON",

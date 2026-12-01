@@ -1,6 +1,7 @@
 [package]
 name = "escapement"
 description = "An engine that keeps derived time series correct as readings, plans and code change"
+autobins = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,8 +18,6 @@ arrow-schema = "=60.1.0"
 # downloads the extension.
 duckdb = { version = "=1.20000.2", features = ["bundled", "json"] }
 postgres = { version = "0.19", optional = true }
-# Only for property generators, the contract suite and the test oracle.
-proptest = { version = "1", optional = true }
 rayon = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
@@ -33,14 +32,13 @@ libc = "0.2"
 default = ["postgres"]
 # A PostgreSQL store, opened with a postgres:// URL.
 postgres = ["dep:postgres"]
-# Test helpers: random generators, store contract suite, and reference oracle.
-testing = ["dep:proptest"]
-# Enables `escapement-repair-bench`.
-bench = ["testing"]
+# Enables the in-process Rust reference executor used by `escapement-repair-bench`
+# and the integration test suite.
+bench = []
 
 [dev-dependencies]
 proptest = "1"
-escapement = { path = ".", features = ["testing"] }
+escapement = { path = ".", features = ["bench"] }
 # Starts a throwaway PostgreSQL server when ESCAPEMENT_TEST_POSTGRES does not
 # name one.
 postgres = "0.19"

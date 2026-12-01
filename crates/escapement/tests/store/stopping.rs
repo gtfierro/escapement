@@ -11,12 +11,13 @@
 use crate::common::store::{Duck, all_versions, small_plan, streams, timescale_options};
 #[cfg(feature = "postgres")]
 use crate::common::store::{Pg, postgres, timescale_or_skip};
+use crate::support::MemoryStore;
+use crate::support::contract::Fixture;
 use escapement::geometry::Interval;
-use escapement::series::contract::Fixture;
 use escapement::series::view::{apply, apply_and_publish};
 use escapement::series::{
-    Changes, Entry, MemoryStore, NewStream, Op, Publication, Request, RequestId, Result, Row,
-    Store, StreamId, Value, plan_streams,
+    Changes, Entry, NewStream, Op, Publication, Request, RequestId, Result, Row, Store, StreamId,
+    Value, plan_streams,
 };
 #[cfg(feature = "postgres")]
 use escapement::store::PostgresStore;

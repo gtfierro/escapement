@@ -4,7 +4,7 @@
 //! builds, or an interpreter named by `ESCAPEMENT_PYTHON`, with polars and
 //! pyarrow.
 
-use escapement::exec::testing::{
+use crate::support::exec::{
     Kind, MODULE, Scenario, exact, own_scenarios, reference, scenarios, write_python_functions,
 };
 use escapement::exec::{
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 const SECOND: Time = 1_000_000_000;
 
 fn python() -> PathBuf {
-    let path = escapement::exec::testing::python();
+    let path = crate::support::exec::python();
     assert!(
         path.is_file(),
         "no Python at {}: run `uv sync --project crates/python`, or set ESCAPEMENT_PYTHON",

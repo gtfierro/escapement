@@ -23,8 +23,10 @@ use escapement::series::view::{self, View};
 use escapement::series::{
     Changes, Epoch, LatestRequest, NewStream, Op, Publication, Result, Store, StreamId, Value,
 };
-use escapement::store::fixture::{MINUTE, Shape, T0, day_of, load, moved, show, value};
+#[allow(dead_code)]
+mod fixture;
 use escapement::store::{DAY, DuckStore, Options};
+use fixture::{MINUTE, Shape, T0, day_of, load, moved, show, value};
 use std::time::{Duration, Instant};
 
 const LIVE: u64 = 60;

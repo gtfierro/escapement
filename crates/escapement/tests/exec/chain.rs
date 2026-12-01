@@ -16,8 +16,8 @@
 //! run's changes to the windows after it, and retracts windows that no
 //! longer exist. Every stage must end equal to a full recomputation.
 
+use crate::support::exec::{MODULE, PREV, running};
 use escapement::exec::reference::{PerWindow, Ports, Reference};
-use escapement::exec::testing::{MODULE, PREV, running};
 use escapement::exec::{
     Context, InputRow, Outcome, OutputRow, Run, RunResult, Value, WindowRef, run,
 };

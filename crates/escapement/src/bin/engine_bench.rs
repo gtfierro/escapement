@@ -8,8 +8,10 @@
 
 #![forbid(unsafe_code)]
 
-use escapement::store::fixture::{Shape, T0, load, show};
+#[allow(dead_code)]
+mod fixture;
 use escapement::store::{Options, open};
+use fixture::{Shape, T0, load, show};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;

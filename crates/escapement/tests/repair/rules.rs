@@ -1,18 +1,19 @@
 //! Fixed cases: which windows an epoch evaluates, when a failed instance
 //! is retried, limits, removal, and asynchronous refresh.
 
+use crate::support::MemoryStore;
+use crate::support::exec::MODULE;
+use crate::support::repair::{
+    Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
+};
 use escapement::exec::reference::{PerWindow, Raise, Reference};
-use escapement::exec::testing::MODULE;
 use escapement::exec::{Failure, FailureKind};
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
-use escapement::repair::testing::{
-    Series, Write, changes, check_maintenance, epoch, recompute, sources, stored,
-};
 use escapement::repair::{Built, Epoch, Limits, Refreshed, Settings, Status, refresh};
-use escapement::series::{MemoryStore, Record, RecordError, Refresh, Store, Value};
+use escapement::series::{Record, RecordError, Refresh, Store, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -693,7 +694,7 @@ fn a_failure_is_isolated_to_its_instance() {
     let (plan, [a, b, c]) = three();
     let plan = with(&plan, &b, "raise_in", Some(Json::from([20, 40])));
     let crashing =
-        escapement::exec::testing::crashing(mean(), [c.key.clone()].into(), FailureKind::Crashed);
+        crate::support::exec::crashing(mean(), [c.key.clone()].into(), FailureKind::Crashed);
     let store = MemoryStore::new();
     sources(&store);
     let functions = Reference::new().per_window(MODULE, "mean", crashing);

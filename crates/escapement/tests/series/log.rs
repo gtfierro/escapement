@@ -1,6 +1,6 @@
 //! The canonical encoding of requests.
 
-use escapement::series::contract::requests;
+use crate::support::contract::requests;
 use escapement::series::{Error, Request, Row, Value};
 use proptest::prelude::*;
 

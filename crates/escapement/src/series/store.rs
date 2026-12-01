@@ -5,11 +5,11 @@ use crate::plan::Plan;
 use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::changes::Changes;
 use crate::series::error::{Error, Result};
+use crate::series::history::PlanHistory;
 use crate::series::log::{
     Catalog, Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence,
 };
 use crate::series::maintenance::{RecordChanges, Records};
-use crate::series::memory::PlanHistory;
 use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
 use std::collections::{BTreeMap, BTreeSet};
 

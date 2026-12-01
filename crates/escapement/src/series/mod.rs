@@ -14,29 +14,23 @@
 //! - [`Record`]: maintenance records;
 //! - [`Request`] and [`EpochRecord`]: the log, and what it keeps about each
 //!   epoch;
-//! - [`view`]: reads of the epoch being built, laid over any `Store`;
-//! - [`MemoryStore`]: the reference implementation, slow and obviously
-//!   right;
-//! - `contract` (behind the `testing` feature): the tests every `Store` must
-//!   pass.
+//! - [`view`]: reads of the epoch being built, laid over any `Store`.
 
 pub mod batch;
 mod changes;
 mod error;
+mod history;
 mod log;
 mod maintenance;
-mod memory;
 mod store;
 mod types;
 pub mod view;
 mod write_ipc;
 
-#[cfg(feature = "testing")]
-pub mod contract;
-
 pub use batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 pub use changes::{Change, Changes, Op};
 pub use error::{Error, Result};
+pub use history::{Dated, PlanHistory};
 pub use log::{
     Catalog, Entry, EpochNote, EpochRecord, Module, Refresh, Request, RequestId, Row, Sequence,
     check_append, check_through, epoch_of, plan_from_text, plan_json,
@@ -45,7 +39,6 @@ pub use maintenance::{
     Record, RecordChanges, RecordError, Records, check_records, intervals_from_json,
     intervals_from_text, intervals_json, intervals_text,
 };
-pub use memory::{Dated, MemoryStore, PlanHistory};
 pub use store::{
     CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, Store, by_stream,
     changed_from_touched, check_feed, check_plan, check_plan_read, check_plan_versions,

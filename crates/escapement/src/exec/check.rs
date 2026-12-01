@@ -2,7 +2,7 @@
 //!
 //! The reference executor applies them now; the Python pool will apply
 //! them again to what a worker returns.
-#![cfg_attr(not(feature = "testing"), allow(dead_code))]
+#![cfg_attr(not(feature = "bench"), allow(dead_code))]
 
 use crate::exec::{Context, Value};
 use crate::geometry::Time;

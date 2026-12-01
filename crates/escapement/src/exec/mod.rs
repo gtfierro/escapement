@@ -16,11 +16,9 @@ mod check;
 mod context;
 mod isolate;
 mod pool;
-#[cfg(feature = "testing")]
+#[cfg(feature = "bench")]
 pub mod reference;
 mod run;
-#[cfg(feature = "testing")]
-pub mod testing;
 mod window;
 mod wire;
 

@@ -4,9 +4,10 @@ use crate::common::fixture::{
     Raising, activate, delete, executors, numbers_of, put, series, sums, text, write,
 };
 use crate::common::{Backend, fixture, reference, settings, versions};
+use crate::support::MemoryStore;
 use escapement::exec::{Attempt, Executor, Run};
 use escapement::geometry::Interval;
-use escapement::series::{MemoryStore, Store, Value};
+use escapement::series::{Store, Value};
 use escapement::store::{DuckStore, Options};
 use escapement::{Engine, Error, Executors, RequestId, Snapshot};
 use std::path::Path;

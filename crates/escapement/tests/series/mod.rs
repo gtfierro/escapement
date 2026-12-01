@@ -1,5 +1,5 @@
 mod log;
 
 mod memory_contract {
-    escapement::store_contract!(escapement::series::contract::memory);
+    crate::support::contract::store_contract!(crate::support::contract::memory);
 }

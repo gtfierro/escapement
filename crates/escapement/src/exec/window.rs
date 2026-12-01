@@ -7,10 +7,10 @@
 use crate::exec::run::Prepared;
 use crate::exec::{Context, Value};
 use crate::geometry::{Anchors, Interval, Reach, Time};
-#[cfg(feature = "testing")]
+#[cfg(feature = "bench")]
 use crate::plan::RoleSpec;
 use crate::plan::{Binding, Object};
-#[cfg(feature = "testing")]
+#[cfg(feature = "bench")]
 use std::collections::BTreeMap;
 
 /// One input of a window: a binding of the instance in a role that meets
@@ -152,7 +152,7 @@ pub(crate) fn bound(prepared: &Prepared, instance: &str, t: Time) -> (Vec<Readin
 
 /// The rows of `state` that an own-ports role reads at `t`: those in
 /// `reads` for a `Span`, the latest there for a `Latest`.
-#[cfg(feature = "testing")]
+#[cfg(feature = "bench")]
 fn own_rows<'s>(
     spec: &RoleSpec,
     reads: Interval,
@@ -193,7 +193,7 @@ pub(crate) fn own_inputs(context: &Context, instance: &str, t: Time) -> Vec<Inpu
 
 /// What window `t` of `instance` reads through own-ports roles, from
 /// `state`: the instance's output by port.
-#[cfg(feature = "testing")]
+#[cfg(feature = "bench")]
 pub(crate) fn own(
     context: &Context,
     instance: &str,
@@ -221,7 +221,7 @@ pub(crate) fn own(
 
 /// The call for window `t` of `instance`, given what its own-ports roles
 /// read.
-#[cfg(feature = "testing")]
+#[cfg(feature = "bench")]
 pub(crate) fn call<'a>(
     prepared: &Prepared<'a>,
     instance: &'a str,

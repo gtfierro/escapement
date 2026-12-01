@@ -6,13 +6,15 @@
 //! by brute force over the readings, without the module's own selection, so
 //! that a test can compare the two.
 
-use crate::exec::reference::{PerWindow, Ports, Raise, Reference};
-use crate::exec::{
+use escapement::exec::reference::{PerWindow, Ports, Raise, Reference};
+use escapement::exec::{
     Context, Failure, FailureKind, InputRow, OutputRow, Run, RunResult, Value, WindowCall,
     WindowRef,
 };
-use crate::geometry::{Anchors, Interval, Reach, Time, UNBOUNDED_END, UNBOUNDED_START, Window};
-use crate::plan::{
+use escapement::geometry::{
+    Anchors, Interval, Reach, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
+};
+use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, Reads, RoleSpec,
     Template,
 };
@@ -296,7 +298,7 @@ pub fn expected(
     scenario: &Scenario,
     instance: &str,
     t: Time,
-) -> (Vec<crate::exec::Reading>, Vec<crate::exec::Input>) {
+) -> (Vec<escapement::exec::Reading>, Vec<escapement::exec::Input>) {
     let template = &scenario.plan.templates[TEMPLATE];
     let id = InstanceId::new(TEMPLATE, instance);
     let mut rows = Vec::new();
@@ -312,7 +314,7 @@ pub fn expected(
             if covers.is_empty() {
                 continue;
             }
-            inputs.push(crate::exec::Input {
+            inputs.push(escapement::exec::Input {
                 role: name.clone(),
                 stream: b.stream.clone(),
                 context: b.context.clone(),
@@ -333,7 +335,7 @@ pub fn expected(
                 found = found.into_iter().last().into_iter().collect();
             }
             for (time, value) in found {
-                rows.push(crate::exec::Reading {
+                rows.push(escapement::exec::Reading {
                     role: name.clone(),
                     stream: stream.to_owned(),
                     time,
@@ -354,15 +356,15 @@ pub fn expected_own(
     stored: &[OutputRow],
     instance: &str,
     t: Time,
-) -> Vec<crate::exec::Reading> {
+) -> Vec<escapement::exec::Reading> {
     let template = scenario.template();
     let spec = &template.roles[PREV];
     let reads = template.window.reads(&spec.role(), t);
     let stream = format!("out:{instance}/p0");
-    let mut found: Vec<crate::exec::Reading> = stored
+    let mut found: Vec<escapement::exec::Reading> = stored
         .iter()
         .filter(|r| r.instance == instance && r.port == "p0" && reads.contains(r.time))
-        .map(|r| crate::exec::Reading {
+        .map(|r| escapement::exec::Reading {
             role: PREV.into(),
             stream: stream.clone(),
             time: r.time,
@@ -472,10 +474,21 @@ impl Scenario {
         stored: &[OutputRow],
     ) -> Run<'a> {
         let instances: BTreeSet<&str> = windows.iter().map(|w| w.instance.as_str()).collect();
-        let read_ports = context.read_ports();
+        let read_ports: BTreeSet<&str> = context
+            .template()
+            .roles
+            .values()
+            .filter_map(|r| match &r.reads {
+                Reads::OwnPorts(ports) => Some(ports.iter().map(String::as_str)),
+                Reads::Bound => None,
+            })
+            .flatten()
+            .collect();
         let stored: Vec<OutputRow> = stored
             .iter()
-            .filter(|r| instances.contains(r.instance.as_str()) && read_ports.contains(&r.port))
+            .filter(|r| {
+                instances.contains(r.instance.as_str()) && read_ports.contains(r.port.as_str())
+            })
             .cloned()
             .collect();
         let rows = self.rows(&windows);
@@ -499,7 +512,7 @@ pub fn apply(context: &Context, stored: &[OutputRow], result: &RunResult) -> Vec
         .collect();
     let before = rows.clone();
     for (instance, outcome) in &result.instances {
-        if let crate::exec::Outcome::Done { evaluated } = outcome {
+        if let escapement::exec::Outcome::Done { evaluated } = outcome {
             for &t in evaluated {
                 let body = window.body(t);
                 rows.retain(|(i, _, time), _| i != instance || !body.contains(*time));
@@ -680,7 +693,7 @@ pub fn reference(ports: &BTreeSet<String>) -> Reference {
 }
 
 /// The Python twins of the test functions, `python/testing.py`.
-pub const PYTHON_FUNCTIONS: &str = include_str!("../../python/testing.py");
+pub const PYTHON_FUNCTIONS: &str = include_str!("testing.py");
 
 /// Writes the package that holds [`MODULE`], with the Python twins of the
 /// test functions, under `directory`, which a pool should put on its path.

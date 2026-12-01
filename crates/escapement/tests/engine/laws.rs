@@ -16,11 +16,11 @@
 use crate::common::{
     Backend, Model, current, eventually, everything, request, runner, settings, sources_at, write,
 };
-use escapement::plan::Plan;
-use escapement::plan::testing::plans;
-use escapement::repair::testing::{
+use crate::support::plan::plans;
+use crate::support::repair::{
     Flavor, Step, after, failing_steps, lift, prepare_with, refreshing_steps, step_writes, writes,
 };
+use escapement::plan::Plan;
 use escapement::series::{Request, Store};
 use escapement::{Engine, EpochRecord, Receipt, RequestId};
 use proptest::prelude::*;
@@ -322,7 +322,7 @@ impl Run {
     fn state(
         &self,
     ) -> (
-        BTreeMap<String, escapement::repair::testing::Series>,
+        BTreeMap<String, crate::support::repair::Series>,
         Vec<EpochRecord>,
     ) {
         let store = self.backend.store();
@@ -393,7 +393,7 @@ fn prunes(backend: &dyn Fn() -> Backend, cases: u32) {
         .run(&strategy, |(plan, actions, prunes)| {
             let mut run = Run::new(backend(), &plan);
             let store = run.backend.store();
-            let mut seen: BTreeMap<u64, BTreeMap<String, escapement::repair::testing::Series>> =
+            let mut seen: BTreeMap<u64, BTreeMap<String, crate::support::repair::Series>> =
                 BTreeMap::new();
             let look = |seen: &mut BTreeMap<_, _>| {
                 for e in store.retention().unwrap()..=store.published().unwrap() {

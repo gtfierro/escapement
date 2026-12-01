@@ -16,21 +16,21 @@
 //! `ESCAPEMENT_CONTRACT_CASES` sets the number of histories per property
 //! (default 32).
 
-use crate::geometry::{Interval, IntervalSet, Time};
-use crate::plan::testing::{Edit, apply as edit_plan, edits, fit, plans};
-use crate::plan::{Binding, InstanceId, Json, Plan};
-use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
-use crate::series::changes::{Changes, Op};
-use crate::series::error::Error;
-use crate::series::log::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
-use crate::series::maintenance::{Record, RecordChanges, RecordError};
-use crate::series::memory::MemoryStore;
-use crate::series::store::{
+use crate::support::memory::MemoryStore;
+use crate::support::plan::{Edit, apply as edit_plan, edits, fit, plans};
+use escapement::geometry::{Interval, IntervalSet, Time};
+use escapement::plan::{Binding, InstanceId, Json, Plan};
+use escapement::series::Error;
+use escapement::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
+use escapement::series::view::{self, View, apply_and_publish};
+use escapement::series::{
     CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, Store, changed_from_touched,
     plan_streams,
 };
-use crate::series::types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
-use crate::series::view::{self, View, apply_and_publish};
+use escapement::series::{Changes, Op};
+use escapement::series::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
+use escapement::series::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
+use escapement::series::{Record, RecordChanges, RecordError};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use std::collections::BTreeMap;
@@ -56,10 +56,9 @@ pub type Fresh = dyn Fn() -> Option<Box<dyn Fixture>>;
 /// ```ignore
 /// crate::store_contract!(my_fixture);
 /// ```
-#[macro_export]
 macro_rules! store_contract {
     ($fresh:expr) => {
-        $crate::store_contract!(@each $fresh;
+        crate::support::contract::store_contract!(@each $fresh;
             agrees_with_the_reference,
             equal_writes_make_no_version,
             changed_is_sound_and_tight,
@@ -81,7 +80,7 @@ macro_rules! store_contract {
         $(
             #[test]
             fn $name() {
-                $crate::series::contract::$name(&$fresh);
+                crate::support::contract::$name(&$fresh);
             }
         )*
     };
@@ -1358,7 +1357,7 @@ pub fn publication_is_atomic(fresh: &Fresh) {
             // And it applies requests.
             let entries: Vec<Entry> = (0..2)
                 .map(|i| Entry::new(identity(i), Request::Retry(Default::default())))
-                .collect::<crate::series::Result<_>>()
+                .collect::<escapement::series::Result<_>>()
                 .map_err(fail)?;
             let accepted = store.append(&entries, &[], &[], 0).map_err(fail)?;
             reference.append(&entries, &[], &[], 0).map_err(fail)?;
@@ -1664,7 +1663,7 @@ pub fn plans_fit_the_streams(fresh: &Fresh) {
             let Some((id, instance)) = plan.instances.iter().next() else {
                 return Ok(());
             };
-            let role = crate::plan::testing::bound_roles(&plan, id)[0].clone();
+            let role = crate::support::plan::bound_roles(&plan, id)[0].clone();
             let mut wrong = Vec::new();
             // An output renamed to a source stream, which s0 is.
             let mut source_output = plan.clone();
@@ -1886,3 +1885,5 @@ pub fn log_agrees_with_the_reference(fresh: &Fresh) {
         },
     );
 }
+
+pub(crate) use store_contract;

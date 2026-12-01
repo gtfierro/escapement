@@ -8,15 +8,16 @@
 //! stages what one that ran straight through does.
 
 use crate::common::store::{Duck, all_versions};
-use escapement::plan::testing::plans;
-use escapement::plan::{Freshness, InstanceId};
-use escapement::repair::testing::{
+use crate::support::MemoryStore;
+use crate::support::contract::Fixture;
+use crate::support::plan::plans;
+use crate::support::repair::{
     Flavor, History, Interrupting, Step, check_maintenance, epoch, functions, prepare_with,
     prepared_plans, recompute, refreshing_steps, steps, stored, without_work, writes,
 };
+use escapement::plan::{Freshness, InstanceId};
 use escapement::repair::{Built, Epoch, Settings, Status, refresh};
-use escapement::series::contract::Fixture;
-use escapement::series::{MemoryStore, Record, RecordError, Records, Refresh, Store, Version};
+use escapement::series::{Record, RecordError, Records, Refresh, Store, Version};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
@@ -285,7 +286,7 @@ fn interrupted_refreshes_retry_cleanly(open: &dyn Fn() -> Box<dyn Tables>, cases
                 theirs.step(&memory, step).unwrap();
             }
             let n = memory.published().unwrap();
-            for id in escapement::repair::testing::asynchronous_instances(theirs.plan()) {
+            for id in crate::support::repair::asynchronous_instances(theirs.plan()) {
                 if !memory.maintenance(n).unwrap().contains_key(&id) {
                     continue;
                 }

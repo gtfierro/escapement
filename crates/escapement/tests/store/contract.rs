@@ -1,35 +1,35 @@
-//! The store contract (`escapement::store_contract!`) on DuckDB,
+//! The store contract (`crate::support::contract::store_contract!`) on DuckDB,
 //! PostgreSQL, and TimescaleDB (skipped unless `ESCAPEMENT_TEST_TIMESCALE`
 //! names a database).
 
 mod duckdb {
     use crate::common::store::Duck;
-    use escapement::series::contract::Fixture;
+    use crate::support::contract::Fixture;
 
     fn fresh() -> Option<Box<dyn Fixture>> {
         Some(Box::new(Duck::new()))
     }
 
-    escapement::store_contract!(fresh);
+    crate::support::contract::store_contract!(fresh);
 }
 
 #[cfg(feature = "postgres")]
 mod postgres {
     use crate::common::store::{Pg, postgres};
-    use escapement::series::contract::Fixture;
+    use crate::support::contract::Fixture;
     use escapement::store::Options;
 
     fn fresh() -> Option<Box<dyn Fixture>> {
         Some(Box::new(Pg::new(postgres(), Options::default())))
     }
 
-    escapement::store_contract!(fresh);
+    crate::support::contract::store_contract!(fresh);
 }
 
 #[cfg(feature = "postgres")]
 mod timescale {
     use crate::common::store::{Compressed, Pg, timescale, timescale_options};
-    use escapement::series::contract::Fixture;
+    use crate::support::contract::Fixture;
 
     fn fresh() -> Option<Box<dyn Fixture>> {
         let server = timescale()?;
@@ -41,5 +41,5 @@ mod timescale {
         Some(Box::new(Compressed(pg)))
     }
 
-    escapement::store_contract!(fresh);
+    crate::support::contract::store_contract!(fresh);
 }

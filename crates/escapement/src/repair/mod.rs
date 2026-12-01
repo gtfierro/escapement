@@ -17,9 +17,6 @@ mod schedule;
 pub use preview::{InstancePreview, Preview, preview};
 pub use refresh::{Refreshed, refresh};
 
-#[cfg(feature = "testing")]
-pub mod testing;
-
 use crate::exec::{Context, Executor};
 use crate::geometry::Time;
 use crate::plan::{Class, Comparison, InstanceId, Plan, Rows as PlanRows};

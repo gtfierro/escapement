@@ -4,7 +4,8 @@
 
 use crate::common::fixture::{numbers_of, put, write};
 use crate::common::{Backend, eventually, reference, settings};
-use escapement::series::{MemoryStore, Store};
+use crate::support::MemoryStore;
+use escapement::series::Store;
 use escapement::{Engine, Error, Range, Read, Settings};
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,6 +1,7 @@
 //! Unified integration test suite for `escapement`.
 
 mod common;
+mod support;
 
 mod engine;
 mod exec;

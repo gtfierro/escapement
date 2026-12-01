@@ -1,7 +1,7 @@
 //! The laws of plans, checked on random valid plans and edits of them.
 
+use crate::support::plan::{apply, edits, plan_and_edit, plans};
 use escapement::geometry::{Interval, Window};
-use escapement::plan::testing::{apply, edits, plan_and_edit, plans};
 use escapement::plan::{
     Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Plan, RoleSpec, compare,
 };
@@ -217,7 +217,7 @@ proptest! {
         prop_assume!(!outputs.is_empty());
         let ids: Vec<&InstanceId> = p.instances.keys().collect();
         let reader = ids[reader % ids.len()].clone();
-        let roles = escapement::plan::testing::bound_roles(&p, &reader);
+        let roles = crate::support::plan::bound_roles(&p, &reader);
         let role = roles[role % roles.len()].clone();
         let (stream, owner) = outputs[output % outputs.len()].clone();
         let overlaps = p.bindings.iter().any(|b| b.instance == reader && b.role == role && b.stream == stream);

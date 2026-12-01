@@ -9,10 +9,11 @@
 //! once its chunks are compressed again.
 
 use crate::common::store::{Pg, streams, timescale_options, timescale_or_skip};
+use crate::support::MemoryStore;
+use crate::support::contract::Fixture;
 use escapement::geometry::Interval;
-use escapement::series::contract::Fixture;
 use escapement::series::view::apply_and_publish;
-use escapement::series::{Changes, Error, MemoryStore, Op, Publication, Store, StreamId, Value};
+use escapement::series::{Changes, Error, Op, Publication, Store, StreamId, Value};
 use escapement::store::Options;
 
 const MINUTE: i64 = 60_000_000_000;

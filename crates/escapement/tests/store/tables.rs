@@ -9,14 +9,15 @@
 use crate::common::store::{Duck, all_versions, streams};
 #[cfg(feature = "postgres")]
 use crate::common::store::{Pg, postgres, timescale_options, timescale_or_skip};
+use crate::support::MemoryStore;
+use crate::support::contract::Fixture;
+use crate::support::plan::{apply as edit, edits, fit, plans};
 use escapement::geometry::Interval;
-use escapement::plan::testing::{apply as edit, edits, fit, plans};
 use escapement::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, TemplateRow};
-use escapement::series::contract::Fixture;
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{
-    Changes, Dated, Edge, End, MemoryStore, Op, PlanHistory, Publication, Store, StreamId, Value,
-    Version, plan_streams,
+    Changes, Dated, Edge, End, Op, PlanHistory, Publication, Store, StreamId, Value, Version,
+    plan_streams,
 };
 #[cfg(feature = "postgres")]
 use escapement::store::Options;

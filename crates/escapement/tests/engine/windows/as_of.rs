@@ -4,8 +4,8 @@ use crate::common::fixture::{
     Builder, activate, delete, evaluated, numbers_of, put, random, write,
 };
 use crate::common::{Backend, settings};
+use crate::support::exec::MODULE;
 use escapement::exec::reference::{PerWindow, Ports, Reference};
-use escapement::exec::testing::MODULE;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{Class, InstanceId, Object, Plan, RoleSpec};
 use escapement::{Engine, Executors};

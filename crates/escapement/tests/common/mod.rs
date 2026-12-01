@@ -2,17 +2,18 @@
 //! from `repair`'s random writes, and the model of the source streams that
 //! the log's order defines.
 
+use crate::support::MemoryStore;
 pub mod store;
 
 pub mod faulty;
 pub mod fixture;
 
+use crate::support::plan::source;
+use crate::support::repair::{Series, Write, check_maintenance, functions, stored};
 use escapement::exec::reference::Reference;
 use escapement::geometry::{Interval, Time};
 use escapement::plan::Plan;
-use escapement::plan::testing::source;
-use escapement::repair::testing::{Series, Write, check_maintenance, functions, stored};
-use escapement::series::{Epoch, MemoryStore, Request, Store, StreamKind, Value};
+use escapement::series::{Epoch, Request, Store, StreamKind, Value};
 use escapement::store::{DuckStore, Options};
 use escapement::{Engine, Executors, Module, RequestId, Row, Settings};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -236,7 +237,7 @@ pub fn runner(cases: u32) -> TestRunner {
 /// `bytes` as the test functions' module, from `file`.
 pub fn module(bytes: &[u8], file: &str) -> Module {
     Module {
-        module: escapement::exec::testing::MODULE.into(),
+        module: crate::support::exec::MODULE.into(),
         digest: escapement::plan::sha256_hex(bytes),
         file: file.into(),
         package: false,

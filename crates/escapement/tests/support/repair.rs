@@ -5,17 +5,17 @@
 //! instance is computed from nothing, every window that exists in one run,
 //! with no dirty rule, no stored intermediate results and no cutoff.
 
-use crate::exec::reference::{PerWindow, Ports, Raise, Reference};
-use crate::exec::testing::{MODULE, PREV, running, signed, summary};
-use crate::exec::{
+use crate::support::exec::{MODULE, PREV, running, signed, summary};
+use crate::support::plan::{Edit, SOURCES, apply, edits, fit, plans, source};
+use escapement::exec::reference::{PerWindow, Ports, Raise, Reference};
+use escapement::exec::{
     Context, Executor, Failure, FailureKind, InputRow, Outcome, Run, WindowCall, WindowRef,
 };
-use crate::geometry::{Anchors, Interval, Time};
-use crate::plan::testing::{Edit, SOURCES, apply, edits, fit, plans, source};
-use crate::plan::{Freshness, InstanceId, Json, Plan, Reads};
-use crate::repair::Settings;
-use crate::series::view::{self, apply_and_publish};
-use crate::series::{Changes, Epoch, Op, Store, StreamId, StreamInfo, StreamKind, Value};
+use escapement::geometry::{Anchors, Interval, Time};
+use escapement::plan::{Freshness, InstanceId, Json, Plan, Reads};
+use escapement::repair::Settings;
+use escapement::series::view::{self, apply_and_publish};
+use escapement::series::{Changes, Epoch, Op, Store, StreamId, StreamInfo, StreamKind, Value};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -73,7 +73,7 @@ fn raises(call: &WindowCall) -> Option<Raise> {
 
 /// Whether a window with `raise_value` `m` raises on `row`: a number read
 /// from a derived stream, about one in `m` of them.
-fn fragile(row: &crate::exec::Reading, m: i64) -> bool {
+fn fragile(row: &escapement::exec::Reading, m: i64) -> bool {
     let derived = !(0..SOURCES).any(|n| source(n) == row.stream);
     let n = row.value.as_number().map(|x| (x * 8.0).round() as i64);
     derived && n.is_some_and(|n| n.rem_euclid(m) == 1)
@@ -250,7 +250,7 @@ pub fn lift(plan: Plan, instances: &BTreeSet<InstanceId>) -> Plan {
 
 /// `built` without the work it took, which how runs are divided changes:
 /// runs and rows.
-pub fn without_work(mut built: crate::repair::Built) -> crate::repair::Built {
+pub fn without_work(mut built: escapement::repair::Built) -> escapement::repair::Built {
     for r in built.report.instances.values_mut() {
         r.runs = 0;
         r.input_rows = 0;
@@ -405,8 +405,8 @@ pub fn evaluate(
                 stream: b.stream.clone(),
                 time,
                 value: match value {
-                    Value::Number(x) => crate::exec::Value::Number(x),
-                    Value::Text(t) => crate::exec::Value::Text(t),
+                    Value::Number(x) => escapement::exec::Value::Number(x),
+                    Value::Text(t) => escapement::exec::Value::Text(t),
                 },
             });
         }
@@ -421,7 +421,7 @@ pub fn evaluate(
     if windows.is_empty() {
         return Ok(out);
     }
-    let result = crate::exec::run(executor, &Run::new(&context, windows, &rows, &[]))
+    let result = escapement::exec::run(executor, &Run::new(&context, windows, &rows, &[]))
         .map_err(|e| e.to_string())?;
     match &result.instances[&id.key] {
         Outcome::Done { .. } => {}
@@ -624,17 +624,23 @@ pub fn refresh_epoch(
     settings: &Settings,
     id: &InstanceId,
     lag: u64,
-) -> Result<(crate::repair::Refreshed, crate::repair::Epoch<'static>), crate::repair::Error> {
+) -> Result<
+    (
+        escapement::repair::Refreshed,
+        escapement::repair::Epoch<'static>,
+    ),
+    escapement::repair::Error,
+> {
     let published = store.published()?;
     let records = store.maintenance(published)?;
     let pinned = match records.get(id) {
         Some(r) => published.saturating_sub(lag).max(r.reflects),
         None => published,
     };
-    let refreshed = crate::repair::refresh(store, executor, settings, id, pinned)?;
+    let refreshed = escapement::repair::refresh(store, executor, settings, id, pinned)?;
     let epoch = match &refreshed.request {
-        Some(request) => crate::repair::Epoch::refreshing(published, request.clone()),
-        None => crate::repair::Epoch::new(Changes::new(published)),
+        Some(request) => escapement::repair::Epoch::refreshing(published, request.clone()),
+        None => escapement::repair::Epoch::new(Changes::new(published)),
     };
     Ok((refreshed, epoch))
 }
@@ -646,7 +652,7 @@ pub fn refresh_all(
     store: &dyn Store,
     executor: &dyn Executor,
     settings: &Settings,
-) -> Result<Epoch, crate::repair::Error> {
+) -> Result<Epoch, escapement::repair::Error> {
     let plan = store.plan(store.published()?)?;
     for id in asynchronous_instances(&plan) {
         let (_, e) = refresh_epoch(store, executor, settings, &id, 0)?;
@@ -673,11 +679,11 @@ impl<'a> Interrupting<'a> {
 }
 
 impl Executor for Interrupting<'_> {
-    fn evaluate(&self, run: &Run) -> crate::exec::Result<crate::exec::Attempt> {
+    fn evaluate(&self, run: &Run) -> escapement::exec::Result<escapement::exec::Attempt> {
         {
             let mut left = self.left.lock().expect("the count's lock");
             if *left == 0 {
-                return Err(crate::exec::Error::Worker("interrupted".into()));
+                return Err(escapement::exec::Error::Worker("interrupted".into()));
             }
             *left -= 1;
         }
@@ -698,11 +704,11 @@ pub fn epoch(
     store: &dyn Store,
     executor: &dyn Executor,
     settings: &Settings,
-    e: crate::repair::Epoch,
-) -> Result<(crate::repair::Built, Epoch), crate::repair::Error> {
+    e: escapement::repair::Epoch,
+) -> Result<(escapement::repair::Built, Epoch), escapement::repair::Error> {
     let plan = e.activate.cloned();
-    let built = crate::repair::build(store, executor, settings, e)?;
-    let n = crate::repair::publish(store, &built, plan.as_ref())?;
+    let built = escapement::repair::build(store, executor, settings, e)?;
+    let n = escapement::repair::publish(store, &built, plan.as_ref())?;
     Ok((built, n))
 }
 
@@ -724,9 +730,9 @@ impl<'a> History<'a> {
         settings: &'a Settings,
         plan: Plan,
         flavor: Flavor,
-    ) -> Result<(Self, crate::repair::Built, Epoch), crate::repair::Error> {
+    ) -> Result<(Self, escapement::repair::Built, Epoch), escapement::repair::Error> {
         sources(store);
-        let first = crate::repair::Epoch::new(changes(store, &[])).activating(&plan);
+        let first = escapement::repair::Epoch::new(changes(store, &[])).activating(&plan);
         let (built, n) = epoch(store, executor, settings, first)?;
         let history = Self {
             executor,
@@ -747,17 +753,18 @@ impl<'a> History<'a> {
         &mut self,
         store: &dyn Store,
         step: &Step,
-    ) -> Result<(crate::repair::Built, Epoch), crate::repair::Error> {
+    ) -> Result<(escapement::repair::Built, Epoch), escapement::repair::Error> {
         let (executor, settings) = (self.executor, self.settings);
         if let Step::Refresh(k, lag) = step {
             let e = match asynchronous_instances(&self.plan) {
-                ids if ids.is_empty() => crate::repair::Epoch::new(changes(store, &[])),
+                ids if ids.is_empty() => escapement::repair::Epoch::new(changes(store, &[])),
                 ids => refresh_epoch(store, executor, settings, &ids[k % ids.len()], *lag)?.1,
             };
             return epoch(store, executor, settings, e);
         }
         let (next, retry) = after(&self.plan, step, self.flavor);
-        let mut e = crate::repair::Epoch::new(changes(store, step_writes(step))).retrying(retry);
+        let mut e =
+            escapement::repair::Epoch::new(changes(store, step_writes(step))).retrying(retry);
         if let Some(next) = &next {
             e = e.activating(next);
         }
@@ -771,14 +778,14 @@ impl<'a> History<'a> {
 
 /// Runs `steps` on an empty `store`, as [`History`] does. After each epoch
 /// from 2, `check` gets the plan, the epoch and what was built.
-pub fn run_history<E: From<crate::repair::Error>>(
+pub fn run_history<E: From<escapement::repair::Error>>(
     store: &dyn Store,
     executor: &dyn Executor,
     settings: &Settings,
     plan: Plan,
     steps: &[Step],
     flavor: Flavor,
-    mut check: impl FnMut(&Plan, Epoch, &crate::repair::Built) -> Result<(), E>,
+    mut check: impl FnMut(&Plan, Epoch, &escapement::repair::Built) -> Result<(), E>,
 ) -> Result<(), E> {
     let (mut history, built, n) =
         History::start(store, executor, settings, plan, flavor).map_err(E::from)?;

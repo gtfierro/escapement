@@ -7,8 +7,8 @@
 //! cycle, and a binding that would overlap an earlier one of the same
 //! stream, instance and role is dropped.
 
-use crate::geometry::{Anchors, Interval, Reach, UNBOUNDED_END, UNBOUNDED_START, Window};
-use crate::plan::{
+use escapement::geometry::{Anchors, Interval, Reach, UNBOUNDED_END, UNBOUNDED_START, Window};
+use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
 };
 use proptest::prelude::*;
@@ -140,7 +140,7 @@ fn template(raw: RawTemplate) -> Template {
         let role = RoleSpec {
             reach,
             driving: false,
-            reads: crate::plan::Reads::Bound,
+            reads: escapement::plan::Reads::Bound,
         };
         roles.insert("own".into(), role.own_ports(read.into_iter().cloned()));
     }
@@ -215,7 +215,7 @@ pub fn bound_roles(plan: &Plan, id: &InstanceId) -> Vec<String> {
     plan.templates[&id.template]
         .roles
         .iter()
-        .filter(|(_, r)| r.reads == crate::plan::Reads::Bound)
+        .filter(|(_, r)| r.reads == escapement::plan::Reads::Bound)
         .map(|(name, _)| name.clone())
         .collect()
 }

@@ -26,8 +26,10 @@ use escapement::plan::{
 use escapement::repair::{Built, Epoch, Settings, Timings, build_timed, publish, refresh};
 use escapement::series::view;
 use escapement::series::{Changes, Op, Publication, Refresh, Store, StreamId, StreamInfo};
-use escapement::store::fixture::{MINUTE, Shape, T0, day_of, load, moved, put, show, value};
+#[allow(dead_code)]
+mod fixture;
 use escapement::store::{DAY, DuckStore, Options};
+use fixture::{MINUTE, Shape, T0, day_of, load, moved, put, show, value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -480,7 +482,13 @@ impl Store for Counting<'_> {
 }
 
 fn python() -> Option<PathBuf> {
-    let path = escapement::exec::testing::python();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let venv = if cfg!(windows) {
+        root.join("crates/python/.venv/Scripts/python.exe")
+    } else {
+        root.join("crates/python/.venv/bin/python")
+    };
+    let path = std::env::var_os("ESCAPEMENT_PYTHON").map_or(venv, PathBuf::from);
     path.is_file().then_some(path)
 }
 

@@ -2,8 +2,8 @@
 //! validation of runs, the context's digest, and early cutoff on a known
 //! case.
 
+use crate::support::exec::{MODULE, PREV, apply, running};
 use escapement::exec::reference::{PerWindow, Ports, Reference};
-use escapement::exec::testing::{MODULE, PREV, apply, running};
 use escapement::exec::{
     Attempt, Context, Error, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, RunResult,
     Value, WindowRef, run,

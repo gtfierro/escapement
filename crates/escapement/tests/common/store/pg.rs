@@ -1,6 +1,6 @@
 //! PostgreSQL and TimescaleDB servers and fixtures.
 
-use escapement::series::contract::Fixture;
+use crate::support::contract::Fixture;
 use escapement::series::{Epoch, Store};
 use escapement::store::{Options, PostgresStore};
 use postgres::{Client, NoTls};

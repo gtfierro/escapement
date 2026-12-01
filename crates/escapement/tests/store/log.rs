@@ -5,9 +5,9 @@
 use crate::common::store::{Duck, all_versions, streams};
 #[cfg(feature = "postgres")]
 use crate::common::store::{Pg, postgres};
+use crate::support::contract::Fixture;
 use escapement::geometry::Interval;
 use escapement::plan::sha256_hex;
-use escapement::series::contract::Fixture;
 use escapement::series::view::apply_and_publish;
 use escapement::series::{
     Changes, Entry, Op, Publication, Request, RequestId, Row, Sequence, Store, StreamId, Value,

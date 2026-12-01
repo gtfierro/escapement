@@ -1,9 +1,9 @@
 //! Small plans for the fixed cases, run by closures: sums, counts and
 //! running totals, any of which can be made to raise.
 
+use crate::support::exec::MODULE;
 use escapement::exec::WindowCall;
 use escapement::exec::reference::{PerWindow, Ports, Raise, Reference};
-use escapement::exec::testing::MODULE;
 use escapement::geometry::Time;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{

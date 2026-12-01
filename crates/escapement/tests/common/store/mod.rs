@@ -18,11 +18,11 @@ mod pg;
 #[allow(unused_imports)]
 pub use pg::*;
 
+use crate::support::contract::Fixture;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
-use escapement::series::contract::Fixture;
 use escapement::series::{Store, StreamId, StreamInfo, StreamKind, Version};
 use escapement::store::{DuckStore, Options};
 

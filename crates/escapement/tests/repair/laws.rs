@@ -1,15 +1,16 @@
 //! The laws of an epoch, on the memory store with the reference executor.
 
-use escapement::geometry::IntervalSet;
-use escapement::plan::testing::plans;
-use escapement::plan::{Class, Plan, compare};
-use escapement::repair::testing::{
+use crate::support::MemoryStore;
+use crate::support::plan::plans;
+use crate::support::repair::{
     Flavor, History, Series, Step, Write, changes, check_maintenance, edit_with, epoch,
     failing_steps, functions, output_of, prepare_with, prepared_plans, recompute, refresh_all,
     refreshing_steps, run_history, sources, steps, stored,
 };
+use escapement::geometry::IntervalSet;
+use escapement::plan::{Class, Plan, compare};
 use escapement::repair::{Built, Epoch, Settings, Status, preview};
-use escapement::series::{MemoryStore, Store};
+use escapement::series::Store;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -26,7 +27,7 @@ fn recovers(store: &MemoryStore) -> Result<(), TestCaseError> {
         .keys()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    let lifted = escapement::repair::testing::lift(plan, &every);
+    let lifted = crate::support::repair::lift(plan, &every);
     let e = Epoch::new(changes(store, &[]))
         .activating(&lifted)
         .retrying(every.clone());
@@ -187,7 +188,7 @@ proptest! {
                 settings.threads = threads;
             }
             run_history(&store, &functions(), &settings, plan.clone(), &steps, MIXED, |_, _, built| {
-                builts.push(escapement::repair::testing::without_work(built.clone()));
+                builts.push(crate::support::repair::without_work(built.clone()));
                 Ok::<(), TestCaseError>(())
             }).unwrap();
             builts
@@ -200,7 +201,7 @@ proptest! {
 
     /// The same writes in one epoch or in many give the same snapshot.
     #[test]
-    fn order_does_not_matter(plan in prepared_plans(), writes in escapement::repair::testing::writes(12)) {
+    fn order_does_not_matter(plan in prepared_plans(), writes in crate::support::repair::writes(12)) {
         let all = MemoryStore::new();
         run_history(&all, &functions(), &settings(), plan.clone(), &[Step::Write(writes.clone())], Flavor::PLAIN, |_, _, _| Ok::<(), TestCaseError>(())).unwrap();
         let each = MemoryStore::new();
@@ -393,7 +394,7 @@ fn refreshing_histories_reach_every_status() {
 /// complement.
 #[test]
 fn rejected_refreshes_keep_the_law() {
-    use escapement::repair::testing::{readers_of_asynchronous, with_parameter, writes};
+    use crate::support::repair::{readers_of_asynchronous, with_parameter, writes};
     use escapement::series::RecordError;
     use proptest::strategy::ValueTree;
     use proptest::test_runner::TestRunner;
@@ -439,15 +440,10 @@ fn rejected_refreshes_keep_the_law() {
             .unwrap();
             check(n);
             let plan = store.plan(n).unwrap();
-            for id in escapement::repair::testing::asynchronous_instances(&plan) {
-                let (_, e) = escapement::repair::testing::refresh_epoch(
-                    &store,
-                    &functions,
-                    &settings(),
-                    &id,
-                    0,
-                )
-                .unwrap();
+            for id in crate::support::repair::asynchronous_instances(&plan) {
+                let (_, e) =
+                    crate::support::repair::refresh_epoch(&store, &functions, &settings(), &id, 0)
+                        .unwrap();
                 let (built, n) = epoch(&store, &functions, &settings(), e).unwrap();
                 check(n);
                 match built.report.instances.get(&id).map(|r| r.status) {

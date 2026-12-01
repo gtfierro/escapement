@@ -1,10 +1,10 @@
 //! The laws of a run, as properties of the reference executor.
 
-use escapement::exec::reference::{PerWindow, Reference};
-use escapement::exec::testing::{
+use crate::support::exec::{
     Kind, MODULE, PREV, STREAMS, Scenario, apply, exact, expected, expected_own, own_scenarios,
     raising, reference, running, scenarios, signed, summary,
 };
+use escapement::exec::reference::{PerWindow, Reference};
 use escapement::exec::{
     Context, Executor, FailureKind, Input, Outcome, OutputRow, Reading, Run, RunResult, Value,
     WindowRef, run,
@@ -71,7 +71,7 @@ fn corrected(s: &Scenario, corrections: &[(usize, usize, Value)]) -> Scenario {
     for (n, k, value) in corrections {
         let readings = new
             .readings
-            .get_mut(&escapement::exec::testing::stream(n % STREAMS))
+            .get_mut(&crate::support::exec::stream(n % STREAMS))
             .expect("a stream");
         if readings.is_empty() {
             continue;

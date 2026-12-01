@@ -10,10 +10,10 @@
 use crate::common::{
     Backend, Model, current, module, outputs, request, runner, settings, sources_at,
 };
-use escapement::exec::testing::write_python_functions;
+use crate::support::exec::write_python_functions;
+use crate::support::plan::plans;
+use crate::support::repair::{prepare, writes};
 use escapement::plan::Plan;
-use escapement::plan::testing::plans;
-use escapement::repair::testing::{prepare, writes};
 use escapement::series::Store;
 use escapement::{Engine, Executors, RequestId};
 use proptest::strategy::{Strategy, ValueTree};
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn pools(store: Arc<dyn Store>, directory: &std::path::Path) -> Executors {
-    let python = escapement::exec::testing::python();
+    let python = crate::support::exec::python();
     assert!(
         python.is_file(),
         "no Python at {}: run `uv sync --project crates/python`, or set ESCAPEMENT_PYTHON",
@@ -134,7 +134,7 @@ def times(ns):
 }
 
 fn open_python(backend: &Backend, adjust: impl FnOnce(&mut escapement::exec::Settings)) -> Engine {
-    let python = escapement::exec::testing::python();
+    let python = crate::support::exec::python();
     let mut epoch = escapement::exec::Settings::new(&python);
     epoch.workers = 2;
     adjust(&mut epoch);
@@ -184,7 +184,7 @@ fn polars_pipeline_matches_native_on_corrections_and_graph_repair() {
     let mut reference_plan = python_plan.clone();
     let function = &mut reference_plan.templates.get_mut("t").unwrap().function;
     function.name = "sum".into();
-    function.module = escapement::exec::testing::MODULE.into();
+    function.module = crate::support::exec::MODULE.into();
     let reference = Engine::open(
         Backend::memory().store(),
         executors(&Raising::default()),
@@ -354,7 +354,7 @@ def run(frame, ctx):
     let (plan, module) = custom(code, Window::buckets(0, 500).unwrap(), RoleSpec::span(0, 0));
     for bytes in [true, false] {
         let backend = Backend::memory();
-        let mut pool = escapement::exec::Settings::new(escapement::exec::testing::python());
+        let mut pool = escapement::exec::Settings::new(crate::support::exec::python());
         pool.workers = 1;
         if bytes {
             pool.max_output_bytes = 8 << 10;
@@ -418,7 +418,7 @@ fn per_window_python_matches_native_on_rolling_repairs() {
     let mut reference_plan = per_plan.clone();
     let function = &mut reference_plan.templates.get_mut("t").unwrap().function;
     function.name = "sum".into();
-    function.module = escapement::exec::testing::MODULE.into();
+    function.module = crate::support::exec::MODULE.into();
     let a = open_python(&Backend::memory(), |_| {});
     let c = Engine::open(
         Backend::memory().store(),

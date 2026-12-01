@@ -21,8 +21,6 @@ mod compare;
 mod json;
 mod model;
 mod rows;
-#[cfg(feature = "testing")]
-pub mod testing;
 mod validate;
 
 pub use compare::{Class, Comparison, compare};

@@ -16,20 +16,20 @@
 //! - **Backends agree** on every call.
 
 use crate::common::{Backend, request, runner, settings, write};
+use crate::support::MemoryStore;
+use crate::support::plan::plans;
+use crate::support::repair::{
+    Flavor, Series, Step, after, prepare_with, refreshing_steps, step_writes,
+};
 use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, DictionaryArray, Float64Array, Int8Array, RecordBatch, StringArray,
     TimestampNanosecondArray, UInt64Array,
 };
 use escapement::geometry::{Interval, IntervalSet, Time};
-use escapement::plan::testing::plans;
 use escapement::plan::{Freshness, Plan};
-use escapement::repair::testing::{
-    Flavor, Series, Step, after, prepare_with, refreshing_steps, step_writes,
-};
 use escapement::series::{
-    Changes, Epoch, MemoryStore, Op, Publication, Store, StreamId, StreamInfo, StreamKind, Value,
-    view,
+    Changes, Epoch, Op, Publication, Store, StreamId, StreamInfo, StreamKind, Value, view,
 };
 use escapement::{
     Batches, Description, Engine, Range, Read, Reason, RequestId, Sequence, Snapshot, Values,
@@ -255,12 +255,7 @@ impl Run {
         let names = all_names(&*store);
         let data = names
             .iter()
-            .map(|n| {
-                (
-                    n.clone(),
-                    escapement::repair::testing::stored(&*store, epoch, n),
-                )
-            })
+            .map(|n| (n.clone(), crate::support::repair::stored(&*store, epoch, n)))
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut batches = snapshot
@@ -1117,9 +1112,9 @@ fn duckdb_newest_readings_keep_the_sign_of_zero() {
 #[test]
 #[ignore = "loads the 14.5-million-reading Benicia fixture"]
 fn newest_readings_at_benicia_scale() {
+    use crate::support::fixture::{Shape, load, show};
     use escapement::series::{Edge, End};
     use escapement::store::DAY;
-    use escapement::store::fixture::{Shape, load, show};
     use std::hint::black_box;
     use std::time::{Duration, Instant};
 

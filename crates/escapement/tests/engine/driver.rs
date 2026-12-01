@@ -3,15 +3,16 @@
 use crate::common::faulty::Faulty;
 use crate::common::fixture::{Raising, activate, executors, numbers_of, put, sums, write};
 use crate::common::{Backend, eventually, settings};
+use crate::support::MemoryStore;
+use crate::support::exec::MODULE;
+use crate::support::repair::stored;
 use escapement::exec::reference::{PerWindow, Raise, Reference};
-use escapement::exec::testing::MODULE;
 use escapement::exec::{Attempt, Executor, Run};
 use escapement::geometry::Window;
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
-use escapement::repair::testing::stored;
-use escapement::series::{MemoryStore, Store, Value};
+use escapement::series::{Store, Value};
 use escapement::{Engine, Error, Executors, RequestId, Row, Settings};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};

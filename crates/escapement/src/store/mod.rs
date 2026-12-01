@@ -24,7 +24,6 @@
 
 mod current;
 mod duck;
-pub mod fixture;
 #[cfg(feature = "postgres")]
 mod pg;
 mod sql;
