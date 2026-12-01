@@ -137,7 +137,7 @@ jobs:
       - name: Store tests, with TimescaleDB
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked --release -p escapement -- store:: timescale
+        run: "cargo test --locked --release -p escapement -- store:: timescale"
       - name: Benchmark runs on a small fixture
         # Cargo builds the executable for integration tests. Running it
         # directly keeps the dependency features used by the test build.
