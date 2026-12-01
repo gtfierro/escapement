@@ -4,23 +4,21 @@
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{InstanceId, Plan};
 use crate::series::batch::{
-    Extent, edges_schema, extent_batch, feed_schema, readings_batch, readings_schema,
-    versions_schema,
+    Extent, edges_schema, extent_batch, feed_schema, readings_schema, versions_schema,
 };
 use crate::series::{
-    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Key, Module, NewStream,
-    PlanHistory, Publication, Reading, Records, Request, RequestId, Result, Sequence, Staging,
-    Store, StreamId, StreamInfo, StreamKind, Value, check_feed, check_plan_read,
-    check_plan_versions, check_prune, check_publish, check_read, check_records, check_stage,
-    check_through, check_versions, intervals_text, unstaged,
+    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream,
+    PlanHistory, Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId,
+    StreamInfo, StreamKind, check_feed, check_plan_read, check_plan_versions, check_prune,
+    check_publish, check_read, check_records, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
 use crate::store::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
     check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
-    last_of_each, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
-    seen_through, staging_row, stored_plan, template_row,
+    lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
+    stored_plan, template_row,
 };
 use arrow_array::RecordBatch;
 use duckdb::arrow::array::{
@@ -179,16 +177,7 @@ fn tables(timescale: bool, options: &Options) -> String {
          CREATE TABLE maintenance (template TEXT COLLATE \"C\" NOT NULL,
                                    instance TEXT COLLATE \"C\" NOT NULL,
                                    definition TEXT NOT NULL, reflects BIGINT NOT NULL,
-                                   error JSON, since BIGINT NOT NULL, until BIGINT);
-         -- Staged refreshes: one row of progress per instance, and its rows.
-         CREATE TABLE staging (template TEXT COLLATE \"C\" NOT NULL,
-                               instance TEXT COLLATE \"C\" NOT NULL, pinned BIGINT NOT NULL,
-                               definition TEXT NOT NULL, finished JSON NOT NULL,
-                               region JSON NOT NULL, PRIMARY KEY (template, instance));
-         CREATE TABLE staged (template TEXT COLLATE \"C\" NOT NULL,
-                              instance TEXT COLLATE \"C\" NOT NULL, stream INTEGER NOT NULL,
-                              event_time BIGINT NOT NULL, value DOUBLE PRECISION, text TEXT,
-                              PRIMARY KEY (template, instance, stream, event_time));",
+                                   error JSON, since BIGINT NOT NULL, until BIGINT);",
     );
     if timescale {
         let chunk = options.chunk_interval;
@@ -878,47 +867,9 @@ fn load_records(client: &mut impl GenericClient, epoch: Epoch) -> Result<Records
         .collect()
 }
 
-/// The progress of each staged refresh, or of `instance`'s alone.
-fn load_staging(
-    client: &mut impl GenericClient,
-    instance: Option<&InstanceId>,
-) -> Result<BTreeMap<InstanceId, Staging>> {
-    let columns = "template, instance, pinned, definition, finished::text, region::text";
-    let rows = match instance {
-        Some(id) => client.query(
-            &format!("SELECT {columns} FROM staging WHERE template = $1 AND instance = $2"),
-            &[&id.template, &id.key],
-        ),
-        None => client.query(&format!("SELECT {columns} FROM staging"), &[]),
-    }
-    .map_err(Error::backend)?;
-    rows.iter()
-        .map(|r| {
-            Ok((
-                InstanceId::new(r.get::<_, String>(0), r.get::<_, String>(1)),
-                staging_row(r.get(2), r.get(3), r.get(4), r.get(5))?,
-            ))
-        })
-        .collect()
-}
-
-/// Removes the staged refresh of `id`.
-fn remove_staged(client: &mut impl GenericClient, id: &InstanceId) -> Result<()> {
-    for table in ["staging", "staged"] {
-        client
-            .execute(
-                &format!("DELETE FROM {table} WHERE template = $1 AND instance = $2"),
-                &[&id.template, &id.key],
-            )
-            .map_err(Error::backend)?;
-    }
-    Ok(())
-}
-
 /// Sets and clears the publication's records at `epoch`, checked against
 /// `checked`, the plan after it, which is given when the epoch activates a
-/// plan or changes records; and removes the staged refreshes it applies or
-/// its plan's removals end. Runs after the plan is written.
+/// plan or changes records. Runs after the plan is written.
 fn write_records(
     tx: &mut Transaction<'_>,
     epoch: Epoch,
@@ -966,12 +917,6 @@ fn write_records(
                 ],
             )
             .map_err(Error::backend)?;
-        }
-    }
-    if !publication.applied.is_empty() || publication.plan.is_some() {
-        let staged: BTreeSet<InstanceId> = load_staging(tx, None)?.into_keys().collect();
-        for id in &unstaged(publication.applied, publication.plan, &staged)? {
-            remove_staged(tx, id)?;
         }
     }
     Ok(())
@@ -1450,109 +1395,6 @@ impl Store for PostgresStore {
     fn maintenance(&self, epoch: Epoch) -> Result<Records> {
         check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
         load_records(self.reader()?.client(), epoch)
-    }
-
-    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>> {
-        load_staging(self.reader()?.client(), None)
-    }
-
-    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch> {
-        let rows = self
-            .reader()?
-            .client()
-            .query(
-                "SELECT stream, event_time, value, text FROM staged \
-                 WHERE template = $1 AND instance = $2 ORDER BY stream, event_time",
-                &[&instance.template, &instance.key],
-            )
-            .map_err(Error::backend)?;
-        let rows: Vec<Reading> = rows
-            .iter()
-            .map(|r| {
-                let key = Key::new(StreamId(r.get::<_, i32>(0) as u32), r.get(1));
-                let value = match (r.get::<_, Option<f64>>(2), r.get::<_, Option<String>>(3)) {
-                    (Some(x), None) => Value::number(x)?,
-                    (None, Some(t)) => Value::Text(t),
-                    _ => return Err(Error::Invalid("a staged row holds no value".into())),
-                };
-                Ok(Reading::new(key, value))
-            })
-            .collect::<Result<_>>()?;
-        Ok(readings_batch(&rows))
-    }
-
-    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
-        let mut client = lock(&self.owner);
-        let published = self.published.load(Ordering::Acquire);
-        let mut tx = client.transaction().map_err(Error::backend)?;
-        let names = names(&mut tx)?;
-        let plan = self
-            .current
-            .plan(published, || load_plan(&mut tx, published, &names))?;
-        let existing = load_staging(&mut tx, Some(instance))?.remove(instance);
-        check_stage(
-            instance,
-            staging,
-            rows,
-            &plan,
-            published,
-            existing.as_ref(),
-            |name| names.stream_id(name),
-        )?;
-        let (finished, region) = (
-            intervals_text(&staging.finished),
-            intervals_text(&staging.region),
-        );
-        tx.execute(
-            "INSERT INTO staging VALUES ($1, $2, $3, $4, CAST($5::text AS json), \
-               CAST($6::text AS json)) \
-             ON CONFLICT (template, instance) DO UPDATE \
-               SET finished = EXCLUDED.finished, region = EXCLUDED.region",
-            &[
-                &instance.template,
-                &instance.key,
-                &bigint(staging.pinned)?,
-                &staging.definition,
-                &finished,
-                &region,
-            ],
-        )
-        .map_err(Error::backend)?;
-        if !rows.is_empty() {
-            let writer = tx
-                .copy_in("COPY began FROM STDIN BINARY")
-                .map_err(Error::backend)?;
-            let mut began = BinaryCopyInWriter::new(
-                writer,
-                &[Type::INT4, Type::INT8, Type::FLOAT8, Type::TEXT],
-            );
-            for (key, value) in last_of_each(rows) {
-                began
-                    .write(&[
-                        &(key.stream.0 as i32),
-                        &key.time,
-                        &value.as_number(),
-                        &value.as_text(),
-                    ])
-                    .map_err(Error::backend)?;
-            }
-            began.finish().map_err(Error::backend)?;
-            tx.execute(
-                "INSERT INTO staged SELECT $1, $2, stream, event_time, value, text FROM began \
-                 ON CONFLICT (template, instance, stream, event_time) DO UPDATE \
-                   SET value = EXCLUDED.value, text = EXCLUDED.text",
-                &[&instance.template, &instance.key],
-            )
-            .map_err(Error::backend)?;
-        }
-        tx.commit().map_err(Error::backend)
-    }
-
-    fn discard(&self, instance: &InstanceId) -> Result<()> {
-        let mut client = lock(&self.owner);
-        let mut tx = client.transaction().map_err(Error::backend)?;
-        remove_staged(&mut tx, instance)?;
-        tx.commit().map_err(Error::backend)
     }
 
     fn accepted(&self) -> Result<Sequence> {

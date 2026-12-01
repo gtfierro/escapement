@@ -11,9 +11,7 @@ use crate::series::log::{
     Catalog, Entry, EpochRecord, Module, Request, RequestId, Sequence, check_append, check_through,
     epoch_of,
 };
-use crate::series::maintenance::{
-    Record, RecordChanges, Records, Staging, check_records, check_stage, unstaged,
-};
+use crate::series::maintenance::{Record, RecordChanges, Records, check_records};
 use crate::series::store::{
     Edge, End, FeedKey, Publication, Store, changed_from_touched, check_feed, check_plan,
     check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_versions,
@@ -182,8 +180,6 @@ struct Inner {
     plan: PlanHistory,
     /// Each instance's records, oldest first.
     records: BTreeMap<InstanceId, Vec<Dated<Record>>>,
-    /// Each staged refresh and its rows.
-    staging: BTreeMap<InstanceId, (Staging, BTreeMap<Key, Value>)>,
     log: Log,
 }
 
@@ -248,10 +244,6 @@ impl Inner {
                 Some((id.clone(), r.row.clone()))
             })
             .collect()
-    }
-
-    fn stream_id(&self, name: &str) -> Option<StreamId> {
-        self.streams.values().find(|s| s.name == name).map(|s| s.id)
     }
 
     fn all_streams(&self) -> BTreeSet<StreamId> {
@@ -530,11 +522,6 @@ impl Store for MemoryStore {
             &inner.records_at(inner.published),
             publication.records,
         )?;
-        let removed = unstaged(
-            publication.applied,
-            publication.plan,
-            &inner.staging.keys().cloned().collect(),
-        )?;
         let (applied, accepted) = (inner.log.applied, inner.log.accepted);
         let through = publication.through.unwrap_or(applied);
         check_through(through, applied, accepted)?;
@@ -542,9 +529,6 @@ impl Store for MemoryStore {
             inner.plan.apply(epoch, ended, added);
         }
         apply_records(&mut inner.records, epoch, &records);
-        for id in &removed {
-            inner.staging.remove(id);
-        }
         for s in streams {
             inner.streams.insert(s.id, s.clone());
         }
@@ -593,58 +577,6 @@ impl Store for MemoryStore {
         let inner = self.read();
         check_plan_read(epoch, inner.published)?;
         Ok(inner.records_at(epoch))
-    }
-
-    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>> {
-        Ok(self
-            .read()
-            .staging
-            .iter()
-            .map(|(id, (staging, _))| (id.clone(), staging.clone()))
-            .collect())
-    }
-
-    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch> {
-        let inner = self.read();
-        let rows: Vec<Reading> = inner
-            .staging
-            .get(instance)
-            .map(|(_, rows)| {
-                rows.iter()
-                    .map(|(k, v)| Reading::new(*k, v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(readings_batch(&rows))
-    }
-
-    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let plan = inner.plan_at(inner.published)?;
-        check_stage(
-            instance,
-            staging,
-            rows,
-            &plan,
-            inner.published,
-            inner.staging.get(instance).map(|(s, _)| s),
-            |name| inner.stream_id(name),
-        )?;
-        let entry = inner
-            .staging
-            .entry(instance.clone())
-            .or_insert_with(|| (staging.clone(), BTreeMap::new()));
-        entry.0 = staging.clone();
-        for r in rows {
-            entry.1.insert(r.key(), r.value.clone());
-        }
-        Ok(())
-    }
-
-    fn discard(&self, instance: &InstanceId) -> Result<()> {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.staging.remove(instance);
-        Ok(())
     }
 
     fn accepted(&self) -> Result<Sequence> {

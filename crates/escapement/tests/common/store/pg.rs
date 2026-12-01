@@ -166,7 +166,7 @@ pub struct Compressed(pub Pg);
 type R<T> = escapement::series::Result<T>;
 use arrow_array::RecordBatch;
 use escapement::geometry::{Interval, IntervalSet};
-use escapement::plan::{InstanceId, Plan};
+use escapement::plan::Plan;
 use escapement::series::{
     Edge, Entry, EpochRecord, FeedKey, Module, Publication, Request, RequestId, Sequence, StreamId,
     StreamInfo,
@@ -241,23 +241,6 @@ impl Store for Compressed {
     }
     fn maintenance(&self, epoch: Epoch) -> R<escapement::series::Records> {
         self.0.pg().maintenance(epoch)
-    }
-    fn staging(&self) -> R<std::collections::BTreeMap<InstanceId, escapement::series::Staging>> {
-        self.0.pg().staging()
-    }
-    fn staged(&self, instance: &InstanceId) -> R<RecordBatch> {
-        self.0.pg().staged(instance)
-    }
-    fn stage(
-        &self,
-        instance: &InstanceId,
-        staging: &escapement::series::Staging,
-        rows: &[escapement::series::Reading],
-    ) -> R<()> {
-        self.0.pg().stage(instance, staging, rows)
-    }
-    fn discard(&self, instance: &InstanceId) -> R<()> {
-        self.0.pg().discard(instance)
     }
     fn accepted(&self) -> R<Sequence> {
         self.0.pg().accepted()

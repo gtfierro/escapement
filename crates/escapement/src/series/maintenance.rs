@@ -1,6 +1,5 @@
-//! Maintenance records and staged refreshes: what storage keeps about how
-//! far each instance's output is behind, and refreshes computed but not yet
-//! published.
+//! Maintenance records: what storage keeps about how far each instance's
+//! output is behind.
 //!
 //! The design is "Freshness and failure" in
 //! `docs/plans/data-processing-model.md`. A record states that an
@@ -9,18 +8,12 @@
 //! Records are versioned by epoch like the plan: an epoch that changes one
 //! ends the old row and adds a new one, and the records as of any published
 //! epoch can be read.
-//!
-//! A staged refresh is not versioned. Each instance has at most one. A
-//! refresher adds its runs' output as they finish, with a checkpoint, and
-//! the epoch that publishes the refresh removes it in the same transaction.
-//! Nothing that reads readings sees it.
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Canonical, InstanceId, Json, Object, Plan};
-use crate::series::batch::Reading;
 use crate::series::error::{Error, Result};
-use crate::series::types::{Epoch, StreamId};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::series::types::Epoch;
+use std::collections::BTreeMap;
 
 /// How far an instance's stored output is behind.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,20 +61,6 @@ pub type Records = BTreeMap<InstanceId, Record>;
 /// `None` clears it. Setting the record an instance has, or clearing one it
 /// does not have, changes nothing.
 pub type RecordChanges = BTreeMap<InstanceId, Option<Record>>;
-
-/// A refresh computed and not yet published: its progress.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Staging {
-    /// The published epoch the refresh reads.
-    pub pinned: Epoch,
-    /// The definition digest it computes under.
-    pub definition: String,
-    /// The anchors whose output is staged: the checkpoint.
-    pub finished: IntervalSet,
-    /// The times of the instance's output streams that the staged rows
-    /// replace. Every staged row is in it.
-    pub region: IntervalSet,
-}
 
 // ---------------------------------------------------------------------------
 // JSON, as the tables store it
@@ -267,101 +246,6 @@ pub fn check_records(
         .filter(|(id, change)| before.get(*id) != change.as_ref())
         .map(|(id, change)| (id.clone(), change.clone()))
         .collect())
-}
-
-/// Refuses a part of a staged refresh of `instance`: an instance the active
-/// plan, `plan`, does not have; a pinned epoch not yet published; a staged
-/// refresh already there with another pinned epoch or definition (a
-/// conflict); a checkpoint or region smaller than the one there; a row
-/// outside the region, of a stream that is not one of the instance's
-/// outputs, or not finite. `outputs` gives the id of each stream the plan
-/// names.
-pub fn check_stage(
-    instance: &InstanceId,
-    staging: &Staging,
-    rows: &[Reading],
-    plan: &Plan,
-    published: Epoch,
-    existing: Option<&Staging>,
-    id_of: impl Fn(&str) -> Option<StreamId>,
-) -> Result<()> {
-    let Some(planned) = plan.instances.get(instance) else {
-        return Err(Error::Invalid(format!(
-            "a staged refresh of {instance}, which the plan does not have"
-        )));
-    };
-    if staging.pinned > published {
-        return Err(Error::NotPublished {
-            epoch: staging.pinned,
-            published,
-        });
-    }
-    if let Some(there) = existing {
-        if there.pinned != staging.pinned || there.definition != staging.definition {
-            return Err(Error::Conflict(format!(
-                "{instance} has a staged refresh pinned at epoch {} under another definition \
-                 or epoch",
-                there.pinned
-            )));
-        }
-        if !there.finished.subtract(&staging.finished).is_empty()
-            || !there.region.subtract(&staging.region).is_empty()
-        {
-            return Err(Error::Invalid(format!(
-                "the staged refresh of {instance} would lose finished anchors or region"
-            )));
-        }
-    }
-    let outputs: BTreeSet<StreamId> = planned
-        .outputs
-        .values()
-        .filter_map(|name| id_of(name))
-        .collect();
-    for row in rows {
-        row.value.check()?;
-        if !outputs.contains(&row.stream) {
-            return Err(Error::Invalid(format!(
-                "a staged row of stream {}, which {instance} does not output",
-                row.stream
-            )));
-        }
-        if !staging.region.contains(row.time) {
-            return Err(Error::Invalid(format!(
-                "a staged row of {instance} at {}, outside its region",
-                row.time
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The instances whose staged refreshes a publication removes: those it
-/// applies, each of which must have one, and, when it activates `plan`,
-/// every instance the plan does not have. `staged` lists the instances with
-/// a staged refresh.
-pub fn unstaged(
-    applied: &[InstanceId],
-    plan: Option<&Plan>,
-    staged: &BTreeSet<InstanceId>,
-) -> Result<BTreeSet<InstanceId>> {
-    let mut out = BTreeSet::new();
-    for id in applied {
-        if !staged.contains(id) {
-            return Err(Error::Conflict(format!(
-                "the publication applies the staged refresh of {id}, which has none"
-            )));
-        }
-        out.insert(id.clone());
-    }
-    if let Some(plan) = plan {
-        out.extend(
-            staged
-                .iter()
-                .filter(|id| !plan.instances.contains_key(*id))
-                .cloned(),
-        );
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

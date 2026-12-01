@@ -6,10 +6,10 @@
 //! one whose output reflects the oldest epoch, ties in DAG order. It skips
 //! an instance whose refresh was applied within `refresh_interval`, and
 //! one a refresh found nothing to do for at the published epoch. The epoch
-//! a refresh reads is pinned, so that pruning keeps it, until the refresh
-//! is staged; the staged refresh's own pin keeps it after. On close, the
-//! refresh stops at its next run and keeps what it staged, which the next
-//! refresh of the instance at the same epoch resumes from.
+//! a refresh reads is pinned while it runs, and once admitted the instance's
+//! maintenance record pins its earlier `reflects` epoch until the refresh
+//! applies. On close, an in-flight refresh stops at its next run and is
+//! discarded.
 
 use crate::exec::{Attempt, Executor, Run};
 use crate::plan::{Freshness, InstanceId};

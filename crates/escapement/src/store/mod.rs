@@ -16,9 +16,7 @@
 //! databases keep exactly.
 //!
 //! Maintenance records live in `maintenance`, versioned by `since` and
-//! `until` like the plan. Staged refreshes live in `staging`, one row per
-//! instance with its progress, and `staged`, their rows; neither is
-//! versioned, and no read of readings looks at them.
+//! `until` like the plan.
 //!
 //! All SQL in the engine lives in this module. The meaning of every call is
 //! [`crate::series::Store`]'s; the contract suite checks both
@@ -39,14 +37,14 @@ use crate::geometry::{IntervalSet, Time};
 use crate::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow};
 use crate::series::{
     Changes, Dated, Entry, Epoch, EpochNote, EpochRecord, Error, Record, RecordError, Request,
-    RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo, StreamKind,
-    changed_from_touched, check_append, intervals_from_text,
+    RequestId, Result, Sequence, Store, StreamId, StreamInfo, StreamKind, changed_from_touched,
+    check_append,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this store reads and writes.
-pub const LAYOUT: i32 = 7;
+pub const LAYOUT: i32 = 8;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -194,10 +192,6 @@ impl Names {
             }),
             None => Ok(()),
         }
-    }
-
-    fn stream_id(&self, name: &str) -> Option<StreamId> {
-        self.ids.get(name).map(|(id, _)| *id)
     }
 
     fn kind(&self, name: &str) -> Option<StreamKind> {
@@ -364,17 +358,6 @@ fn record_row(definition: String, reflects: i64, error: Option<&str>) -> Result<
     })
 }
 
-/// A stored staging row: the pinned epoch, the definition, and the JSON
-/// text of the finished anchors and the region.
-fn staging_row(pinned: i64, definition: String, finished: &str, region: &str) -> Result<Staging> {
-    Ok(Staging {
-        pinned: epoch_of(pinned)?,
-        definition,
-        finished: intervals_from_text(finished)?,
-        region: intervals_from_text(region)?,
-    })
-}
-
 /// A stored epoch, refused if negative.
 fn epoch_of(stored: i64) -> Result<Epoch> {
     Epoch::try_from(stored).map_err(|_| Error::Invalid(format!("stored epoch {stored}")))
@@ -383,14 +366,6 @@ fn epoch_of(stored: i64) -> Result<Epoch> {
 /// An epoch as a BIGINT.
 fn bigint(epoch: Epoch) -> Result<i64> {
     i64::try_from(epoch).map_err(|_| Error::Invalid("epoch exceeds BIGINT".to_owned()))
-}
-
-/// Staged rows by key, a later row for a key winning, as the reference
-/// store applies them.
-fn last_of_each(
-    rows: &[crate::series::Reading],
-) -> BTreeMap<crate::series::Key, &crate::series::Value> {
-    rows.iter().map(|r| (r.key(), &r.value)).collect()
 }
 
 /// A row of `epochs`: (epoch, first_request, last_request, activated,

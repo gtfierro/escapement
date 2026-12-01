@@ -412,9 +412,6 @@ fn prunes(backend: &dyn Fn() -> Backend, cases: u32) {
                 if let Some((_, pinned)) = run.engine().status().refreshing {
                     prop_assert!(point <= pinned);
                 }
-                for staging in store.staging().unwrap().values() {
-                    prop_assert!(point <= staging.pinned, "a staged refresh's pin");
-                }
                 for record in store.maintenance(published).unwrap().values() {
                     prop_assert!(point <= record.reflects, "a record's reflects");
                 }

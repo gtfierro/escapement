@@ -13,7 +13,7 @@ use crate::repair::{
 use crate::series::batch::{edges_rows, extent_rows, readings_rows};
 use crate::series::view;
 use crate::series::{
-    Changes, Edge, End, Op, Reading, Record, RecordError, Records, Staging, Store, StreamId, Value,
+    Changes, Edge, End, Key, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -280,20 +280,19 @@ pub(crate) struct Work<'a> {
     /// every one from its first dirty anchor. A failure that names no
     /// window is recorded over their range, whatever the runs.
     range: Interval,
-    /// When refreshing: the staged refresh so far.
+    /// When refreshing: the replacement region and output rows collected in memory.
     stage: Option<Stage>,
 }
 
-/// A refresh's progress, staged after each run.
-pub(crate) struct Stage {
-    pub pinned: Number,
-    pub definition: String,
-    /// Every window before this anchor is finished.
-    pub finished: Time,
-    pub region: IntervalSet,
-    /// A staged refresh to resume: its rows, which replace the output in
-    /// `region`.
-    pub resume: Option<Vec<Reading>>,
+/// The outcome of computing an asynchronous refresh: either the replacement
+/// region and output rows to install, or the failure to record.
+pub(crate) type RefreshOutcome = std::result::Result<(IntervalSet, Vec<Reading>), RecordError>;
+
+/// Output collected in memory during a background refresh.
+#[derive(Default)]
+struct Stage {
+    region: IntervalSet,
+    rows: BTreeMap<Key, Value>,
 }
 
 fn kind_name(kind: FailureKind) -> &'static str {
@@ -1165,10 +1164,10 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Computes the refresh `stage` begins, or resumes, staging each run's
-    /// output as it finishes: the error to record if the function fails.
-    pub fn refresh(mut self, stage: Stage) -> Result<(InstanceReport, Option<RecordError>)> {
-        self.stage = Some(stage);
+    /// Computes a refresh into memory: returns the report and either the
+    /// completed `(region, rows)` replacement or the error to record.
+    pub fn refresh(mut self) -> Result<(InstanceReport, RefreshOutcome)> {
+        self.stage = Some(Stage::default());
         let dirty = self.dirty(self.reflects)?;
         let whole = dirty.is_none();
         let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
@@ -1179,24 +1178,22 @@ impl<'a> Work<'a> {
         };
         let error = stopped.err().map(|stop| stop.error(dirty));
         self.report.evaluated.sort_unstable();
-        if error.is_some() {
-            self.report.status = Status::Failed;
-            self.report.evaluated.clear();
+        match error {
+            None => {
+                let stage = self.stage.take().expect("a refresh");
+                let rows = stage
+                    .rows
+                    .into_iter()
+                    .map(|(k, v)| Reading::new(k, v))
+                    .collect();
+                Ok((self.report, Ok((stage.region, rows))))
+            }
+            Some(error) => {
+                self.report.status = Status::Failed;
+                self.report.evaluated.clear();
+                Ok((self.report, Err(error)))
+            }
         }
-        Ok((self.report, error))
-    }
-
-    /// Stages `rows`, with the progress so far.
-    fn staged(&self, rows: &[Reading]) -> Result<()> {
-        let stage = self.stage.as_ref().expect("a refresh");
-        let staging = Staging {
-            pinned: stage.pinned,
-            definition: stage.definition.clone(),
-            finished: Interval::new(UNBOUNDED_START, stage.finished).into(),
-            region: stage.region.clone(),
-        };
-        self.store().stage(self.id, &staging, rows)?;
-        Ok(())
     }
 
     fn evaluate_dirty(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<()>> {
@@ -1242,7 +1239,6 @@ impl<'a> Work<'a> {
 
         // What no longer exists is retracted: everything, when computed
         // whole.
-        let mut start = 0;
         if whole {
             if let Some(stage) = &mut self.stage {
                 stage.region = Interval::ALL.into();
@@ -1264,17 +1260,6 @@ impl<'a> Work<'a> {
             }
             self.retract(&gone)?;
         }
-        let resume = self
-            .stage
-            .as_mut()
-            .and_then(|stage| Some((stage.finished, stage.region.clone(), stage.resume.take()?)));
-        if let Some((finished, region, rows)) = resume {
-            // Resumed: the staged rows replace the output in their region,
-            // as they did when they were staged.
-            start = exists.partition_point(|t| *t < finished);
-            let ops = self.replace(&region, rows);
-            self.apply(&ops)?;
-        }
         let mut pending = dirty.clone();
         if own && !whole {
             pending = pending.union(&self.carry(UNBOUNDED_START)?);
@@ -1282,7 +1267,6 @@ impl<'a> Work<'a> {
         Ok(Ok(Prepared {
             exists,
             rows,
-            start,
             pending,
         }))
     }
@@ -1299,15 +1283,14 @@ impl<'a> Work<'a> {
             .collect()
     }
 
-    /// Every run, one after another, from `prepared`'s start.
+    /// Every run, one after another.
     fn runs(&mut self, prepared: Prepared) -> Result<Stopped<()>> {
         let Prepared {
             exists,
             rows,
-            start,
             mut pending,
         } = prepared;
-        self.runs_from(&exists, &rows, start, &mut pending, None)
+        self.runs_from(&exists, &rows, 0, &mut pending, None)
     }
 
     /// The runs from window `i` of `exists`, after a raise if `raised`.
@@ -1368,14 +1351,14 @@ impl<'a> Work<'a> {
                 value: to_series(row.value),
             })
             .collect();
-        let staged = self.stage.is_some().then(|| rows.clone());
+        if let Some(stage) = &mut self.stage {
+            stage.region = stage.region.union(&bodies);
+            for r in &rows {
+                stage.rows.insert(r.key(), r.value.clone());
+            }
+        }
         let ops = self.replace(&bodies, rows);
         self.apply(&ops)?;
-        if let (Some(stage), Some(rows)) = (&mut self.stage, staged) {
-            stage.region = stage.region.union(&bodies);
-            stage.finished = exists[end - 1].saturating_add(1);
-            self.staged(&rows)?;
-        }
         self.report.evaluated.extend(evaluated);
         if own {
             let last = exists[end - 1];
@@ -1384,8 +1367,7 @@ impl<'a> Work<'a> {
         Ok(None)
     }
 
-    /// After the last run: the first raise, the output limit, and a
-    /// refresh's progress staged as finished.
+    /// After the last run: the first raise and the output limit.
     fn conclude(&mut self, raised: Option<Stop>) -> Result<Stopped<()>> {
         if let Some(stop) = raised {
             return Ok(Err(stop));
@@ -1393,10 +1375,6 @@ impl<'a> Work<'a> {
         let limits = self.shared.settings.limits;
         if self.report.output_rows > limits.output_rows {
             return Ok(Err(self.limit("output_rows", limits.output_rows)));
-        }
-        if let Some(stage) = &mut self.stage {
-            stage.finished = UNBOUNDED_END;
-            self.staged(&[])?;
         }
         Ok(Ok(()))
     }
@@ -1407,11 +1385,10 @@ impl<'a> Work<'a> {
 type Step = Stopped<(Vec<Time>, Vec<OutputRow>)>;
 
 /// An instance's windows that exist and the rows they read, ready for its
-/// runs: those from `start` of the windows in `pending`.
+/// runs: the windows in `pending`.
 struct Prepared {
     exists: Vec<Time>,
     rows: Rows,
-    start: usize,
     pending: IntervalSet,
 }
 

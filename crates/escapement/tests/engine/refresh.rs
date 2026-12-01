@@ -223,8 +223,6 @@ fn refresh_publication_is_recovered_once_on_either_side_of_commit() {
             .unwrap();
         assert_eq!(child.status.code(), Some(code), "{child:?}");
         let held = store();
-        use escapement::series::Store;
-        assert_eq!(held.staging().unwrap().len(), usize::from(!committed));
         let engine =
             Engine::open(held.clone(), executors(&Raising::default()), settings(true)).unwrap();
         assert_eq!(
@@ -237,35 +235,24 @@ fn refresh_publication_is_recovered_once_on_either_side_of_commit() {
         }
         assert!(engine.step().unwrap().is_none());
         assert!(engine.refresh_once().unwrap().is_none());
-        assert!(held.staging().unwrap().is_empty());
         assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(2)]);
         assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 10.0)]);
     }
 }
 
-struct ReuseOnly;
-
-impl Executor for ReuseOnly {
-    fn evaluate(&self, _: &Run<'_>) -> escapement::exec::Result<Attempt> {
-        panic!("a completed refresh should resume from its staged rows");
-    }
-}
-
 #[test]
-fn a_completed_manifest_survives_an_interrupted_admission() {
+fn a_failed_refresh_admission_leaves_no_partial_state_and_retries() {
     let mut backend = Backend::duckdb();
     let faulty = Faulty::new(backend.store());
-    let mut executor = executors(&Raising::default());
+    let executor = executors(&Raising::default());
     let engine = Engine::open(faulty.clone(), executor.clone(), settings(true)).unwrap();
     install(&engine);
     faulty.fail("append", 1);
     assert!(engine.refresh_once().is_err());
     assert_eq!(engine.status().pending(), 0);
-    assert_eq!(faulty.inner.staging().unwrap().len(), 1);
     engine.close(false).unwrap();
     drop(faulty);
     backend.reopen();
-    executor.refresh = Arc::new(ReuseOnly);
     let engine = Engine::open(backend.store(), executor, settings(true)).unwrap();
     let receipt = engine.refresh_once().unwrap().unwrap();
     assert_eq!(engine.step().unwrap(), Some(2));

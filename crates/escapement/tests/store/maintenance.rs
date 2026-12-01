@@ -1,8 +1,7 @@
-//! The maintenance and staging tables, read with plain SQL on a separate
-//! connection: after each epoch `maintenance` holds exactly the history of
-//! records the epochs set, with their epochs, and an error's message can be
-//! read with each dialect's JSON operators. `staged` holds exactly the
-//! store's staged rows.
+//! The maintenance table, read with plain SQL on a separate connection:
+//! after each epoch `maintenance` holds exactly the history of records the
+//! epochs set, with their epochs, and an error's message can be read with
+//! each dialect's JSON operators.
 
 use crate::common::store::{Duck, small_plan, streams};
 #[cfg(feature = "postgres")]
@@ -11,9 +10,7 @@ use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::{Binding, Instance, InstanceId, Plan};
 use escapement::series::contract::Fixture;
 use escapement::series::view::{activate, apply_and_publish};
-use escapement::series::{
-    Changes, Epoch, Publication, Reading, Record, RecordChanges, RecordError, Staging, Value,
-};
+use escapement::series::{Changes, Epoch, Publication, Record, RecordChanges, RecordError};
 #[cfg(feature = "postgres")]
 use escapement::store::Options;
 use proptest::prelude::*;
@@ -111,15 +108,11 @@ fn row(
     )
 }
 
-/// A staged row as SQL reads it: instance, time, number, text.
-type StagedRow = (String, i64, Option<f64>, Option<String>);
-
 /// What one backend's SQL reads.
 struct Sql<'a> {
     maintenance: &'a dyn Fn() -> Vec<Row>,
     /// Each failed record's message, extracted by SQL, by (instance, since).
     messages: &'a dyn Fn() -> Vec<(String, i64, String)>,
-    staged: &'a dyn Fn() -> Vec<StagedRow>,
 }
 
 fn check(fixture: &dyn Fixture, sql: &Sql) {
@@ -186,42 +179,6 @@ fn check(fixture: &dyn Fixture, sql: &Sql) {
             Ok(())
         })
         .unwrap();
-
-    // Staged rows, read back with SQL.
-    let a = InstanceId::new("mean", "a");
-    let stream = store.stream_ids(&["derived:a"]).unwrap()[0].unwrap();
-    let staging = Staging {
-        pinned: store.published().unwrap(),
-        definition: "d".into(),
-        finished: Interval::new(0, 30).into(),
-        region: Interval::new(0, 30).into(),
-    };
-    let rows: Vec<Reading> = (0..30)
-        .map(|t| Reading {
-            stream,
-            time: t,
-            value: if t % 3 == 0 {
-                Value::text(format!("ü'{t}\""))
-            } else {
-                Value::Number(t as f64 / 4.0)
-            },
-        })
-        .collect();
-    store.stage(&a, &staging, &rows[..20]).unwrap();
-    store.stage(&a, &staging, &rows[10..]).unwrap();
-    let want: Vec<StagedRow> = rows
-        .iter()
-        .map(|r| {
-            (
-                "a".to_owned(),
-                r.time,
-                r.value.as_number(),
-                r.value.as_text().map(str::to_owned),
-            )
-        })
-        .collect();
-    assert_eq!((sql.staged)(), want);
-    assert_eq!(store.staging().unwrap()[&a], staging);
 }
 
 #[test]
@@ -258,19 +215,6 @@ fn duckdb_maintenance_tables() {
                     )
                     .unwrap();
                 s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect()
-            },
-            staged: &|| {
-                let conn = conn();
-                let mut s = conn
-                    .prepare(
-                        "SELECT instance, event_time, value, text FROM staged \
-                         ORDER BY instance, event_time",
-                    )
-                    .unwrap();
-                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                     .unwrap()
                     .map(Result::unwrap)
                     .collect()
@@ -316,19 +260,6 @@ fn postgres_maintenance_tables() {
                     .unwrap()
                     .iter()
                     .map(|r| (r.get(0), r.get(1), r.get(2)))
-                    .collect()
-            },
-            staged: &|| {
-                fixture
-                    .client()
-                    .query(
-                        "SELECT instance, event_time, value, text FROM staged \
-                         ORDER BY instance, event_time",
-                        &[],
-                    )
-                    .unwrap()
-                    .iter()
-                    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
                     .collect()
             },
         },

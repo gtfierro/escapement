@@ -270,7 +270,7 @@ impl Shared {
     ) -> Result<Receipt> {
         let settings = &self.settings;
         let size = entry.payload().len();
-        if size > settings.max_request_bytes {
+        if !matches!(entry.request(), Request::Refresh(_)) && size > settings.max_request_bytes {
             return Err(Error::Refused(format!(
                 "a request of {} bytes, and the most is {}",
                 size, settings.max_request_bytes

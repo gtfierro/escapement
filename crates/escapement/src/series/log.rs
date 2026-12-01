@@ -9,14 +9,15 @@
 //! nothing. Its identity stays until it ages out of the window the caller
 //! keeps.
 
-use crate::geometry::{Interval, Time};
+use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{
     BindingRow, Canonical, InstanceId, InstanceRow, Json, Object, Plan, Rows, TemplateRow,
     sha256_hex,
 };
+use crate::series::batch::Reading;
 use crate::series::error::{Error, Result};
-use crate::series::maintenance::RecordError;
-use crate::series::types::{Epoch, Value};
+use crate::series::maintenance::{RecordError, intervals_from_json, intervals_json};
+use crate::series::types::{Epoch, StreamId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A request's place in the log. Sequences start at 1 and have no gaps.
@@ -56,9 +57,20 @@ pub struct Row {
 /// What an epoch is asked to do with an asynchronous instance's refresh.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refresh {
-    /// Install the instance's complete staged refresh, with the
-    /// synchronous instances that read it, or none of it.
-    Apply(InstanceId),
+    /// Install the instance's completed refresh, with the synchronous
+    /// instances that read it, or none of it.
+    Apply {
+        /// The instance.
+        instance: InstanceId,
+        /// The epoch the refresh read.
+        pinned: Epoch,
+        /// The instance's definition digest at `pinned`.
+        definition: String,
+        /// The output times the refresh replaces.
+        region: IntervalSet,
+        /// The output rows produced for `region`.
+        rows: Vec<Reading>,
+    },
     /// Record that its refresh, pinned at `pinned`, failed.
     Failed {
         /// The instance.
@@ -74,7 +86,7 @@ impl Refresh {
     /// The instance refreshed.
     pub fn instance(&self) -> &InstanceId {
         match self {
-            Self::Apply(id) | Self::Failed { instance: id, .. } => id,
+            Self::Apply { instance, .. } | Self::Failed { instance, .. } => instance,
         }
     }
 }
@@ -123,6 +135,15 @@ impl Entry {
             Request::Write { deletes, rows } => {
                 crate::series::write_ipc::encode_with_digest(deletes, rows)?
             }
+            Request::Refresh(Refresh::Apply {
+                instance,
+                pinned,
+                definition,
+                region,
+                rows,
+            }) => crate::series::write_ipc::encode_refresh_with_digest(
+                instance, *pinned, definition, region, rows,
+            )?,
             _ => {
                 let payload = request.encode()?.into_bytes();
                 let digest = sha256_hex(&payload);
@@ -185,6 +206,10 @@ impl Request {
     pub fn decode_inbox(kind: &str, payload: &[u8]) -> Result<Self> {
         if matches!(kind, "write" | "group" | "group_acknowledged") {
             crate::series::write_ipc::decode(payload)
+        } else if kind == "refresh"
+            && let Some(rest) = payload.strip_prefix(crate::series::write_ipc::REFRESH_MAGIC)
+        {
+            crate::series::write_ipc::decode_refresh(rest)
         } else {
             Self::decode(std::str::from_utf8(payload).map_err(Error::backend)?)
         }
@@ -547,9 +572,36 @@ impl Request {
                 ]),
             )]),
             Self::Retry(ids) => object([("retry", ids.iter().map(instance_json).collect())]),
-            Self::Refresh(Refresh::Apply(id)) => {
-                object([("refresh", object([("apply", instance_json(id))]))])
-            }
+            Self::Refresh(Refresh::Apply {
+                instance,
+                pinned,
+                definition,
+                region,
+                rows,
+            }) => object([(
+                "refresh",
+                object([(
+                    "apply",
+                    object([
+                        ("instance", instance_json(instance)),
+                        ("pinned", Json::from(*pinned)),
+                        ("definition", Json::from(definition.as_str())),
+                        ("region", intervals_json(region)),
+                        (
+                            "rows",
+                            rows.iter()
+                                .map(|r| {
+                                    Ok(Json::Array(vec![
+                                        Json::from(r.stream.0),
+                                        Json::from(r.time),
+                                        value_json(&Some(r.value.clone()))?,
+                                    ]))
+                                })
+                                .collect::<Result<_>>()?,
+                        ),
+                    ]),
+                )]),
+            )]),
             Self::Refresh(Refresh::Failed {
                 instance,
                 pinned,
@@ -634,8 +686,46 @@ impl Request {
                 let r = Reader("refresh");
                 let o = r.object(body)?;
                 match o.iter().next() {
-                    Some((tag, id)) if o.len() == 1 && tag == "apply" => {
-                        Ok(Self::Refresh(Refresh::Apply(r.instance(id)?)))
+                    Some((tag, apply)) if o.len() == 1 && tag == "apply" => {
+                        let a = r.object(apply)?;
+                        let pinned = r
+                            .field(a, "pinned")?
+                            .as_u64()
+                            .ok_or_else(|| malformed("refresh"))?;
+                        let definition = r.text(a, "definition")?;
+                        let region = intervals_from_json(r.field(a, "region")?)?;
+                        let rows = r
+                            .array(r.field(a, "rows")?)?
+                            .iter()
+                            .map(|row| match r.array(row)? {
+                                [s, t, v] => {
+                                    let stream = StreamId(
+                                        s.as_u64()
+                                            .and_then(|n| u32::try_from(n).ok())
+                                            .ok_or_else(|| malformed("refresh"))?,
+                                    );
+                                    let value = match v {
+                                        Json::String(s) => Value::Text(s.clone()),
+                                        n => Value::number(
+                                            n.as_f64().ok_or_else(|| malformed("refresh"))?,
+                                        )?,
+                                    };
+                                    Ok(Reading {
+                                        stream,
+                                        time: r.int(t)?,
+                                        value,
+                                    })
+                                }
+                                _ => Err(malformed("refresh")),
+                            })
+                            .collect::<Result<_>>()?;
+                        Ok(Self::Refresh(Refresh::Apply {
+                            instance: r.instance(r.field(a, "instance")?)?,
+                            pinned,
+                            definition,
+                            region,
+                            rows,
+                        }))
                     }
                     Some((tag, failed)) if o.len() == 1 && tag == "failed" => {
                         let f = r.object(failed)?;

@@ -220,9 +220,6 @@ pub struct Built {
     pub changes: Changes,
     /// The records the epoch sets and clears.
     pub records: RecordChanges,
-    /// The instances whose staged refreshes the epoch removes: installed,
-    /// rejected, or out of date.
-    pub applied: Vec<InstanceId>,
     /// What each instance did.
     pub report: Report,
 }
@@ -352,9 +349,9 @@ fn build_on(
                 .map(|(id, _)| id.clone()),
         );
     }
-    let (applying, applied) = match &epoch.refresh {
+    let applying = match &epoch.refresh {
         Some(r) => refresh::applying(store, base, &base_plan, &records, r)?,
-        None => (None, Vec::new()),
+        None => None,
     };
     let plan = epoch.activate.unwrap_or(&base_plan);
     let dag = plan
@@ -496,7 +493,6 @@ fn build_on(
             streams,
             changes: unchanged,
             records: rejected,
-            applied,
             report,
         });
     }
@@ -507,7 +503,6 @@ fn build_on(
         streams,
         changes: board.changes,
         records: record_changes,
-        applied,
         report,
     })
 }
@@ -566,9 +561,7 @@ pub fn publish(store: &dyn Store, built: &Built, plan: Option<&Plan>) -> Result<
 /// What [`publish`] publishes, for a caller that adds to it: the requests
 /// the epoch applies, and its record.
 pub fn publication<'a>(built: &'a Built, plan: Option<&'a Plan>) -> Publication<'a> {
-    let publication = Publication::new(&built.streams, &built.changes)
-        .recording(&built.records)
-        .applying(&built.applied);
+    let publication = Publication::new(&built.streams, &built.changes).recording(&built.records);
     match plan {
         Some(plan) => publication.activating(plan),
         None => publication,

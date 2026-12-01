@@ -298,7 +298,7 @@ impl Bench {
         let e = Epoch::refreshing(n, request.clone());
         let (built, _) = build_timed(&self.store, &self.reference, &self.settings, e)?;
         publish(&self.store, &built, None)?;
-        if !matches!(request, Refresh::Apply(_)) {
+        if !matches!(request, Refresh::Apply { .. }) {
             self.note(format!("the refresh of {id} failed"));
         }
         Ok((computed, started.elapsed()))
@@ -431,23 +431,6 @@ impl Store for Counting<'_> {
     }
     fn maintenance(&self, epoch: u64) -> R<escapement::series::Records> {
         self.count("maintenance", || self.inner.maintenance(epoch))
-    }
-    fn staging(&self) -> R<std::collections::BTreeMap<InstanceId, escapement::series::Staging>> {
-        self.count("staging", || self.inner.staging())
-    }
-    fn staged(&self, instance: &InstanceId) -> R<RecordBatch> {
-        self.count("staged", || self.inner.staged(instance))
-    }
-    fn stage(
-        &self,
-        instance: &InstanceId,
-        staging: &escapement::series::Staging,
-        rows: &[escapement::series::Reading],
-    ) -> R<()> {
-        self.count("stage", || self.inner.stage(instance, staging, rows))
-    }
-    fn discard(&self, instance: &InstanceId) -> R<()> {
-        self.count("discard", || self.inner.discard(instance))
     }
     fn accepted(&self) -> R<u64> {
         self.inner.accepted()

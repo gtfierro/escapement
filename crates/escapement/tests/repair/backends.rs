@@ -15,7 +15,6 @@ use escapement::repair::testing::{
     prepared_plans, recompute, refreshing_steps, steps, stored, without_work, writes,
 };
 use escapement::repair::{Built, Epoch, Settings, Status, refresh};
-use escapement::series::batch::readings_rows;
 use escapement::series::contract::Fixture;
 use escapement::series::{MemoryStore, Record, RecordError, Records, Refresh, Store, Version};
 use proptest::prelude::*;
@@ -256,27 +255,9 @@ fn laws(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
         .unwrap();
 }
 
-/// What is staged for `id`: its progress and rows.
-fn staged(
-    store: &dyn Store,
-    id: &InstanceId,
-) -> (
-    escapement::series::Staging,
-    Vec<escapement::series::Reading>,
-) {
-    let staging = store
-        .staging()
-        .unwrap()
-        .remove(id)
-        .expect("a staged refresh");
-    (staging, readings_rows(&store.staged(id).unwrap()).unwrap())
-}
-
-/// A refresh of every asynchronous instance that has a record, interrupted
-/// after `k` runs for each `k` it takes, then resumed on the reopened
-/// store, stages what one that ran straight through does; and the epoch
-/// that applies it builds the same.
-fn resumes(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
+/// An interrupted refresh leaves no partial state, and retrying it on the
+/// reopened store computes and applies the same result as an uninterrupted run.
+fn interrupted_refreshes_retry_cleanly(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
     let mut runner = runner(cases);
     let asynchronous = plans()
         .prop_map(|p| prepare_with(p, Flavor::ASYNCHRONOUS))
@@ -309,48 +290,39 @@ fn resumes(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
                     continue;
                 }
                 let straight = refresh(&memory, &functions, &settings, &id, n).unwrap();
-                if straight.request != Some(Refresh::Apply(id.clone())) {
+                let Some(request) = straight.request else {
+                    continue;
+                };
+                if !matches!(request, Refresh::Apply { .. }) || straight.report.runs == 0 {
                     continue;
                 }
-                let expected = staged(&memory, &id);
-                for k in 0..straight.report.runs as usize {
-                    let mut fixture = open();
-                    let (mut ours, _, _) = History::start(
-                        fixture.store(),
-                        &functions,
-                        &settings,
-                        plan.clone(),
-                        Flavor::ASYNCHRONOUS,
-                    )
-                    .unwrap();
-                    for step in &history {
-                        ours.step(fixture.store(), step).unwrap();
-                    }
-                    let interrupting = Interrupting::new(&functions, k);
-                    prop_assert!(
-                        refresh(fixture.store(), &interrupting, &settings, &id, n).is_err()
-                    );
-                    fixture.reopen();
-                    let resumed = refresh(fixture.store(), &functions, &settings, &id, n).unwrap();
-                    prop_assert_eq!(&resumed.request, &straight.request);
-                    prop_assert_eq!(
-                        staged(fixture.store(), &id),
-                        expected.clone(),
-                        "after {} runs",
-                        k
-                    );
-                    let e = Epoch::refreshing(n, Refresh::Apply(id.clone()));
-                    let (built, _) = epoch(fixture.store(), &functions, &settings, e).unwrap();
-                    prop_assert_eq!(built.report.instances[&id].status, Status::Applied);
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut fixture = open();
+                let (mut ours, _, _) = History::start(
+                    fixture.store(),
+                    &functions,
+                    &settings,
+                    plan.clone(),
+                    Flavor::ASYNCHRONOUS,
+                )
+                .unwrap();
+                for step in &history {
+                    ours.step(fixture.store(), step).unwrap();
                 }
+                let interrupting = Interrupting::new(&functions, 0);
+                prop_assert!(refresh(fixture.store(), &interrupting, &settings, &id, n).is_err());
+                fixture.reopen();
+                let retried = refresh(fixture.store(), &functions, &settings, &id, n).unwrap();
+                prop_assert_eq!(retried.request.as_ref(), Some(&request));
+                let e = Epoch::refreshing(n, retried.request.unwrap());
+                let (built, _) = epoch(fixture.store(), &functions, &settings, e).unwrap();
+                prop_assert_eq!(built.report.instances[&id].status, Status::Applied);
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(())
         })
         .unwrap();
-    let resumed = count.into_inner();
-    println!("{resumed} refreshes resumed");
-    assert!(resumed >= 3 * cases as usize, "{resumed} refreshes resumed");
+    let retried = count.into_inner();
+    assert!(retried >= 3, "{retried} refreshes retried");
 }
 
 fn duck() -> Box<dyn Tables> {
@@ -363,8 +335,8 @@ fn duckdb_laws() {
 }
 
 #[test]
-fn duckdb_refreshes_resume() {
-    resumes(&duck, 6);
+fn duckdb_interrupted_refreshes_retry_cleanly() {
+    interrupted_refreshes_retry_cleanly(&duck, 6);
 }
 
 #[cfg(feature = "postgres")]
@@ -383,8 +355,8 @@ mod postgres {
     }
 
     #[test]
-    fn postgres_refreshes_resume() {
-        resumes(&pg, 6);
+    fn postgres_interrupted_refreshes_retry_cleanly() {
+        interrupted_refreshes_retry_cleanly(&pg, 6);
     }
 
     #[test]

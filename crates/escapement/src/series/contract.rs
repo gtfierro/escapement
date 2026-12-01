@@ -26,7 +26,7 @@ use crate::series::batch::{
 use crate::series::changes::{Changes, Op};
 use crate::series::error::Error;
 use crate::series::log::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
-use crate::series::maintenance::{Record, RecordChanges, RecordError, Staging};
+use crate::series::maintenance::{Record, RecordChanges, RecordError};
 use crate::series::memory::MemoryStore;
 use crate::series::store::{
     CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, Store, changed_from_touched,
@@ -77,7 +77,6 @@ macro_rules! store_contract {
             batches_are_well_formed,
             plans_fit_the_streams,
             records_are_checked,
-            staging_agrees_with_the_reference,
             log_agrees_with_the_reference
         );
     };
@@ -227,7 +226,29 @@ pub fn requests() -> impl Strategy<Value = Request> {
             .prop_map(|(deletes, rows)| Request::Write { deletes, rows }),
         1 => plans().prop_map(Request::Activate),
         1 => prop::collection::btree_set(instance(), 0..3).prop_map(Request::Retry),
-        1 => instance().prop_map(|id| Request::Refresh(Refresh::Apply(id))),
+        1 => (
+            instance(),
+            0..9u64,
+            0..3u8,
+            prop::collection::vec(interval(), 0..3),
+            prop::collection::vec((0..4u32, -20i64..20, value()), 0..4),
+        )
+            .prop_map(|(instance, pinned, def, region, rows)| {
+                Request::Refresh(Refresh::Apply {
+                    instance,
+                    pinned,
+                    definition: format!("d{def}"),
+                    region: region.into_iter().collect(),
+                    rows: rows
+                        .into_iter()
+                        .map(|(s, time, value)| Reading {
+                            stream: StreamId(s),
+                            time,
+                            value,
+                        })
+                        .collect(),
+                })
+            }),
         1 => (instance(), 0..9u64, record_error()).prop_map(|(instance, pinned, error)| {
             Request::Refresh(Refresh::Failed {
                 instance,
@@ -642,7 +663,6 @@ fn compare_all(subject: &dyn Store, reference: &dyn Store, probes: &[Probe]) -> 
     }
     compare_plans(subject, reference)?;
     compare_records(subject, reference)?;
-    compare_staging(subject, reference)?;
     compare_log(subject, reference)
 }
 
@@ -748,33 +768,6 @@ fn compare_records(subject: &dyn Store, reference: &dyn Store) -> Checked<()> {
         "{}",
         "records after the published epoch were not refused"
     );
-    Ok(())
-}
-
-/// Every staged refresh's progress and rows.
-fn compare_staging(subject: &dyn Store, reference: &dyn Store) -> Checked<()> {
-    let want = reference.staging().map_err(fail)?;
-    prop_assert_eq!(&subject.staging().map_err(fail)?, &want);
-    let published = reference.published().map_err(fail)?;
-    let mut ids: Vec<InstanceId> = want.keys().cloned().collect();
-    ids.extend(
-        reference
-            .plan(published)
-            .map_err(fail)?
-            .instances
-            .into_keys(),
-    );
-    for id in ids {
-        let got = readings_rows(&subject.staged(&id).map_err(fail)?).map_err(malformed)?;
-        let want = readings_rows(&reference.staged(&id).map_err(fail)?).map_err(malformed)?;
-        prop_assert!(
-            same_readings(&got, &want),
-            "the rows staged for {}: got {:?}, want {:?}",
-            id,
-            got,
-            want
-        );
-    }
     Ok(())
 }
 
@@ -1380,12 +1373,7 @@ pub fn publication_is_atomic(fresh: &Fresh) {
             let plan = fit(plan);
             let more = streams_for(store, &extra, &plan).map_err(fail)?;
             extra.extend(more);
-            // It also sets records and applies a staged refresh.
-            let active = store.plan(p).map_err(fail)?;
-            let applied: Vec<InstanceId> = stage_one(&[store, &reference], &active, p)?
-                .into_iter()
-                .filter(|id| plan.instances.contains_key(id))
-                .collect();
+            // It also sets records.
             let mut records = clearing_removed(store, p, &plan).map_err(fail)?;
             if let Some(id) = plan.instances.keys().next() {
                 records.insert(
@@ -1408,7 +1396,6 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                 Publication::new(&extra, changes)
                     .activating(&plan)
                     .recording(&records)
-                    .applying(&applied)
                     .through(accepted)
             };
             let result = store.publish(p + 1, &publication(&changes));
@@ -1763,33 +1750,7 @@ pub fn plans_fit_the_streams(fresh: &Fresh) {
 }
 
 // ---------------------------------------------------------------------------
-// Records and staged refreshes
-
-/// Stages a refresh of the first instance of `plan` with an output, pinned
-/// at `pinned`, on each store. Returns the instance, if there is one.
-fn stage_one(stores: &[&dyn Store], plan: &Plan, pinned: Epoch) -> Checked<Option<InstanceId>> {
-    let Some((id, instance)) = plan.instances.iter().find(|(_, i)| !i.outputs.is_empty()) else {
-        return Ok(None);
-    };
-    let name = instance.outputs.values().next().expect("an output");
-    let stream = stores[0].stream_ids(&[name]).map_err(fail)?[0]
-        .ok_or_else(|| TestCaseError::fail(format!("output {name} does not exist")))?;
-    let staging = Staging {
-        pinned,
-        definition: "d".into(),
-        finished: Interval::new(0, 10).into(),
-        region: Interval::new(0, 10).into(),
-    };
-    let rows = [Reading {
-        stream,
-        time: 3,
-        value: Value::Number(1.0),
-    }];
-    for store in stores {
-        store.stage(id, &staging, &rows).map_err(fail)?;
-    }
-    Ok(Some(id.clone()))
-}
+// Maintenance records
 
 /// Clears the record, as of `epoch`, of every instance `plan` does not have.
 fn clearing_removed(store: &dyn Store, epoch: Epoch, plan: &Plan) -> Result<RecordChanges, Error> {
@@ -1802,10 +1763,8 @@ fn clearing_removed(store: &dyn Store, epoch: Epoch, plan: &Plan) -> Result<Reco
 }
 
 /// A record for an instance the plan does not have, a record that reflects
-/// the epoch it is set in or a later one, a plan that removes an instance
-/// with a record without clearing it, and applying a refresh that is not
-/// staged are each refused and change nothing. A plan that removes an
-/// instance removes its staged refresh.
+/// the epoch it is set in or a later one, and a plan that removes an instance
+/// with a record without clearing it are each refused and change nothing.
 pub fn records_are_checked(fresh: &Fresh) {
     check(
         "records_are_checked",
@@ -1826,15 +1785,10 @@ pub fn records_are_checked(fresh: &Fresh) {
                 })
             };
             let changes = Changes::new(p);
-            let refused = |publication: Publication, what: &str, invalid: bool| -> Checked<()> {
+            let refused = |publication: Publication, what: &str| -> Checked<()> {
                 let result = store.publish(p + 1, &publication);
-                let ok = match result {
-                    Err(Error::Invalid(_)) => invalid,
-                    Err(Error::Conflict(_)) => !invalid,
-                    _ => false,
-                };
                 prop_assert!(
-                    ok,
+                    matches!(result, Err(Error::Invalid(_))),
                     "{} returned {:?}",
                     what,
                     result.map_err(|e| e.to_string())
@@ -1845,13 +1799,6 @@ pub fn records_are_checked(fresh: &Fresh) {
             refused(
                 Publication::new(&[], &changes).recording(&nonesuch),
                 "a record for an instance the plan does not have",
-                true,
-            )?;
-            let missing = [InstanceId::new("nonesuch", "k")];
-            refused(
-                Publication::new(&[], &changes).applying(&missing),
-                "applying a refresh that is not staged",
-                false,
             )?;
             let Some(id) = plan.instances.keys().next().cloned() else {
                 return Ok(());
@@ -1861,10 +1808,9 @@ pub fn records_are_checked(fresh: &Fresh) {
                 refused(
                     Publication::new(&[], &changes).recording(&late),
                     "a record that reflects its own epoch or a later one",
-                    true,
                 )?;
             }
-            // Give the instance a record and a staged refresh, then remove it.
+            // Give the instance a record, then remove it.
             let set: RecordChanges = [(id.clone(), record(p))].into();
             for s in [store, &reference as &dyn Store] {
                 s.publish(
@@ -1873,7 +1819,6 @@ pub fn records_are_checked(fresh: &Fresh) {
                 )
                 .map_err(fail)?;
             }
-            let staged = stage_one(&[store, &reference], &plan, p)?;
             let p = p + 1;
             let empty = Plan::default();
             let changes = Changes::new(p);
@@ -1896,237 +1841,7 @@ pub fn records_are_checked(fresh: &Fresh) {
                 &store.maintenance(p).map_err(fail)?[&id],
                 &record(p - 1).unwrap()
             );
-            if staged.is_some() {
-                prop_assert!(store.staging().map_err(fail)?.is_empty());
-            }
             compare_all(store, &reference, &probes)
-        },
-    );
-}
-
-/// What a history of staged refreshes does next.
-#[derive(Clone, Debug)]
-enum StagingAction {
-    /// Publishes the history's next epoch, if any is left.
-    Publish,
-    /// Stages part of a refresh of an instance of the active plan: added to
-    /// the one there when `reuse` and there is one, otherwise a new one,
-    /// which conflicts with any there.
-    Stage {
-        instance: usize,
-        reuse: bool,
-        pinned: u64,
-        definition: u8,
-        finished: Interval,
-        region: Interval,
-        rows: Vec<(usize, u64, Value)>,
-        outside: bool,
-    },
-    Discard(usize),
-    /// Publishes an epoch applying these staged refreshes, and one that is
-    /// not staged when `missing`.
-    Apply(Vec<usize>, bool),
-    Reopen,
-}
-
-fn staging_action() -> impl Strategy<Value = StagingAction> {
-    let stage = (
-        (any::<usize>(), any::<bool>(), any::<u64>(), 0u8..2),
-        (interval(), interval()),
-        prop::collection::vec((any::<usize>(), any::<u64>(), value()), 0..5),
-        prop::bool::weighted(0.1),
-    )
-        .prop_map(
-            |((instance, reuse, pinned, definition), (finished, region), rows, outside)| {
-                StagingAction::Stage {
-                    instance,
-                    reuse,
-                    pinned,
-                    definition,
-                    finished,
-                    region,
-                    rows,
-                    outside,
-                }
-            },
-        );
-    prop_oneof![
-        2 => Just(StagingAction::Publish),
-        6 => stage,
-        1 => any::<usize>().prop_map(StagingAction::Discard),
-        2 => (prop::collection::vec(any::<usize>(), 0..3), prop::bool::weighted(0.2))
-            .prop_map(|(i, m)| StagingAction::Apply(i, m)),
-        1 => Just(StagingAction::Reopen),
-    ]
-}
-
-/// A time in `set`, chosen by `pick`, if the set is not empty.
-fn time_in(set: &IntervalSet, pick: u64) -> Option<Time> {
-    let intervals = set.intervals();
-    let i = intervals.get(pick as usize % intervals.len().max(1))?;
-    let (start, end) = (
-        (i.start as i128).max(Time::MIN as i128 + 1),
-        (i.end as i128).min(Time::MAX as i128),
-    );
-    (start < end).then(|| (start + (pick as i128) % (end - start)) as Time)
-}
-
-/// Any history of staging, discarding, applying, publishing and reopening
-/// leaves the same staged refreshes as the reference, refuses the same
-/// calls, and never changes a read of readings.
-pub fn staging_agrees_with_the_reference(fresh: &Fresh) {
-    check(
-        "staging_agrees_with_the_reference",
-        fresh,
-        cases(),
-        (
-            history(1..5),
-            prop::collection::vec(staging_action(), 1..14),
-            probes(),
-        ),
-        |fixture, (history, actions, probes)| {
-            let reference = MemoryStore::new();
-            let mut steps = history.iter().enumerate();
-            let (i, first) = steps.next().expect("one epoch");
-            publish_step(fixture.store(), i, first).map_err(fail)?;
-            publish_step(&reference, i, first).map_err(fail)?;
-            let same = |got: Result<(), Error>, want: Result<(), Error>, what: &str| {
-                prop_assert_eq!(
-                    got.as_ref().map_err(refusal),
-                    want.as_ref().map_err(refusal),
-                    "{}: got {:?}, want {:?}",
-                    what,
-                    got.as_ref().map_err(|e| e.to_string()),
-                    want.as_ref().map_err(|e| e.to_string())
-                );
-                Ok(())
-            };
-            for action in &actions {
-                let store = fixture.store();
-                let p = reference.published().map_err(fail)?;
-                let plan = reference.plan(p).map_err(fail)?;
-                let staged = reference.staging().map_err(fail)?;
-                match action {
-                    StagingAction::Publish => {
-                        if let Some((i, step)) = steps.next() {
-                            publish_step(store, i, step).map_err(fail)?;
-                            publish_step(&reference, i, step).map_err(fail)?;
-                        }
-                    }
-                    StagingAction::Stage {
-                        instance,
-                        reuse,
-                        pinned,
-                        definition,
-                        finished,
-                        region,
-                        rows,
-                        outside,
-                    } => {
-                        let ids: Vec<(&InstanceId, &crate::plan::Instance)> = plan
-                            .instances
-                            .iter()
-                            .filter(|(_, i)| !i.outputs.is_empty())
-                            .collect();
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        let (id, planned) = ids[instance % ids.len()];
-                        let mut staging = match (reuse, staged.get(id)) {
-                            (true, Some(there)) => there.clone(),
-                            _ => Staging {
-                                pinned: pinned % (p + 1),
-                                definition: format!("d{definition}"),
-                                finished: IntervalSet::new(),
-                                region: IntervalSet::new(),
-                            },
-                        };
-                        if !finished.is_empty() {
-                            staging.finished.insert(*finished);
-                        }
-                        if !region.is_empty() {
-                            staging.region.insert(*region);
-                        }
-                        let outputs: Vec<&str> =
-                            planned.outputs.values().map(String::as_str).collect();
-                        let streams: Vec<StreamId> = reference
-                            .stream_ids(&outputs)
-                            .map_err(fail)?
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        let mut staged_rows: Vec<Reading> = rows
-                            .iter()
-                            .filter_map(|(port, pick, value)| {
-                                Some(Reading {
-                                    stream: streams[port % streams.len()],
-                                    time: time_in(&staging.region, *pick)?,
-                                    value: value.clone(),
-                                })
-                            })
-                            .collect();
-                        if *outside && !staging.region.contains(1_000_000) {
-                            staged_rows.push(Reading {
-                                stream: streams[0],
-                                time: 1_000_000,
-                                value: Value::Number(1.0),
-                            });
-                        }
-                        same(
-                            store.stage(id, &staging, &staged_rows),
-                            reference.stage(id, &staging, &staged_rows),
-                            "stage",
-                        )?;
-                    }
-                    StagingAction::Discard(k) => {
-                        let ids: Vec<&InstanceId> =
-                            staged.keys().chain(plan.instances.keys()).collect();
-                        if let Some(id) = ids.get(k % ids.len().max(1)) {
-                            same(store.discard(id), reference.discard(id), "discard")?;
-                        }
-                    }
-                    StagingAction::Apply(picks, missing) => {
-                        let ids: Vec<&InstanceId> = staged.keys().collect();
-                        let mut applied: Vec<InstanceId> = Vec::new();
-                        if !ids.is_empty() {
-                            for k in picks {
-                                let id = ids[k % ids.len()];
-                                if !applied.contains(id) {
-                                    applied.push(id.clone());
-                                }
-                            }
-                        }
-                        if *missing {
-                            applied.push(InstanceId::new("nonesuch", "k"));
-                        }
-                        let mut ops = Vec::new();
-                        for id in &applied {
-                            for r in readings_rows(&reference.staged(id).map_err(fail)?)
-                                .map_err(malformed)?
-                            {
-                                ops.push(Op::Put {
-                                    stream: r.stream,
-                                    time: r.time,
-                                    value: r.value,
-                                });
-                            }
-                        }
-                        let mut changes = Changes::new(p);
-                        view::apply(&reference, &mut changes, &ops).map_err(fail)?;
-                        let publication = Publication::new(&[], &changes).applying(&applied);
-                        same(
-                            store.publish(p + 1, &publication),
-                            reference.publish(p + 1, &publication),
-                            "apply",
-                        )?;
-                    }
-                    StagingAction::Reopen => {
-                        fixture.reopen();
-                    }
-                }
-                compare_staging(fixture.store(), &reference)?;
-            }
-            compare_all(fixture.store(), &reference, &probes)
         },
     );
 }

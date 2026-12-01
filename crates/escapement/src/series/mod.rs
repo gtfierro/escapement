@@ -11,7 +11,7 @@
 //! - [`Changes`]: the difference an epoch being built makes to the
 //!   published snapshot;
 //! - [`Store`]: the interface every backend implements;
-//! - [`Record`] and [`Staging`]: maintenance records and staged refreshes;
+//! - [`Record`]: maintenance records;
 //! - [`Request`] and [`EpochRecord`]: the log, and what it keeps about each
 //!   epoch;
 //! - [`view`]: reads of the epoch being built, laid over any `Store`;
@@ -42,8 +42,8 @@ pub use log::{
     check_append, check_through, epoch_of, plan_from_text, plan_json,
 };
 pub use maintenance::{
-    Record, RecordChanges, RecordError, Records, Staging, check_records, check_stage,
-    intervals_from_json, intervals_from_text, intervals_json, intervals_text, unstaged,
+    Record, RecordChanges, RecordError, Records, check_records, intervals_from_json,
+    intervals_from_text, intervals_json, intervals_text,
 };
 pub use memory::{Dated, MemoryStore, PlanHistory};
 pub use store::{

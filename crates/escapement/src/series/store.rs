@@ -1,14 +1,13 @@
 //! The storage interface every backend implements.
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use crate::plan::{InstanceId, Plan};
-use crate::series::batch::Reading;
+use crate::plan::Plan;
 use crate::series::changes::Changes;
 use crate::series::error::{Error, Result};
 use crate::series::log::{
     Catalog, Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence,
 };
-use crate::series::maintenance::{RecordChanges, Records, Staging};
+use crate::series::maintenance::{RecordChanges, Records};
 use crate::series::memory::PlanHistory;
 use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
 use arrow_array::RecordBatch;
@@ -115,10 +114,6 @@ pub struct Publication<'a> {
     pub plan: Option<&'a Plan>,
     /// The maintenance records the epoch sets and clears.
     pub records: &'a RecordChanges,
-    /// The instances whose staged refreshes the epoch publishes. Their
-    /// rows are already in `changes`; the store removes the staged
-    /// refreshes.
-    pub applied: &'a [InstanceId],
     /// The last request the epoch applies; it applies every pending one up
     /// to it. `None` applies none.
     pub through: Option<Sequence>,
@@ -136,7 +131,6 @@ impl<'a> Publication<'a> {
             changes,
             plan: None,
             records: &NO_RECORDS,
-            applied: &[],
             through: None,
             note: None,
         }
@@ -153,12 +147,6 @@ impl<'a> Publication<'a> {
     /// The same publication, also setting and clearing `records`.
     pub const fn recording(self, records: &'a RecordChanges) -> Self {
         Self { records, ..self }
-    }
-
-    /// The same publication, also removing the staged refreshes of
-    /// `applied`, whose rows `changes` holds.
-    pub const fn applying(self, applied: &'a [InstanceId]) -> Self {
-        Self { applied, ..self }
     }
 
     /// The same publication, also applying the pending requests through
@@ -294,25 +282,6 @@ pub trait Store: Send + Sync {
     /// read, even before the retention point, because pruning removes no
     /// records.
     fn maintenance(&self, epoch: Epoch) -> Result<Records>;
-
-    /// The progress of every staged refresh.
-    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>>;
-
-    /// The rows staged for `instance`, a readings batch: empty when it has
-    /// no staged refresh.
-    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch>;
-
-    /// Adds `rows` to the staged refresh of `instance`, replacing any staged
-    /// row with the same key, and sets its progress to `staging`, in one
-    /// transaction. Starts a staged refresh if there is none. Refuses what
-    /// [`check_stage`] refuses against the plan active at the published
-    /// epoch.
-    ///
-    /// [`check_stage`]: crate::series::check_stage
-    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()>;
-
-    /// Removes the staged refresh of `instance`, if it has one.
-    fn discard(&self, instance: &InstanceId) -> Result<()>;
 
     // The log
 

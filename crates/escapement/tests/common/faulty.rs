@@ -4,10 +4,10 @@
 
 use arrow_array::RecordBatch;
 use escapement::geometry::{Interval, IntervalSet};
-use escapement::plan::{InstanceId, Plan};
+use escapement::plan::Plan;
 use escapement::series::{
-    Edge, Entry, Epoch, EpochRecord, Error, FeedKey, Module, PlanHistory, Publication, Reading,
-    Records, Request, RequestId, Result, Sequence, Staging, Store, StreamId, StreamInfo,
+    Edge, Entry, Epoch, EpochRecord, Error, FeedKey, Module, PlanHistory, Publication, Records,
+    Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -141,19 +141,6 @@ impl Store for Faulty {
     }
     fn maintenance(&self, epoch: Epoch) -> Result<Records> {
         self.inner.maintenance(epoch)
-    }
-    fn staging(&self) -> Result<BTreeMap<InstanceId, Staging>> {
-        self.inner.staging()
-    }
-    fn staged(&self, instance: &InstanceId) -> Result<RecordBatch> {
-        self.inner.staged(instance)
-    }
-    fn stage(&self, instance: &InstanceId, staging: &Staging, rows: &[Reading]) -> Result<()> {
-        self.check("stage")?;
-        self.inner.stage(instance, staging, rows)
-    }
-    fn discard(&self, instance: &InstanceId) -> Result<()> {
-        self.inner.discard(instance)
     }
     fn accepted(&self) -> Result<Sequence> {
         self.inner.accepted()

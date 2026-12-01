@@ -501,16 +501,16 @@ fn a_refresh_is_staged_then_installed_with_its_readers() {
 
     let refreshed = case.refresh_only(&avg);
     assert_eq!(refreshed.report.status, Status::Evaluated);
-    assert_eq!(refreshed.request, Some(Refresh::Apply(avg.clone())));
-    let staging = case.store.staging().unwrap();
-    assert_eq!(staging[&avg].finished, Interval::ALL.into());
-    assert!(case.output(&avg).is_empty(), "staged rows are never read");
+    let request = refreshed.request.expect("a completed refresh request");
+    assert!(matches!(request, Refresh::Apply { ref instance, .. } if instance == &avg));
+    assert!(
+        case.output(&avg).is_empty(),
+        "unapplied refresh is never read"
+    );
 
-    let built = case.apply(Refresh::Apply(avg.clone()));
+    let built = case.apply(request);
     assert_eq!(status(&built, &avg), Status::Applied);
     assert_eq!(status(&built, &alarm), Status::Evaluated);
-    assert_eq!(built.applied, std::slice::from_ref(&avg));
-    assert!(case.store.staging().unwrap().is_empty());
     assert_eq!(case.record(&avg), None);
     case.agrees();
 
@@ -552,7 +552,6 @@ fn a_reader_that_fails_rejects_the_refresh() {
     let (_, built) = case.refresh(&avg);
     assert_eq!(status(&built, &avg), Status::Rejected);
     assert!(built.changes.is_empty());
-    assert_eq!(built.applied, std::slice::from_ref(&avg));
     match case.record(&avg).unwrap().error {
         Some(RecordError::Rejected { reader, message }) => {
             assert_eq!(reader, alarm);
@@ -562,7 +561,6 @@ fn a_reader_that_fails_rejects_the_refresh() {
     }
     assert_eq!(case.record(&alarm), None);
     assert!(case.output(&avg).is_empty());
-    assert!(case.store.staging().unwrap().is_empty());
     case.maintained();
 
     // Not tried again on an unrelated epoch, nor by a refresh.
@@ -596,9 +594,7 @@ fn a_redefinition_between_refresh_and_application_discards_it() {
     case.activate(redefined, &[]);
     let built = case.apply(request);
     assert_eq!(status(&built, &avg), Status::Skipped);
-    assert_eq!(built.applied, std::slice::from_ref(&avg));
     assert!(built.changes.is_empty());
-    assert!(case.store.staging().unwrap().is_empty());
     assert!(case.output(&avg).is_empty());
     case.maintained();
     case.refresh(&avg);
@@ -623,7 +619,6 @@ fn a_refresh_skips_a_pinned_definition_with_replaced_outputs() {
     case.activate(plan, &[]);
     let stale = refresh(&case.store, &case.functions, &case.settings, &avg, pinned).unwrap();
     assert!(stale.request.is_none());
-    assert!(case.store.staging().unwrap().is_empty());
 
     case.refresh(&avg);
     case.agrees();
@@ -640,7 +635,6 @@ fn a_failed_refresh_is_recorded_and_tried_again_by_the_rule() {
     let (refreshed, built) = case.refresh(&avg);
     assert_eq!(refreshed.report.status, Status::Failed);
     assert_eq!(status(&built, &avg), Status::Failed);
-    assert!(case.store.staging().unwrap().is_empty());
     match case.record(&avg).unwrap().error {
         Some(RecordError::Failed { windows, .. }) => {
             assert_eq!(windows, Interval::new(10, 11).into());

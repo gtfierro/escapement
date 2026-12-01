@@ -347,10 +347,10 @@ impl Shared {
     }
 
     /// Deletes the versions that ended at or before `before`, or at or
-    /// before an earlier epoch the engine still needs: one a refresh reads
-    /// or a staged refresh waits on, the epoch a record reflects, or an
-    /// epoch a reader has leased. Returns the retention point once
-    /// committed.
+    /// before an earlier epoch the engine still needs: one a refresh reads,
+    /// the epoch a maintenance record reflects (which also covers any queued
+    /// refresh for that instance), or an epoch a reader has leased. Returns
+    /// the retention point once committed.
     pub(crate) fn prune(&self, before: Epoch) -> Result<Epoch> {
         let store = &*self.store;
         // Hold state and the lease registry through the commit so neither
@@ -360,9 +360,6 @@ impl Shared {
         let mut point = before.min(status.published);
         if let Some((_, pinned)) = &status.refreshing {
             point = point.min(*pinned);
-        }
-        for staging in store.staging()?.values() {
-            point = point.min(staging.pinned);
         }
         for record in store.maintenance(status.published)?.values() {
             point = point.min(record.reflects);
