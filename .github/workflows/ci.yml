@@ -186,8 +186,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      # No rust-cache: the wheel builds from the packaged sources, which a
-      # restored target directory doesn't help and only adds to the disk.
+      - name: Set up compiler cache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d3b5b0fb5d3b51ba # v0.0.11
+        with:
+          version: v0.20.1
+      - name: Enable compiler cache
+        if: steps.sccache.outcome == 'success'
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+      # No rust-cache: the wheel builds from the packaged sources in a fresh
+      # temp directory; sccache caches both Rust crates and DuckDB C++ objects.
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.11"
