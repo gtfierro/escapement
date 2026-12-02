@@ -8,6 +8,8 @@ release notes.
 
 ## Unreleased
 
+## 0.4.1
+
 - Admit large plan activations and catalog updates as whole requests. The
   observation write and retry byte limit still applies. Large activations
   are admitted in their own transaction when they exceed the batch budget.

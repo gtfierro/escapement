@@ -5,7 +5,7 @@ resolver = "3"
 # One version for every crate and the Python wheel; maturin reads it from
 # crates/python/Cargo.toml.
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.89"
 license = "BSD-3-Clause"
