@@ -129,6 +129,34 @@ fn single_owner_prevents_multiple_private_snapshot_caches() {
 }
 
 #[test]
+fn plan_activations_are_admitted_whole_above_the_write_byte_limit() {
+    let engine = open(
+        &Backend::memory(),
+        Settings {
+            max_request_bytes: 64,
+            admission_bytes: 64,
+            ..settings(true)
+        },
+    );
+    assert!(matches!(
+        engine.write(
+            admin("oversized-write"),
+            vec![],
+            vec![put(&"x".repeat(128), 1, 1.0)]
+        ),
+        Err(Error::Refused(_))
+    ));
+    let activated = engine.activate(admin("activate"), sums(), vec![]).unwrap();
+    engine.step().unwrap();
+    let published = engine
+        .publish_catalog(admin("catalog"), b"catalog".to_vec(), Some(sums()), vec![])
+        .unwrap();
+    assert_eq!(published.sequence, activated.sequence + 1);
+    engine.step().unwrap();
+    assert_eq!(engine.status().applied, published.sequence);
+}
+
+#[test]
 fn request_and_computation_limits_fail_without_partial_publication() {
     for limits in [
         Settings {

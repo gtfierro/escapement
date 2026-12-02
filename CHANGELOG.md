@@ -8,6 +8,10 @@ release notes.
 
 ## Unreleased
 
+- Admit large plan activations and catalog updates as whole requests. The
+  observation write and retry byte limit still applies. Large activations
+  are admitted in their own transaction when they exceed the batch budget.
+
 ## 0.4.0
 
 - Remove `vectorized` template mode (`Mode` enum in Rust; `"mode": "per_window"`
