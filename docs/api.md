@@ -193,7 +193,10 @@ What the engine is doing, as a dictionary.
   `None`;
 - `refresh_fault`: the refresher's last fault, or `None`;
 - `prune_fault`: why the last prune `history_epochs` asked for
-  failed, or `None`. Retention stays put and the next epoch retries.
+  failed, or `None`. Retention stays put and the next epoch retries;
+- `building`: a dictionary describing the epoch currently being built
+  (`epoch`, `phase`, `instances_total`, `instances_done`,
+  `windows_done`, `output_rows`), or `None` when idle.
 
 ### `Engine.epochs`
 

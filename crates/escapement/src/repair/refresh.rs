@@ -142,6 +142,7 @@ pub fn refresh(
         comparisons: &comparisons,
         applying: None,
         clock: &clock,
+        progress: None,
     };
     let work = Work::new(
         &shared,

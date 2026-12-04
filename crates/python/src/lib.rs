@@ -244,7 +244,7 @@ impl NativeEngine {
         epochs.workers = workers;
         let mut refresh = epochs.clone();
         refresh.workers = refresh_workers;
-        let settings = engine::Settings {
+        let mut settings = engine::Settings {
             epoch_requests,
             max_pending,
             max_request_rows,
@@ -253,6 +253,12 @@ impl NativeEngine {
             history_epochs,
             ..engine::Settings::default()
         };
+        // Bound concurrent in-flight instances to at most twice the Python
+        // worker pool size (capped by host parallelism) so workers stay
+        // pipelined with storage reads without piling dozens of full stream
+        // histories in memory waiting on `Pool::lease`.
+        let max_threads = std::thread::available_parallelism().map_or(1, usize::from);
+        settings.repair.threads = workers.saturating_mul(2).min(max_threads).max(1);
         let store = engine::StoreOptions {
             schema,
             ..engine::StoreOptions::default()
@@ -464,6 +470,20 @@ impl NativeEngine {
         )?;
         result.set_item("refresh_fault", status.refresh_fault)?;
         result.set_item("prune_fault", status.prune_fault)?;
+        let building = match status.building {
+            Some(b) => {
+                let d = PyDict::new(py);
+                d.set_item("epoch", b.epoch)?;
+                d.set_item("phase", b.phase)?;
+                d.set_item("instances_total", b.instances_total)?;
+                d.set_item("instances_done", b.instances_done)?;
+                d.set_item("windows_done", b.windows_done)?;
+                d.set_item("output_rows", b.output_rows)?;
+                Some(d)
+            }
+            None => None,
+        };
+        result.set_item("building", building)?;
         Ok(result)
     }
 

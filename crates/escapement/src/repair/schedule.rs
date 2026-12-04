@@ -6,6 +6,11 @@
 //! touches, which holds the changes of every instance it reads from, and
 //! writes only the streams it owns, so merging ready instances in any order
 //! gives the same epoch.
+//!
+//! TODO: If plans with tens of thousands of short streams (especially on
+//! Postgres) become query- or IPC-bound, consider maintaining lightweight
+//! per-stream `(count, min_time, max_time)` stats to plan bulk reads and
+//! pack small same-template instances into multi-instance runs.
 
 use crate::plan::{Freshness, InstanceId};
 use crate::repair::instance::{self, Shared, Visited};
@@ -65,6 +70,9 @@ fn pool(threads: usize) -> Result<Arc<ThreadPool>> {
 pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
     let dag = shared.dag;
     let instances: Vec<InstanceId> = dag.order().to_vec();
+    if let Some(progress) = shared.progress {
+        progress.set_instances_total(instances.len() as u64);
+    }
     let of: BTreeMap<&InstanceId, usize> = instances
         .iter()
         .enumerate()
@@ -164,6 +172,12 @@ impl Job<'_> {
         }
         if self.shared.records.get(id) != visited.record.as_ref() {
             board.records.insert(id.clone(), visited.record.clone());
+        }
+        if let Some(progress) = self.shared.progress {
+            progress.instance_done(
+                visited.report.evaluated.len() as u64,
+                visited.report.output_rows,
+            );
         }
         board.after.insert(id.clone(), visited.record);
         board.report.insert(id.clone(), visited.report);

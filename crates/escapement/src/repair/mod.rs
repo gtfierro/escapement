@@ -26,10 +26,43 @@ use crate::series::{
     StreamId, StreamKind, plan_streams,
 };
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A published epoch's number.
 pub type Number = crate::series::Epoch;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Atomic counters updated while an epoch is being built, so callers can
+/// observe progress without blocking the driver.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    instances_total: AtomicU64,
+    instances_done: AtomicU64,
+    windows_done: AtomicU64,
+    output_rows: AtomicU64,
+}
+
+impl Progress {
+    pub(crate) fn set_instances_total(&self, total: u64) {
+        self.instances_total.store(total, Ordering::Release);
+    }
+
+    pub(crate) fn instance_done(&self, windows: u64, output_rows: u64) {
+        self.instances_done.fetch_add(1, Ordering::Relaxed);
+        self.windows_done.fetch_add(windows, Ordering::Relaxed);
+        self.output_rows.fetch_add(output_rows, Ordering::Relaxed);
+    }
+
+    /// Snapshot `(instances_total, instances_done, windows_done, output_rows)`.
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.instances_total.load(Ordering::Acquire),
+            self.instances_done.load(Ordering::Relaxed),
+            self.windows_done.load(Ordering::Relaxed),
+            self.output_rows.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// Limits on one instance's work in one epoch. Exceeding one fails the
 /// instance, with nothing of its work published.
@@ -299,7 +332,25 @@ pub fn build(
     settings: &Settings,
     epoch: Epoch,
 ) -> Result<Built> {
-    Ok(build_timed(store, executor, settings, epoch)?.0)
+    build_on(store, executor, settings, epoch, &Clock::default(), None)
+}
+
+/// [`build`], updating `progress` as instances complete.
+pub(crate) fn build_with_progress(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    epoch: Epoch,
+    progress: &Progress,
+) -> Result<Built> {
+    build_on(
+        store,
+        executor,
+        settings,
+        epoch,
+        &Clock::default(),
+        Some(progress),
+    )
 }
 
 /// [`build`], with where its time went.
@@ -310,7 +361,7 @@ pub fn build_timed(
     epoch: Epoch,
 ) -> Result<(Built, Timings)> {
     let clock = Clock::default();
-    let built = build_on(store, executor, settings, epoch, &clock)?;
+    let built = build_on(store, executor, settings, epoch, &clock, None)?;
     Ok((built, clock.timings()))
 }
 
@@ -320,6 +371,7 @@ fn build_on(
     settings: &Settings,
     epoch: Epoch,
     clock: &Clock,
+    progress: Option<&Progress>,
 ) -> Result<Built> {
     let base = store.published()?;
     if epoch.changes.base() != base {
@@ -473,6 +525,7 @@ fn build_on(
         comparisons: &comparisons,
         applying: applying.as_ref(),
         clock,
+        progress,
     };
     // A refresh epoch has no source changes: a rejected one publishes none.
     let unchanged = Changes::new(changes.base());

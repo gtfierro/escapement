@@ -92,7 +92,7 @@ pub struct Settings {
 
 impl Settings {
     /// The defaults, with `python`: as many workers as the machine has
-    /// threads, retired after 1,000 runs or an hour, no memory ceiling, 30
+    /// threads, retired after 10,000 runs or an hour, no memory ceiling, 30
     /// seconds to start, 30 seconds a run and 10 milliseconds a window, 256 MiB of output, 64 KiB
     /// of printed output, a minute's wait for a worker, and modules read from
     /// their files.
@@ -101,7 +101,7 @@ impl Settings {
             python: python.into(),
             path: Vec::new(),
             workers: thread::available_parallelism().map_or(1, usize::from),
-            max_runs: 1000,
+            max_runs: 10_000,
             max_age: Duration::from_secs(3600),
             memory: None,
             start_allowance: Duration::from_secs(30),
@@ -327,17 +327,18 @@ impl Pool {
             + self.settings.window_allowance.saturating_mul(windows);
         worker.clear_log();
         self.send_module(worker, &function.module, &function.digest, version)?;
-        if !worker.contexts.contains(context.digest()) {
-            let header = json!({"type": "context", "digest": context.digest()});
-            worker.send(header, &[context.json().as_bytes()])?;
-            worker.contexts.insert(context.digest().to_owned());
+        let context_digest = context.worker_digest();
+        if !worker.contexts.contains(context_digest) {
+            let header = json!({"type": "context", "digest": context_digest});
+            worker.send(header, &[context.worker_json().as_bytes()])?;
+            worker.contexts.insert(context_digest.to_owned());
         }
         let header = json!({
             "type": "run",
             "module": function.module,
             "digest": function.digest,
             "name": function.name,
-            "context": context.digest(),
+            "context": context_digest,
             "windows": encoded.windows,
         });
         let tables: Vec<&[u8]> = encoded.tables.iter().map(Vec::as_slice).collect();
@@ -365,7 +366,7 @@ impl Executor for Pool {
         let want = Want {
             module: &function.module,
             digest: &function.digest,
-            context: context.digest(),
+            context: context.worker_digest(),
         };
         let mut worker = self.lease(want)?;
         let mut attempt = match self.attempt(&mut worker, &prepared, run, &version) {

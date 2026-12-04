@@ -5,17 +5,36 @@ use crate::geometry::{Role, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{Binding, Canonical, Json, Object, Plan, Reads, RoleSpec, Template};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+/// Cached canonical JSON and its lowercase hex SHA-256 digest.
+#[derive(Clone, Debug)]
+struct Encoded {
+    json: Canonical,
+    digest: String,
+}
 
 /// The template, and each of its instances' parameters, outputs and
-/// bindings: what a worker receives once per plan and template, and caches
-/// by [`digest`](Context::digest).
-#[derive(Clone, Debug, PartialEq)]
+/// bindings.
+///
+/// The full canonical [`json`](Context::json) and [`digest`](Context::digest)
+/// are built lazily when requested. Workers receive a slimmed payload
+/// (`worker_json` / `worker_digest`) holding only the template id, declared
+/// ports, and non-empty instance parameters, because per-window bindings and
+/// streams already travel in each run's Arrow tables.
+#[derive(Clone, Debug)]
 pub struct Context {
     id: String,
     template: Template,
     instances: BTreeMap<String, InstanceContext>,
-    json: Canonical,
-    digest: String,
+    full: OnceLock<Encoded>,
+    worker: OnceLock<Encoded>,
+}
+
+impl PartialEq for Context {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.template == other.template && self.instances == other.instances
+    }
 }
 
 /// One instance, as a run needs it.
@@ -64,29 +83,58 @@ impl Context {
                 },
             );
         }
-        let encoded = json!({
-            "template": template,
-            "definition": t.definition().value(),
-            "instances": instances.iter().map(|(key, i)| (key.clone(), json!({
-                "parameters": i.parameters,
-                "outputs": i.outputs,
-                "bindings": i.bindings.iter().map(|b| json!({
-                    "role": b.role,
-                    "stream": b.stream,
-                    "valid_from": end(b.span.start, UNBOUNDED_START),
-                    "valid_to": end(b.span.end, UNBOUNDED_END),
-                    "context": b.context,
-                })).collect::<Vec<_>>(),
-            }))).collect::<serde_json::Map<_, _>>(),
-        });
-        let json = Canonical::new(&encoded);
-        let digest = crate::plan::sha256_hex(json.as_str().as_bytes());
         Ok(Self {
             id: template.to_owned(),
             template: t.clone(),
             instances,
-            json,
-            digest,
+            full: OnceLock::new(),
+            worker: OnceLock::new(),
+        })
+    }
+
+    fn full_encoded(&self) -> &Encoded {
+        self.full.get_or_init(|| {
+            let encoded = json!({
+                "template": &self.id,
+                "definition": self.template.definition().value(),
+                "instances": self.instances.iter().map(|(key, i)| (key.clone(), json!({
+                    "parameters": i.parameters,
+                    "outputs": i.outputs,
+                    "bindings": i.bindings.iter().map(|b| json!({
+                        "role": b.role,
+                        "stream": b.stream,
+                        "valid_from": end(b.span.start, UNBOUNDED_START),
+                        "valid_to": end(b.span.end, UNBOUNDED_END),
+                        "context": b.context,
+                    })).collect::<Vec<_>>(),
+                }))).collect::<serde_json::Map<_, _>>(),
+            });
+            let json = Canonical::new(&encoded);
+            let digest = crate::plan::sha256_hex(json.as_str().as_bytes());
+            Encoded { json, digest }
+        })
+    }
+
+    fn worker_encoded(&self) -> &Encoded {
+        self.worker.get_or_init(|| {
+            // Only instances with non-empty parameters need entries in the
+            // worker payload; workers default missing instances to `{}` and
+            // receive bindings/streams in each run's `inputs` Arrow table.
+            let parameters: serde_json::Map<_, _> = self
+                .instances
+                .iter()
+                .filter(|(_, i)| !i.parameters.is_empty())
+                .map(|(key, i)| (key.clone(), Json::Object(i.parameters.clone())))
+                .collect();
+            let ports: Vec<&str> = self.template.ports.iter().map(String::as_str).collect();
+            let encoded = json!({
+                "template": &self.id,
+                "definition": { "ports": ports },
+                "parameters": parameters,
+            });
+            let json = Canonical::new(&encoded);
+            let digest = crate::plan::sha256_hex(json.as_str().as_bytes());
+            Encoded { json, digest }
         })
     }
 
@@ -110,15 +158,26 @@ impl Context {
         &self.instances
     }
 
-    /// The canonical JSON a worker receives: the template's id and
-    /// definition, and each instance's parameters, outputs and bindings.
+    /// The canonical JSON for the template's id, definition, and each
+    /// instance's parameters, outputs and bindings.
     pub fn json(&self) -> &str {
-        self.json.as_str()
+        self.full_encoded().json.as_str()
     }
 
     /// The lowercase hex SHA-256 of [`json`](Self::json).
     pub fn digest(&self) -> &str {
-        &self.digest
+        &self.full_encoded().digest
+    }
+
+    /// The slim canonical JSON sent to Python workers: template id, declared
+    /// ports, and non-empty instance parameters.
+    pub(crate) fn worker_json(&self) -> &str {
+        self.worker_encoded().json.as_str()
+    }
+
+    /// The lowercase hex SHA-256 of [`worker_json`](Self::worker_json).
+    pub(crate) fn worker_digest(&self) -> &str {
+        &self.worker_encoded().digest
     }
 
     /// The roles on bound streams, by name.

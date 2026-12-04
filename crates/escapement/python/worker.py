@@ -171,16 +171,23 @@ def output_columns(port, frame):
         if c in schema and schema[c] not in (dtype, pl.Null):
             raise Invalid(f"port {q(port)}: column {q(c)} must be {dtype}, not {schema[c]}")
     n = frame.height
-    times = frame["time"].dt.epoch("ns").to_list() if t != pl.Null else [None] * n
+    if n == 0:
+        return (), (), ()
+    if t == pl.Null:
+        times = [None] * n
+    elif t.time_unit == "ns":
+        times = frame["time"].to_physical().to_list()
+    else:
+        times = frame["time"].dt.epoch("ns").to_list()
     values = frame["value"].to_list()
     texts = frame["text"].to_list() if "text" in schema else [None] * n
     return times, values, texts
 
 
-def check_rows(rows, owned):
-    """Refuses rows (port, time, value, text) unless each has a time in an
-    evaluated window's body, exactly one of value and text, a finite number,
-    and no port has two rows at one time."""
+def check_rows(rows, start, end):
+    """Refuses rows (port, time, value, text) unless each has a time in
+    `[start, end)`, exactly one of value and text, a finite number, and no
+    port has two rows at one time."""
     seen = set()
     for port, t, v, text in rows:
         if t is None:
@@ -189,7 +196,7 @@ def check_rows(rows, owned):
             raise Invalid(f"port {q(port)} at {t}: needs exactly one of value and text")
         if v is not None and not math.isfinite(v):
             raise Invalid(f"port {q(port)} at {t}: {v} is not finite")
-        if not owned(t):
+        if (start is not None and t < start) or (end is not None and t >= end):
             raise Invalid(f"port {q(port)} at {t}: the time lies outside the body of every window evaluated")
         if (port, t) in seen:
             raise Invalid(f"port {q(port)} at {t}: two rows at one time")
@@ -199,12 +206,13 @@ def check_rows(rows, owned):
 def check_ports(result, ports):
     if not isinstance(result, dict):
         raise Invalid(f"returned a {type(result).__name__}, not a dict of frames by port")
-    for port in sorted(result, key=str):
-        if port not in ports:
-            raise Invalid(f"returned port {q(port)}, which is not declared")
-    for port in ports:
-        if port not in result:
-            raise Invalid(f"did not return port {q(port)}; return an empty frame to retract it")
+    if len(result) != len(ports) or any(port not in result for port in ports):
+        for port in sorted(result, key=str):
+            if port not in ports:
+                raise Invalid(f"returned port {q(port)}, which is not declared")
+        for port in ports:
+            if port not in result:
+                raise Invalid(f"did not return port {q(port)}; return an empty frame to retract it")
 
 
 def window_output(result, ports, start, end):
@@ -213,9 +221,104 @@ def window_output(result, ports, start, end):
     rows = []
     for port in ports:
         times, values, texts = output_columns(port, result[port])
-        rows.extend(zip([port] * len(times), times, values, texts))
-    check_rows(rows, lambda t: start <= t < end)
+        if times:
+            rows.extend(zip([port] * len(times), times, values, texts))
+    if rows:
+        check_rows(rows, start, end)
     return rows
+
+
+def batch_output_table(result, ports, windows_meta):
+    """Validate a batch function's `{port: DataFrame}` result in vectorized
+    Polars and return a sorted PyArrow table matching `OUTPUT`.
+
+    Each port frame must hold columns `window`, `time`, `value`, and
+    optionally `text`. Raises `Invalid` if any row or schema breaks the
+    output contract, so the caller can fall back to per-window evaluation to
+    isolate the exact failing `(instance, anchor)`.
+    """
+    check_ports(result, ports)
+    n_windows = windows_meta.height
+    allowed = ("window", "time", "value", "text")
+    frames = []
+    for port in ports:
+        frame = result[port]
+        if not isinstance(frame, pl.DataFrame):
+            raise Invalid(f"port {q(port)}: returned a {type(frame).__name__}, not a Polars DataFrame")
+        for c in frame.columns:
+            if c not in allowed:
+                raise Invalid(f"port {q(port)}: column {q(c)} is not one of {', '.join(allowed)}")
+        for c in ("window", "time", "value"):
+            if c not in frame.columns:
+                raise Invalid(f"port {q(port)}: no column {q(c)}")
+        schema = frame.schema
+        w_type = schema["window"]
+        if w_type != pl.Null and not w_type.is_integer():
+            raise Invalid(f"port {q(port)}: column \"window\" must be an integer, not {w_type}")
+        t_type = schema["time"]
+        if t_type != pl.Null and not (isinstance(t_type, pl.Datetime) and t_type.time_zone is not None):
+            raise Invalid(f"port {q(port)}: column \"time\" must be a Datetime with a time zone, not {t_type}")
+        for c, dtype in (("value", pl.Float64), ("text", pl.String)):
+            if c in schema and schema[c] not in (dtype, pl.Null):
+                raise Invalid(f"port {q(port)}: column {q(c)} must be {dtype}, not {schema[c]}")
+        if frame.height == 0:
+            continue
+        if w_type == pl.Null or t_type == pl.Null:
+            raise Invalid(f"port {q(port)}: a row has a null window or time")
+        w_i64 = frame["window"].cast(pl.Int64)
+        if w_i64.null_count() > 0 or ((w_i64 < 0) | (w_i64 >= n_windows)).any():
+            raise Invalid(f"port {q(port)}: window index out of range")
+        time_expr = (
+            pl.col("time").to_physical()
+            if t_type.time_unit == "ns"
+            else pl.col("time").dt.epoch("ns")
+        )
+        val_expr = pl.col("value").cast(pl.Float64)
+        txt_expr = pl.col("text").cast(pl.String) if "text" in schema else pl.lit(None, dtype=pl.String)
+        joined = (
+            frame.select(
+                pl.col("window").cast(pl.UInt32).alias("window"),
+                time_expr.alias("__time_ns"),
+                val_expr.alias("__value"),
+                txt_expr.alias("__text"),
+            )
+            .join(windows_meta, on="window", how="left")
+        )
+        bad = joined.select(
+            (
+                pl.col("__time_ns").is_null()
+                | (pl.col("body_start_ns").is_not_null() & (pl.col("__time_ns") < pl.col("body_start_ns")))
+                | (pl.col("body_end_ns").is_not_null() & (pl.col("__time_ns") >= pl.col("body_end_ns")))
+                | (pl.col("__value").is_null() == pl.col("__text").is_null())
+                | pl.col("__value").is_infinite().fill_null(False)
+                | pl.col("__value").is_nan().fill_null(False)
+            ).any()
+        ).item()
+        if bad:
+            raise Invalid(f"port {q(port)}: batch output failed row validation")
+        frames.append(
+            joined.select(
+                pl.col("instance"),
+                pl.lit(port, dtype=pl.String).alias("port"),
+                pl.col("__time_ns").alias("time"),
+                pl.col("__value").alias("value"),
+                pl.col("__text").alias("text"),
+            )
+        )
+    if not frames:
+        return pa.table([pa.array([], type=f.type) for f in OUTPUT], schema=OUTPUT)
+    out_df = (pl.concat(frames) if len(frames) > 1 else frames[0]).sort(["instance", "port", "time"])
+    if out_df.height > 1:
+        dup = out_df.select(
+            (
+                (pl.col("instance") == pl.col("instance").shift(1))
+                & (pl.col("port") == pl.col("port").shift(1))
+                & (pl.col("time") == pl.col("time").shift(1))
+            ).any()
+        ).item()
+        if dup:
+            raise Invalid("batch output has two rows for one port at the same time")
+    return out_df.to_arrow().cast(OUTPUT)
 
 
 def failure(kind, message):
@@ -232,11 +335,35 @@ def raised(e):
     return excerpt("".join(traceback.format_exception(e)))
 
 
+def instance_parameters(context, instance):
+    """A fresh copy of `instance`'s parameter dict from either the slim worker
+    context (`parameters`) or the full context (`instances`)."""
+    if "parameters" in context:
+        params = context["parameters"].get(instance)
+    else:
+        params = context["instances"][instance]["parameters"]
+    return copy.deepcopy(params) if params else {}
+
+
 class Run:
     def __init__(self, context, payloads):
         self.context = context
         self.ports = sorted(context["definition"]["ports"])
-        windows, inputs, rows, stored = (table(p) for p in payloads)
+        self._windows_t, self._inputs_t, self._rows_t, self._stored_t = (table(p) for p in payloads)
+        self.has_own = self._inputs_t.column("port").null_count < self._inputs_t.num_rows
+        self._prepared_per_window = False
+        self.windows = None
+        self.inputs = None
+        self.rows = None
+        self.stored = None
+        self.by_instance = None
+
+    def _prepare_per_window(self):
+        """Materialize per-window Python lists and Polars rows on first use."""
+        if self._prepared_per_window:
+            return
+        self._prepared_per_window = True
+        windows, inputs, rows, stored = self._windows_t, self._inputs_t, self._rows_t, self._stored_t
         self.windows = {c: windows.column(c).to_pylist() for c in windows.column_names}
         self.inputs = {c: inputs.column(c).to_pylist() for c in inputs.column_names}
         self.rows = (
@@ -273,10 +400,9 @@ class Run:
         c = self.windows
         instance = c["instance"][w]
         anchor, start, end = c["anchor"][w], c["body_start"][w], c["body_end"][w]
-        params = self.context["instances"][instance]["parameters"]
         return {
             "template": self.context["template"], "instance": instance,
-            "parameters": copy.deepcopy(params) if params else {},
+            "parameters": instance_parameters(self.context, instance),
             "anchor": dt(anchor), "anchor_ns": anchor,
             "body": [dt(start), dt(end)], "body_ns": [start, end],
             "inputs": [self.input(j) for j in range(c["inputs_start"][w], c["inputs_end"][w])],
@@ -287,9 +413,63 @@ class Run:
         start = c["rows_start"][w]
         return self.rows.slice(start, c["rows_end"][w] - start)
 
+    # Batch fast path (opt-in via `function.__escapement_batch__`).
+
+    def try_batch(self, batch_fn):
+        """Evaluate every window in the run in one batch call.
+
+        Returns `(instances, arrow_table)` on success, or `None` when the
+        batch function declines (`NotImplemented`), raises, or fails
+        vectorized output validation — letting the caller fall back to
+        per-window execution for exact per-instance / per-window isolation.
+        """
+        if self.has_own:
+            return None
+        w_inst = self._windows_t.column("instance").to_pylist()
+        w_anchor = self._windows_t.column("anchor").to_pylist()
+        n_windows = len(w_inst)
+        rows_df = pl.from_arrow(self._rows_t).with_columns(pl.col("time").cast(TIME))
+        w_raw = pl.from_arrow(self._windows_t)
+        windows_df = w_raw.select(
+            pl.arange(0, n_windows, dtype=pl.UInt32, eager=True).alias("window"),
+            pl.col("instance"),
+            pl.col("anchor").cast(TIME).alias("anchor"),
+            pl.col("anchor").alias("anchor_ns"),
+            pl.col("body_start").cast(TIME).alias("body_start"),
+            pl.col("body_start").alias("body_start_ns"),
+            pl.col("body_end").cast(TIME).alias("body_end"),
+            pl.col("body_end").alias("body_end_ns"),
+        )
+        inputs_df = pl.from_arrow(self._inputs_t).drop("port")
+        # Copy only non-empty parameter dicts for instances present in this run.
+        run_instances = set(w_inst)
+        if "parameters" in self.context:
+            params_src = self.context["parameters"]
+            params = {k: copy.deepcopy(v) for k, v in params_src.items() if k in run_instances}
+        else:
+            params = {
+                k: copy.deepcopy(self.context["instances"][k]["parameters"])
+                for k in run_instances
+                if self.context["instances"][k]["parameters"]
+            }
+        batch_context = {"template": self.context["template"], "parameters": params}
+        try:
+            result = batch_fn(rows_df, windows_df, inputs_df, batch_context)
+            if result is NotImplemented:
+                return None
+            windows_meta = windows_df.select("window", "instance", "body_start_ns", "body_end_ns")
+            out_tbl = batch_output_table(result, self.ports, windows_meta)
+        except Exception:
+            return None
+        instances = {}
+        for inst, anc in zip(w_inst, w_anchor):
+            instances.setdefault(inst, {"evaluated": []})["evaluated"].append(anc)
+        return instances, out_tbl
+
     # Per window.
 
     def per_window(self, function):
+        self._prepare_per_window()
         instances, outputs = {}, []
         for instance, ws in self.by_instance.items():
             own = any(self.inputs["port"][j] is not None
@@ -391,6 +571,13 @@ def run(header, payloads):
         send({"type": "result", "failed": failure("load", raised(e))})
         return False
     r = Run(context, payloads)
+    batch_fn = getattr(function, "__escapement_batch__", None)
+    if callable(batch_fn):
+        batched = r.try_batch(batch_fn)
+        if batched is not None:
+            instances, out = batched
+            send({"type": "result", "failed": None, "instances": instances}, [ipc(out)])
+            return True
     try:
         instances, outputs = r.per_window(function)
     except Invalid as e:

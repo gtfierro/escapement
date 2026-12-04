@@ -63,6 +63,7 @@ use crate::plan::sha256_hex;
 use crate::series::{Catalog, Request, Store};
 use leases::{Lease, Leases};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -197,6 +198,52 @@ pub struct Receipt {
     pub sequence: Sequence,
 }
 
+/// Progress of the epoch currently being built or published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Building {
+    /// The epoch number being built (`published + 1`).
+    pub epoch: Epoch,
+    /// `"building"` while evaluating instances, `"publishing"` while
+    /// committing the epoch to storage.
+    pub phase: String,
+    /// Instances in the epoch's plan.
+    pub instances_total: u64,
+    /// Instances finished so far.
+    pub instances_done: u64,
+    /// Windows evaluated so far.
+    pub windows_done: u64,
+    /// Output rows produced so far.
+    pub output_rows: u64,
+}
+
+/// Live atomic state for an in-flight epoch build, held in [`State`] and
+/// snapshotted lock-free from [`Engine::status`].
+#[derive(Debug)]
+pub(crate) struct ActiveBuild {
+    pub epoch: Epoch,
+    pub publishing: Arc<AtomicBool>,
+    pub progress: Arc<crate::repair::Progress>,
+}
+
+impl ActiveBuild {
+    pub(crate) fn snapshot(&self) -> Building {
+        let (instances_total, instances_done, windows_done, output_rows) = self.progress.snapshot();
+        let phase = if self.publishing.load(Ordering::Acquire) {
+            "publishing"
+        } else {
+            "building"
+        };
+        Building {
+            epoch: self.epoch,
+            phase: phase.to_owned(),
+            instances_total,
+            instances_done,
+            windows_done,
+            output_rows,
+        }
+    }
+}
+
 /// What the engine is doing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
@@ -220,6 +267,8 @@ pub struct Status {
     /// Why the last prune `history_epochs` asked for failed, if it did. The
     /// retention point stays where it was, and the next epoch tries again.
     pub prune_fault: Option<String>,
+    /// The epoch currently being built or published, if any.
+    pub building: Option<Building>,
 }
 
 impl Status {
@@ -311,6 +360,8 @@ pub(crate) struct State {
     pub refreshed: BTreeMap<InstanceId, Instant>,
     /// Instances a refresh found nothing to do for, and the epoch it read.
     pub idle: BTreeMap<InstanceId, Epoch>,
+    /// Live progress handle for the epoch currently being built, if any.
+    pub active_build: Option<ActiveBuild>,
 }
 
 impl Shared {
@@ -676,7 +727,10 @@ impl Engine {
 
     /// What the engine is doing.
     pub fn status(&self) -> Status {
-        self.shared.state().status.clone()
+        let state = self.shared.state();
+        let mut status = state.status.clone();
+        status.building = state.active_build.as_ref().map(ActiveBuild::snapshot);
+        status
     }
 
     /// The records of the epochs after `after`, at most `limit`.

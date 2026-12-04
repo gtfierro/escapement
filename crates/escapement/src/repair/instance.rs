@@ -8,7 +8,7 @@ use crate::geometry::{
 use crate::plan::{Class, Comparison, Dag, Freshness, InstanceId, Plan, Reads, Template};
 use crate::repair::anchors;
 use crate::repair::{
-    Clock, Error, InstanceReport, Number, Part, Result, Settings, Status, building,
+    Clock, Error, InstanceReport, Number, Part, Progress, Result, Settings, Status, building,
 };
 use crate::series::view;
 use crate::series::{
@@ -46,6 +46,8 @@ pub(crate) struct Shared<'a> {
     pub applying: Option<&'a Applying>,
     /// Where the time goes.
     pub clock: &'a Clock,
+    /// Optional live progress counters updated as instances finish.
+    pub progress: Option<&'a Progress>,
 }
 
 /// What an epoch does with an asynchronous instance's refresh, pinned at

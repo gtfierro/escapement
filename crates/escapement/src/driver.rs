@@ -19,9 +19,20 @@ use crate::series::{
     Changes, Epoch, EpochNote, NewStream, Op, Request, Sequence, StreamId, StreamInfo, StreamKind,
     view,
 };
-use crate::{Error, Result, Shared, State, now};
+use crate::{ActiveBuild, Error, Result, Shared, State, now};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Clears `state.active_build` if an epoch step exits early via error or panic.
+struct ClearBuild<'a>(&'a Shared);
+
+impl Drop for ClearBuild<'_> {
+    fn drop(&mut self) {
+        self.0.state().active_build = None;
+    }
+}
 
 /// The driver's thread.
 pub(crate) fn run(shared: &Shared) {
@@ -65,8 +76,10 @@ pub(crate) fn run(shared: &Shared) {
 pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     // Callers of a manual engine may step at once: one epoch at a time.
     let _one = shared.stepping.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearBuild(shared);
     let result = build_and_publish(shared);
     let mut state = shared.state();
+    state.active_build = None;
     let status = &mut state.status;
     match &result {
         Ok(Some((epoch, through, catalog))) => {
@@ -207,11 +220,20 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence, Option<
             e
         }
     };
-    let built = crate::repair::build(
+    let next_epoch = base + 1;
+    let progress = Arc::new(crate::repair::Progress::default());
+    let publishing = Arc::new(AtomicBool::new(false));
+    shared.state().active_build = Some(ActiveBuild {
+        epoch: next_epoch,
+        publishing: Arc::clone(&publishing),
+        progress: Arc::clone(&progress),
+    });
+    let built = crate::repair::build_with_progress(
         store,
         &*shared.executors.epochs,
         &shared.settings.repair,
         epoch,
+        &progress,
     )?;
     let note = EpochNote {
         committed: now(),
@@ -220,9 +242,11 @@ fn build_and_publish(shared: &Shared) -> Result<Option<(Epoch, Sequence, Option<
     let publication = crate::repair::publication(&built, plan)
         .through(through)
         .noting(&note);
-    let epoch = base + 1;
-    store.publish(epoch, &publication).map_err(Error::from)?;
-    Ok(Some((epoch, through, catalog)))
+    publishing.store(true, Ordering::Release);
+    store
+        .publish(next_epoch, &publication)
+        .map_err(Error::from)?;
+    Ok(Some((next_epoch, through, catalog)))
 }
 
 fn status_name(status: Status) -> &'static str {

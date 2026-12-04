@@ -733,3 +733,233 @@ fn bad_settings_are_refused() {
         !cfg!(target_os = "linux")
     );
 }
+
+#[test]
+fn batch_execution_matches_per_window_and_falls_back_on_error() {
+    let lab = Lab::new();
+    let source = r#"
+import polars as pl
+
+def calc(rows, context):
+    case = context["parameters"].get("case")
+    start = context["body_ns"][0]
+    if case == "raise" and start == 10_000_000_000:
+        raise ValueError("bad window")
+    if case == "invalid" and start == 10_000_000_000:
+        # Outside [10s, 20s)
+        return {"p0": pl.DataFrame({
+            "time": pl.Series([25_000_000_000], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+            "value": [1.0],
+        })}
+    if rows.is_empty():
+        return {"p0": pl.DataFrame(schema={"time": pl.Datetime("ns", "UTC"), "value": pl.Float64, "text": pl.String})}
+    # Keep text rows and double numeric values, preserving original timestamps.
+    return {"p0": rows.select(
+        "time",
+        (pl.col("value") * 2.0).alias("value"),
+        "text",
+    )}
+
+def calc_batch(rows, windows, inputs, context):
+    params = context["parameters"]
+    for inst, p in params.items():
+        if p.get("case") == "decline":
+            return NotImplemented
+        if p.get("case") == "raise":
+            raise RuntimeError("batch fail triggers per-window isolation")
+        if p.get("case") == "invalid":
+            # Out-of-bounds timestamp triggers fallback to per-window isolation.
+            return {"p0": pl.DataFrame({
+                "window": pl.Series([0], dtype=pl.UInt32),
+                "time": pl.Series([999_000_000_000], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+                "value": [1.0],
+            })}
+    # Sentinel marker when batch ran: add 0.5 only when param batch_tag is set,
+    # proving the batch path executed rather than per-window.
+    bonus = 0.5 if any(p.get("batch_tag") for p in params.values()) else 0.0
+    out = rows.select(
+        "window",
+        "time",
+        (pl.col("value") * 2.0 + bonus).alias("value"),
+        "text",
+    )
+    return {"p0": out}
+
+calc.__escapement_batch__ = calc_batch
+"#;
+    lab.write("batched", source);
+    let digest = lab.digest("batched");
+    let pool = lab.pool(|s| s.workers = 1);
+
+    // 1. Happy path across multiple instances with mixed numeric + text rows:
+    //    batch_tag proves calc_batch actually executed.
+    let mut p = plan("batched", "calc", &digest, &["a", "b"]);
+    set(&mut p, "a", "batch_tag", Json::from(true));
+    let context = Context::new(&p, "t").unwrap();
+    let windows = vec![
+        WindowRef::new("a", 0),
+        WindowRef::new("a", 10 * SECOND),
+        WindowRef::new("b", 0),
+    ];
+    let rows = vec![
+        InputRow {
+            instance: "a".into(),
+            role: "r0".into(),
+            stream: "s0".into(),
+            time: 2 * SECOND,
+            value: Value::Number(3.0),
+        },
+        InputRow {
+            instance: "a".into(),
+            role: "r0".into(),
+            stream: "s0".into(),
+            time: 5 * SECOND,
+            value: Value::Text("FAULT".into()),
+        },
+        InputRow {
+            instance: "a".into(),
+            role: "r0".into(),
+            stream: "s0".into(),
+            time: 12 * SECOND,
+            value: Value::Number(4.0),
+        },
+        InputRow {
+            instance: "b".into(),
+            role: "r0".into(),
+            stream: "s0".into(),
+            time: SECOND,
+            value: Value::Number(10.0),
+        },
+    ];
+    let res = run(
+        &pool,
+        &escapement::exec::Run::new(&context, windows.clone(), &rows, &[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.instances["a"],
+        Outcome::Done {
+            evaluated: vec![0, 10 * SECOND]
+        }
+    );
+    assert_eq!(res.instances["b"], Outcome::Done { evaluated: vec![0] });
+    assert_eq!(
+        res.rows(),
+        &[
+            OutputRow {
+                instance: "a".into(),
+                port: "p0".into(),
+                time: 2 * SECOND,
+                value: Value::Number(6.5)
+            },
+            OutputRow {
+                instance: "a".into(),
+                port: "p0".into(),
+                time: 5 * SECOND,
+                value: Value::Text("FAULT".into())
+            },
+            OutputRow {
+                instance: "a".into(),
+                port: "p0".into(),
+                time: 12 * SECOND,
+                value: Value::Number(8.5)
+            },
+            OutputRow {
+                instance: "b".into(),
+                port: "p0".into(),
+                time: SECOND,
+                value: Value::Number(20.5)
+            },
+        ]
+    );
+
+    // 2. Returning NotImplemented falls back cleanly to per-window (no 0.5 bonus).
+    let mut p_decline = plan("batched", "calc", &digest, &["a", "b"]);
+    set(&mut p_decline, "a", "case", Json::from("decline"));
+    let ctx_decline = Context::new(&p_decline, "t").unwrap();
+    let res = run(
+        &pool,
+        &escapement::exec::Run::new(&ctx_decline, windows.clone(), &rows, &[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows(),
+        &[
+            OutputRow {
+                instance: "a".into(),
+                port: "p0".into(),
+                time: 2 * SECOND,
+                value: Value::Number(6.0)
+            },
+            OutputRow {
+                instance: "a".into(),
+                port: "p0".into(),
+                time: 5 * SECOND,
+                value: Value::Text("FAULT".into())
+            },
+            OutputRow {
+                instance: "a".into(),
+                port: "p0".into(),
+                time: 12 * SECOND,
+                value: Value::Number(8.0)
+            },
+            OutputRow {
+                instance: "b".into(),
+                port: "p0".into(),
+                time: SECOND,
+                value: Value::Number(20.0)
+            },
+        ]
+    );
+
+    // 3. Raised exception in batch falls back to per-window, isolating exact
+    //    failing window (anchor 10 on "a") while sibling "b" succeeds.
+    let mut p_raise = plan("batched", "calc", &digest, &["a", "b"]);
+    set(&mut p_raise, "a", "case", Json::from("raise"));
+    let ctx_raise = Context::new(&p_raise, "t").unwrap();
+    let res = run(
+        &pool,
+        &escapement::exec::Run::new(&ctx_raise, windows.clone(), &rows, &[]),
+    )
+    .unwrap();
+    assert_eq!(res.instances["b"], Outcome::Done { evaluated: vec![0] });
+    assert_eq!(values(&res, "b"), vec![20.0]);
+    match &res.instances["a"] {
+        Outcome::Failed {
+            failure,
+            windows: failed_wins,
+        } => {
+            assert_eq!(failure.kind, FailureKind::Raised);
+            assert!(
+                failure.message.contains("bad window"),
+                "{}",
+                failure.message
+            );
+            assert_eq!(failed_wins, &[10 * SECOND]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 4. Invalid output in batch falls back to per-window, isolating exact
+    //    failing window (anchor 10s on "a") while sibling "b" succeeds.
+    let mut p_invalid = plan("batched", "calc", &digest, &["a", "b"]);
+    set(&mut p_invalid, "a", "case", Json::from("invalid"));
+    let ctx_invalid = Context::new(&p_invalid, "t").unwrap();
+    let res = run(
+        &pool,
+        &escapement::exec::Run::new(&ctx_invalid, windows, &rows, &[]),
+    )
+    .unwrap();
+    assert_eq!(res.instances["b"], Outcome::Done { evaluated: vec![0] });
+    assert_eq!(values(&res, "b"), vec![20.0]);
+    match &res.instances["a"] {
+        Outcome::Failed {
+            failure,
+            windows: failed_wins,
+        } => {
+            assert_eq!(failure.kind, FailureKind::Invalid);
+            assert_eq!(failed_wins, &[10 * SECOND]);
+        }
+        other => panic!("{other:?}"),
+    }
+}

@@ -677,3 +677,98 @@ def test_close_admits_or_refuses_each_concurrent_write(tmp_path):
         assert receipts
         assert sorted(r.sequence for r in receipts) == list(range(1, len(receipts) + 1))
         assert status["accepted"] == status["applied"] == len(receipts)
+
+
+def test_status_reports_building_progress_while_epoch_runs(tmp_path):
+    plan, started, release = gated_plan(tmp_path)
+    with Engine.open(tmp_path / "progress.duckdb", module_paths=[tmp_path]) as engine:
+        assert engine.status()["building"] is None
+        engine.snapshot(after=engine.activate("deploy", plan))
+        assert engine.status()["building"] is None
+        receipt = engine.write("probe", "slow", rows(("src", 1, 7.0)))
+        eventually(started.exists)
+        status = engine.status()
+        building = status["building"]
+        assert building is not None
+        assert building["epoch"] == status["published"] + 1
+        assert building["phase"] in ("building", "publishing")
+        assert building["instances_total"] == 1
+        assert building["instances_done"] <= building["instances_total"]
+        assert set(building) == {
+            "epoch", "phase", "instances_total", "instances_done",
+            "windows_done", "output_rows",
+        }
+        release.touch()
+        snap = engine.snapshot(after=receipt)
+        assert value(snap, "out") == 7.0
+        assert engine.status()["building"] is None
+
+
+def test_opt_in_batch_function_through_engine(tmp_path):
+    code = """
+import polars as pl
+
+def clean(rows, context):
+    values = rows["value"]
+    mean = values.mean()
+    sigma = values.std(ddof=0)
+    if mean is None:
+        return {"out": rows.select("time", "value", "text")}
+    keep = pl.col("value").is_null() | ((pl.col("value") - mean).abs() <= 2 * sigma)
+    return {"out": rows.filter(keep).select("time", "value", "text")}
+
+def clean_batch(rows, windows, inputs, context):
+    mean = pl.col("value").mean().over("window")
+    sigma = pl.col("value").std(ddof=0).over("window")
+    keep = pl.col("value").is_null() | ((pl.col("value") - mean).abs() <= 2 * sigma)
+    return {"out": rows.filter(keep).select("window", "time", "value", "text")}
+
+clean.__escapement_batch__ = clean_batch
+""".encode()
+    digest = sha256(code).hexdigest()
+    hour = 3_600_000_000_000
+    t0 = 1_800_000_000_000_000_000
+    plan = {
+        "templates": [{
+            "id": "hourly",
+            "definition": {
+                "function": {"module": "hourly_batch", "name": "clean", "digest": digest},
+                "window": {"anchors": {"grid": {"origin": 0, "step": hour}}, "body": "bucket"},
+                "roles": {"x": {"reach": {"span": {"before": 0, "after": 0}}, "reads": "bound", "driving": True}},
+                "ports": ["out"],
+                "freshness": "synchronous",
+            },
+            "annotations": None,
+        }],
+        "instances": [
+            {"template": "hourly", "key": f"s{i}", "parameters": {},
+             "outputs": {"out": f"s{i}-clean"}, "annotations": None}
+            for i in range(4)
+        ],
+        "bindings": [
+            {"template": "hourly", "instance": f"s{i}", "role": "x", "stream": f"s{i}",
+             "valid_from": None, "valid_to": None, "context": ""}
+            for i in range(4)
+        ],
+    }
+    data = []
+    for i in range(4):
+        for j in range(11):
+            data.append((f"s{i}", t0 + j * 1000, float(j % 5)))
+        data.append((f"s{i}", t0 + 11_000, 100.0))  # outlier
+        data.append((f"s{i}", t0 + 12_000, "FAULT"))  # text preserved
+        # Text-only hour
+        data.append((f"s{i}", t0 + hour + 5, "CAL"))
+    with Engine.open(tmp_path / "batch.duckdb", workers=2) as engine:
+        engine.snapshot(after=engine.write("src", "seed", rows(*data)))
+        receipt = engine.activate(
+            "deploy", plan,
+            modules=[("hourly_batch", digest, "hourly_batch.py", False, code)],
+        )
+        snap = engine.snapshot(after=receipt)
+        for i in range(4):
+            out = table(snap.read([f"s{i}-clean"]))
+            assert out.num_rows == 13  # 11 normal + FAULT + CAL (100.0 dropped)
+            assert 100.0 not in out["number"].to_pylist()
+            assert [x for x in out["text"].to_pylist() if x is not None] == ["FAULT", "CAL"]
+

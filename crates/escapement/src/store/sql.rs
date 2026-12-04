@@ -86,7 +86,11 @@ pub fn select(merged: &BTreeMap<StreamId, IntervalSet>) -> Selection {
                 .map(move |i| (s.0, i.start.max(FIRST_TIME), i.end))
         })
         .collect();
-    let exact = intervals.len() <= LITERAL_TERMS;
+    let all_unbounded = !merged.is_empty()
+        && merged
+            .values()
+            .all(|set| set.iter().count() == 1 && set.hull() == Some(Interval::ALL));
+    let exact = intervals.len() <= LITERAL_TERMS || all_unbounded;
     let mut terms = Vec::new();
     // Streams whose readings are selected at any time.
     let mut whole = Vec::new();
