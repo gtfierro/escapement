@@ -60,7 +60,7 @@ pub fn range(
     view: &View,
     requests: &[(StreamId, Interval)],
 ) -> Result<Vec<Reading>> {
-    let stored = store.range(view.epoch, requests)?;
+    let stored = store.range(view.epoch, requests, None)?;
     let Some(changes) = view.overlay()? else {
         return Ok(stored);
     };
@@ -89,7 +89,7 @@ pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<Vec<Ed
             .iter()
             .any(|e| c.range(e.stream, e.interval).next().is_some())
     }) else {
-        return store.edges(view.epoch, requests);
+        return store.edges(view.epoch, requests, None);
     };
     // The answer to a request is the first `limit` readings, from its end, of
     // the stored readings that the epoch does not alter, together with the
@@ -123,7 +123,7 @@ pub fn edges(store: &dyn Store, view: &View, requests: &[Edge]) -> Result<Vec<Ed
             ..*edge
         });
     }
-    let stored = store.edges(view.epoch, &asked)?;
+    let stored = store.edges(view.epoch, &asked, None)?;
     let mut by_request: Vec<Vec<Reading>> = vec![Vec::new(); requests.len()];
     for row in stored {
         if changes.get(&row.reading.key()).is_none() {
@@ -164,7 +164,7 @@ pub fn extent(
     streams: Option<&[StreamId]>,
     interval: Interval,
 ) -> Result<Vec<Extent>> {
-    let stored = store.extent(view.epoch, streams, interval)?;
+    let stored = store.extent(view.epoch, streams, interval, None)?;
     let Some(changes) = view.overlay()? else {
         return Ok(stored);
     };
@@ -270,7 +270,7 @@ pub fn apply(store: &dyn Store, changes: &mut Changes, ops: &[Op]) -> Result<()>
                 .map(move |interval| (stream, interval))
         })
         .collect();
-    let published = store.range(changes.base(), &read)?;
+    let published = store.range(changes.base(), &read, None)?;
     changes.apply(ops, &published)
 }
 

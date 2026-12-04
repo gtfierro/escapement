@@ -1117,6 +1117,59 @@ fn duckdb_newest_readings_keep_the_sign_of_zero() {
 }
 
 #[test]
+fn empty_value_mode_read_skips_range_and_edges() {
+    use crate::common::faulty::Faulty;
+    use crate::common::fixture::{Raising, executors, put, text, write};
+    use escapement::store::{DuckStore, Options};
+
+    let dir = tempfile::tempdir().unwrap();
+    let duck = DuckStore::open(&dir.path().join("empty_mode.duckdb"), &Options::default()).unwrap();
+    let store = Faulty::new(Arc::new(duck));
+    let mut cfg = settings(true);
+    cfg.batch_rows = 4;
+    let engine = Engine::open(store.clone(), executors(&Raising::default()), cfg).unwrap();
+
+    let mut rows = Vec::new();
+    for t in 0..50 {
+        rows.push(text("only_text", t, "hello"));
+        rows.push(put("only_num", t, t as f64));
+    }
+    write(&engine, "seed", rows);
+    engine.step().unwrap();
+    let snapshot = engine.snapshot();
+
+    // Reading the absent kind must short-circuit at `extent` without ever
+    // scanning data via `range`, `stream_range`, or `edges`.
+    store.fail("range", 10);
+    store.fail("edges", 10);
+    let empty_num: Vec<_> = snapshot
+        .read(&Read {
+            streams: &["only_text"],
+            range: Range::ALL,
+            limit: None,
+            newest_first: false,
+            values: Some(Values::Number),
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(empty_num.is_empty());
+
+    let empty_text: Vec<_> = snapshot
+        .read(&Read {
+            streams: &["only_num"],
+            range: Range::ALL,
+            limit: None,
+            newest_first: true,
+            values: Some(Values::Text),
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(empty_text.is_empty());
+}
+
+#[test]
 #[ignore = "loads the 14.5-million-reading Benicia fixture"]
 fn newest_readings_at_benicia_scale() {
     use crate::support::fixture::{Shape, load, show};
@@ -1181,7 +1234,7 @@ fn newest_readings_at_benicia_scale() {
             assert_eq!(rows, names.len() * limit);
         });
         let edges_time = median(&mut || {
-            let rows = black_box(store.edges(snapshot.epoch(), &edges).unwrap()).len();
+            let rows = black_box(store.edges(snapshot.epoch(), &edges, None).unwrap()).len();
             assert_eq!(rows, names.len() * limit);
         });
         println!(
@@ -1192,7 +1245,7 @@ fn newest_readings_at_benicia_scale() {
         if interval != Interval::ALL {
             let requests: Vec<_> = edges.iter().map(|e| (e.stream, e.interval)).collect();
             let range_time = median(&mut || {
-                let rows = black_box(store.range(snapshot.epoch(), &requests).unwrap()).len();
+                let rows = black_box(store.range(snapshot.epoch(), &requests, None).unwrap()).len();
                 assert_eq!(rows, names.len() * 1440);
             });
             println!("Store::range for the same day: {}", show(range_time));

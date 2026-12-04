@@ -5,9 +5,9 @@ use crate::plan::{InstanceId, Plan};
 use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream, PlanHistory,
-    Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo,
-    StreamKind, Value, check_feed, check_plan_read, check_plan_versions, check_prune,
-    check_publish, check_read, check_records, check_through, check_versions,
+    Publication, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
+    StreamInfo, StreamKind, Value, Values, check_feed, check_plan_read, check_plan_versions,
+    check_prune, check_publish, check_read, check_records, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -19,11 +19,12 @@ use crate::store::{
 };
 use duckdb::arrow::array::{Array, AsArray, Float64Array, StringArray};
 use duckdb::arrow::datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type};
-use duckdb::{Connection, params};
+use duckdb::{Connection, InterruptHandle, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
 
 const TABLES: &str = "
 CREATE TABLE streams (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE,
@@ -87,8 +88,9 @@ pub struct DuckStore {
     /// A connection only cloned, so that opening a reader never waits for a
     /// publication to release the owner.
     source: Mutex<Connection>,
-    /// Connections for reads, cloned from `source` as needed.
-    pool: Mutex<Vec<Connection>>,
+    /// Connections for reads, cloned from `source` as needed. Shared with
+    /// streaming workers so clean completions return connections to the pool.
+    pool: Arc<Mutex<Vec<Connection>>>,
     published: AtomicU64,
     retention: AtomicU64,
     /// Reads share it; pruning takes it alone, so that no read can pass the
@@ -205,8 +207,13 @@ fn fill_requests(
 
 /// The first `limit` readings of each request from its requested end, in
 /// one query. Requests are numbered by their index in the call.
-fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Result<Vec<EdgeRow>> {
-    if let Some(rows) = uniform_edges(conn, epoch, asked)? {
+fn edges_query(
+    conn: &Connection,
+    epoch: Epoch,
+    asked: &[(usize, Edge)],
+    values: Option<Values>,
+) -> Result<Vec<EdgeRow>> {
+    if let Some(rows) = uniform_edges(conn, epoch, asked, values)? {
         return Ok(rows);
     }
     let merged = sql::merge(
@@ -220,6 +227,7 @@ fn edges_query(conn: &Connection, epoch: Epoch, asked: &[(usize, Edge)]) -> Resu
         epoch,
         "stream, event_time, value, text",
         &selection.predicate,
+        values,
     );
     fill_requests(
         conn,
@@ -248,6 +256,7 @@ fn uniform_edges(
     conn: &Connection,
     epoch: Epoch,
     asked: &[(usize, Edge)],
+    values: Option<Values>,
 ) -> Result<Option<Vec<EdgeRow>>> {
     let Some((_, first)) = asked.first() else {
         return Ok(None);
@@ -266,7 +275,7 @@ fn uniform_edges(
         Some(&asked.iter().map(|(_, e)| e.stream).collect::<Vec<_>>()),
         first.interval,
     );
-    let inner = sql::as_of(epoch, "stream, event_time, value, text", &predicate);
+    let inner = sql::as_of(epoch, "stream, event_time, value, text", &predicate, values);
     let (aggregate, order) = match first.end {
         End::Newest => ("arg_max", "DESC"),
         End::Oldest => ("arg_min", "ASC"),
@@ -294,8 +303,15 @@ fn uniform_edges(
 
 /// Tightens a search that starts at an unbounded end. Both tables count:
 /// the newest or oldest value visible at a past epoch may be in history.
-fn bound_edges(conn: &Connection, requests: &[Edge]) -> Result<Vec<Edge>> {
-    let extreme = |end, unbounded, aggregate: &str| -> Result<Option<i64>> {
+/// When a `values` filter is set and neither table holds a single row of that
+/// kind, every request becomes empty so the caller skips the widening loop.
+fn bound_edges(conn: &Connection, requests: &[Edge], values: Option<Values>) -> Result<Vec<Edge>> {
+    let filter = match values {
+        None => "",
+        Some(Values::Number) => " WHERE value IS NOT NULL",
+        Some(Values::Text) => " WHERE text IS NOT NULL",
+    };
+    let extreme = |end, unbounded, aggregate: &str| -> Result<Option<Option<i64>>> {
         if !requests.iter().any(|r| {
             r.end == end
                 && r.limit > 0
@@ -309,14 +325,20 @@ fn bound_edges(conn: &Connection, requests: &[Edge]) -> Result<Vec<Edge>> {
             return Ok(None);
         }
         let sql = format!(
-            "SELECT {aggregate}(t) FROM (SELECT {aggregate}(event_time) t FROM readings \
-             UNION ALL SELECT {aggregate}(event_time) FROM history)"
+            "SELECT {aggregate}(t) FROM (SELECT {aggregate}(event_time) t FROM readings{filter} \
+             UNION ALL SELECT {aggregate}(event_time) FROM history{filter})"
         );
         conn.query_row(&sql, [], |r| r.get(0))
+            .map(Some)
             .map_err(Error::backend)
     };
     let max = extreme(End::Newest, i64::MAX, "max")?;
     let min = extreme(End::Oldest, i64::MIN, "min")?;
+    if matches!(max, Some(None)) || matches!(min, Some(None)) {
+        return Ok(Vec::new());
+    }
+    let max = max.flatten();
+    let min = min.flatten();
     Ok(requests
         .iter()
         .map(|r| {
@@ -518,7 +540,7 @@ impl DuckStore {
             source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             logger: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             owner: Mutex::new(conn),
-            pool: Mutex::new(Vec::new()),
+            pool: Arc::new(Mutex::new(Vec::new())),
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
@@ -539,9 +561,9 @@ impl DuckStore {
         lock(&self.source).try_clone().map_err(Error::backend)
     }
 
-    fn reader(&self) -> Result<Pooled<'_>> {
-        let connection = match lock(&self.pool).pop() {
-            Some(c) => c,
+    fn take_reader(&self) -> Result<Connection> {
+        match lock(&self.pool).pop() {
+            Some(c) => Ok(c),
             None => {
                 let c = self.connection()?;
                 // The requests of a read with too many to write as SQL.
@@ -550,12 +572,15 @@ impl DuckStore {
                        lo BIGINT, hi BIGINT, lim BIGINT, newest BOOLEAN)",
                 )
                 .map_err(Error::backend)?;
-                c
+                Ok(c)
             }
-        };
+        }
+    }
+
+    fn reader(&self) -> Result<Pooled<'_>> {
         Ok(Pooled {
             store: self,
-            connection: Some(connection),
+            connection: Some(self.take_reader()?),
         })
     }
 
@@ -1103,7 +1128,12 @@ impl Store for DuckStore {
         self.current.stream_ids(names, || self.load_streams())
     }
 
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
@@ -1116,6 +1146,7 @@ impl Store for DuckStore {
                     epoch,
                     "stream, event_time, value, text",
                     &selection.predicate,
+                    values,
                 );
                 let query = if selection.exact {
                     format!(
@@ -1146,15 +1177,134 @@ impl Store for DuckStore {
         )
     }
 
+    fn stream_range(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<Values>,
+        page_rows: usize,
+    ) -> Result<Option<ReadingPages>> {
+        let _gate = self.gate.read();
+        check_read(
+            epoch,
+            self.published.load(Ordering::Acquire),
+            self.retention.load(Ordering::Acquire),
+        )?;
+        if streams.is_empty() || interval.is_empty() {
+            return Ok(Some(Box::new(std::iter::empty())));
+        }
+        let page_rows = page_rows.max(1);
+        let predicate = sql::streams_within(Some(streams), interval);
+        let inner = sql::as_of(epoch, "stream, event_time, value, text", &predicate, values);
+        let order = if newest_first { "DESC" } else { "ASC" };
+        let sorted_ids = streams.windows(2).all(|w| w[0] < w[1]);
+        let (query, temp_order) = if streams.len() == 1 {
+            (
+                format!(
+                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
+                     ORDER BY event_time {order}"
+                ),
+                None,
+            )
+        } else if sorted_ids {
+            (
+                format!(
+                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
+                     ORDER BY stream ASC, event_time {order}"
+                ),
+                None,
+            )
+        } else if streams.len() <= 1024 {
+            let values_list = streams
+                .iter()
+                .enumerate()
+                .map(|(ord, s)| format!("({ord}, {})", s.0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "WITH q(ord, stream) AS (VALUES {values_list}), x AS ({inner}) \
+                     SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
+                     FROM x JOIN q ON x.stream = q.stream \
+                     ORDER BY q.ord, x.event_time {order}"
+                ),
+                None,
+            )
+        } else {
+            (
+                format!(
+                    "WITH x AS ({inner}) \
+                     SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
+                     FROM x JOIN requests q ON x.stream = q.stream \
+                     ORDER BY q.request, x.event_time {order}"
+                ),
+                Some(streams.to_vec()),
+            )
+        };
+
+        let conn = self.take_reader()?;
+        let interrupt = conn.interrupt_handle();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pool = Arc::clone(&self.pool);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<Result<Vec<Reading>>>(2);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let handle = std::thread::Builder::new()
+            .name("escapement-duck-stream".into())
+            .spawn(move || {
+                stream_worker(
+                    conn,
+                    pool,
+                    query,
+                    temp_order,
+                    page_rows,
+                    worker_cancelled,
+                    ready_tx,
+                    batch_tx,
+                );
+            })
+            .map_err(Error::backend)?;
+
+        // Wait until the worker opens its DuckDB transaction while we still
+        // hold `gate.read()`. DuckDB's MVCC snapshot then pins the `history`
+        // rows visible at `epoch` even if `prune` runs next, and releasing
+        // `gate` here keeps pruning from waiting on slow readers.
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Some(Box::new(DuckStream {
+                rx: Some(batch_rx),
+                interrupt,
+                cancelled,
+                handle: Some(handle),
+            }))),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(Error::Backend(
+                    "duckdb stream worker exited before starting".into(),
+                ))
+            }
+        }
+    }
+
     /// Searched from the requested end in windows that widen until each
     /// request has its rows or has covered its interval: a row group holds
     /// every stream, so only time prunes, and the newest reading of a stream
     /// would otherwise mean ranking every reading it has.
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
+    fn edges(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<Values>,
+    ) -> Result<Vec<EdgeRow>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
-                let bounded = bound_edges(conn, requests)?;
+                let bounded = bound_edges(conn, requests, values)?;
                 let requests = bounded.as_slice();
                 let mut pending: Vec<usize> = (0..requests.len())
                     .filter(|&i| requests[i].limit > 0 && !requests[i].interval.is_empty())
@@ -1166,7 +1316,7 @@ impl Store for DuckStore {
                         .iter()
                         .map(|&i| (i, window(&requests[i], width)))
                         .collect();
-                    let rows = edges_query(conn, epoch, &narrowed)?;
+                    let rows = edges_query(conn, epoch, &narrowed, values)?;
                     let mut got: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
                     for row in rows {
                         got.entry(row.request).or_default().push(row);
@@ -1197,12 +1347,13 @@ impl Store for DuckStore {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<Values>,
     ) -> Result<Vec<Extent>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
                 let predicate = sql::streams_within(streams, interval);
-                let inner = sql::as_of(epoch, "stream, event_time", &predicate);
+                let inner = sql::as_of(epoch, "stream, event_time", &predicate, values);
                 let query = format!(
                     "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), max(event_time) \
                  FROM ({inner}) x GROUP BY stream ORDER BY stream"
@@ -1547,5 +1698,142 @@ impl Store for DuckStore {
         tx.commit().map_err(Error::backend)?;
         self.retention.store(before, Ordering::Release);
         Ok(())
+    }
+}
+
+/// A single-scan DuckDB streaming read backed by a dedicated reader connection
+/// and a bounded channel. Dropping early interrupts DuckDB and joins the
+/// worker so the database file lock and connection pool are always cleaned up.
+struct DuckStream {
+    rx: Option<mpsc::Receiver<Result<Vec<Reading>>>>,
+    interrupt: Arc<InterruptHandle>,
+    cancelled: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Iterator for DuckStream {
+    type Item = Result<Vec<Reading>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.rx.as_ref()?.recv().ok();
+        if item.is_none() {
+            // Stream exhausted normally: drop the channel and join eagerly so
+            // the connection is already back in the pool.
+            self.rx.take();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        item
+    }
+}
+
+impl Drop for DuckStream {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.cancelled.store(true, Ordering::Release);
+            // Drop the receiver before interrupting so a worker blocked in
+            // `batch_tx.send` wakes immediately.
+            self.rx.take();
+            self.interrupt.interrupt();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Runs one DuckDB streaming query inside a read transaction and sends pages
+/// of `page_rows` readings over `batch_tx`. Signals `ready_tx` once the
+/// transaction's MVCC snapshot is active so the caller can drop `gate.read()`.
+#[allow(clippy::too_many_arguments)]
+fn stream_worker(
+    conn: Connection,
+    pool: Arc<Mutex<Vec<Connection>>>,
+    query: String,
+    temp_order: Option<Vec<StreamId>>,
+    page_rows: usize,
+    cancelled: Arc<AtomicBool>,
+    ready_tx: mpsc::SyncSender<Result<()>>,
+    batch_tx: mpsc::SyncSender<Result<Vec<Reading>>>,
+) {
+    if let Some(order) = temp_order
+        && let Err(e) = fill_requests(
+            &conn,
+            order
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.0, 0, 0, 0, false)),
+        )
+    {
+        let _ = ready_tx.send(Err(e));
+        return;
+    }
+    // DuckDB defers allocating a transaction's MVCC snapshot until the first
+    // table read inside the transaction. Reading the one-row `store_state`
+    // table before signalling `ready_tx` guarantees the snapshot is pinned
+    // while the caller still holds `gate.read()`, so a subsequent `prune`
+    // cannot hide `history` rows before the streaming query starts.
+    if let Err(e) = conn
+        .execute_batch("BEGIN TRANSACTION; SELECT 1 FROM store_state;")
+        .map_err(Error::backend)
+    {
+        let _ = ready_tx.send(Err(e));
+        return;
+    }
+    if ready_tx.send(Ok(())).is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+        return;
+    }
+
+    let outcome: Result<bool> = (|| {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut statement = conn.prepare(&query).map_err(Error::backend)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let stream = statement.stream_arrow([]).map_err(Error::backend)?;
+        let mut buf = Vec::with_capacity(page_rows);
+        for batch in stream {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let b = batch.map_err(Error::backend)?;
+            let stream_col = b.column(0).as_primitive::<UInt32Type>();
+            let time_col = b.column(1).as_primitive::<Int64Type>();
+            let value_col = b.column(2).as_primitive::<Float64Type>();
+            let text_col = b.column(3).as_string::<i32>();
+            for i in 0..b.num_rows() {
+                buf.push(Reading {
+                    stream: StreamId(stream_col.value(i)),
+                    time: time_col.value(i),
+                    value: value_at(value_col, text_col, i)?,
+                });
+            }
+            if buf.len() >= page_rows {
+                let page = std::mem::replace(&mut buf, Vec::with_capacity(page_rows));
+                if batch_tx.send(Ok(page)).is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(buf.is_empty() || batch_tx.send(Ok(buf)).is_ok())
+    })();
+
+    let clean = match outcome {
+        Ok(completed) => completed && !cancelled.load(Ordering::Acquire),
+        Err(e) => {
+            if !cancelled.load(Ordering::Acquire) {
+                let _ = batch_tx.send(Err(e));
+            }
+            false
+        }
+    };
+    // Only reuse connections that finished cleanly without interruption;
+    // dropping an interrupted connection rolls back and clears its state.
+    if clean && conn.execute_batch("ROLLBACK").is_ok() {
+        lock(&pool).push(conn);
     }
 }

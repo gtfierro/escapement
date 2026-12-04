@@ -354,7 +354,7 @@ pub fn stored(store: &dyn Store, epoch: Epoch, name: &str) -> Series {
         return Series::new();
     };
     store
-        .range(epoch, &[(id, Interval::ALL)])
+        .range(epoch, &[(id, Interval::ALL)], None)
         .expect("a range read")
         .into_iter()
         .map(|r| (r.time, r.value))

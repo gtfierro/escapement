@@ -71,7 +71,8 @@ impl Case {
         let all = [(StreamId(0), Interval::ALL), (StreamId(1), Interval::ALL)];
         for epoch in [p - 1, p] {
             assert!(
-                store.range(epoch, &all).unwrap() == self.reference.range(epoch, &all).unwrap(),
+                store.range(epoch, &all, None).unwrap()
+                    == self.reference.range(epoch, &all, None).unwrap(),
                 "{what}: the readings as of epoch {epoch} differ"
             );
         }
@@ -315,7 +316,7 @@ fn reads_during_corrections_of_compressed_chunks() {
                 while !done.load(std::sync::atomic::Ordering::Acquire) {
                     let p = store.published().unwrap();
                     let n = store
-                        .range(p, &[(StreamId(0), Interval::ALL)])
+                        .range(p, &[(StreamId(0), Interval::ALL)], None)
                         .unwrap()
                         .len();
                     reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

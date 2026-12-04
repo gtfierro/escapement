@@ -168,7 +168,7 @@ use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
     Edge, EdgeRow, Entry, EpochRecord, Extent, FeedKey, FeedRow, Module, Publication, Reading,
-    Request, RequestId, Sequence, StreamId, StreamInfo, Version,
+    ReadingPages, Request, RequestId, Sequence, StreamId, StreamInfo, Values, Version,
 };
 
 impl Store for Compressed {
@@ -184,19 +184,38 @@ impl Store for Compressed {
     fn stream_ids(&self, names: &[&str]) -> R<Vec<Option<StreamId>>> {
         self.0.pg().stream_ids(names)
     }
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> R<Vec<Reading>> {
-        self.0.pg().range(epoch, requests)
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> R<Vec<Reading>> {
+        self.0.pg().range(epoch, requests, values)
     }
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> R<Vec<EdgeRow>> {
-        self.0.pg().edges(epoch, requests)
+    fn stream_range(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<Values>,
+        page_rows: usize,
+    ) -> R<Option<ReadingPages>> {
+        self.0
+            .pg()
+            .stream_range(epoch, streams, interval, newest_first, values, page_rows)
+    }
+    fn edges(&self, epoch: Epoch, requests: &[Edge], values: Option<Values>) -> R<Vec<EdgeRow>> {
+        self.0.pg().edges(epoch, requests, values)
     }
     fn extent(
         &self,
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<Values>,
     ) -> R<Vec<Extent>> {
-        self.0.pg().extent(epoch, streams, interval)
+        self.0.pg().extent(epoch, streams, interval, values)
     }
     fn changed(&self, streams: &[StreamId], after: Epoch, through: Epoch) -> R<Vec<IntervalSet>> {
         self.0.pg().changed(streams, after, through)

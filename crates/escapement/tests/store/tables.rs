@@ -553,12 +553,12 @@ fn many_requests(store: &dyn Store) {
         .collect();
     for epoch in [1, 2] {
         assert_eq!(
-            store.range(epoch, &requests).unwrap(),
-            reference.range(epoch, &requests).unwrap()
+            store.range(epoch, &requests, None).unwrap(),
+            reference.range(epoch, &requests, None).unwrap()
         );
         assert_eq!(
-            store.edges(epoch, &edges).unwrap(),
-            reference.edges(epoch, &edges).unwrap()
+            store.edges(epoch, &edges, None).unwrap(),
+            reference.edges(epoch, &edges, None).unwrap()
         );
     }
 }
@@ -614,4 +614,120 @@ fn duckdb_json_is_linked_in() {
         )
         .unwrap();
     assert!(loaded);
+}
+
+#[test]
+fn duckdb_stream_range_survives_prune_and_early_drop() {
+    use escapement::series::{StreamInfo, StreamKind, Values};
+    use escapement::store::{DuckStore, Options};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.duckdb");
+    {
+        let store = DuckStore::open(&path, &Options::default()).unwrap();
+        let streams = [StreamInfo {
+            id: StreamId(0),
+            name: "s0".into(),
+            kind: StreamKind::Source,
+        }];
+        let ep1: Vec<Op> = (0..100)
+            .map(|t| Op::Put {
+                stream: StreamId(0),
+                time: t,
+                value: Value::Number(t as f64),
+            })
+            .collect();
+        apply_and_publish(&store, &streams, &ep1).unwrap();
+
+        let ep2: Vec<Op> = (0..100)
+            .map(|t| Op::Put {
+                stream: StreamId(0),
+                time: t,
+                value: Value::Number((t + 1000) as f64),
+            })
+            .collect();
+        apply_and_publish(&store, &[], &ep2).unwrap();
+
+        // Start a streaming read at epoch 1, then prune history up through
+        // epoch 2 before taking a single page. The read must neither block
+        // pruning nor lose epoch 1's rows.
+        let pages = store
+            .stream_range(
+                1,
+                &[StreamId(0)],
+                Interval::ALL,
+                false,
+                Some(Values::Number),
+                10,
+            )
+            .unwrap()
+            .expect("DuckStore supports stream_range");
+        store.prune(2).unwrap();
+        let rows: Vec<_> = pages.flat_map(|p| p.unwrap()).collect();
+        assert_eq!(rows.len(), 100);
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(r.time, i as i64);
+            assert_eq!(r.value, Value::Number(i as f64));
+        }
+
+        // Dropping a stream after one page must interrupt and join the worker
+        // so reopening the file immediately afterwards succeeds.
+        let mut partial = store
+            .stream_range(2, &[StreamId(0)], Interval::ALL, true, None, 5)
+            .unwrap()
+            .unwrap();
+        let first = partial.next().unwrap().unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(first[0].time, 99);
+        drop(partial);
+    }
+
+    let reopened = DuckStore::open(&path, &Options::default()).unwrap();
+    assert_eq!(reopened.published().unwrap(), 2);
+}
+
+#[test]
+fn duckdb_stream_range_many_unsorted_streams() {
+    use escapement::series::{StreamInfo, StreamKind, Values};
+
+    let fixture = Duck::new();
+    let store = fixture.store();
+    let n = 1030u32;
+    let streams: Vec<StreamInfo> = (0..n)
+        .map(|i| StreamInfo {
+            id: StreamId(i),
+            name: format!("s{i:04}"),
+            kind: StreamKind::Source,
+        })
+        .collect();
+    let mut ops = Vec::with_capacity(n as usize * 2);
+    for i in 0..n {
+        ops.push(Op::Put {
+            stream: StreamId(i),
+            time: 10,
+            value: Value::Number(i as f64),
+        });
+        ops.push(Op::Put {
+            stream: StreamId(i),
+            time: 20,
+            value: Value::text(format!("t{i}")),
+        });
+    }
+    apply_and_publish(store, &streams, &ops).unwrap();
+
+    // Reverse id order with > 1024 streams exercises the temp.requests join.
+    let reversed: Vec<StreamId> = (0..n).rev().map(StreamId).collect();
+    let rows: Vec<_> = store
+        .stream_range(1, &reversed, Interval::ALL, true, Some(Values::Text), 64)
+        .unwrap()
+        .expect("DuckStore supports stream_range")
+        .flat_map(|p| p.unwrap())
+        .collect();
+    assert_eq!(rows.len(), n as usize);
+    for (idx, r) in rows.iter().enumerate() {
+        let expected_id = n - 1 - idx as u32;
+        assert_eq!(r.stream, StreamId(expected_id));
+        assert_eq!(r.time, 20);
+        assert_eq!(r.value, Value::text(format!("t{expected_id}")));
+    }
 }

@@ -10,7 +10,7 @@ use crate::series::log::{
     Catalog, Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence,
 };
 use crate::series::maintenance::{RecordChanges, Records};
-use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind};
+use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind, Values};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Up to this many touched keys, [`Store::changed`] returns them exactly.
@@ -167,6 +167,9 @@ impl<'a> Publication<'a> {
     }
 }
 
+/// A lazy sequence of reading pages read from storage.
+pub type ReadingPages = Box<dyn Iterator<Item = Result<Vec<Reading>>> + Send>;
+
 /// Published readings and their versions, in a database or in memory.
 ///
 /// Every read is as of an epoch between the retention point and the
@@ -187,23 +190,56 @@ pub trait Store: Send + Sync {
     /// The id of each named stream, or `None` for a name not in the store.
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>>;
 
-    /// The readings of each stream in its intervals, as of `epoch`, ordered
-    /// by `(stream, time)`. A reading several requests cover appears once.
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>>;
+    /// The readings of each stream in its intervals matching `values`, as of
+    /// `epoch`, ordered by `(stream, time)`. A reading several requests cover
+    /// appears once.
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>>;
+
+    /// Streams every reading of `streams` in `interval` matching `values`, as
+    /// of `epoch`, in the order `streams` lists them and by `time` (or `time`
+    /// descending when `newest_first`), yielding pages of roughly `page_rows`
+    /// rows.
+    ///
+    /// `streams` must hold distinct ids. Returns `Ok(None)` when the backend
+    /// prefers paged [`Store::range`] / [`Store::edges`] calls instead of a
+    /// single streaming scan.
+    fn stream_range(
+        &self,
+        _epoch: Epoch,
+        _streams: &[StreamId],
+        _interval: Interval,
+        _newest_first: bool,
+        _values: Option<Values>,
+        _page_rows: usize,
+    ) -> Result<Option<ReadingPages>> {
+        Ok(None)
+    }
 
     /// For each request, the first or last `limit` readings of its stream in
-    /// its interval, as of `epoch`, ordered by `request` then from the
-    /// requested end. A request with no readings has no rows.
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>>;
+    /// its interval matching `values`, as of `epoch`, ordered by `request`
+    /// then from the requested end. A request with no matching readings has
+    /// no rows.
+    fn edges(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<Values>,
+    ) -> Result<Vec<EdgeRow>>;
 
-    /// For each stream with a reading in `interval` as of `epoch`: the
-    /// count, and the first and last time, ordered by `stream`. With no
-    /// streams named, every stream.
+    /// For each stream with a reading in `interval` matching `values` as of
+    /// `epoch`: the count, and the first and last time, ordered by `stream`.
+    /// With no streams named, every stream.
     fn extent(
         &self,
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<Values>,
     ) -> Result<Vec<Extent>>;
 
     /// For each stream, a set of times that holds every key whose value

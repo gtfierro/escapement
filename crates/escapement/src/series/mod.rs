@@ -40,8 +40,8 @@ pub use maintenance::{
     intervals_from_text, intervals_json, intervals_text,
 };
 pub use store::{
-    CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, Store, by_stream,
+    CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, ReadingPages, Store, by_stream,
     changed_from_touched, check_feed, check_plan, check_plan_read, check_plan_versions,
     check_prune, check_publish, check_read, check_versions, plan_streams,
 };
-pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
+pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};

@@ -29,7 +29,7 @@ use escapement::series::{
 };
 use escapement::series::{Changes, Op};
 use escapement::series::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
-use escapement::series::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value};
+use escapement::series::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};
 use escapement::series::{Record, RecordChanges, RecordError};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
@@ -423,9 +423,13 @@ fn streams_probed() -> impl Strategy<Value = Vec<StreamId>> {
 #[derive(Clone, Debug)]
 enum Probe {
     Range(Vec<(StreamId, Interval)>),
+    FilteredRange(Vec<(StreamId, Interval)>, Values),
+    StreamRange(Vec<StreamId>, Interval, bool, Option<Values>, usize),
     Edges(Vec<Edge>),
+    FilteredEdges(Vec<Edge>, Values),
     Latest(Vec<LatestRequest>),
     Extent(Option<Vec<StreamId>>, Interval),
+    FilteredExtent(Option<Vec<StreamId>>, Interval, Values),
     /// Epochs are reduced modulo the epoch read, plus one.
     Changed(Vec<StreamId>, u64),
     Versions(Option<Vec<StreamId>>, Interval, Option<u64>),
@@ -436,14 +440,27 @@ enum Probe {
 
 fn probe() -> impl Strategy<Value = Probe> {
     let stream = (0..PROBED).prop_map(StreamId);
-    let edge = (stream.clone(), interval(), 0u64..4, any::<bool>()).prop_map(
-        |(stream, interval, limit, newest)| Edge {
-            stream,
-            interval,
-            limit,
-            end: if newest { End::Newest } else { End::Oldest },
-        },
-    );
+    let values_kind = prop_oneof![Just(Values::Number), Just(Values::Text)];
+    let distinct_streams = prop::collection::vec(0..PROBED, 0..=PROBED as usize).prop_map(|v| {
+        let mut seen = Vec::new();
+        for s in v {
+            let id = StreamId(s);
+            if !seen.contains(&id) {
+                seen.push(id);
+            }
+        }
+        seen
+    });
+    let edge = || {
+        (stream.clone(), interval(), 0u64..4, any::<bool>()).prop_map(
+            |(stream, interval, limit, newest)| Edge {
+                stream,
+                interval,
+                limit,
+                end: if newest { End::Newest } else { End::Oldest },
+            },
+        )
+    };
     let latest = (
         stream.clone(),
         time(),
@@ -458,9 +475,26 @@ fn probe() -> impl Strategy<Value = Probe> {
         });
     prop_oneof![
         prop::collection::vec((stream.clone(), interval()), 0..4).prop_map(Probe::Range),
-        prop::collection::vec(edge, 0..4).prop_map(Probe::Edges),
+        (
+            prop::collection::vec((stream.clone(), interval()), 0..4),
+            values_kind.clone(),
+        )
+            .prop_map(|(r, v)| Probe::FilteredRange(r, v)),
+        (
+            distinct_streams,
+            interval(),
+            any::<bool>(),
+            prop::option::of(values_kind.clone()),
+            1usize..4,
+        )
+            .prop_map(|(s, i, n, v, p)| Probe::StreamRange(s, i, n, v, p)),
+        prop::collection::vec(edge(), 0..4).prop_map(Probe::Edges),
+        (prop::collection::vec(edge(), 0..4), values_kind.clone())
+            .prop_map(|(e, v)| Probe::FilteredEdges(e, v)),
         prop::collection::vec(latest, 0..4).prop_map(Probe::Latest),
         (prop::option::of(streams_probed()), interval()).prop_map(|(s, i)| Probe::Extent(s, i)),
+        (prop::option::of(streams_probed()), interval(), values_kind)
+            .prop_map(|(s, i, v)| Probe::FilteredExtent(s, i, v)),
         (streams_probed(), any::<u64>()).prop_map(|(s, a)| Probe::Changed(s, a)),
         (
             prop::option::of(streams_probed()),
@@ -578,11 +612,58 @@ fn run_view(store: &dyn Store, view: &View, probe: &Probe, epoch: Epoch) -> Chec
     let pick = |x: u64| x % (epoch + 1);
     let result = match probe {
         Probe::Range(requests) => view::range(store, view, requests).map(Outcome::Readings),
+        Probe::FilteredRange(requests, values) => store
+            .range(epoch, requests, Some(*values))
+            .map(Outcome::Readings),
+        Probe::StreamRange(streams, interval, newest_first, values, page_rows) => store
+            .stream_range(
+                epoch,
+                streams,
+                *interval,
+                *newest_first,
+                *values,
+                *page_rows,
+            )
+            .and_then(|streamed| match streamed {
+                Some(pages) => {
+                    let mut out = Vec::new();
+                    for page in pages {
+                        out.extend(page?);
+                    }
+                    Ok(out)
+                }
+                None => {
+                    let reqs: Vec<(StreamId, Interval)> =
+                        streams.iter().map(|&s| (s, *interval)).collect();
+                    let found = store.range(epoch, &reqs, *values)?;
+                    let mut by_stream: BTreeMap<StreamId, Vec<Reading>> = BTreeMap::new();
+                    for r in found {
+                        by_stream.entry(r.stream).or_default().push(r);
+                    }
+                    let mut out = Vec::new();
+                    for s in streams {
+                        if let Some(mut rows) = by_stream.remove(s) {
+                            if *newest_first {
+                                rows.reverse();
+                            }
+                            out.extend(rows);
+                        }
+                    }
+                    Ok(out)
+                }
+            })
+            .map(Outcome::Readings),
         Probe::Edges(requests) => view::edges(store, view, requests).map(Outcome::Edges),
+        Probe::FilteredEdges(requests, values) => store
+            .edges(epoch, requests, Some(*values))
+            .map(Outcome::Edges),
         Probe::Latest(requests) => view::latest(store, view, requests).map(Outcome::Edges),
         Probe::Extent(streams, interval) => {
             view::extent(store, view, streams.as_deref(), *interval).map(Outcome::Extents)
         }
+        Probe::FilteredExtent(streams, interval, values) => store
+            .extent(epoch, streams.as_deref(), *interval, Some(*values))
+            .map(Outcome::Extents),
         Probe::Changed(streams, after) => {
             if view.changes.is_some() {
                 view::changed(store, view, streams, pick(*after).min(view.epoch))
@@ -1257,7 +1338,17 @@ pub fn view_equals_the_next_epoch(fresh: &Fresh) {
             }
             let readable: Vec<Probe> = probes
                 .into_iter()
-                .filter(|p| !matches!(p, Probe::Versions(..) | Probe::Feed(..)))
+                .filter(|p| {
+                    !matches!(
+                        p,
+                        Probe::Versions(..)
+                            | Probe::Feed(..)
+                            | Probe::FilteredRange(..)
+                            | Probe::StreamRange(..)
+                            | Probe::FilteredEdges(..)
+                            | Probe::FilteredExtent(..)
+                    )
+                })
                 .chain([everything()])
                 .collect();
             let view = View::building(&changes);

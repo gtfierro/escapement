@@ -179,3 +179,28 @@ impl From<&str> for Value {
         Self::Text(s.to_owned())
     }
 }
+
+/// Which readings a read returns, by the kind of value they hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Values {
+    /// Only the readings that are numbers.
+    Number,
+    /// Only the readings that are text.
+    Text,
+}
+
+impl Values {
+    /// Whether a read for these values returns `value`.
+    pub fn keeps(self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (Self::Number, Value::Number(_)) | (Self::Text, Value::Text(_))
+        )
+    }
+
+    /// Whether a read with the filter `values` returns `value`: with no
+    /// filter, every value is returned.
+    pub fn admit(values: Option<Self>, value: &Value) -> bool {
+        values.is_none_or(|v| v.keeps(value))
+    }
+}

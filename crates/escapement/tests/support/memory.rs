@@ -6,9 +6,9 @@ use escapement::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use escapement::series::{
     Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Key, Module, PlanHistory,
     Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, Value, changed_from_touched, check_append, check_feed, check_plan,
-    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
-    check_through, check_versions, epoch_of,
+    StreamId, StreamInfo, Value, Values, changed_from_touched, check_append, check_feed,
+    check_plan, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
+    check_records, check_through, check_versions, epoch_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -163,22 +163,40 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
         let inner = self.checked(epoch)?;
         let mut rows: BTreeMap<Key, Value> = BTreeMap::new();
         for &(stream, interval) in requests {
-            for r in inner.readings(epoch, stream, interval) {
+            for r in inner
+                .readings(epoch, stream, interval)
+                .into_iter()
+                .filter(|r| Values::admit(values, &r.value))
+            {
                 rows.insert(r.key(), r.value);
             }
         }
         Ok(rows.into_iter().map(|(k, v)| Reading::new(k, v)).collect())
     }
 
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
+    fn edges(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<Values>,
+    ) -> Result<Vec<EdgeRow>> {
         let inner = self.checked(epoch)?;
         let mut rows = Vec::new();
         for (i, edge) in requests.iter().enumerate() {
-            let mut found = inner.readings(epoch, edge.stream, edge.interval);
+            let mut found: Vec<Reading> = inner
+                .readings(epoch, edge.stream, edge.interval)
+                .into_iter()
+                .filter(|r| Values::admit(values, &r.value))
+                .collect();
             if edge.end == End::Newest {
                 found.reverse();
             }
@@ -199,6 +217,7 @@ impl Store for MemoryStore {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<Values>,
     ) -> Result<Vec<Extent>> {
         let inner = self.checked(epoch)?;
         let streams: BTreeSet<StreamId> = match streams {
@@ -208,7 +227,11 @@ impl Store for MemoryStore {
         Ok(streams
             .into_iter()
             .filter_map(|stream| {
-                let found = inner.readings(epoch, stream, interval);
+                let found: Vec<Reading> = inner
+                    .readings(epoch, stream, interval)
+                    .into_iter()
+                    .filter(|r| Values::admit(values, &r.value))
+                    .collect();
                 Some(Extent {
                     stream,
                     count: found.len() as u64,

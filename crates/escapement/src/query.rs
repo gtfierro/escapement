@@ -11,6 +11,7 @@
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{Freshness, InstanceId, Plan};
+pub use crate::series::Values;
 use crate::series::batch::Reading;
 use crate::series::{
     Edge, End, Epoch, FeedKey, PlanHistory, RecordError, Records, Store, StreamId, StreamKind,
@@ -56,31 +57,6 @@ impl Range {
             self.start.unwrap_or(UNBOUNDED_START),
             self.end.unwrap_or(UNBOUNDED_END),
         )
-    }
-}
-
-/// Which readings a read returns, by the kind of value they hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Values {
-    /// Only the readings that are numbers.
-    Number,
-    /// Only the readings that are text.
-    Text,
-}
-
-impl Values {
-    /// Whether a read for these values returns `value`.
-    pub fn keeps(self, value: &Value) -> bool {
-        matches!(
-            (self, value),
-            (Self::Number, Value::Number(_)) | (Self::Text, Value::Text(_))
-        )
-    }
-
-    /// Whether a read with the filter `values` returns `value`: with no
-    /// filter, every value is returned.
-    fn admit(values: Option<Self>, value: &Value) -> bool {
-        values.is_none_or(|v| v.keeps(value))
     }
 }
 
@@ -383,9 +359,7 @@ impl Snapshot {
             Some(limit) => {
                 self.edges_pages(&streams, interval, limit, read.newest_first, read.values)
             }
-            None => {
-                Box::new(self.range_pages(&streams, interval, read.newest_first, read.values)?)
-            }
+            None => self.range_pages(&streams, interval, read.newest_first, read.values)?,
         };
         Ok(self.batches(readings_schema(), &streams, pages, lease))
     }
@@ -398,7 +372,7 @@ impl Snapshot {
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         let found = self
             .store
-            .extent(self.epoch, Some(&ids), range.interval())?;
+            .extent(self.epoch, Some(&ids), range.interval(), None)?;
         let names: BTreeMap<StreamId, &str> =
             streams.iter().map(|(n, id)| (*id, n.as_str())).collect();
         let mut out: Vec<Extent> = found
@@ -640,13 +614,8 @@ impl Snapshot {
     }
 
     /// With a limit: each stream's first or last readings, as many streams
-    /// to a call as fit in a batch.
-    ///
-    /// The grouped call asks for `limit` readings of each stream. With a
-    /// `values` filter some of them may be of the other kind, so a stream
-    /// that filled its share and kept fewer than `limit` goes on alone from
-    /// past the last reading the call returned, in [`EdgePages`]. Without a
-    /// filter every reading is kept, and that never happens.
+    /// to a call as fit in a batch. `values` is pushed into storage, so a
+    /// grouped call already returns every matching reading up to `limit`.
     fn edges_pages(
         &self,
         streams: &[(String, StreamId)],
@@ -699,49 +668,45 @@ impl Snapshot {
         Box::new(groups.into_iter().map(move |group| {
             let requests: Vec<Edge> = group.iter().map(|(_, stream)| edge(*stream)).collect();
             let mut found: Vec<Vec<Reading>> = vec![Vec::new(); group.len()];
-            for r in store.edges(epoch, &requests)? {
+            for r in store.edges(epoch, &requests, values)? {
                 found[r.request as usize].push(r.reading);
             }
             let mut rows = Vec::new();
-            for ((&(index, _), &request), readings) in group.iter().zip(&requests).zip(found) {
-                let mut rest = EdgePages::new(
-                    store.clone(),
-                    epoch,
-                    index,
-                    request,
-                    page_size as u64,
-                    values,
-                );
-                rows.extend(rest.keep(readings, request.limit));
-                for page in rest {
-                    rows.extend(page?);
-                }
+            for (&(index, _), readings) in group.iter().zip(found) {
+                rows.extend(readings.into_iter().map(|r| Row {
+                    stream: index as i32,
+                    time: r.time,
+                    value: r.value,
+                    extra: Extra::None,
+                }));
             }
             Ok(rows)
         }))
     }
 
-    /// With no limit: every reading. The extents of the streams plan the
-    /// calls: streams together while their readings fit in a batch, and a
-    /// larger streams are paged by the last time returned.
+    /// With no limit: every reading matching `values`.
     ///
-    /// The extents count readings of both kinds, so with a `values` filter
-    /// they over-count what is kept. That only makes the calls smaller than
-    /// a batch; the filter itself is applied to every row the store returns.
+    /// First queries exact per-stream extents (with `values` pushed to SQL),
+    /// so streams with no readings of the requested kind are skipped before
+    /// any data scan. Small reads that fit in one batch use a single
+    /// [`Store::range`] call. Larger reads are grouped to bound sort memory
+    /// and use [`Store::stream_range`] when the backend supports single-scan
+    /// streaming, falling back to paged [`Store::range`] / [`EdgePages`]
+    /// calls otherwise.
     fn range_pages(
         &self,
         streams: &[(String, StreamId)],
         interval: Interval,
         newest_first: bool,
         values: Option<Values>,
-    ) -> Result<impl Iterator<Item = Result<Vec<Row>>> + Send + use<>> {
+    ) -> Result<Pages> {
         let (store, epoch) = (self.store.clone(), self.epoch);
         let batch_rows = self.batch_rows.max(1) as u64;
         let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
         let found = if ids.is_empty() || interval.is_empty() {
             Vec::new()
         } else {
-            store.extent(epoch, Some(&ids), interval)?
+            store.extent(epoch, Some(&ids), interval, values)?
         };
         let extents: BTreeMap<StreamId, (u64, Interval)> = found
             .into_iter()
@@ -750,91 +715,189 @@ impl Snapshot {
                 (e.stream, (e.count, hull))
             })
             .collect();
-        // Each call: (index, stream, interval) pieces in the order rows
-        // are returned.
-        enum Page {
-            Range(Vec<(usize, StreamId, Interval)>),
-            Stream(usize, Edge),
+        let present: Vec<(usize, StreamId, u64, Interval)> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(k, id)| {
+                let &(count, hull) = extents.get(id)?;
+                Some((k, *id, count, hull))
+            })
+            .collect();
+        if present.is_empty() {
+            return Ok(Box::new(std::iter::empty()));
         }
-        let mut calls = Vec::new();
-        let mut call: Vec<(usize, StreamId, Interval)> = Vec::new();
-        let mut held = 0;
-        for (k, id) in ids.iter().enumerate() {
-            let Some(&(count, hull)) = extents.get(id) else {
-                continue;
-            };
-            if held > 0 && held + count > batch_rows {
-                calls.push(Page::Range(std::mem::take(&mut call)));
+        let total = present
+            .iter()
+            .fold(0u64, |acc, &(_, _, count, _)| acc.saturating_add(count));
+        if total <= batch_rows {
+            let call: Vec<(usize, StreamId, Interval)> =
+                present.into_iter().map(|(k, s, _, h)| (k, s, h)).collect();
+            return Ok(range_call(store, epoch, call, newest_first, values));
+        }
+
+        // Bound each streaming scan to ~64 batches (4M rows at default
+        // batch_rows) so multi-stream reads avoid giant sorts while a single
+        // huge stream still completes in one scan.
+        let group_limit = batch_rows.saturating_mul(64);
+        let mut groups: Vec<Vec<(usize, StreamId, u64, Interval)>> = Vec::new();
+        let mut current: Vec<(usize, StreamId, u64, Interval)> = Vec::new();
+        let mut held = 0u64;
+        for item in present {
+            let count = item.2;
+            if held > 0 && held.saturating_add(count) > group_limit {
+                groups.push(std::mem::take(&mut current));
                 held = 0;
             }
-            if count <= batch_rows {
-                call.push((k, *id, hull));
-                held += count;
-                continue;
-            }
-            calls.push(Page::Stream(
-                k,
-                Edge {
-                    stream: *id,
-                    interval: hull,
-                    end: if newest_first {
-                        End::Newest
-                    } else {
-                        End::Oldest
-                    },
-                    limit: count,
-                },
-            ));
+            current.push(item);
+            held = held.saturating_add(count);
         }
-        if !call.is_empty() {
-            calls.push(Page::Range(call));
+        if !current.is_empty() {
+            groups.push(current);
         }
-        Ok(calls.into_iter().flat_map(move |page| -> Pages {
-            let call = match page {
-                Page::Range(call) => call,
-                Page::Stream(index, edge) => {
-                    return Box::new(EdgePages::new(
+
+        Ok(Box::new(groups.into_iter().flat_map(
+            move |group| -> Pages {
+                let stream_ids: Vec<StreamId> = group.iter().map(|&(_, s, _, _)| s).collect();
+                // Every stream's hull lies inside the query `interval`, so their
+                // combined hull selects the exact readings of every stream in the
+                // group within `interval`.
+                let hull = group
+                    .iter()
+                    .map(|&(_, _, _, h)| h)
+                    .reduce(|a, b| a.hull(&b))
+                    .expect("non-empty group");
+                match store.stream_range(
+                    epoch,
+                    &stream_ids,
+                    hull,
+                    newest_first,
+                    values,
+                    batch_rows as usize,
+                ) {
+                    Ok(Some(pages)) => {
+                        let index: BTreeMap<StreamId, i32> =
+                            group.iter().map(|&(k, s, _, _)| (s, k as i32)).collect();
+                        Box::new(pages.map(move |page| {
+                            let readings = page?;
+                            Ok(readings
+                                .into_iter()
+                                .map(|r| Row {
+                                    stream: index[&r.stream],
+                                    time: r.time,
+                                    value: r.value,
+                                    extra: Extra::None,
+                                })
+                                .collect())
+                        }))
+                    }
+                    Ok(None) => paged_range_group(
                         store.clone(),
                         epoch,
-                        index,
-                        edge,
+                        group,
                         batch_rows,
+                        newest_first,
                         values,
-                    ));
+                    ),
+                    Err(e) => Box::new(std::iter::once(Err(e.into()))),
                 }
-            };
-            let store = store.clone();
-            Box::new(std::iter::once_with(move || {
-                let requests: Vec<(StreamId, Interval)> =
-                    call.iter().map(|(_, s, i)| (*s, *i)).collect();
-                let found = store.range(epoch, &requests)?;
-                let mut by_stream: BTreeMap<StreamId, Vec<Row>> = BTreeMap::new();
-                let index: BTreeMap<StreamId, usize> =
-                    call.iter().map(|(k, s, _)| (*s, *k)).collect();
-                for r in found
-                    .into_iter()
-                    .filter(|r| Values::admit(values, &r.value))
-                {
-                    by_stream.entry(r.stream).or_default().push(Row {
-                        stream: index[&r.stream] as i32,
-                        time: r.time,
-                        value: r.value,
-                        extra: Extra::None,
-                    });
-                }
-                let mut rows = Vec::new();
-                for (_, s, _) in &call {
-                    if let Some(mut found) = by_stream.remove(s) {
-                        if newest_first {
-                            found.reverse();
-                        }
-                        rows.extend(found);
-                    }
-                }
-                Ok(rows)
-            }))
-        }))
+            },
+        )))
     }
+}
+
+/// Reads `call` with one [`Store::range`] query and emits rows in `call`'s
+/// stream order, reversing each stream when `newest_first`.
+fn range_call(
+    store: Arc<dyn Store>,
+    epoch: Epoch,
+    call: Vec<(usize, StreamId, Interval)>,
+    newest_first: bool,
+    values: Option<Values>,
+) -> Pages {
+    Box::new(std::iter::once_with(move || {
+        let requests: Vec<(StreamId, Interval)> = call.iter().map(|(_, s, i)| (*s, *i)).collect();
+        let found = store.range(epoch, &requests, values)?;
+        let mut by_stream: BTreeMap<StreamId, Vec<Row>> = BTreeMap::new();
+        let index: BTreeMap<StreamId, usize> = call.iter().map(|(k, s, _)| (*s, *k)).collect();
+        for r in found {
+            by_stream.entry(r.stream).or_default().push(Row {
+                stream: index[&r.stream] as i32,
+                time: r.time,
+                value: r.value,
+                extra: Extra::None,
+            });
+        }
+        let mut rows = Vec::new();
+        for (_, s, _) in &call {
+            if let Some(mut found) = by_stream.remove(s) {
+                if newest_first {
+                    found.reverse();
+                }
+                rows.extend(found);
+            }
+        }
+        Ok(rows)
+    }))
+}
+
+/// Fallback planner when a backend does not implement [`Store::stream_range`]:
+/// packs small streams into [`Store::range`] calls up to `batch_rows` and
+/// pages larger streams with [`EdgePages`].
+fn paged_range_group(
+    store: Arc<dyn Store>,
+    epoch: Epoch,
+    group: Vec<(usize, StreamId, u64, Interval)>,
+    batch_rows: u64,
+    newest_first: bool,
+    values: Option<Values>,
+) -> Pages {
+    enum Page {
+        Range(Vec<(usize, StreamId, Interval)>),
+        Stream(usize, Edge),
+    }
+    let mut calls = Vec::new();
+    let mut call: Vec<(usize, StreamId, Interval)> = Vec::new();
+    let mut held = 0u64;
+    for (k, id, count, hull) in group {
+        if held > 0 && held + count > batch_rows {
+            calls.push(Page::Range(std::mem::take(&mut call)));
+            held = 0;
+        }
+        if count <= batch_rows {
+            call.push((k, id, hull));
+            held += count;
+            continue;
+        }
+        calls.push(Page::Stream(
+            k,
+            Edge {
+                stream: id,
+                interval: hull,
+                end: if newest_first {
+                    End::Newest
+                } else {
+                    End::Oldest
+                },
+                limit: count,
+            },
+        ));
+    }
+    if !call.is_empty() {
+        calls.push(Page::Range(call));
+    }
+    Box::new(calls.into_iter().flat_map(move |page| -> Pages {
+        match page {
+            Page::Range(call) => range_call(store.clone(), epoch, call, newest_first, values),
+            Page::Stream(index, edge) => Box::new(EdgePages::new(
+                store.clone(),
+                epoch,
+                index,
+                edge,
+                batch_rows,
+                values,
+            )),
+        }
+    }))
 }
 
 /// The pages of [`Snapshot::changes`]: the epochs `(after, through]` in
@@ -950,18 +1013,10 @@ impl Iterator for Feed {
     }
 }
 
-/// One stream's first or last readings, read a page at a time by the time
-/// of the last reading each call returned, keeping the readings `values`
-/// admits. `edge.limit` counts the readings still to keep, and `edge.interval`
-/// the times not yet read.
-///
-/// The store cannot filter by kind, so with a filter a call cannot know how
-/// many of the readings it asks for it will keep. Its first call asks for
-/// what is left to keep, and each later one for twice the last, up to a
-/// page: a stream dense in the kind asked for is read about as far as the
-/// limit, and one sparse in it costs a logarithmic number of calls before
-/// each call reads a full page. Without a filter every reading is kept, so
-/// each call asks for what is left, up to a page.
+/// One stream's first or last readings matching `values`, read a page at a
+/// time by the time of the last reading each call returned. `edge.limit`
+/// counts the readings still to read, and `edge.interval` the times not yet
+/// read.
 struct EdgePages {
     store: Arc<dyn Store>,
     epoch: Epoch,
@@ -969,8 +1024,6 @@ struct EdgePages {
     edge: Edge,
     page: u64,
     values: Option<Values>,
-    /// What the last call asked for.
-    asked: u64,
 }
 
 impl EdgePages {
@@ -989,16 +1042,14 @@ impl EdgePages {
             edge,
             page,
             values,
-            asked: 0,
         }
     }
 
     /// Takes the readings a call asking for `asked` returned, in the order
-    /// read: moves the interval past the last of them, and keeps those
-    /// `values` admits, up to the limit. A call that returned fewer than it
-    /// asked for has read every reading left, which ends the stream.
+    /// read: moves the interval past the last of them and decrements the
+    /// remaining limit. A call that returned fewer than it asked for has read
+    /// every matching reading left, which ends the stream.
     fn keep(&mut self, readings: Vec<Reading>, asked: u64) -> Vec<Row> {
-        self.asked = asked;
         let read = readings.len() as u64;
         if let Some(last) = readings.last() {
             match self.edge.end {
@@ -1008,7 +1059,6 @@ impl EdgePages {
         }
         let kept: Vec<Row> = readings
             .into_iter()
-            .filter(|r| Values::admit(self.values, &r.value))
             .take(self.edge.limit as usize)
             .map(|r| Row {
                 stream: self.index,
@@ -1033,16 +1083,12 @@ impl Iterator for EdgePages {
         if self.edge.limit == 0 || self.edge.interval.is_empty() {
             return None;
         }
-        let ask = match self.values {
-            None => self.edge.limit,
-            Some(_) => self.edge.limit.max(self.asked.saturating_mul(2)),
-        }
-        .min(self.page);
+        let ask = self.edge.limit.min(self.page);
         let page = Edge {
             limit: ask,
             ..self.edge
         };
-        let found = self.store.edges(self.epoch, &[page]);
+        let found = self.store.edges(self.epoch, &[page], self.values);
         match found {
             Ok(rows) => Some(Ok(
                 self.keep(rows.into_iter().map(|r| r.reading).collect(), ask)

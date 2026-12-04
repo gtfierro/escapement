@@ -380,23 +380,42 @@ impl Store for Counting<'_> {
         &self,
         epoch: u64,
         requests: &[(StreamId, Interval)],
+        values: Option<escapement::series::Values>,
     ) -> R<Vec<escapement::series::Reading>> {
-        self.count("range", || self.inner.range(epoch, requests))
+        self.count("range", || self.inner.range(epoch, requests, values))
+    }
+    fn stream_range(
+        &self,
+        epoch: u64,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<escapement::series::Values>,
+        page_rows: usize,
+    ) -> R<Option<escapement::series::ReadingPages>> {
+        self.count("stream_range", || {
+            self.inner
+                .stream_range(epoch, streams, interval, newest_first, values, page_rows)
+        })
     }
     fn edges(
         &self,
         epoch: u64,
         requests: &[escapement::series::Edge],
+        values: Option<escapement::series::Values>,
     ) -> R<Vec<escapement::series::EdgeRow>> {
-        self.count("edges", || self.inner.edges(epoch, requests))
+        self.count("edges", || self.inner.edges(epoch, requests, values))
     }
     fn extent(
         &self,
         epoch: u64,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<escapement::series::Values>,
     ) -> R<Vec<escapement::series::Extent>> {
-        self.count("extent", || self.inner.extent(epoch, streams, interval))
+        self.count("extent", || {
+            self.inner.extent(epoch, streams, interval, values)
+        })
     }
     fn changed(&self, streams: &[StreamId], after: u64, through: u64) -> R<Vec<IntervalSet>> {
         self.count("changed", || self.inner.changed(streams, after, through))
@@ -556,11 +575,11 @@ fn range_plans(bench: &mut Bench, label: &str, span: Interval) -> Result<()> {
     let (mut one, mut each) = (Vec::new(), Vec::new());
     for k in 0..=20 {
         let started = Instant::now();
-        std::hint::black_box(bench.store.range(n, &requests)?);
+        std::hint::black_box(bench.store.range(n, &requests, None)?);
         let a = started.elapsed();
         let started = Instant::now();
         for r in &requests {
-            std::hint::black_box(bench.store.range(n, std::slice::from_ref(r))?);
+            std::hint::black_box(bench.store.range(n, std::slice::from_ref(r), None)?);
         }
         if k > 0 {
             one.push(a);

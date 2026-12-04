@@ -7,7 +7,7 @@
 //! literal in either dialect, and neither end is a valid reading time.
 
 use crate::geometry::{Interval, IntervalSet, UNBOUNDED_END, UNBOUNDED_START};
-use crate::series::{Edge, Epoch, FeedKey, Key, StreamId, by_stream};
+use crate::series::{Edge, Epoch, FeedKey, Key, StreamId, Values, by_stream};
 use std::collections::BTreeMap;
 
 /// Beyond this many intervals a selection is no longer written as one
@@ -134,15 +134,28 @@ pub fn select(merged: &BTreeMap<StreamId, IntervalSet>) -> Selection {
     }
 }
 
-/// The readings selected by `predicate`, as of `epoch`: the current rows
-/// written by then, and the ended rows current then. A key appears once.
-/// Both halves are always read: a later epoch may publish while the query
-/// runs, and the rows it replaces are then only in `history`.
-pub fn as_of(epoch: Epoch, columns: &str, predicate: &str) -> String {
+/// The SQL conjunct restricting readings to `values`, or empty for all kinds.
+/// Pushed into both `readings` and `history` so DuckDB can prune row groups
+/// whose other-kind column is all NULL and PostgreSQL skips non-matching rows
+/// before `LIMIT`.
+pub fn value_clause(values: Option<Values>) -> &'static str {
+    match values {
+        None => "",
+        Some(Values::Number) => " AND value IS NOT NULL",
+        Some(Values::Text) => " AND text IS NOT NULL",
+    }
+}
+
+/// The readings selected by `predicate` and `values`, as of `epoch`: the
+/// current rows written by then, and the ended rows current then. A key
+/// appears once. Both halves are always read: a later epoch may publish while
+/// the query runs, and the rows it replaces are then only in `history`.
+pub fn as_of(epoch: Epoch, columns: &str, predicate: &str, values: Option<Values>) -> String {
+    let filter = value_clause(values);
     format!(
-        "SELECT {columns} FROM readings WHERE ({predicate}) AND since <= {epoch} \
+        "SELECT {columns} FROM readings WHERE ({predicate}){filter} AND since <= {epoch} \
          UNION ALL \
-         SELECT {columns} FROM history WHERE ({predicate}) AND since <= {epoch} AND until > {epoch}"
+         SELECT {columns} FROM history WHERE ({predicate}){filter} AND since <= {epoch} AND until > {epoch}"
     )
 }
 

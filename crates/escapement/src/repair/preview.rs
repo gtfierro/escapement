@@ -169,7 +169,9 @@ impl Counter<'_> {
         let Some(stream) = stream.filter(|_| !interval.is_empty()) else {
             return Ok(None);
         };
-        let found = self.store.extent(self.base, Some(&[stream]), interval)?;
+        let found = self
+            .store
+            .extent(self.base, Some(&[stream]), interval, None)?;
         Ok(found
             .first()
             .map(|e| (e.count, Interval::new(e.first, e.last.saturating_add(1)))))

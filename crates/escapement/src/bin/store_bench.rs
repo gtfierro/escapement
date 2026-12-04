@@ -299,17 +299,17 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
     report.put(
         "`range`: one stream, one day",
         backend,
-        show(median(20, || store.range(p, &one).map(|b| b.len()))?),
+        show(median(20, || store.range(p, &one, None).map(|b| b.len()))?),
     );
     report.put(
         "`range`: ten streams, one day",
         backend,
-        show(median(20, || store.range(p, &ten).map(|b| b.len()))?),
+        show(median(20, || store.range(p, &ten, None).map(|b| b.len()))?),
     );
     report.put(
         "`range`: one stream, 90 days",
         backend,
-        show(median(5, || store.range(p, &all).map(|b| b.len()))?),
+        show(median(5, || store.range(p, &all, None).map(|b| b.len()))?),
     );
     // Thirty of the live minutes of this day were revised after epoch p - 30.
     let recent = [(shape.stream(7), Interval::new(now(shape) - DAY, now(shape)))];
@@ -317,7 +317,7 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         "`range` at an earlier epoch: one stream, one day",
         backend,
         show(median(20, || {
-            store.range(p - 30, &recent).map(|b| b.len())
+            store.range(p - 30, &recent, None).map(|b| b.len())
         })?),
     );
     let at = now(shape);
@@ -346,7 +346,9 @@ fn reads(store: &dyn Store, shape: &Shape, report: &mut Report, backend: &str) -
         "`extent`: every stream, one day",
         backend,
         show(median(20, || {
-            store.extent(p, None, day(shape.mid())).map(|b| b.len())
+            store
+                .extent(p, None, day(shape.mid()), None)
+                .map(|b| b.len())
         })?),
     );
     report.put(
@@ -411,9 +413,9 @@ fn corrections(
 fn replaced_read(store: &dyn Store, shape: &Shape, before: Epoch) -> Result<Duration> {
     let day = T0 + shape.mid() * DAY;
     let request = [(shape.stream(4), Interval::new(day, day + DAY))];
-    let n = store.range(before, &request)?.len();
+    let n = store.range(before, &request, None)?.len();
     assert_eq!(n, 1440);
-    median(20, || store.range(before, &request).map(|b| b.len()))
+    median(20, || store.range(before, &request, None).map(|b| b.len()))
 }
 
 fn duckdb(shape: &Shape, report: &mut Report) -> Result<()> {
@@ -771,7 +773,7 @@ mod pg {
                     while !done.load(std::sync::atomic::Ordering::Acquire) {
                         let started = Instant::now();
                         let p = store.published()?;
-                        let n = store.range(p, &request)?.len();
+                        let n = store.range(p, &request, None)?.len();
                         reads.push(started.elapsed());
                         wrong += usize::from(n != expected);
                     }

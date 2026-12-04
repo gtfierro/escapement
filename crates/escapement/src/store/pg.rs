@@ -7,8 +7,8 @@ use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
 use crate::series::{
     Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream,
     PlanHistory, Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, check_feed, check_plan_read, check_plan_versions, check_prune,
-    check_publish, check_read, check_records, check_through, check_versions,
+    StreamInfo, StreamKind, Value, Values, check_feed, check_plan_read, check_plan_versions,
+    check_prune, check_publish, check_read, check_records, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -1107,7 +1107,12 @@ impl Store for PostgresStore {
         self.current.stream_ids(names, || self.load_streams())
     }
 
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |client| {
@@ -1118,19 +1123,21 @@ impl Store for PostgresStore {
                 let selection = sql::select(&merged);
                 let columns = "stream, event_time, value, text";
                 let query = if selection.exact {
-                    let inner = sql::as_of(epoch, columns, &selection.predicate);
+                    let inner = sql::as_of(epoch, columns, &selection.predicate, values);
                     format!("SELECT {columns} FROM ({inner}) x ORDER BY stream, event_time")
                 } else {
-                    let values = sql::values_rows(selection.intervals.iter().map(|(s, lo, hi)| {
-                        [format!("{s}"), format!("{lo}::int8"), format!("{hi}::int8")]
-                    }));
+                    let values_sql =
+                        sql::values_rows(selection.intervals.iter().map(|(s, lo, hi)| {
+                            [format!("{s}"), format!("{lo}::int8"), format!("{hi}::int8")]
+                        }));
                     let inner = sql::as_of(
                         epoch,
                         columns,
                         "stream = q.stream AND event_time >= q.lo AND event_time < q.hi",
+                        values,
                     );
                     format!(
-                        "SELECT x.* FROM (VALUES {values}) q(stream, lo, hi) \
+                        "SELECT x.* FROM (VALUES {values_sql}) q(stream, lo, hi) \
                      CROSS JOIN LATERAL ({inner}) x ORDER BY x.stream, x.event_time"
                     )
                 };
@@ -1139,8 +1146,14 @@ impl Store for PostgresStore {
         )
     }
 
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
+    fn edges(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<Values>,
+    ) -> Result<Vec<EdgeRow>> {
         self.read(|p, r| check_read(epoch, p, r), |client| {
+            let filter = sql::value_clause(values);
             let mut blocks = Vec::new();
             for (end, order, ord) in [
                 (End::Newest, "DESC", "-x.event_time"),
@@ -1168,11 +1181,11 @@ impl Store for PostgresStore {
                      CROSS JOIN LATERAL ( \
                        SELECT * FROM ( \
                          (SELECT stream, event_time, value, text FROM readings \
-                            WHERE {within} AND since <= {epoch} \
+                            WHERE {within}{filter} AND since <= {epoch} \
                             ORDER BY event_time {order} LIMIT q.lim) \
                          UNION ALL \
                          (SELECT stream, event_time, value, text FROM history \
-                            WHERE {within} AND since <= {epoch} AND until > {epoch} \
+                            WHERE {within}{filter} AND since <= {epoch} AND until > {epoch} \
                             ORDER BY event_time {order} LIMIT q.lim)) u \
                        ORDER BY event_time {order} LIMIT q.lim) x",
                     values = asked.join(", ")
@@ -1203,12 +1216,13 @@ impl Store for PostgresStore {
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<Values>,
     ) -> Result<Vec<Extent>> {
         self.read(
             |p, r| check_read(epoch, p, r),
             |client| {
                 let predicate = sql::streams_within(streams, interval);
-                let inner = sql::as_of(epoch, "stream, event_time", &predicate);
+                let inner = sql::as_of(epoch, "stream, event_time", &predicate, values);
                 let rows = client
                     .query(
                         &format!(

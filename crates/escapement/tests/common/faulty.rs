@@ -76,22 +76,46 @@ impl Store for Faulty {
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
         self.inner.stream_ids(names)
     }
-    fn range(&self, epoch: Epoch, requests: &[(StreamId, Interval)]) -> Result<Vec<Reading>> {
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<escapement::series::Values>,
+    ) -> Result<Vec<Reading>> {
         self.check("range")?;
-        self.inner.range(epoch, requests)
+        self.inner.range(epoch, requests, values)
     }
-    fn edges(&self, epoch: Epoch, requests: &[Edge]) -> Result<Vec<EdgeRow>> {
+    fn stream_range(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<escapement::series::Values>,
+        page_rows: usize,
+    ) -> Result<Option<escapement::series::ReadingPages>> {
+        self.check("range")?;
+        self.inner
+            .stream_range(epoch, streams, interval, newest_first, values, page_rows)
+    }
+    fn edges(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<escapement::series::Values>,
+    ) -> Result<Vec<EdgeRow>> {
         self.check("edges")?;
-        self.inner.edges(epoch, requests)
+        self.inner.edges(epoch, requests, values)
     }
     fn extent(
         &self,
         epoch: Epoch,
         streams: Option<&[StreamId]>,
         interval: Interval,
+        values: Option<escapement::series::Values>,
     ) -> Result<Vec<Extent>> {
         self.check("extent")?;
-        self.inner.extent(epoch, streams, interval)
+        self.inner.extent(epoch, streams, interval, values)
     }
     fn changed(
         &self,
