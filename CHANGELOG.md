@@ -8,6 +8,17 @@ release notes.
 
 ## Unreleased
 
+## 0.4.3
+
+- Push `Values` (`value IS NOT NULL` / `text IS NOT NULL`) down into SQL for
+  `extent`, `range`, and `edges` across DuckDB, PostgreSQL/TimescaleDB, and
+  `MemoryStore`, so empty-mode reads short-circuit at `extent` without scanning
+  rows of the other kind.
+- Add single-scan streaming reads (`Store::stream_range`) for large unbounded
+  DuckDB `range_pages()` queries using `Statement::stream_arrow`, preserving
+  MVCC snapshot isolation across concurrent `prune` and cancelling cleanly on
+  early drop.
+
 ## 0.4.2
 
 - Slim worker context payload to template id, declared ports, and non-empty
