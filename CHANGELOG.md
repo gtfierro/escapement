@@ -8,6 +8,21 @@ release notes.
 
 ## Unreleased
 
+## 0.4.2
+
+- Slim worker context payload to template id, declared ports, and non-empty
+  instance parameters; raise default worker `max_runs` to 10,000.
+- Cap Python-bound repair threads (`min(workers * 2, cpus)`) to bound concurrent
+  in-flight stream memory.
+- Mark all-stream unbounded range selections exact in SQL generation.
+- Add opt-in batch evaluation (`__escapement_batch__`) in the Python worker with
+  vectorized output checks and per-window fallback on error.
+- Report in-flight epoch progress in `Engine.status()["building"]`.
+- Add out-of-core chunked backfill (`RecordError::Backfilling`,
+  `backfill_budget_rows`, and `Engine.status()["backfilling"]`) so large plan
+  activations commit immediately and backfill across bounded epochs with
+  durable progress and interleaved live writes.
+
 ## 0.4.1
 
 - Admit large plan activations and catalog updates as whole requests. The
