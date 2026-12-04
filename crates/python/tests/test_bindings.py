@@ -772,3 +772,103 @@ clean.__escapement_batch__ = clean_batch
             assert 100.0 not in out["number"].to_pylist()
             assert [x for x in out["text"].to_pylist() if x is not None] == ["FAULT", "CAL"]
 
+
+def test_chunked_backfill_completes_across_epochs_and_live_writes(tmp_path):
+    code = """
+import polars as pl
+
+def clean(rows, context):
+    values = rows["value"]
+    mean = values.mean()
+    sigma = values.std(ddof=0)
+    if mean is None:
+        return {"out": rows.select("time", "value", "text")}
+    keep = pl.col("value").is_null() | ((pl.col("value") - mean).abs() <= 2 * sigma)
+    return {"out": rows.filter(keep).select("time", "value", "text")}
+
+def clean_batch(rows, windows, inputs, context):
+    mean = pl.col("value").mean().over("window")
+    sigma = pl.col("value").std(ddof=0).over("window")
+    keep = pl.col("value").is_null() | ((pl.col("value") - mean).abs() <= 2 * sigma)
+    return {"out": rows.filter(keep).select("window", "time", "value", "text")}
+
+clean.__escapement_batch__ = clean_batch
+""".encode()
+    digest = sha256(code).hexdigest()
+    hour = 3_600_000_000_000
+    t0 = 1_800_000_000_000_000_000
+    plan = {
+        "templates": [{
+            "id": "hourly",
+            "definition": {
+                "function": {"module": "hourly_chunked", "name": "clean", "digest": digest},
+                "window": {"anchors": {"grid": {"origin": 0, "step": hour}}, "body": "bucket"},
+                "roles": {"x": {"reach": {"span": {"before": 0, "after": 0}}, "reads": "bound", "driving": True}},
+                "ports": ["out"],
+                "freshness": "synchronous",
+            },
+            "annotations": None,
+        }],
+        "instances": [
+            {"template": "hourly", "key": f"s{i}", "parameters": {},
+             "outputs": {"out": f"s{i}-clean"}, "annotations": None}
+            for i in range(6)
+        ],
+        "bindings": [
+            {"template": "hourly", "instance": f"s{i}", "role": "x", "stream": f"s{i}",
+             "valid_from": None, "valid_to": None, "context": ""}
+            for i in range(6)
+        ],
+    }
+    # 6 streams x 6 hours x 12 readings = 432 rows (> backfill_budget_rows=60)
+    data = []
+    for i in range(6):
+        for h in range(6):
+            for j in range(12):
+                val = 100.0 if j == 11 else float(j % 5)
+                data.append((f"s{i}", t0 + h * hour + j * 1000, val))
+
+    path = tmp_path / "chunked.duckdb"
+    with Engine.open(path, workers=2, backfill_budget_rows=60) as engine:
+        engine.snapshot(after=engine.write("src", "seed", rows(*data)))
+        receipt = engine.activate(
+            "deploy", plan,
+            modules=[("hourly_chunked", digest, "hourly_chunked.py", False, code)],
+        )
+        # Activation epoch publishes immediately with backfilling records.
+        act_snap = engine.snapshot(after=receipt)
+        desc = act_snap.describe([f"s{i}-clean" for i in range(6)])
+        assert all(d["behind"] is not None and d["behind"]["reason"] == "backfilling" for d in desc)
+
+        # Submit a live write while backfilling (adds hour 6 on s0).
+        live_rows = [(f"s0", t0 + 6 * hour + j * 1000, 100.0 if j == 11 else float(j % 5)) for j in range(12)]
+        live_receipt = engine.write("src", "live", rows(*live_rows))
+        engine.snapshot(after=live_receipt)
+
+        # Wait for chunked backfill to finish across multiple epochs.
+        eventually(lambda: engine.status()["backfilling"] is None, seconds=30)
+        final = engine.snapshot()
+        assert final.epoch > act_snap.epoch + 1
+        assert all(d["behind"] is None for d in final.describe([f"s{i}-clean" for i in range(6)]))
+        assert table(final.read(["s0-clean"])).num_rows == 7 * 11
+        for i in range(1, 6):
+            assert table(final.read([f"s{i}-clean"])).num_rows == 6 * 11
+
+    # Also verify closing mid-backfill and reopening resumes from durable maintenance records.
+    restart_path = tmp_path / "chunked_restart.duckdb"
+    with Engine.open(restart_path, workers=1, backfill_budget_rows=60) as engine:
+        engine.snapshot(after=engine.write("src", "seed", rows(*data)))
+        receipt = engine.activate(
+            "deploy", plan,
+            modules=[("hourly_chunked", digest, "hourly_chunked.py", False, code)],
+        )
+        engine.snapshot(after=receipt)
+    # Reopen: driver resumes any remaining Backfilling records automatically.
+    with Engine.open(restart_path, workers=2, backfill_budget_rows=60) as engine:
+        eventually(lambda: engine.status()["backfilling"] is None, seconds=30)
+        snap = engine.snapshot()
+        assert all(d["behind"] is None for d in snap.describe([f"s{i}-clean" for i in range(6)]))
+        for i in range(6):
+            assert table(snap.read([f"s{i}-clean"])).num_rows == 6 * 11
+
+

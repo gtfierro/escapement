@@ -218,7 +218,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval, history_epochs=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval, history_epochs=None, backfill_budget_rows=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -233,11 +233,15 @@ impl NativeEngine {
         batch_rows: usize,
         refresh_interval: f64,
         history_epochs: Option<u64>,
+        backfill_budget_rows: Option<usize>,
     ) -> PyResult<Self> {
         if workers == 0 || refresh_workers == 0 || batch_rows == 0 {
             return Err(Refused::new_err(
                 "worker counts and batch_rows must be positive",
             ));
+        }
+        if backfill_budget_rows == Some(0) {
+            return Err(Refused::new_err("backfill_budget_rows must be positive"));
         }
         let mut epochs = engine::PythonSettings::new(python);
         epochs.path = paths;
@@ -259,6 +263,9 @@ impl NativeEngine {
         // histories in memory waiting on `Pool::lease`.
         let max_threads = std::thread::available_parallelism().map_or(1, usize::from);
         settings.repair.threads = workers.saturating_mul(2).min(max_threads).max(1);
+        if let Some(budget) = backfill_budget_rows {
+            settings.repair.backfill_budget_rows = budget;
+        }
         let store = engine::StoreOptions {
             schema,
             ..engine::StoreOptions::default()
@@ -484,6 +491,15 @@ impl NativeEngine {
             None => None,
         };
         result.set_item("building", building)?;
+        let backfilling = match status.backfilling {
+            Some(b) => {
+                let d = PyDict::new(py);
+                d.set_item("instances_remaining", b.instances_remaining)?;
+                Some(d)
+            }
+            None => None,
+        };
+        result.set_item("backfilling", backfilling)?;
         Ok(result)
     }
 
@@ -859,6 +875,7 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
     row.set_item("reflects", behind.reflects)?;
     match behind.reason {
         engine::Reason::Refreshing => row.set_item("reason", "refreshing")?,
+        engine::Reason::Backfilling => row.set_item("reason", "backfilling")?,
         engine::Reason::Held { by } => {
             row.set_item("reason", "held")?;
             row.set_item(
@@ -885,6 +902,9 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
             row.set_item("reason", "rejected")?;
             row.set_item("reader", (reader.template, reader.key))?;
             row.set_item("message", message)?;
+        }
+        engine::Reason::Error(engine::RecordError::Backfilling { .. }) => {
+            row.set_item("reason", "backfilling")?;
         }
     }
     Ok(row)

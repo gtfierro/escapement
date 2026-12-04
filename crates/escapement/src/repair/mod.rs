@@ -9,11 +9,13 @@
 //! does, with what `build` returned.
 
 mod anchors;
+mod backfill;
 mod instance;
 mod preview;
 mod refresh;
 mod schedule;
 
+pub(crate) use backfill::remaining as backfilling_remaining;
 pub use preview::{InstancePreview, Preview, preview};
 pub use refresh::{Refreshed, refresh};
 
@@ -96,15 +98,22 @@ pub struct Settings {
     pub row_budget: usize,
     /// Threads building runs, reading and comparing.
     pub threads: usize,
+    /// Input rows per chunked backfill epoch. When smaller than `usize::MAX`,
+    /// an activation whose new or redefined synchronous instances exceed this
+    /// budget defers them into bounded `Backfilling` epochs instead of
+    /// computing all history in memory at once.
+    pub backfill_budget_rows: usize,
 }
 
 impl Default for Settings {
-    /// No limits, runs of up to 100,000 rows, and a thread for each core.
+    /// No limits, runs of up to 100,000 rows, a thread for each core, and
+    /// inline single-epoch activations (`backfill_budget_rows = usize::MAX`).
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             row_budget: 100_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
+            backfill_budget_rows: usize::MAX,
         }
     }
 }
@@ -126,6 +135,9 @@ pub struct Epoch<'a> {
     /// A refresh to apply, which [`refresh`] asked for. An epoch that
     /// applies one has no source changes and activates no plan.
     pub refresh: Option<Refresh>,
+    /// Advance chunked background backfill by one bounded step. An epoch that
+    /// backfills has no source changes and activates no plan.
+    pub backfill: bool,
 }
 
 impl<'a> Epoch<'a> {
@@ -138,6 +150,7 @@ impl<'a> Epoch<'a> {
             retry: BTreeSet::new(),
             retry_failed: false,
             refresh: None,
+            backfill: false,
         }
     }
 
@@ -178,6 +191,14 @@ impl<'a> Epoch<'a> {
             ..Self::new(Changes::new(base))
         }
     }
+
+    /// An epoch of its own that advances chunked backfill by one bounded step.
+    pub fn backfilling(base: Number) -> Self {
+        Self {
+            backfill: true,
+            ..Self::new(Changes::new(base))
+        }
+    }
 }
 
 /// What one instance did in an epoch.
@@ -195,6 +216,8 @@ pub enum Status {
     Kept,
     /// Asynchronous: refreshed apart from epochs.
     Skipped,
+    /// Deferred into or advancing through chunked background backfill.
+    Backfilling,
     /// Asynchronous: its refresh is installed.
     Applied,
     /// Asynchronous: a reader failed on its refresh, so the epoch publishes
@@ -387,6 +410,16 @@ fn build_on(
             "an epoch that applies a refresh has no source changes and activates no plan".into(),
         ));
     }
+    if epoch.backfill
+        && (!epoch.changes.is_empty()
+            || epoch.activate.is_some()
+            || !epoch.streams.is_empty()
+            || epoch.refresh.is_some())
+    {
+        return Err(Error::Invalid(
+            "an epoch that backfills has no source changes, refresh, or plan activation".into(),
+        ));
+    }
     let base_plan = store.plan(base)?;
     let records = store.maintenance(base)?;
     let mut retry = epoch.retry.clone();
@@ -394,7 +427,12 @@ fn build_on(
         retry.extend(
             records
                 .iter()
-                .filter(|(_, r)| r.error.is_some())
+                .filter(|(_, r)| {
+                    matches!(
+                        r.error,
+                        Some(RecordError::Failed { .. } | RecordError::Rejected { .. })
+                    )
+                })
                 .map(|(id, _)| id.clone()),
         );
     }
@@ -489,7 +527,7 @@ fn build_on(
             });
         }
     }
-    let comparisons = plans
+    let comparisons: BTreeMap<Number, Comparison> = plans
         .iter()
         .map(|(&e, p)| {
             // Skip canonical JSON + SHA-256 self-comparison when no plan is
@@ -508,6 +546,19 @@ fn build_on(
         .map(|t| (t.clone(), OnceLock::new()))
         .collect();
     let outputs = plan.outputs().map(|(s, _, _)| s).collect();
+    let defer_backfill = if epoch.activate.is_some() {
+        backfill::should_defer(
+            store,
+            plan,
+            &comparisons[&base],
+            &records,
+            &ids,
+            &changes,
+            settings.backfill_budget_rows,
+        )?
+    } else {
+        BTreeSet::new()
+    };
     let shared = instance::Shared {
         store,
         executor,
@@ -526,7 +577,11 @@ fn build_on(
         applying: applying.as_ref(),
         clock,
         progress,
+        defer_backfill: &defer_backfill,
     };
+    if epoch.backfill {
+        return backfill::step(&shared, changes);
+    }
     // A refresh epoch has no source changes: a rejected one publishes none.
     let unchanged = Changes::new(changes.base());
     let board = schedule::run(&shared, changes)?;

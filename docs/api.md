@@ -32,7 +32,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0, history_epochs=None)
+Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0, history_epochs=None, backfill_budget_rows=500000)
 ```
 
 Open the store at `target` and start the epoch driver and refresher.
@@ -58,6 +58,11 @@ Open the store at `target` and start the epoch driver and refresher.
   before them, as `prune` would, never past an epoch a live
   snapshot, an unfinished read or a refresh still needs. `None`
   keeps every epoch until `prune` is called.
+- `backfill_budget_rows`: input-row budget per chunked backfill epoch
+  for large plan activations (default 500,000). Activations whose new
+  or redefined synchronous instances exceed this budget publish their
+  plan immediately and backfill across bounded epochs; `None` forces
+  inline single-epoch activation.
 
 ### `Engine.write`
 
@@ -196,7 +201,9 @@ What the engine is doing, as a dictionary.
   failed, or `None`. Retention stays put and the next epoch retries;
 - `building`: a dictionary describing the epoch currently being built
   (`epoch`, `phase`, `instances_total`, `instances_done`,
-  `windows_done`, `output_rows`), or `None` when idle.
+  `windows_done`, `output_rows`), or `None` when idle;
+- `backfilling`: `{"instances_remaining": N}` while chunked backfill
+  is in progress, or `None` when no instances are backfilling.
 
 ### `Engine.epochs`
 

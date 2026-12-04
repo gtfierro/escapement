@@ -358,6 +358,8 @@ pub enum Reason {
     },
     /// It is asynchronous, and its refresh has not finished.
     Refreshing,
+    /// It is being backfilled across bounded epochs.
+    Backfilling,
 }
 
 /// The plan's rows as the snapshot sees them, with their epochs.
@@ -1062,6 +1064,7 @@ fn behind(
 ) -> Option<Behind> {
     let record = records.get(id)?;
     let reason = match &record.error {
+        Some(RecordError::Backfilling { .. }) => Reason::Backfilling,
         Some(error) => Reason::Error(error.clone()),
         None => match holders(plan, records, owners, id) {
             by if !by.is_empty() || !asynchronous(plan, id) => Reason::Held { by },

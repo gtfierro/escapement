@@ -9,7 +9,7 @@
 //! ends the old row and adds a new one, and the records as of any published
 //! epoch can be read.
 
-use crate::geometry::{Interval, IntervalSet};
+use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{Canonical, InstanceId, Json, Plan};
 use crate::series::error::{Error, Result};
 use crate::series::types::Epoch;
@@ -52,6 +52,13 @@ pub enum RecordError {
         /// Its message.
         message: String,
     },
+    /// The instance is being backfilled across bounded epochs. Every anchor
+    /// strictly before `cursor` (when `Some`) has already been evaluated and
+    /// written; `None` means no slice has run yet.
+    Backfilling {
+        /// Next anchor to backfill, or `None` to start from the earliest reading.
+        cursor: Option<Time>,
+    },
 }
 
 /// Every instance's record as of an epoch. An instance not in it is
@@ -77,6 +84,9 @@ enum RecordErrorWire {
     Rejected {
         reader: [String; 2],
         message: String,
+    },
+    Backfilling {
+        cursor: Option<i64>,
     },
 }
 
@@ -139,6 +149,7 @@ impl RecordError {
                 reader: [reader.template.clone(), reader.key.clone()],
                 message: message.clone(),
             },
+            Self::Backfilling { cursor } => RecordErrorWire::Backfilling { cursor: *cursor },
         };
         serde_json::to_value(wire).expect("maintenance error serializes to JSON")
     }
@@ -163,12 +174,14 @@ impl RecordError {
                 reader: InstanceId::new(t, k),
                 message,
             },
+            RecordErrorWire::Backfilling { cursor } => Self::Backfilling { cursor },
         })
     }
 
     /// The error as the canonical JSON text the `maintenance` table holds:
-    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}` or
-    /// `{"rejected":{"message":..,"reader":[template, key]}}`.
+    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}`,
+    /// `{"rejected":{"message":..,"reader":[template, key]}}`, or
+    /// `{"backfilling":{"cursor":..}}`.
     pub fn to_text(&self) -> String {
         Canonical::new(&self.to_json()).as_str().to_owned()
     }
@@ -270,6 +283,10 @@ mod tests {
             RecordError::Rejected {
                 reader: InstanceId::new("t\"", "k/ü"),
                 message: "reader failed".into(),
+            },
+            RecordError::Backfilling { cursor: None },
+            RecordError::Backfilling {
+                cursor: Some(1_704_067_200_000_000_000),
             },
         ] {
             let text = error.to_text();

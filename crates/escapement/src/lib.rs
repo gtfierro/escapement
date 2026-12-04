@@ -198,6 +198,13 @@ pub struct Receipt {
     pub sequence: Sequence,
 }
 
+/// Progress of chunked background backfill, when any instances are backfilling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backfilling {
+    /// Synchronous instances still waiting to finish backfilling.
+    pub instances_remaining: u64,
+}
+
 /// Progress of the epoch currently being built or published.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Building {
@@ -269,6 +276,8 @@ pub struct Status {
     pub prune_fault: Option<String>,
     /// The epoch currently being built or published, if any.
     pub building: Option<Building>,
+    /// Chunked background backfill progress, when any instances are backfilling.
+    pub backfilling: Option<Backfilling>,
 }
 
 impl Status {
@@ -518,6 +527,10 @@ impl Engine {
             ));
         }
         let published = store.published()?;
+        let initial_backfilling = crate::repair::backfilling_remaining(
+            &store.plan(published)?,
+            &store.maintenance(published)?,
+        );
         let state = State {
             catalog: catalog_revision(&*store, published)?,
             status: Status {
@@ -525,6 +538,9 @@ impl Engine {
                 retention: store.retention()?,
                 accepted: store.accepted()?,
                 applied: store.applied()?,
+                backfilling: (initial_backfilling > 0).then_some(Backfilling {
+                    instances_remaining: initial_backfilling,
+                }),
                 ..Status::default()
             },
             ..State::default()

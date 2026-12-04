@@ -769,3 +769,110 @@ fn an_epoch_adds_the_source_streams_it_writes() {
         assert!(escapement::repair::build(&store, &functions, &settings, e).is_err());
     }
 }
+
+/// Chunked backfill defers large activations, slices giant streams across
+/// bounded epochs, catches up late-arriving corrections on already-backfilled
+/// slices, unblocks held synchronous downstream readers, and isolates failures.
+#[test]
+fn chunked_backfill_slices_streams_catches_up_corrections_and_unblocks_readers() {
+    use escapement::series::Changes;
+    let mut plan = Plan::default();
+    plan.templates.insert("avg".into(), template(false));
+    plan.templates.insert("down".into(), template(false));
+    let a = add(&mut plan, "avg", "a", &["src:0"]);
+    let b = add(&mut plan, "avg", "b", &["src:1"]);
+    let bad = add(&mut plan, "avg", "bad", &["src:2"]);
+    let down = add(&mut plan, "down", "d", &[&out(&a)]);
+    let plan = with(&plan, &bad, "raise_in", Some(Json::from([10, 20])));
+
+    let store = MemoryStore::new();
+    sources(&store);
+    // Write 12 buckets (24 rows) to src:0, 4 buckets (8 rows) to src:1 and src:2.
+    let mut initial = Vec::new();
+    for k in 0..24 {
+        initial.push(Write::Put(0, k * 5, Value::Number(f64::from(k as i32))));
+    }
+    for s in [1, 2] {
+        for k in 0..8 {
+            initial.push(Write::Put(s, k * 5, Value::Number(f64::from(k as i32))));
+        }
+    }
+    let e = Epoch::new(changes(&store, &initial));
+    epoch(&store, &functions(), &Settings::default(), e).unwrap();
+
+    // Activate with a small backfill budget (8 rows) so all 3 upstreams defer
+    // and `down` is held.
+    let settings = Settings {
+        backfill_budget_rows: 8,
+        ..Settings::default()
+    };
+    let e = Epoch::new(Changes::new(store.published().unwrap())).activating(&plan);
+    let (act, act_epoch) = epoch(&store, &functions(), &settings, e).unwrap();
+    assert_eq!(status(&act, &a), Status::Backfilling);
+    assert_eq!(status(&act, &b), Status::Backfilling);
+    assert_eq!(status(&act, &bad), Status::Backfilling);
+    assert_eq!(status(&act, &down), Status::Held);
+    assert!(matches!(
+        store.maintenance(act_epoch).unwrap()[&a].error,
+        Some(RecordError::Backfilling { cursor: None })
+    ));
+
+    // Step 1 advances `a` by one time slice (setting cursor: Some(..)).
+    let (step1, e1) = epoch(
+        &store,
+        &functions(),
+        &settings,
+        Epoch::backfilling(store.published().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(status(&step1, &a), Status::Backfilling);
+    let cursor = match &store.maintenance(e1).unwrap()[&a].error {
+        Some(RecordError::Backfilling { cursor: Some(c) }) => *c,
+        other => panic!("expected cursor after first slice, got {other:?}"),
+    };
+    assert!(cursor > 0);
+
+    // Interleave a live write correcting an ALREADY-BACKFILLED reading at time 0
+    // (before `cursor`) while `a` is still backfilling.
+    let live = Epoch::new(changes(&store, &[Write::Put(0, 0, Value::Number(100.0))]));
+    let (live_built, _) = epoch(&store, &functions(), &settings, live).unwrap();
+    assert_eq!(status(&live_built, &a), Status::Backfilling);
+
+    // Drive backfill epochs until no healthy instance remains backfilling.
+    for _ in 0..30 {
+        let base = store.published().unwrap();
+        let (built, _) = epoch(&store, &functions(), &settings, Epoch::backfilling(base)).unwrap();
+        if built.report.instances.is_empty() {
+            break;
+        }
+    }
+
+    // Verify `a`, `b`, and downstream `down` all cleared their records and
+    // match a fresh single-epoch recompute (including the live correction at t=0!),
+    // while `bad` recorded Failed without disturbing its siblings.
+    let final_epoch = store.published().unwrap();
+    let final_records = store.maintenance(final_epoch).unwrap();
+    assert!(!final_records.contains_key(&a), "{final_records:?}");
+    assert!(!final_records.contains_key(&b), "{final_records:?}");
+    assert!(!final_records.contains_key(&down), "{final_records:?}");
+    assert!(matches!(
+        final_records.get(&bad).and_then(|r| r.error.as_ref()),
+        Some(RecordError::Failed { kind, .. }) if kind == "raised"
+    ));
+
+    // Build a reference store with the exact same data + correction inline.
+    let reference = MemoryStore::new();
+    sources(&reference);
+    let mut all_writes = initial;
+    all_writes.push(Write::Put(0, 0, Value::Number(100.0)));
+    let ref_e = Epoch::new(changes(&reference, &all_writes)).activating(&plan);
+    let (_, ref_epoch) = epoch(&reference, &functions(), &Settings::default(), ref_e).unwrap();
+
+    for id in [&a, &b, &down] {
+        assert_eq!(
+            stored(&store, final_epoch, &out(id)),
+            stored(&reference, ref_epoch, &out(id)),
+            "mismatch on {id}"
+        );
+    }
+}

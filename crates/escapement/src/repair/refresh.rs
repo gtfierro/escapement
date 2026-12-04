@@ -123,6 +123,7 @@ pub fn refresh(
         ..*settings
     };
     let retry = BTreeSet::new();
+    let defer_backfill = BTreeSet::new();
     let clock = crate::repair::Clock::default();
     let outputs = plan.outputs().map(|(s, _, _)| s).collect();
     let shared = Shared {
@@ -143,6 +144,7 @@ pub fn refresh(
         applying: None,
         clock: &clock,
         progress: None,
+        defer_backfill: &defer_backfill,
     };
     let work = Work::new(
         &shared,

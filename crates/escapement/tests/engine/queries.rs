@@ -742,6 +742,13 @@ fn described(
                 prop_assert!(record.error.is_none());
                 prop_assert!(plan.templates[&id.template].freshness == Freshness::Asynchronous);
             }
+            Reason::Backfilling => {
+                let is_backfilling = matches!(
+                    record.error,
+                    Some(escapement::RecordError::Backfilling { .. })
+                );
+                prop_assert!(is_backfilling);
+            }
         }
     }
     Ok(())

@@ -98,6 +98,7 @@ class Engine:
         batch_rows=65_536,
         refresh_interval=1.0,
         history_epochs=None,
+        backfill_budget_rows=500_000,
     ):
         """Open the store at `target` and start the epoch driver and refresher.
 
@@ -122,6 +123,11 @@ class Engine:
           before them, as `prune` would, never past an epoch a live
           snapshot, an unfinished read or a refresh still needs. `None`
           keeps every epoch until `prune` is called.
+        - `backfill_budget_rows`: input-row budget per chunked backfill epoch
+          for large plan activations (default 500,000). Activations whose new
+          or redefined synchronous instances exceed this budget publish their
+          plan immediately and backfill across bounded epochs; `None` forces
+          inline single-epoch activation.
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
@@ -132,6 +138,7 @@ class Engine:
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
             refresh_interval=refresh_interval, history_epochs=history_epochs,
+            backfill_budget_rows=backfill_budget_rows,
         )
         return cls(inner, paths)
 
@@ -255,7 +262,9 @@ class Engine:
           failed, or `None`. Retention stays put and the next epoch retries;
         - `building`: a dictionary describing the epoch currently being built
           (`epoch`, `phase`, `instances_total`, `instances_done`,
-          `windows_done`, `output_rows`), or `None` when idle.
+          `windows_done`, `output_rows`), or `None` when idle;
+        - `backfilling`: `{"instances_remaining": N}` while chunked backfill
+          is in progress, or `None` when no instances are backfilling.
         """
         return self._inner.status()
 
