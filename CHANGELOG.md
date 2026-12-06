@@ -8,6 +8,13 @@ release notes.
 
 ## Unreleased
 
+## 0.4.4
+
+- Add DuckDB `memory_limit` support (`StoreOptions::memory_limit` in Rust,
+  `Engine.open(..., memory_limit=...)` in Python, and the
+  `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable fallback) so DuckDB's
+  buffer manager can be bounded on shared hosts.
+
 ## 0.4.3
 
 - Push `Values` (`value IS NOT NULL` / `text IS NOT NULL`) down into SQL for
