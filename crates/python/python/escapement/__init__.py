@@ -99,6 +99,7 @@ class Engine:
         refresh_interval=1.0,
         history_epochs=None,
         backfill_budget_rows=500_000,
+        memory_limit=None,
     ):
         """Open the store at `target` and start the epoch driver and refresher.
 
@@ -128,6 +129,11 @@ class Engine:
           or redefined synchronous instances exceed this budget publish their
           plan immediately and backfill across bounded epochs; `None` forces
           inline single-epoch activation.
+        - `memory_limit`: DuckDB only — upper bound on DuckDB's buffer manager
+          memory, as a positive byte count (`int`) or size string such as
+          `"8GB"` or `"512MiB"`. `None` checks the
+          `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
+          leaves DuckDB at its default (80% of host RAM).
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
@@ -138,7 +144,7 @@ class Engine:
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
             refresh_interval=refresh_interval, history_epochs=history_epochs,
-            backfill_budget_rows=backfill_budget_rows,
+            backfill_budget_rows=backfill_budget_rows, memory_limit=memory_limit,
         )
         return cls(inner, paths)
 

@@ -64,6 +64,10 @@ pub struct Options {
     /// Replaced readings closer together than this, in event time, are moved
     /// to `history` by one statement covering them all. One hour by default.
     pub run_gap: i64,
+    /// DuckDB only: upper bound on DuckDB's buffer manager memory, in bytes.
+    /// `None` checks the `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable
+    /// and otherwise leaves DuckDB at its default (80% of host RAM).
+    pub memory_limit: Option<u64>,
 }
 
 /// One day, in nanoseconds.
@@ -76,8 +80,46 @@ impl Default for Options {
             chunk_interval: 7 * DAY,
             compress_after: Some(7 * DAY),
             run_gap: DAY / 24,
+            memory_limit: None,
         }
     }
+}
+
+/// Parses a positive byte size such as `"8GB"`, `"512MiB"`, or `"1048576"`.
+pub fn parse_memory_limit(text: &str) -> Result<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid("memory_limit must not be empty".into()));
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, unit) = trimmed.split_at(split);
+    if digits.is_empty() {
+        return Err(Error::Invalid(format!("invalid memory_limit {text:?}")));
+    }
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| Error::Invalid(format!("invalid memory_limit {text:?}")))?;
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
+        "kib" => 1 << 10,
+        "mib" => 1 << 20,
+        "gib" => 1 << 30,
+        "tib" => 1 << 40,
+        _ => return Err(Error::Invalid(format!("invalid memory_limit {text:?}"))),
+    };
+    let bytes = count
+        .checked_mul(mult)
+        .ok_or_else(|| Error::Invalid(format!("memory_limit overflows u64: {text:?}")))?;
+    if bytes == 0 {
+        return Err(Error::Invalid("memory_limit must be positive".into()));
+    }
+    Ok(bytes)
 }
 
 /// Opens a store: PostgreSQL for a `postgres://` or `postgresql://` URL,

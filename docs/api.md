@@ -32,7 +32,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0, history_epochs=None, backfill_budget_rows=500000)
+Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0, history_epochs=None, backfill_budget_rows=500000, memory_limit=None)
 ```
 
 Open the store at `target` and start the epoch driver and refresher.
@@ -63,6 +63,11 @@ Open the store at `target` and start the epoch driver and refresher.
   or redefined synchronous instances exceed this budget publish their
   plan immediately and backfill across bounded epochs; `None` forces
   inline single-epoch activation.
+- `memory_limit`: DuckDB only — upper bound on DuckDB's buffer manager
+  memory, as a positive byte count (`int`) or size string such as
+  `"8GB"` or `"512MiB"`. `None` checks the
+  `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
+  leaves DuckDB at its default (80% of host RAM).
 
 ### `Engine.write`
 

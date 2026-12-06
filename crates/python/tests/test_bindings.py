@@ -872,3 +872,17 @@ clean.__escapement_batch__ = clean_batch
             assert table(snap.read([f"s{i}-clean"])).num_rows == 6 * 11
 
 
+def test_duckdb_memory_limit_option(tmp_path):
+    with Engine.open(tmp_path / "mem_str.duckdb", workers=1, memory_limit="256MiB") as engine:
+        engine.snapshot(after=engine.write("src", "w1", rows(("s0", 1, 1.0))))
+        assert table(engine.snapshot().read(["s0"])).num_rows == 1
+
+    with Engine.open(tmp_path / "mem_int.duckdb", workers=1, memory_limit=256 * 1024 * 1024) as engine:
+        engine.snapshot(after=engine.write("src", "w1", rows(("s0", 1, 2.0))))
+        assert table(engine.snapshot().read(["s0"])).num_rows == 1
+
+    for bad in (0, -1, "", "8XB", True):
+        with pytest.raises(Refused):
+            Engine.open(tmp_path / "mem_bad.duckdb", workers=1, memory_limit=bad)
+
+

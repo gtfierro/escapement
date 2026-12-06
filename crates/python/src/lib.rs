@@ -218,7 +218,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval, history_epochs=None, backfill_budget_rows=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval, history_epochs=None, backfill_budget_rows=None, memory_limit=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -234,6 +234,7 @@ impl NativeEngine {
         refresh_interval: f64,
         history_epochs: Option<u64>,
         backfill_budget_rows: Option<usize>,
+        memory_limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if workers == 0 || refresh_workers == 0 || batch_rows == 0 {
             return Err(Refused::new_err(
@@ -243,6 +244,27 @@ impl NativeEngine {
         if backfill_budget_rows == Some(0) {
             return Err(Refused::new_err("backfill_budget_rows must be positive"));
         }
+        let memory_limit = match memory_limit {
+            None => None,
+            Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
+                let bytes: u64 = value
+                    .extract()
+                    .map_err(|_| Refused::new_err("memory_limit must be a positive integer"))?;
+                if bytes == 0 {
+                    return Err(Refused::new_err("memory_limit must be positive"));
+                }
+                Some(bytes)
+            }
+            Some(value) => {
+                let text: String = value.extract().map_err(|_| {
+                    Refused::new_err("memory_limit must be a positive byte integer or size string")
+                })?;
+                Some(
+                    engine::store::parse_memory_limit(&text)
+                        .map_err(|e| Refused::new_err(e.to_string()))?,
+                )
+            }
+        };
         let mut epochs = engine::PythonSettings::new(python);
         epochs.path = paths;
         epochs.workers = workers;
@@ -268,6 +290,7 @@ impl NativeEngine {
         }
         let store = engine::StoreOptions {
             schema,
+            memory_limit,
             ..engine::StoreOptions::default()
         };
         let inner = py

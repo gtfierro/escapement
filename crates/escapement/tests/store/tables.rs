@@ -731,3 +731,33 @@ fn duckdb_stream_range_many_unsorted_streams() {
         assert_eq!(r.value, Value::text(format!("t{expected_id}")));
     }
 }
+
+#[test]
+fn duckdb_memory_limit_applies_and_validates() {
+    use escapement::store::{DuckStore, Options, parse_memory_limit};
+
+    assert_eq!(parse_memory_limit("512MiB").unwrap(), 512 << 20);
+    assert_eq!(parse_memory_limit("8GB").unwrap(), 8_000_000_000);
+    assert_eq!(parse_memory_limit("1048576").unwrap(), 1_048_576);
+    assert!(parse_memory_limit("0").is_err());
+    assert!(parse_memory_limit("8XB").is_err());
+    assert!(parse_memory_limit("").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = Options {
+        memory_limit: Some(256 << 20),
+        ..Options::default()
+    };
+    let store = DuckStore::open(&dir.path().join("mem.duckdb"), &opts).unwrap();
+    let conn = store.connection().unwrap();
+    let setting: String = conn
+        .query_row("SELECT current_setting('memory_limit')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(setting, "256.0 MiB");
+
+    let zero = Options {
+        memory_limit: Some(0),
+        ..Options::default()
+    };
+    assert!(DuckStore::open(&dir.path().join("zero.duckdb"), &zero).is_err());
+}

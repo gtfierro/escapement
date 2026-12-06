@@ -493,6 +493,20 @@ impl DuckStore {
             "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
         )
         .map_err(Error::backend)?;
+        let memory_limit = match options.memory_limit {
+            Some(0) => return Err(Error::Invalid("memory_limit must be positive".into())),
+            Some(bytes) => Some(bytes),
+            None => match std::env::var("ESCAPEMENT_DUCKDB_MEMORY_LIMIT") {
+                Ok(raw) if !raw.trim().is_empty() => Some(crate::store::parse_memory_limit(&raw)?),
+                _ => None,
+            },
+        };
+        if let Some(bytes) = memory_limit {
+            // Applies database-wide across the owner, logger, and cloned reader
+            // connections so DuckDB's buffer manager stays bounded on shared hosts.
+            conn.execute_batch(&format!("SET memory_limit = '{bytes}B';"))
+                .map_err(Error::backend)?;
+        }
         let table = |name: &str| {
             count(
                 &conn,
