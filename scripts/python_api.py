@@ -94,11 +94,11 @@ def main():
     args = parser.parse_args()
     text = render()
     if args.check:
-        if not OUTPUT.exists() or OUTPUT.read_text() != text:
+        if not OUTPUT.exists() or OUTPUT.read_text(encoding="utf-8") != text:
             print(f"{OUTPUT.relative_to(ROOT)} is out of date: run `make docs-api`", file=sys.stderr)
             return 1
         return 0
-    OUTPUT.write_text(text)
+    OUTPUT.write_text(text, encoding="utf-8")
     print(f"Wrote {OUTPUT.relative_to(ROOT)}")
     return 0
 

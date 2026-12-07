@@ -8,6 +8,12 @@ release notes.
 
 ## Unreleased
 
+## 0.4.5
+
+- Read and write `docs/api.md` as UTF-8 in `scripts/python_api.py` so the API
+  reference check passes on Windows (`v0.4.4` failed on Windows CI and did not
+  publish; this release includes `0.4.4`'s DuckDB `memory_limit` support).
+
 ## 0.4.4
 
 - Add DuckDB `memory_limit` support (`StoreOptions::memory_limit` in Rust,

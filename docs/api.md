@@ -63,7 +63,7 @@ Open the store at `target` and start the epoch driver and refresher.
   or redefined synchronous instances exceed this budget publish their
   plan immediately and backfill across bounded epochs; `None` forces
   inline single-epoch activation.
-- `memory_limit`: DuckDB only — upper bound on DuckDB's buffer manager
+- `memory_limit`: DuckDB only, upper bound on DuckDB's buffer manager
   memory, as a positive byte count (`int`) or size string such as
   `"8GB"` or `"512MiB"`. `None` checks the
   `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
