@@ -10,7 +10,13 @@ release notes.
 
 - Remove the change feed: `Snapshot::changes` and `changes_schema` in Rust,
   `Snapshot.changes` in Python, and `Store::feed`, `FeedKey` and `FeedRow` in
-  the storage interface. `Snapshot.versions(after=...)` stays. **Breaking.**
+  the storage interface. `Snapshot.versions(after=...)` stays, and a backup
+  replaces the feed as the way to copy a store. **Breaking.**
+- Add `Engine::backup(path)` in Rust and `Engine.backup(path)` in Python. On
+  DuckDB it copies the store into a new file at one published epoch, which it
+  returns, while epochs keep publishing; an engine opened on the copy resumes
+  at that epoch. A PostgreSQL store refuses and names `pg_dump`. `Store` gains
+  a `backup` method that refuses by default.
 
 ## 0.4.5
 

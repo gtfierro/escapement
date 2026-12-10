@@ -79,6 +79,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
      ├── write / write_group                    admit readings -> Receipt
      ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / catalog
      ├── preview / status / epochs / retry / prune
+     ├── backup(path)                           copy a DuckDB store at one epoch
      └── close(drain=True, timeout=None)        stop admission, drain, join workers
 ```
 
@@ -114,6 +115,10 @@ Key calls:
   `plan`, `changed_since`, `versions`, `plan_versions`, `catalog`,
   `catalog_revision`, `applied`. Each returned `Batches` stream is single-use
   and keeps the store open until released.
+- **`backup(path)`**: copies a DuckDB store into a new file at one published
+  epoch, which it returns, while epochs keep publishing; `Engine.open` on the
+  copy resumes there. PostgreSQL stores use `pg_dump`
+  ([Storage](storage.md#backup)).
 - **`close(drain=True, timeout=None)`**: closes admission first so racing
   requests either drain or raise `Closed`; returns whether threads stopped in
   time.

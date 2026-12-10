@@ -281,6 +281,17 @@ pub trait Store: Send + Sync {
     /// one changes nothing.
     fn prune(&self, before: Epoch) -> Result<()>;
 
+    /// Copies the whole store, as of one published epoch, into a new store
+    /// at `path`, and returns that epoch. The copy holds every table the
+    /// store does, so it opens as a store that has published exactly that
+    /// epoch, with the requests that were pending then still pending.
+    /// Publication is not held up while the copy is made. Refuses a `path`
+    /// that already exists, and a store that cannot copy itself: by default
+    /// every store refuses.
+    fn backup(&self, _path: &std::path::Path) -> Result<Epoch> {
+        Err(Error::Invalid("the store cannot back itself up".into()))
+    }
+
     /// The maintenance records as of `epoch`. Any published epoch can be
     /// read, even before the retention point, because pruning removes no
     /// records.

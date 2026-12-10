@@ -300,6 +300,23 @@ class Engine:
         """
         return self._inner.prune(before)
 
+    def backup(self, path):
+        """Copy the store into a new DuckDB file at `path`, and return the
+        epoch the copy holds.
+
+        The copy is one published epoch, whole: its readings, history, plan,
+        records and epoch records as of that epoch, and the requests pending
+        then, still pending. `Engine.open` on the copy resumes at that epoch.
+        The epoch driver keeps publishing while the copy is made, and epochs
+        published meanwhile are not in it. The call blocks until the copy is
+        written and closed.
+
+        Raises `Refused` if `path` already exists, and on a PostgreSQL store,
+        which is backed up with `pg_dump` on its schema instead. A failed
+        copy leaves nothing at `path`.
+        """
+        return self._inner.backup(os.fspath(path))
+
     def close(self, *, drain=True, timeout=None):
         """Stop the epoch driver and refresher, and return whether they
         stopped within `timeout` seconds; `None` waits as long as it takes.

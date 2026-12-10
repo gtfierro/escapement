@@ -47,7 +47,8 @@ with Engine.open("plant.duckdb", workers=4) as engine:
 - Other snapshot reads: `extent`, `describe`, `plan`, `changed_since`,
   `versions`, `plan_versions`, `catalog()`, `catalog_revision`, and `applied`.
 - Engine management: `preview`, `retry`, `status`, `epochs`, `epochs_of`,
-  `prune`, `history_epochs=N` (automatic pruning on `Engine.open`), and
+  `prune`, `history_epochs=N` (automatic pruning on `Engine.open`),
+  `backup(path)` (DuckDB only; use `pg_dump` on PostgreSQL), and
   `close(drain=True, timeout=None)`.
 
 ## Plans and catalogs

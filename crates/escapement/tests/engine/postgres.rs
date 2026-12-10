@@ -206,3 +206,22 @@ fn retry_identities_and_payloads_are_bounded() {
     assert!((4..=6).contains(&kept), "{kept} identities");
     assert_eq!(row.get::<_, i64>(1), 0);
 }
+
+#[test]
+fn a_postgres_backup_is_refused_and_names_pg_dump() {
+    let backend = Backend::postgres();
+    let engine = open(backend.store(), settings(true));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.duckdb");
+    let refused = engine.backup(&path).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            escapement::Error::Store(escapement::StoreError::Invalid(_))
+        ),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("pg_dump"), "{refused}");
+    assert!(!path.exists());
+    engine.close(true).unwrap();
+}

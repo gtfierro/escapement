@@ -769,6 +769,18 @@ impl Engine {
         self.shared.prune(before)
     }
 
+    /// Copies the store into a new DuckDB file at `path` and returns the
+    /// epoch the copy holds: one published epoch, whole, with the requests
+    /// pending then still pending. Opening an engine on the copy resumes
+    /// at that epoch. The driver keeps publishing while the copy is made,
+    /// and epochs published meanwhile are not in it.
+    ///
+    /// Refuses a `path` that already exists. A PostgreSQL store refuses
+    /// every backup: use `pg_dump` on its schema instead.
+    pub fn backup(&self, path: &std::path::Path) -> Result<Epoch> {
+        Ok(self.shared.store.backup(path)?)
+    }
+
     /// Builds and publishes one epoch from the pending requests, on the
     /// caller's thread: the epoch published, or `None` with nothing
     /// pending. For an engine opened with `manual`.

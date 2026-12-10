@@ -709,6 +709,141 @@ impl DuckStore {
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
+
+    /// [`Store::backup`], calling `pinned` once the copy's epoch is fixed
+    /// and before any row is copied. Tests publish from it to show that the
+    /// copy keeps the epoch it started at.
+    ///
+    /// The copy is made on a connection of its own, never the owner's, so
+    /// the epoch driver, appends and reads all carry on while it runs:
+    ///
+    /// 1. `ATTACH` creates the new database file under a private name.
+    /// 2. One transaction reads `store_state` from the store, which fixes
+    ///    the snapshot every later statement in it reads, then runs
+    ///    `COPY FROM DATABASE ... (SCHEMA)` and `(DATA)` into the new file.
+    /// 3. `CHECKPOINT` writes the copy out in full and `DETACH` closes it,
+    ///    so the file needs no WAL to open.
+    ///
+    /// On failure the transaction is rolled back and the new file and its
+    /// WAL are removed, so a failed backup leaves nothing at `path`.
+    pub fn backup_with(
+        &self,
+        path: &Path,
+        pinned: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Epoch> {
+        // DuckDB would open an existing file as a database and replay a WAL
+        // left beside it into the copy, so both must be absent.
+        let wal = wal_path(path);
+        for taken in [path, wal.as_path()] {
+            if taken.try_exists().map_err(Error::backend)? {
+                return Err(Error::Invalid(format!(
+                    "{} already exists; a backup writes a new file",
+                    taken.display()
+                )));
+            }
+        }
+        let target = path
+            .to_str()
+            .ok_or_else(|| Error::Invalid(format!("{} is not a UTF-8 path", path.display())))?;
+        // Attached databases belong to the DuckDB instance, so every
+        // connection of this store sees the name while the copy runs. A
+        // counter keeps two concurrent backups apart.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let alias = format!("escapement_backup_{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let conn = self.connection()?;
+        conn.execute_batch(&format!("ATTACH {} AS {alias}", sql_string(target)))
+            .map_err(Error::backend)?;
+        let copied = copy_database(&conn, &alias, pinned);
+        if copied.is_err() {
+            // An open transaction would make DETACH fail.
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        let detached = conn
+            .execute_batch(&format!("DETACH {alias}"))
+            .map_err(Error::backend);
+        match (copied, detached) {
+            (Ok(epoch), Ok(())) => Ok(epoch),
+            (Err(e), Ok(())) => {
+                // Detached, so the files are ours to remove.
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&wal);
+                Err(e)
+            }
+            // Still attached: removing the file under DuckDB would be worse
+            // than leaving it for the caller to delete.
+            (Err(e), Err(_)) | (Ok(_), Err(e)) => Err(e),
+        }
+    }
+}
+
+/// The WAL DuckDB keeps beside the database file at `path`.
+fn wal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".wal");
+    PathBuf::from(name)
+}
+
+/// `text` as an SQL string literal.
+fn sql_string(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// `name` as an SQL identifier.
+fn sql_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Copies the connection's database into the attached database `alias` in
+/// one transaction, calling `pinned` once the snapshot is fixed, and returns
+/// the epoch the copy holds. Leaves the transaction open on failure.
+///
+/// Why the copy is one epoch: every publication commits `readings`,
+/// `history`, the plan tables, `maintenance`, `epochs` and `store_state` in
+/// one transaction ([`DuckStore::publish_with`]), and appends commit `log`
+/// and `log_state` in one transaction of their own. DuckDB gives each
+/// transaction a snapshot of the commits before it, fixed at its first read
+/// of a database and kept for its life, and readers never block writers.
+/// Reading `store_state` first therefore fixes the epoch, and the two `COPY`
+/// statements read every table as of that same snapshot: epochs published
+/// meanwhile are not in the copy, and none waits for it. The cost is that
+/// DuckDB keeps the versions those epochs replace until the copy commits.
+///
+/// DuckDB's thread count is a setting of the whole database instance, not
+/// of a connection, so the copy cannot be held to fewer threads without
+/// slowing the store's own queries too. It runs on the shared pool, and its
+/// tasks interleave with those of the epoch driver and readers.
+fn copy_database(
+    conn: &Connection,
+    alias: &str,
+    pinned: &mut dyn FnMut() -> Result<()>,
+) -> Result<Epoch> {
+    // Temporary tables live in the `temp` catalog, which is not copied.
+    let source: String = conn
+        .query_row("SELECT current_database()", [], |r| r.get(0))
+        .map_err(Error::backend)?;
+    let source = sql_identifier(&source);
+    conn.execute_batch("BEGIN TRANSACTION")
+        .map_err(Error::backend)?;
+    let published: i64 = conn
+        .query_row(
+            &format!("SELECT published FROM {source}.main.store_state"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::backend)?;
+    pinned()?;
+    // Schema first: the tables, their keys and any index, then the rows.
+    // Written out as two statements because the bare form is a pragma
+    // that expands to the same two, each in a transaction of its own.
+    conn.execute_batch(&format!(
+        "COPY FROM DATABASE {source} TO {alias} (SCHEMA); \
+         COPY FROM DATABASE {source} TO {alias} (DATA);"
+    ))
+    .map_err(Error::backend)?;
+    conn.execute_batch("COMMIT").map_err(Error::backend)?;
+    conn.execute_batch(&format!("CHECKPOINT {alias}"))
+        .map_err(Error::backend)?;
+    epoch_of(published)
 }
 
 /// Publishes `epoch` in `store_state`, unless another publisher has, marks
@@ -1666,6 +1801,10 @@ impl Store for DuckStore {
         tx.commit().map_err(Error::backend)?;
         self.retention.store(before, Ordering::Release);
         Ok(())
+    }
+
+    fn backup(&self, path: &Path) -> Result<Epoch> {
+        self.backup_with(path, &mut || Ok(()))
     }
 }
 

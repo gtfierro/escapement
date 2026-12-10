@@ -23,6 +23,7 @@ use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Type;
 use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1567,5 +1568,18 @@ impl Store for PostgresStore {
         tx.commit().map_err(Error::backend)?;
         self.retention.store(before, Ordering::Release);
         Ok(())
+    }
+
+    /// Refused: PostgreSQL has its own tool for this. `pg_dump` reads every
+    /// table in one repeatable-read transaction, and each publication
+    /// commits in one transaction, so a dump of the store's schema holds
+    /// exactly one published epoch, just as a DuckDB backup does, without
+    /// holding up publication.
+    fn backup(&self, _path: &Path) -> Result<Epoch> {
+        Err(Error::Invalid(format!(
+            "a PostgreSQL store is not copied by the engine: back it up with \
+             pg_dump --schema={} --format=custom, and restore it with pg_restore",
+            quote(&self.schema)
+        )))
     }
 }

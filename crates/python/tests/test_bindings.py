@@ -209,6 +209,29 @@ def test_prune_respects_snapshot_and_reader_leases(tmp_path):
             engine.snapshot(initial)
 
 
+def test_backup_copies_one_epoch_and_the_copy_resumes(tmp_path):
+    copy = tmp_path / "copy.duckdb"
+    with Engine.open(tmp_path / "store.duckdb") as engine:
+        first = engine.write("probe", "first", rows(("a", 10, 1.0), ("a", 20, 2.0)))
+        corrected = engine.write("probe", "correct", rows(("a", 10, 3.0)))
+        published = engine.snapshot(after=corrected).epoch
+        assert engine.backup(copy) == published
+        with pytest.raises(Refused, match="already exists"):
+            engine.backup(copy)
+        later = engine.write("probe", "later", rows(("a", 30, 4.0)))
+        engine.snapshot(after=later)
+    with Engine.open(copy) as restored:
+        assert restored.status()["published"] == published
+        snapshot = restored.snapshot()
+        assert table(snapshot.read(["a"]))["number"].to_pylist() == [3.0, 2.0]
+        assert value(restored.snapshot(restored.epochs_of([first])[0]), "a") == 1.0
+        del snapshot
+        # The request identities came along: a retry returns the old receipt.
+        assert restored.write("probe", "correct", rows(("a", 10, 3.0))) == corrected
+        resumed = restored.write("probe", "after", rows(("a", 40, 5.0)))
+        assert restored.snapshot(after=resumed).epoch == published + 1
+
+
 def test_grouped_write_has_one_receipt_and_survives_reopen(tmp_path):
     path = tmp_path / "group.duckdb"
     values = rows(("a", 10, 1.0), ("a", 20, 2.0))

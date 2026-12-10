@@ -134,6 +134,10 @@ impl Store for Faulty {
     ) -> Result<Vec<Version>> {
         self.inner.versions(through, streams, interval, after)
     }
+    fn backup(&self, path: &std::path::Path) -> Result<Epoch> {
+        self.check("backup")?;
+        self.inner.backup(path)
+    }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         self.check("publish")?;
         match &self.publisher {

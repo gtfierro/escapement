@@ -229,6 +229,9 @@ impl Store for Compressed {
     ) -> R<Vec<Version>> {
         self.0.pg().versions(through, streams, interval, after)
     }
+    fn backup(&self, path: &std::path::Path) -> R<Epoch> {
+        self.0.pg().backup(path)
+    }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> R<()> {
         self.0.pg().publish(epoch, publication)?;
         self.0.compress_closed_chunks();

@@ -127,6 +127,48 @@ Opening with `history_epochs=N` automates pruning after each published epoch
 to retain the last $N$ epochs. A failed prune leaves $H$ unchanged and surfaces
 in `status()["prune_fault"]` until a later prune succeeds.
 
+## Backup
+
+`engine.backup(path)` copies a DuckDB store into a new DuckDB file and
+returns the epoch the copy holds. The copy is that one published epoch,
+whole: `readings`, `history`, the plan, `maintenance`, the `epochs` records,
+and the requests pending then, still pending. `Engine.open(path)` on the
+copy resumes at that epoch, as a [restart](#restart) does.
+
+The copy runs on a connection of its own, in one transaction:
+
+```text
+ATTACH '<path>' AS escapement_backup_N
+BEGIN
+  SELECT published FROM store_state         -- fixes the snapshot: epoch E
+  COPY FROM DATABASE <store> TO escapement_backup_N (SCHEMA)
+  COPY FROM DATABASE <store> TO escapement_backup_N (DATA)
+COMMIT
+CHECKPOINT escapement_backup_N; DETACH escapement_backup_N
+```
+
+Each epoch publishes in one transaction, and a DuckDB transaction reads one
+snapshot for its whole life, so every table in the copy is as of epoch $E$.
+Readers never block writers in DuckDB: the epoch driver keeps publishing
+while the copy runs, and epochs after $E$ are not in it. Until the copy
+commits, DuckDB keeps the rows those epochs replace. DuckDB's thread count
+belongs to the whole database, not a connection, so the copy shares the
+store's threads.
+
+A path that already exists, or has a `.wal` beside it, is refused. A copy
+that fails removes what it wrote.
+
+PostgreSQL stores refuse `backup`. Use `pg_dump` on the engine's schema,
+which also reads every table in one transaction and so holds one epoch:
+
+```text
+pg_dump --schema=<schema> --format=custom --file=escapement.dump <url>
+pg_restore --dbname=<url of the new database> escapement.dump
+```
+
+With TimescaleDB, follow its backup instructions, which wrap `pg_restore` in
+`timescaledb_pre_restore()` and `timescaledb_post_restore()`.
+
 ## Direct SQL
 
 Use the snapshot API so epoch and history queries stay identical across
