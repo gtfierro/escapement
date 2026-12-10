@@ -10,9 +10,9 @@
 //!
 //! The scheduler instead works out, for the instances of one group, what
 //! each will read ([`Wanted`]), reads all of it with one
-//! [`Store::range`] call for the inputs, one for the stored outputs and
-//! one [`Store::edges`] call for `Latest` roles, and hands each instance
-//! a [`Prefetched`] store over the result.
+//! [`Store::range`] call for the inputs and stored outputs together and
+//! one [`Store::edges`] call for `Latest` roles, and has every instance of
+//! the group read through one [`Prefetched`] store over the result.
 //!
 //! ```text
 //!   instances of a group    Wanted          one query each      Prefetched
