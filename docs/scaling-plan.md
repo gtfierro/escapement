@@ -20,6 +20,8 @@ Three names need care:
 - An **instance** is what Acquirium calls a soft sensor.
 - A **cursor** here is an epoch. A **frontier** is an event time: how far a build has got. Today's code calls the frontier `Backfilling { cursor }`.
 
+[The evaluator design](evaluator-design.md) makes step 3 concrete and is the reference for it where the two differ in detail.
+
 ```text
  writers                                              readers
     │ request                                            ▲ snapshot(epoch)
@@ -190,18 +192,18 @@ So all such outputs agree with each other. They trail the sources by the time on
 
 ### One pass
 
-The evaluator repeats this whenever the published epoch is past `G`:
+The evaluator repeats this whenever the driver has published a source epoch after `G`. It does not wake on its own commits.
 
 1. **Pick a read point** `H`: the newest published epoch, or an earlier one if the work since `G` exceeds the pass's budget.
 2. **Ask the change log what changed** on source streams, for `G < since <= H`: which streams, at which times. One query. If a plan was activated in that range, the changed plan rows are part of the answer.
 3. **Find the instances that read those streams**, from an index of stream to instances. No other instance is touched.
-4. **Run them in dependency order.** For each template in turn:
+4. **Run them in dependency order.** Sources are read at `H`. Derived inputs are read at the latest published epoch, since only the evaluator writes them. For each template in turn:
    - apply the dirty rule, unchanged, to get dirty windows, and check existence;
    - read the inputs of all its dirty windows with one query, and their stored outputs with another;
    - evaluate in the worker pool, several instances per worker message;
    - compare with the stored outputs and keep the differences;
    - pass those differences to the instances that read them, later in the same pass.
-5. **Hand all differences to the epoch driver.** They commit as one ordinary epoch: rows in the change log and `G = H`, in one transaction. Results for an instance whose definition or bindings changed after `H` are dropped. If nothing differs, only `G` is stored.
+5. **Commit.** All differences commit as one ordinary epoch, serialized with the driver's: rows in the change log, record changes and `G = H`, in one transaction. If a plan activation published after `H`, results are dropped only for instances it removed; the rest stand, because their readers in the same pass consumed them. If nothing differs, the epoch still commits, to store `G`.
 
 A change travels the whole graph within the pass that picks it up. The pass's budget caps everything it holds: rows read at every level and the differences waiting to commit.
 
@@ -228,7 +230,7 @@ commit                                                         mean 09:00 = 25.0
 
 ### Knowing when derived values are in
 
-`G` is the answer. A reader that needs derived values for its own write waits until `G` reaches the epoch of its receipt. `describe` reports, as today, which streams are behind and why.
+`G` is the answer. `snapshot(after=receipt)` waits until `G` reaches the epoch that applied the receipt, so a caller that writes and then reads a derived value sees it with no change. `derived=False` returns the applying epoch, as today. `snapshot.evaluated` gives `G` at a snapshot. `describe` reports, as today, which streams are behind and why, with the frontier.
 
 ### Instances that are behind
 
@@ -243,22 +245,24 @@ event time ───────────────────────
 ```
 
 ```text
-Maintenance { definition, reflects, frontier, cursor, error }
+Maintenance { definition, reflects, frontier, error }
 ```
 
-- `definition` and `reflects` are today's fields. An instance that failed with no build in progress has no built side, which is today's record.
-- For a healthy build, `cursor` is `G`: changes behind the frontier are applied in every pass, as for any instance.
+- `definition` and `reflects` are today's fields. `frontier` is the first anchor not built.
+- The built side always reflects `G`: every live pass applies the changes behind every frontier, or moves the frontier back to them. So the record needs no cursor of its own, and moving `G` changes no record.
 - Changes beyond the frontier are skipped for this instance. The build picks them up when it gets there.
+- **One rule covers every way of falling behind:** work that cannot be done now moves the frontier back to the first window not done. New, redefined, too large, failed and held are all a frontier somewhere.
 
 ### Failures
 
-- A failing instance keeps its stored output and gets a record with the failed windows. A failure during a build keeps the frontier.
+- A failing instance's frontier moves back to its first failed window. The windows before it publish; the failed window and everything after it keep their stored output. Today a failure discards the instance's whole epoch.
+- A failure during a build keeps the frontier, and the built side keeps getting live work.
 - It retries under today's rules: an input to a failed window changes, a plan activation changes it, or `retry()` is called.
 - A record whose `reflects` is older than the retention point rebuilds from the start.
 
 ### Holds
 
-**An instance is built only as far as everything it reads is built.** An instance that reads a failed or building instance gets a record of its own, with a frontier no later than its input's. `describe` reports it as `held`.
+**An instance is built only as far as everything it reads is built.** An instance that reads a failed or building instance gets a record of its own. Its frontier is capped at the first of its own windows that would read the input's stale side, so a reader with a two-day lookback stays two days behind. Before the cap it keeps updating. `describe` reports it as `held`.
 
 This is today's rule. It means an instance never computes from an input that is part old and part new.
 
@@ -303,7 +307,7 @@ Building is the one path for work too large for a pass. It always starts at the 
 An instance gets a frontier when:
 
 - it is new, or its definition changed: the frontier starts at the beginning of its inputs;
-- its bindings changed over a span: the frontier starts at the beginning of the span;
+- its bindings changed over a span too large for a pass: the frontier starts at the beginning of the span. A small rebind is ordinary live work;
 - its work in a pass exceeds the budget, as after a bulk import of old readings or a long range delete: the frontier starts at its earliest dirty window;
 - something it reads has a frontier: it is held behind it.
 
@@ -325,10 +329,10 @@ event time ───────────────────────
 ```
 
 - **A redefined instance** keeps its stored output and rewrites only values that differ. Before the frontier it holds new values; after it, values from the old definition.
-- **A removed instance's** output streams are ended: `streams` gains `since` and `until`, and ending a stream writes one row. No readings move. The stream stays readable at epochs before its end until retention reclaims it. A re-added name gets a new id.
+- **A removed instance's** output streams are ended without moving readings. In step 3 a read rule hides them: a derived stream is readable at an epoch only while the plan at that epoch outputs it. Step 4 makes it one row: `streams` gains `since` and `until`, retention reclaims the readings, and a re-added name gets a new id. Until then a re-added name shows its old readings and builds over them, like a redefinition.
 - **An instance that reads its own output** builds the same way, each slice starting from the previous slice's published output. A change behind its frontier moves the frontier back to that time, because every later output may depend on it.
 - **A crash** resumes at the stored frontier.
-- **Activating a plan computes nothing.** It writes plan rows and ends removed streams. The evaluator finds new and changed instances in its next pass.
+- **Activating a plan computes nothing.** It writes plan rows set-based and ends removed instances' records. The evaluator finds new and changed instances in its next pass.
 - **Activating the previous plan again** is another redefinition. The instance builds again from the start and rewrites what differs.
 
 What readers see during a build:
@@ -386,13 +390,15 @@ No change in behaviour. This is the evaluator's read and evaluate path, built an
   - The fixed cost of an epoch falls well below 0.57 s.
   - A newest-first read no longer pays 0.4 s.
 
-### 3. The evaluator
+### 3. The evaluator (layout 9)
 
-On today's tables. "What changed" is today's `changed` query, issued once per pass.
+On today's tables. "What changed" is one query over today's `since` and `until` columns per pass: 15 ms for one epoch and 191 ms for 1,000 on the backup. [The evaluator design](evaluator-design.md) splits this step into sub-steps 3a to 3g, each leaving the test suite passing.
+
+- Layout 9 adds the record's `frontier`, `G` in `store_state` and in each `epochs` row, and, on PostgreSQL, indexes on `readings(since)`, `history(since)` and `history(until)`. A layout-8 store is refused; see "Upgrading" below.
 
 - The epoch driver commits source changes only, and does not load the plan.
 - The evaluator runs live passes and build passes as described: one shared cursor, records with frontiers, holds, a pass-level budget, slices sized from real row counts.
-- Plan activation writes plan rows and computes nothing. Its publication took 28 s in the profile; find out why and fix it.
+- Plan activation writes plan rows and computes nothing. Its publication took 28 s in the profile because each changed plan row was ended with its own `UPDATE`, 1.26 ms each; one `UPDATE ... FROM` a temporary table took 0.01 s for all 30,079. Plan and record writes become set-based.
 - An epoch record lists only the instances that epoch changed. Today every write epoch lists every backfilling instance, about 30,000 entries at Eichler.
 - Settings: the pass budget replaces `backfill_budget_rows` (500,000 by default in the Python binding). The per-instance `Limits` (`windows`, `input_rows`, `output_rows`) stay as failure limits. `workers` stays; step 5 adds a separate count for builds.
 - Delete what the list above names, except the storage items.
@@ -407,18 +413,18 @@ On today's tables. "What changed" is today's `changed` query, issued once per pa
   - A chain and a diamond with one input building never publish a value computed from a part-built input.
   - The tank example gives the pass shown above.
 
-### 4. The change log and sorted readings (layout 9)
+### 4. The change log and sorted readings (layout 10)
 
 - Add the change log. The commit appends to it and looks up no keys.
 - Reads lay the change log over `readings` and `history`.
 - Add the settling thread, behind the evaluator's shared cursor.
 - `streams` gains `since` and `until`. Removal ends a stream. Retention reclaims ended streams and old `history` in bounded batches.
-- Migration from layout 8 is an explicit command that rewrites `readings` sorted. It took under two minutes at Eichler's size in the experiment.
+- A layout-9 store is refused; see "Upgrading" below. The experiment's sorted rewrite of Eichler's readings took under two minutes, so a store built fresh is not slowed by sorting.
 - PostgreSQL: `readings` partitioned by week with an index on stream and time, and the change log indexed on `since`. The store contract cases cover it.
 - The retention window, a duration with a 30-day default, replaces `history_epochs`.
 - Docs: [Storage](storage.md) and [Data and plans](model.md) describe the change log, settling and stream lifetimes.
 - **Check:**
-  - Every read returns the same rows before and after migration, at current and past epochs.
+  - Every read returns the same rows as layout 9 holding the same data, at current and past epochs.
   - Commit time for a write does not depend on how many keys it replaces.
   - Settling under live load does not slow commits.
   - A bulk load of a billion rows ends with the change log back under its size limit.
@@ -438,6 +444,10 @@ Steps 1 and 2 can ship at once and change no behaviour. Step 3 fixes what stalle
 
 Each step passes the store contract cases and its own checks on plain PostgreSQL as well as DuckDB before the next step starts. The Eichler-scale checks run on DuckDB, where the backup is.
 
+### Upgrading
+
+The engine does not migrate stores between layouts, and backward compatibility is not a goal. A build refuses a store of an older layout with a clear message. Existing deployments move with Acquirium's `acquirium migrate`, which copies raw readings into a new store through ordinary ingest; the new engine then builds every derived value. At Eichler that rebuild is hours of Python time, bounded below by about 4.7 hours at two workers.
+
 ## Implementing this
 
 Take one step at a time, on a branch, and run that step's checks before starting the next.
@@ -452,6 +462,7 @@ Take one step at a time, on a branch, and run that step's checks before starting
   - `instrumentation.diff` and `instrumentation-prof.rs`, the timing spans used for the profile;
   - `layout/scripts/bench.py` and `layout/scripts/build_week.py`, the read benchmarks and the sorted rewrite, for step 4;
   - `sorted.duckdb`, the backup rewritten in the sorted layout with a six-hour change log.
+- **The backup is layout 8**, which steps 3 and 4 refuse. Their Eichler checks convert each copy with a test-only script kept beside the check scripts, never in the engine: SQL that adds layout 9's columns and records, and for layout 10 a rewrite of `readings` sorted with an empty change log, as the layout experiment's `layout/scripts/build_week.py` did.
 - **Limits on this machine:** set DuckDB's memory limit to 40 GB or less. Production runs `workers=2`.
 - **Step 2 must not change results.** The existing test suite passes unchanged, and outputs on the backup copy match the unbatched engine's.
 - **Step 3 leaves some details to the implementer:** the exact record fields, the budget numbers, and how a build pass picks instances. Write those down and have them reviewed before building on them.
@@ -477,7 +488,7 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Acquirium
 
-- **Derived values follow their inputs.** Code and tests that write and then read a derived output wait until the evaluator's cursor reaches the write's epoch. `Core.wait` is the one place that turns a receipt into a snapshot, so it gains that wait.
+- **Derived values follow their inputs.** `snapshot(after=receipt)` now waits for `G`, so `Core.wait` and code that writes and then reads a derived output need no change. Code that only needs its own source rows can pass `derived=False`.
 - **`freshness` goes away** from apps and declarations. The class-based apps design promises that a refreshed asynchronous output publishes together with its synchronous readers. That promise is dropped.
 - **Pinned epochs keep working.** The client pins an epoch for replacement resolution and sample reads, and experiment observations record one. The earlier plan said nothing reads old states. That was wrong.
 - **`ready_canonical`** keeps falling back while a stage is `backfilling` or held behind one that is.
@@ -485,15 +496,21 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 - **Retention.** With the 30-day default, an experiment observation older than the window can no longer be reread at its epoch. Acquirium either copies what an observation must keep, or a site that runs long experiments sets a longer window.
 - **Runtime match.** Stored modules load only on the exact Python patch version and Acquirium build recorded with them. The profile hit this: every instance failed to load on a different patch version.
 - **Step 1:** remove `/engine/changes`, `Core.changes`, the client methods, the change-feed tests, `examples/streaming/` and its how-to; add an `acquirium backup` command.
-- **Step 4:** expose the migration as a command.
+- **Upgrades** go through `acquirium migrate`, for step 3's layout and for step 4's.
 - **Lock:** compile transforms outside the lock shared with experiment metadata delivery, and take it only to install. Today it is held through a 133 s compile at Eichler.
 - **Memory:** set a default DuckDB memory limit.
 
 ## Open
 
-- **The change log's size limit and the pass budgets.** They come out of steps 3 and 4.
+- **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 
-Decided: the three ideas, the stamp on every version, derived values following their inputs, whole-graph passes, holds, builds that roll forward, a 30-day configurable retention window, and PostgreSQL in every step.
+Decided: the three ideas, the stamp on every version, derived values following their inputs, whole-graph passes, holds, builds that roll forward, a 30-day configurable retention window, PostgreSQL in every step, `snapshot(after=receipt)` waiting for derived values by default, the windows before a failure publishing, and no migration in the engine.
+
+Accepted costs, from the evaluator design:
+
+- A pass that changes nothing still commits an epoch, to store `G`. Under steady writes that is about twice as many epochs, which matters for `history_epochs` until step 4's duration-based window replaces it.
+- Until step 4, removed streams stay on disk, hidden by the read rule.
+- Until step 4, a range delete is one unbounded epoch in the driver, as Acquirium's `replace=` makes.
 
 ## Not in this plan
 

@@ -119,28 +119,14 @@ their rows with one `UPDATE ... FROM`, and appends the new rows. `check_records`
 the "a removed instance still has a record" check moves into the activation, which
 ends those rows itself (section 6).
 
-### Today's records, mapped
+### No migration
 
-| Today | Becomes | Why |
-|---|---|---|
-| `error: None`, held behind a failed input | `frontier: NULL`, `error: None`, same `definition` and `reflects` | Nothing built; the hold rule (below) caps it at its input's frontier |
-| `Failed { kind, message, windows }` | `frontier: NULL`, `error: Failed {..}` | Today a failure keeps the whole output at `reflects`: nothing is built |
-| `Rejected { reader, .. }` | `frontier: NULL`, `error: None` | Refreshes are gone; the instance builds from `reflects` like any held one |
-| `error: None`, asynchronous, refreshing | `frontier: NULL`, `error: None` | Same: a build from `reflects` |
-| `Backfilling { cursor }` | `frontier: NULL`, `error: None`, `definition` = the instance's digest in the plan at `reflects` | See below |
-
-Today's `Backfilling` record stores the *new* definition in `definition`
-(`repair/instance.rs:201-206`, `repair/backfill.rs:422-440`), and its built side was
-read at many different epochs while changes behind the cursor were ignored
-(findings 2.3, "contradicts"). Neither side satisfies the new invariant, so the
-migration restarts the build from the start with the old definition recorded. A new
-or redefined instance re-evaluates every window and writes only what differs, so the
-cost of the restart is Python time for the part already built, not storage.
-
-The migration runs when a layout-8 store is opened by a layout-9 build: it adds the
-columns, rewrites the active `maintenance` rows as above, and sets `G` to the
-published epoch. It touches at most one row per instance. A layout-8 build refuses
-the migrated store, as layouts already do (`store/duck.rs:509-511`).
+The engine does not upgrade stores. A layout-9 build refuses a layout-8 store with a
+clear message, as layouts already do (`store/duck.rs:509-511`). Existing deployments
+move with Acquirium's `acquirium migrate`, which copies the raw readings into a new
+store through ordinary ingest; the new engine then builds every derived value under
+this design. Nothing here maps today's records, refresh requests or `Backfilling`
+cursors onto the new shape.
 
 ### Holds
 
@@ -177,8 +163,7 @@ else `backfilling`. All three report the frontier.
 - `store_state` gains `evaluated BIGINT`: the current `G`, read on open.
 - Each `epochs` row gains `evaluated BIGINT`: `G` as of that epoch. Driver epochs
   copy the current value; the evaluator's live-pass epochs set the new one.
-- The migration sets `evaluated = epoch` for every existing epoch row, because
-  today's engine computed derived values in the same epoch as their sources.
+- A new store starts with `evaluated = 0`.
 
 ### Committed with the pass
 
@@ -208,7 +193,7 @@ In Python, `Engine.snapshot(after=receipt)` keeps its name and waits for `G` by
 default, with `derived=False` to get the applying epoch. That keeps every caller
 that writes and then reads a derived output correct without changes. Acquirium's
 `Core.wait` gets the new behaviour with no code change; one that only needs its own
-source rows can pass `derived=False`. This default is question 1 at the end.
+source rows can pass `derived=False`. This default is decided (see Decisions at the end).
 
 A receipt for an activation or a retry also works: once `G` passes its epoch, the
 evaluator has seen the plan change or the retry, and `describe` says where every
@@ -706,7 +691,7 @@ earliest dirty window, and new readings land after it, where nothing is evaluate
 
 This changes one thing users can see: today a failure discards the instance's whole
 epoch; with this rule, the windows before the first failure publish. That is
-question 3 at the end.
+decided (see Decisions at the end).
 
 ### Retries
 
@@ -804,8 +789,8 @@ ids instead, read through `Store::active`.
 | `repair/schedule.rs` | the freshness test in the hold decision; the walk of every group (only groups with candidates are visited) |
 | `driver.rs` | `MAX_LIVE_STREAK`, `prefer_backfill`, `backfill_and_publish`, the `Refresh` arm of `compose`, the call to `repair::build_with_progress`, the backfilling count, the per-instance report |
 | `lib.rs` | the refresher thread, `Executors::refresh`, `Engine::refresh_once`, `Backfilling` as a count of the driver's, `Status::refreshing` and `refresh_fault`, `State::refreshed` and `idle`, the refresh pin in `prune` (`421-423`), `Settings::refresh_interval` |
-| `series/log.rs`, `series/write_ipc.rs` | `Request::Refresh`, `Refresh`, its wire and IPC encodings. A pending refresh request in a migrated store is applied as a no-op epoch |
-| `series/maintenance.rs` | `RecordError::Rejected` and `Backfilling` (read once, by the migration) |
+| `series/log.rs`, `series/write_ipc.rs` | `Request::Refresh`, `Refresh`, its wire and IPC encodings. |
+| `series/maintenance.rs` | `RecordError::Rejected` and `Backfilling` |
 | `plan/model.rs`, `plan/json.rs` | `Freshness` and `Template::freshness`. Plan JSON with `freshness` is still accepted and the field ignored, because stored template rows carry it and Acquirium sends it until it is updated; it is never written |
 | `query.rs` | `Reason::Refreshing`; `describe`'s plan copy |
 | `bin/*_bench.rs` | their freshness and refresh settings |
@@ -823,7 +808,7 @@ and `rejected_refreshes_keep_the_law` in `tests/repair/laws.rs` go.
   `backfill_budget_rows`, and gains `pass_rows=500_000`. `workers` now sizes the
   evaluator's pool, the only one.
 - `Engine.snapshot(after=receipt)` waits for `G` by default; `derived=False` gives
-  the applying epoch (question 1).
+  the applying epoch (decided).
 - `Snapshot.evaluated`: `G` at the snapshot.
 - `status()` loses `refreshing` and `refresh_fault`; gains `evaluated`,
   `evaluating` (the pass in progress: kind, `G`, `H`, instances and rows so far) and
@@ -967,13 +952,12 @@ No change in behaviour.
 
 - `maintenance.frontier`, `store_state.evaluated`, `epochs.evaluated`; PostgreSQL's
   `since` and `until` indexes; the record shape of section 1.
-- The migration from layout 8, run on open.
+- No migration: a layout-8 store is refused on open.
 - Today's engine on the new shape: `Backfilling { cursor }` is a record with a
   frontier and no error, `G` is kept equal to the published epoch.
 
 Tests: golden JSON for the new error shape (`series/maintenance.rs` tests); a
-layout-8 fixture store holding one record of every kind, migrated and compared field
-by field (`tests/store/maintenance.rs`); the existing suite unchanged.
+layout-8 store is refused with a clear message; the existing suite unchanged.
 
 ### 3c. The evaluator, live passes
 
@@ -1054,6 +1038,13 @@ so at most one copy at a time under the 60 GB limit; DuckDB's memory limit is 40
 or less; `workers=2`; CPython 3.12.14 with acquirium 0.4.3b2 from `venv312/`.
 `prepare_copy.py` removes the catalog request for every check but the replay.
 
+The engine refuses layout 8, and the backup is layout 8. A test-only script,
+`to_layout9.py`, converts each prepared copy in SQL: it adds the new columns, sets `G`
+to the published epoch, and rewrites the active records as the engine would have
+written them (failed and held records keep `definition` and `reflects` with no
+frontier; refresh and `Backfilling` records are dropped). It lives with the check
+scripts and never ships. Writing it is part of 3b.
+
 | Plan's check | How it is run |
 |---|---|
 | A one-reading epoch costs the same with 30,000 and 300,000 instances | On a prepared copy, write one reading to a cleaner input 50 times and time write-to-visible and write-to-`G`. Then activate a plan adding 270,000 instances of a trivial template, each bound to its own new, empty source stream, so their builds finish at once; repeat. Both medians within noise of each other |
@@ -1094,7 +1085,7 @@ or less; `workers=2`; CPython 3.12.14 with acquirium 0.4.3b2 from `venv312/`.
 ### Risks
 
 - **The failure rule is a visible change**: the windows before a failure publish
-  (question 3).
+  (decided).
 - **Range deletes are still unbounded in the driver.** `view::apply` reads every key a
   range delete removes into the epoch's changes (`series/view.rs:261-275`), and
   publication moves them all to `history`. A stream deleted and rewritten, as
@@ -1120,16 +1111,12 @@ or less; `workers=2`; CPython 3.12.14 with acquirium 0.4.3b2 from `venv312/`.
 
 ---
 
-## Questions for you
+## Decisions
 
-1. **Should `snapshot(after=receipt)` wait for derived values by default?** I
-   recommend yes, with `derived=False` for the applying epoch: it keeps every caller
-   that writes then reads a derived value correct with no change, and `Core.wait`
-   needs nothing new.
-2. **Should a layout-8 store migrate on open?** I recommend yes. It is a few
-   statements and at most one row per instance, and an old build refuses the result
-   with a clear message. Step 4's rewrite of `readings` is different and stays an
-   explicit command.
-3. **May the windows before a failure publish?** I recommend yes: it is what lets one
-   rule (a frontier at the first window not done) cover failures, and it keeps the
-   built side and the readers of a failing instance live instead of frozen.
+Reviewed with the user on December 10:
+
+1. **`snapshot(after=receipt)` waits for derived values by default**, with
+   `derived=False` for the applying epoch.
+2. **No migration in the engine.** Upgrades go through Acquirium's
+   `acquirium migrate`; backward compatibility with layout 8 is not a goal.
+3. **The windows before a failure publish.**
