@@ -17,15 +17,20 @@ output reflects.
 An instance that is behind carries a **maintenance record**:
 
 ```text
-Maintenance { definition, reflects, error }
+Maintenance { definition, reflects, frontier, error }
 
+frontier = None                               nothing built: the whole output is behind
+         | Some(t)                            backfilling: every anchor before t is built
 error = None
       | Failed   { kind, message, windows }   function failed on these anchors
       | Rejected { reader, message }          a sync reader failed on a refresh
 ```
 
 **Invariant:** at every published epoch, an instance's stored output equals
-its function applied to its inputs as of `reflects`, under `definition`.
+its function applied to its inputs as of `reflects`, under `definition`; with
+a frontier, that holds from the frontier on, and the windows anchored before
+it are current. A backfill that has run no slice has its frontier at the
+earliest time.
 
 Current instances have no record. The reason an instance is behind is derived
 in order:
@@ -33,6 +38,7 @@ in order:
 | Condition | Reason |
 | --- | --- |
 | `error` is `Failed` or `Rejected` | Own failure, or refresh rejected by a reader |
+| Has a frontier | Backfilling |
 | Reads a synchronous instance with a record | Held |
 | Template is asynchronous | Refreshing (not yet up to date) |
 

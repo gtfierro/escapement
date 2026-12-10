@@ -12,9 +12,9 @@ use escapement::series::view::apply_and_publish;
 use escapement::series::{
     Changes, Entry, Op, Publication, Request, RequestId, Row, Sequence, Store, StreamId, Value,
 };
-use escapement::store::LAYOUT;
 #[cfg(feature = "postgres")]
-use escapement::store::Options;
+use escapement::store::PostgresStore;
+use escapement::store::{DuckStore, LAYOUT, Options};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -145,6 +145,65 @@ fn duckdb_replays_pending_requests_after_restart() {
         LAYOUT
     );
     replay_and_clear(fixture.store());
+}
+
+/// What turns a new store back into layout 8's shape: the columns layout 9
+/// added are dropped and the layout set back.
+const TO_LAYOUT_8: &str = "ALTER TABLE maintenance DROP COLUMN frontier;
+     ALTER TABLE store_state DROP COLUMN evaluated;
+     ALTER TABLE epochs DROP COLUMN evaluated;
+     UPDATE store_state SET layout = 8;";
+
+/// The refusal names the layout found and the layout read, and says the
+/// build does not upgrade.
+fn check_refusal(error: escapement::series::Error) {
+    let message = error.to_string();
+    for part in [
+        "layout 8",
+        &format!("layout {LAYOUT} only"),
+        "does not upgrade",
+    ] {
+        assert!(message.contains(part), "{message:?} does not say {part:?}");
+    }
+}
+
+#[test]
+fn duckdb_refuses_a_layout_8_store() {
+    let mut fixture = Duck::new();
+    apply_and_publish(fixture.store(), &[], &[]).unwrap();
+    fixture.store = None;
+    let conn = duckdb::Connection::open(&fixture.path).unwrap();
+    conn.execute_batch(TO_LAYOUT_8).unwrap();
+    drop(conn);
+    match DuckStore::open(&fixture.path, &Options::default()) {
+        Ok(_) => panic!("a layout-8 store was opened"),
+        Err(e) => check_refusal(e),
+    }
+    // Refused, not changed: still layout 8.
+    let conn = duckdb::Connection::open(&fixture.path).unwrap();
+    let layout: i32 = conn
+        .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(layout, 8);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_refuses_a_layout_8_store() {
+    let mut fixture = Pg::new(postgres(), Options::default());
+    apply_and_publish(fixture.store(), &[], &[]).unwrap();
+    fixture.store = None;
+    let mut client = fixture.client();
+    client.batch_execute(TO_LAYOUT_8).unwrap();
+    match PostgresStore::open(fixture.server.url(), &fixture.options) {
+        Ok(_) => panic!("a layout-8 store was opened"),
+        Err(e) => check_refusal(e),
+    }
+    let layout: i32 = client
+        .query_one("SELECT layout FROM store_state", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(layout, 8);
 }
 
 #[cfg(feature = "postgres")]

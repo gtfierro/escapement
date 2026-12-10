@@ -76,6 +76,66 @@ fn correction_input_change_deletion_and_restart() {
     assert_eq!(engine.snapshot().plan().unwrap(), change_plan());
 }
 
+/// Today's engine evaluates inside every epoch it publishes, so the cursor
+/// `G` is the published epoch after each one, and each epoch's record holds
+/// its own epoch: writes, an activation, a deletion, a backfill in bounded
+/// epochs, and a restart.
+fn evaluated_follows_publication(mut backend: Backend) {
+    let s = Settings {
+        repair: escapement::repair::Settings {
+            backfill_budget_rows: 2,
+            ..settings(true).repair
+        },
+        ..settings(true)
+    };
+    let check = |backend: &Backend| {
+        let store = backend.store();
+        assert_eq!(
+            store.evaluated().unwrap(),
+            store.published().unwrap(),
+            "{}",
+            backend.name
+        );
+        for record in store.epochs(0, usize::MAX).unwrap() {
+            assert_eq!(record.evaluated, record.epoch, "{}", backend.name);
+        }
+    };
+    let engine = open(&backend, s.clone());
+    seed(&engine);
+    check(&backend);
+    write(&engine, "more", vec![put("src", 15, 7.0)]);
+    engine.step().unwrap();
+    activate(&engine, "rebind", change_plan());
+    while engine.step().unwrap().is_some() {}
+    check(&backend);
+    write(&engine, "delete", vec![delete("src", 12)]);
+    engine.step().unwrap();
+    check(&backend);
+    engine.close(false).unwrap();
+    backend.reopen();
+    let engine = open(&backend, s);
+    write(&engine, "after", vec![put("src", 16, 1.0)]);
+    engine.step().unwrap();
+    check(&backend);
+    assert!(backend.store().published().unwrap() >= 6);
+}
+
+#[test]
+fn evaluated_follows_publication_on_memory() {
+    evaluated_follows_publication(Backend::memory());
+}
+
+#[test]
+fn evaluated_follows_publication_on_duckdb() {
+    evaluated_follows_publication(Backend::duckdb());
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn evaluated_follows_publication_on_postgres() {
+    evaluated_follows_publication(Backend::postgres());
+}
+
 fn recompute(source: &BTreeMap<i64, f64>) -> Vec<(i64, f64)> {
     let mut sums = BTreeMap::<i64, f64>::new();
     for (&t, &x) in source {

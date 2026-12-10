@@ -397,7 +397,7 @@ fn refreshing_histories_reach_every_status() {
                     match record.error {
                         Some(RecordError::Rejected { .. }) => rejected += 1,
                         Some(RecordError::Failed { .. }) => failed += 1,
-                        Some(RecordError::Backfilling { .. }) | None => {}
+                        None => {}
                     }
                 }
                 Ok::<(), TestCaseError>(())

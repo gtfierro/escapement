@@ -200,6 +200,10 @@ impl Store for Prefetched<'_> {
         self.inner.retention()
     }
 
+    fn evaluated(&self) -> Result<Epoch> {
+        self.inner.evaluated()
+    }
+
     fn streams(&self) -> Result<Vec<StreamInfo>> {
         self.inner.streams()
     }

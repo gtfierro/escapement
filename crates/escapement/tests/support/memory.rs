@@ -7,8 +7,8 @@ use escapement::series::{
     Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, Key, Module, PlanHistory,
     Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
     StreamId, StreamInfo, Value, Values, altering, changed_buckets, changed_from_touched,
-    check_append, check_plan, check_plan_read, check_plan_versions, check_prune, check_publish,
-    check_read, check_records, check_span, check_through, check_versions, epoch_of,
+    check_append, check_evaluated, check_plan, check_plan_read, check_plan_versions, check_prune,
+    check_publish, check_read, check_records, check_span, check_through, check_versions, epoch_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -30,6 +30,8 @@ impl Held {
 struct Inner {
     published: Epoch,
     retention: Epoch,
+    /// The cursor `G`.
+    evaluated: Epoch,
     streams: BTreeMap<StreamId, StreamInfo>,
     /// Each key's versions, oldest first.
     versions: BTreeMap<Key, Vec<Held>>,
@@ -139,6 +141,10 @@ impl MemoryStore {
 impl Store for MemoryStore {
     fn published(&self) -> Result<Epoch> {
         Ok(self.read().published)
+    }
+
+    fn evaluated(&self) -> Result<Epoch> {
+        Ok(self.read().evaluated)
     }
 
     fn retention(&self) -> Result<Epoch> {
@@ -389,6 +395,7 @@ impl Store for MemoryStore {
         let (applied, accepted) = (inner.log.applied, inner.log.accepted);
         let through = publication.through.unwrap_or(applied);
         check_through(through, applied, accepted)?;
+        let evaluated = check_evaluated(epoch, inner.evaluated, publication)?;
         if let Some((ended, added)) = &plan_rows {
             inner.plan.apply(epoch, ended, added);
         }
@@ -418,10 +425,12 @@ impl Store for MemoryStore {
             applied,
             through,
             publication.plan.is_some(),
+            evaluated,
             publication.note,
         );
         inner.log.epochs.push(record);
         inner.published = epoch;
+        inner.evaluated = evaluated;
         Ok(())
     }
 

@@ -374,6 +374,10 @@ impl Store for Counting<'_> {
     fn retention(&self) -> R<u64> {
         self.count("retention", || self.inner.retention())
     }
+
+    fn evaluated(&self) -> R<u64> {
+        self.inner.evaluated()
+    }
     fn streams(&self) -> R<Vec<StreamInfo>> {
         self.count("streams", || self.inner.streams())
     }

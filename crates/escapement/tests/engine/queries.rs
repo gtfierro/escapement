@@ -548,12 +548,12 @@ fn described(
         match &behind.reason {
             Reason::Error(e) => prop_assert_eq!(Some(e), record.error.as_ref()),
             Reason::Held { by } => {
-                prop_assert!(record.error.is_none());
+                prop_assert!(record.only_behind());
                 prop_assert!(!by.is_empty(), "{} held by nothing", id);
                 for h in by {
                     prop_assert!(
-                        records[h].error.is_some(),
-                        "{} held by {}, which has no error",
+                        !records[h].only_behind(),
+                        "{} held by {}, which is only behind",
                         id,
                         h
                     );
@@ -561,15 +561,11 @@ fn described(
                 }
             }
             Reason::Refreshing => {
-                prop_assert!(record.error.is_none());
+                prop_assert!(record.only_behind());
                 prop_assert!(plan.templates[&id.template].freshness == Freshness::Asynchronous);
             }
             Reason::Backfilling => {
-                let is_backfilling = matches!(
-                    record.error,
-                    Some(escapement::RecordError::Backfilling { .. })
-                );
-                prop_assert!(is_backfilling);
+                prop_assert!(record.error.is_none() && record.frontier.is_some());
             }
         }
     }

@@ -2,14 +2,19 @@
 //!
 //! When an activation introduces or redefines synchronous non-own-ports
 //! instances whose combined input history exceeds `Settings::backfill_budget_rows`,
-//! the activation epoch records `RecordError::Backfilling { cursor: None }` on
-//! those instances instead of computing all history in memory at once.
-//! Subsequent backfill epochs walk ready instances up to the row budget —
-//! evaluating small streams whole and time-slicing giant streams forward by
-//! `cursor` — committing each chunk directly to storage so memory stays bounded
-//! and progress survives restarts.
+//! the activation epoch records a frontier at the earliest time
+//! (`UNBOUNDED_START`), and no error, on those instances instead of computing
+//! all history in memory at once. Subsequent backfill epochs walk ready
+//! instances up to the row budget — evaluating small streams whole and
+//! time-slicing giant streams forward from the frontier, the slice's
+//! `cursor` — committing each chunk directly to storage so memory stays
+//! bounded and progress survives restarts.
+//!
+//! A record with a frontier is what layout 8 stored as a `backfilling` error
+//! with that cursor; the earliest time stands for its `None`, a backfill no
+//! slice has run for.
 
-use crate::geometry::{Interval, Time};
+use crate::geometry::{Interval, Time, UNBOUNDED_START};
 use crate::plan::{Active, Class, Comparison, Freshness, InstanceId, Plan, Reads};
 use crate::repair::instance::{Shared, SliceOutcome, Visited, Work};
 use crate::repair::{Built, InstanceReport, Part, Report, Result, Status, building};
@@ -100,11 +105,8 @@ pub(crate) fn remaining(plan: &Active, records: &Records) -> u64 {
             rec.and_then(|r| r.error.as_ref()),
             Some(RecordError::Failed { .. } | RecordError::Rejected { .. })
         );
-        let self_backfilling = matches!(
-            rec.and_then(|r| r.error.as_ref()),
-            Some(RecordError::Backfilling { .. })
-        );
-        let self_held = matches!(rec, Some(Record { error: None, .. }));
+        let self_backfilling = rec.is_some_and(|r| r.frontier.is_some());
+        let self_held = rec.is_some_and(Record::only_behind);
         has_failed_ancestor.insert(id, failed_up || self_failed);
         has_backfilling_ancestor.insert(id, backfill_up || self_backfilling);
         if !failed_up && (self_backfilling || self_held) {
@@ -142,13 +144,8 @@ pub(crate) fn should_defer(
             comparison.instances.get(id),
             Some(Class::New | Class::Redefined)
         );
-        let redefined_backfill = matches!(
-            records.get(id),
-            Some(Record {
-                error: Some(RecordError::Backfilling { .. }),
-                ..
-            })
-        ) && records[id].definition != plan.digest(id).unwrap_or_default();
+        let redefined_backfill = records.get(id).is_some_and(|r| r.frontier.is_some())
+            && records[id].definition != plan.digest(id).unwrap_or_default();
         if whole_work || redefined_backfill {
             candidates.push(id);
         }
@@ -217,7 +214,8 @@ pub(crate) fn step(shared: &Shared, base_changes: Changes) -> Result<Built> {
         let Some(rec) = records.get(id) else {
             continue;
         };
-        let eligible = matches!(rec.error, None | Some(RecordError::Backfilling { .. }));
+        // Backfilling (a frontier) or held (neither frontier nor error).
+        let eligible = rec.error.is_none();
         if !eligible {
             continue;
         }
@@ -297,10 +295,10 @@ pub(crate) fn step(shared: &Shared, base_changes: Changes) -> Result<Built> {
             break;
         }
         let rec = &records[&id];
-        let (cursor, is_held_unblocked) = match rec.error {
-            Some(RecordError::Backfilling { cursor }) => (cursor, false),
+        let (cursor, is_held_unblocked) = match rec.frontier {
+            Some(UNBOUNDED_START) => (None, false),
+            Some(frontier) => (Some(frontier), false),
             None => (None, true),
-            _ => unreachable!("filtered above"),
         };
         let remaining_budget = budget.saturating_sub(accumulated as usize).max(1);
         let task_budget = if est_rows > remaining_budget as u64 {
@@ -434,9 +432,8 @@ fn run_task(
             visited.record = Some(Record {
                 definition,
                 reflects: record.reflects,
-                error: Some(RecordError::Backfilling {
-                    cursor: Some(next_cursor),
-                }),
+                frontier: Some(next_cursor),
+                error: None,
             });
             visited.report.status = Status::Backfilling;
             Ok(visited)

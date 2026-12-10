@@ -7,9 +7,9 @@ use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, Record, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_plan_read,
-    check_plan_versions, check_prune, check_publish, check_read, check_records, check_span,
-    check_through, check_versions,
+    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_evaluated,
+    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
+    check_span, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -17,7 +17,7 @@ use crate::store::{
     Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
     check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
     lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
-    stored_plan, template_row,
+    stored_plan, template_row, wrong_layout,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -129,7 +129,8 @@ fn tables(timescale: bool, options: &Options) -> String {
                                value DOUBLE PRECISION, text TEXT, since BIGINT NOT NULL,
                                until BIGINT NOT NULL);
          CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
-                                   retention BIGINT NOT NULL, applied BIGINT NOT NULL);
+                                   retention BIGINT NOT NULL, applied BIGINT NOT NULL,
+                                   evaluated BIGINT NOT NULL);
          -- The log: each request whose identity is kept, with its encoding
          -- until an epoch applies it. Appends write it and `log_state`;
          -- publications only clear payloads, so the two never change the same
@@ -141,10 +142,11 @@ fn tables(timescale: bool, options: &Options) -> String {
          -- One row: the last request appended.
          CREATE TABLE log_state (accepted BIGINT NOT NULL);
          -- One row per published epoch: the requests it applied, whether it
-         -- activated a plan, and what its publisher noted.
+         -- activated a plan, what its publisher noted, and the cursor G as
+         -- of it.
          CREATE TABLE epochs (epoch BIGINT PRIMARY KEY, first_request BIGINT,
                               last_request BIGINT, activated BOOLEAN NOT NULL,
-                              committed BIGINT, report JSON);
+                              committed BIGINT, report JSON, evaluated BIGINT NOT NULL);
          CREATE INDEX epochs_requests ON epochs (last_request);
          -- The bytes of each version of a module a plan names.
          CREATE TABLE modules (module TEXT COLLATE \"C\" NOT NULL, digest TEXT NOT NULL,
@@ -166,12 +168,14 @@ fn tables(timescale: bool, options: &Options) -> String {
                                 role TEXT COLLATE \"C\" NOT NULL, stream INTEGER NOT NULL,
                                 valid_from BIGINT, valid_to BIGINT, context TEXT NOT NULL,
                                 since BIGINT NOT NULL, until BIGINT);
-         -- Maintenance records, versioned like the plan. `error` is NULL for
-         -- an instance that is only behind.
+         -- Maintenance records, versioned like the plan. `frontier` is NULL
+         -- for a record with no built part, and `error` for an instance
+         -- whose own work has not failed.
          CREATE TABLE maintenance (template TEXT COLLATE \"C\" NOT NULL,
                                    instance TEXT COLLATE \"C\" NOT NULL,
                                    definition TEXT NOT NULL, reflects BIGINT NOT NULL,
-                                   error JSON, since BIGINT NOT NULL, until BIGINT);",
+                                   frontier BIGINT, error JSON, since BIGINT NOT NULL,
+                                   until BIGINT);",
     );
     if timescale {
         let chunk = options.chunk_interval;
@@ -193,8 +197,18 @@ fn tables(timescale: bool, options: &Options) -> String {
         // Reads as of an earlier epoch look up `history` by stream and time.
         ddl.push_str("CREATE INDEX history_key ON history (stream, event_time);");
     }
+    // What an epoch touched, by `since` and `until`: the reads that ask
+    // which keys epochs changed (`changed`, `changed_since`, `versions`)
+    // find them here rather than scanning both tables. On hypertables each
+    // chunk gets its own.
+    ddl.push_str(
+        "CREATE INDEX readings_since ON readings (since);
+         CREATE INDEX history_since ON history (since);
+         CREATE INDEX history_until ON history (until);",
+    );
     ddl.push_str(&format!(
-        "INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0); INSERT INTO log_state VALUES (0);"
+        "INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0, 0); \
+         INSERT INTO log_state VALUES (0);"
     ));
     ddl
 }
@@ -265,9 +279,7 @@ impl PostgresStore {
             .map_err(Error::backend)?;
         let layout: i32 = row.get(0);
         if layout != LAYOUT {
-            return Err(Error::Invalid(format!(
-                "schema {schema:?} is a store of layout {layout}; this build reads layout {LAYOUT}"
-            )));
+            return Err(wrong_layout(&format!("schema {schema:?}"), layout));
         }
         let (published, retention): (i64, i64) = (row.get(1), row.get(2));
         client
@@ -291,7 +303,8 @@ impl PostgresStore {
                  CREATE TEMP TABLE record_ids (template TEXT COLLATE \"C\",
                      instance TEXT COLLATE \"C\") ON COMMIT DELETE ROWS;
                  CREATE TEMP TABLE added_records (template TEXT, instance TEXT,
-                     definition TEXT, reflects BIGINT, error TEXT) ON COMMIT DELETE ROWS;",
+                     definition TEXT, reflects BIGINT, frontier BIGINT, error TEXT)
+                     ON COMMIT DELETE ROWS;",
             )
             .map_err(Error::backend)?;
         let mut logger = Client::connect(url, NoTls).map_err(Error::backend)?;
@@ -939,7 +952,7 @@ fn records_where(client: &mut impl GenericClient, filter: &str) -> Result<Record
     let rows = client
         .query(
             &format!(
-                "SELECT template, instance, definition, reflects, error::text \
+                "SELECT template, instance, definition, reflects, frontier, error::text \
                  FROM maintenance m WHERE {filter}"
             ),
             &[],
@@ -949,7 +962,7 @@ fn records_where(client: &mut impl GenericClient, filter: &str) -> Result<Record
         .map(|r| {
             Ok((
                 InstanceId::new(r.get::<_, String>(0), r.get::<_, String>(1)),
-                record_row(r.get(2), r.get(3), r.get::<_, Option<&str>>(4))?,
+                record_row(r.get(2), r.get(3), r.get(4), r.get::<_, Option<&str>>(5))?,
             ))
         })
         .collect()
@@ -1019,13 +1032,21 @@ fn write_records(
     copy_rows(
         tx,
         "added_records",
-        &[Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT],
+        &[
+            Type::TEXT,
+            Type::TEXT,
+            Type::TEXT,
+            Type::INT8,
+            Type::INT8,
+            Type::TEXT,
+        ],
         set.iter().map(|(id, r, reflects, error)| {
             vec![
                 &id.template as &(dyn ToSql + Sync),
                 &id.key,
                 &r.definition,
                 reflects,
+                &r.frontier,
                 error,
             ]
         }),
@@ -1034,7 +1055,7 @@ fn write_records(
         tx.execute(
             &format!(
                 "INSERT INTO maintenance SELECT template, instance, definition, reflects, \
-                 error::json, {e}, NULL FROM added_records"
+                 frontier, error::json, {e}, NULL FROM added_records"
             ),
             &[],
         )
@@ -1117,15 +1138,25 @@ fn readings(client: &mut Client, query: &str) -> Result<Vec<Reading>> {
 /// adds the epoch's record.
 fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication) -> Result<()> {
     let row = tx
-        .query_one("SELECT applied, accepted FROM store_state, log_state", &[])
+        .query_one(
+            "SELECT applied, accepted, evaluated FROM store_state, log_state",
+            &[],
+        )
         .map_err(Error::backend)?;
     let applied = epoch_of(row.get(0))?;
     let through = publication.through.unwrap_or(applied);
     check_through(through, applied, epoch_of(row.get(1))?)?;
+    let evaluated = check_evaluated(epoch, epoch_of(row.get(2))?, publication)?;
     let taken = tx
         .execute(
-            "UPDATE store_state SET published = $1, applied = $2 WHERE published = $3",
-            &[&bigint(epoch)?, &bigint(through)?, &bigint(epoch - 1)?],
+            "UPDATE store_state SET published = $1, applied = $2, evaluated = $3 \
+             WHERE published = $4",
+            &[
+                &bigint(epoch)?,
+                &bigint(through)?,
+                &bigint(evaluated)?,
+                &bigint(epoch - 1)?,
+            ],
         )
         .map_err(Error::backend)?;
     if taken != 1 {
@@ -1151,11 +1182,12 @@ fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication)
         applied,
         through,
         publication.plan.is_some(),
+        evaluated,
         publication.note,
     );
     let (first, last, committed, report) = epoch_columns(&record)?;
     tx.execute(
-        "INSERT INTO epochs VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSON)",
+        "INSERT INTO epochs VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSON, $7)",
         &[
             &bigint(epoch)?,
             &first,
@@ -1163,6 +1195,7 @@ fn apply_requests(tx: &mut Transaction, epoch: Epoch, publication: &Publication)
             &record.activated,
             &committed,
             &report,
+            &bigint(evaluated)?,
         ],
     )
     .map_err(Error::backend)?;
@@ -1226,6 +1259,15 @@ impl Store for PostgresStore {
 
     fn retention(&self) -> Result<Epoch> {
         Ok(self.retention.load(Ordering::Acquire))
+    }
+
+    fn evaluated(&self) -> Result<Epoch> {
+        let row = self
+            .reader()?
+            .client()
+            .query_one("SELECT evaluated FROM store_state", &[])
+            .map_err(Error::backend)?;
+        epoch_of(row.get(0))
     }
 
     fn streams(&self) -> Result<Vec<StreamInfo>> {
@@ -1658,13 +1700,24 @@ impl Store for PostgresStore {
             .reader()?
             .client()
             .query(
-                "SELECT epoch, first_request, last_request, activated, committed, report::TEXT \
+                "SELECT epoch, first_request, last_request, activated, committed, \
+                        report::TEXT, evaluated \
                  FROM epochs WHERE epoch > $1 ORDER BY epoch LIMIT $2",
                 &[&bigint(after)?, &crate::store::limit(limit)],
             )
             .map_err(Error::backend)?;
         rows.iter()
-            .map(|r| epoch_row((r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5))))
+            .map(|r| {
+                epoch_row((
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                ))
+            })
             .collect()
     }
 

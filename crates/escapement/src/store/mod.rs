@@ -18,6 +18,12 @@
 //! Maintenance records live in `maintenance`, versioned by `since` and
 //! `until` like the plan.
 //!
+//! `store_state` holds the published epoch and the cursor `G`
+//! (`evaluated`), and each row of `epochs` the cursor as of its epoch: both
+//! move in the publication's transaction, with the derived values they
+//! describe. A store of another layout is refused on open; no build
+//! upgrades one.
+//!
 //! All SQL in the engine lives in this module. The meaning of every call is
 //! [`crate::series::Store`]'s; the contract suite checks both
 //! implementations against the reference store.
@@ -43,7 +49,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The layout version this store reads and writes.
-pub const LAYOUT: i32 = 8;
+pub const LAYOUT: i32 = 9;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -396,14 +402,28 @@ fn dated<T>(row: T, since: i64, until: Option<i64>, through: crate::series::Epoc
     }
 }
 
-/// A stored record: its definition, the epoch it reflects, and its error's
-/// JSON text, if any.
-fn record_row(definition: String, reflects: i64, error: Option<&str>) -> Result<Record> {
+/// A stored record: its definition, the epoch it reflects, its frontier,
+/// and its error's JSON text, if any.
+fn record_row(
+    definition: String,
+    reflects: i64,
+    frontier: Option<i64>,
+    error: Option<&str>,
+) -> Result<Record> {
     Ok(Record {
         definition,
         reflects: epoch_of(reflects)?,
+        frontier,
         error: error.map(RecordError::from_text).transpose()?,
     })
+}
+
+/// How a store of another layout is refused on open: `what` names it.
+fn wrong_layout(what: &str, layout: i32) -> Error {
+    Error::Invalid(format!(
+        "{what} is a store of layout {layout}; this build reads layout {LAYOUT} only and \
+         does not upgrade stores: copy the store's readings into a new store"
+    ))
 }
 
 /// A stored epoch, refused if negative.
@@ -417,7 +437,7 @@ fn bigint(epoch: Epoch) -> Result<i64> {
 }
 
 /// A row of `epochs`: (epoch, first_request, last_request, activated,
-/// committed, report).
+/// committed, report, evaluated).
 type StoredEpoch = (
     i64,
     Option<i64>,
@@ -425,11 +445,12 @@ type StoredEpoch = (
     bool,
     Option<i64>,
     Option<String>,
+    i64,
 );
 
 /// An epoch's record from its row.
 fn epoch_row(row: StoredEpoch) -> Result<EpochRecord> {
-    let (epoch, first, last, activated, committed, report) = row;
+    let (epoch, first, last, activated, committed, report, evaluated) = row;
     let sequence = |s: i64| epoch_of(s);
     let requests = match (first, last) {
         (Some(f), Some(l)) => Some((sequence(f)?, sequence(l)?)),
@@ -453,6 +474,7 @@ fn epoch_row(row: StoredEpoch) -> Result<EpochRecord> {
         epoch: epoch_of(epoch)?,
         requests,
         activated,
+        evaluated: epoch_of(evaluated)?,
         note,
     })
 }

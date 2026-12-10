@@ -84,6 +84,11 @@ impl Store for Faulty {
     fn retention(&self) -> Result<Epoch> {
         self.inner.retention()
     }
+
+    fn evaluated(&self) -> Result<Epoch> {
+        self.check("evaluated")?;
+        self.inner.evaluated()
+    }
     fn streams(&self) -> Result<Vec<StreamInfo>> {
         self.inner.streams()
     }

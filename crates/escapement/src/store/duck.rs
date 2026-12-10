@@ -6,9 +6,9 @@ use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_plan_read,
-    check_plan_versions, check_prune, check_publish, check_read, check_records, check_span,
-    check_through, check_versions,
+    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_evaluated,
+    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
+    check_span, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -16,7 +16,7 @@ use crate::store::{
     Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
     changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten,
     instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
-    seen_through, stored_plan, template_row,
+    seen_through, stored_plan, template_row, wrong_layout,
 };
 use duckdb::arrow::array::{Array, AsArray, Float64Array, StringArray};
 use duckdb::arrow::datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type};
@@ -47,14 +47,16 @@ CREATE TABLE bindings (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
                        valid_to BIGINT, context VARCHAR NOT NULL, since BIGINT NOT NULL,
                        until BIGINT);
 -- Maintenance records, each row with the epoch that set it and the one that
--- ended it. `error` is NULL for an instance that is only behind.
+-- ended it. `frontier` is NULL for a record with no built part, and `error`
+-- for an instance whose own work has not failed.
 CREATE TABLE maintenance (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
-                          definition VARCHAR NOT NULL, reflects BIGINT NOT NULL, error JSON,
-                          since BIGINT NOT NULL, until BIGINT);
--- One row: the layout version, the published epoch, the retention point and
--- the last request applied.
+                          definition VARCHAR NOT NULL, reflects BIGINT NOT NULL,
+                          frontier BIGINT, error JSON, since BIGINT NOT NULL, until BIGINT);
+-- One row: the layout version, the published epoch, the retention point,
+-- the last request applied, and the cursor G.
 CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
-                          retention BIGINT NOT NULL, applied BIGINT NOT NULL);
+                          retention BIGINT NOT NULL, applied BIGINT NOT NULL,
+                          evaluated BIGINT NOT NULL);
 -- The log: each request whose identity is kept, with its encoding until an
 -- epoch applies it. Appends write it and `log_state`, publications only
 -- clear payloads, so the two never change the same row.
@@ -64,9 +66,10 @@ CREATE TABLE log (seq BIGINT NOT NULL, source VARCHAR NOT NULL,
 -- One row: the last request appended.
 CREATE TABLE log_state (accepted BIGINT NOT NULL);
 -- One row per published epoch: the requests it applied, whether it activated
--- a plan, and what its publisher noted.
+-- a plan, what its publisher noted, and the cursor G as of it.
 CREATE TABLE epochs (epoch BIGINT NOT NULL, first_request BIGINT, last_request BIGINT,
-                     activated BOOLEAN NOT NULL, committed BIGINT, report JSON);
+                     activated BOOLEAN NOT NULL, committed BIGINT, report JSON,
+                     evaluated BIGINT NOT NULL);
 -- The bytes of each version of a module a plan names.
 CREATE TABLE modules (module VARCHAR NOT NULL, digest VARCHAR NOT NULL, file VARCHAR NOT NULL,
                       package BOOLEAN NOT NULL, bytes BLOB NOT NULL);
@@ -495,7 +498,7 @@ impl DuckStore {
                 )));
             }
             conn.execute_batch(&format!(
-                "BEGIN; {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0); \
+                "BEGIN; {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0, 0); \
                  INSERT INTO log_state VALUES (0); COMMIT;"
             ))
             .map_err(Error::backend)?;
@@ -508,10 +511,7 @@ impl DuckStore {
             )
             .map_err(Error::backend)?;
         if layout != LAYOUT {
-            return Err(Error::Invalid(format!(
-                "{} is a store of layout {layout}; this build reads layout {LAYOUT}",
-                path.display()
-            )));
+            return Err(wrong_layout(&path.display().to_string(), layout));
         }
         // The publisher's scratch tables: the keys an epoch alters and its
         // new versions, and the keys of the plan rows and records it ends.
@@ -906,20 +906,27 @@ fn copy_database(
 /// the requests `publication` applies applied, clears their payloads, and
 /// adds the epoch's record.
 fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> Result<()> {
-    let (applied, accepted): (i64, i64) = tx
+    let (applied, accepted, evaluated): (i64, i64, i64) = tx
         .query_row(
-            "SELECT applied, accepted FROM store_state, log_state",
+            "SELECT applied, accepted, evaluated FROM store_state, log_state",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(Error::backend)?;
     let applied = epoch_of(applied)?;
     let through = publication.through.unwrap_or(applied);
     check_through(through, applied, epoch_of(accepted)?)?;
+    let evaluated = check_evaluated(epoch, epoch_of(evaluated)?, publication)?;
     let taken = tx
         .execute(
-            "UPDATE store_state SET published = ?, applied = ? WHERE published = ?",
-            params![bigint(epoch)?, bigint(through)?, bigint(epoch - 1)?],
+            "UPDATE store_state SET published = ?, applied = ?, evaluated = ? \
+             WHERE published = ?",
+            params![
+                bigint(epoch)?,
+                bigint(through)?,
+                bigint(evaluated)?,
+                bigint(epoch - 1)?
+            ],
         )
         .map_err(Error::backend)?;
     if taken != 1 {
@@ -945,18 +952,20 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
         applied,
         through,
         publication.plan.is_some(),
+        evaluated,
         publication.note,
     );
     let (first, last, committed, report) = epoch_columns(&record)?;
     tx.execute(
-        "INSERT INTO epochs VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO epochs VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![
             bigint(epoch)?,
             first,
             last,
             record.activated,
             committed,
-            report
+            report,
+            bigint(evaluated)?
         ],
     )
     .map_err(Error::backend)?;
@@ -1214,7 +1223,7 @@ fn load_records(conn: &Connection, epoch: Epoch) -> Result<Records> {
 fn records_where(conn: &Connection, filter: &str) -> Result<Records> {
     let mut statement = conn
         .prepare(&format!(
-            "SELECT template, instance, definition, reflects, error::VARCHAR \
+            "SELECT template, instance, definition, reflects, frontier, error::VARCHAR \
              FROM maintenance m WHERE {filter}"
         ))
         .map_err(Error::backend)?;
@@ -1222,10 +1231,15 @@ fn records_where(conn: &Connection, filter: &str) -> Result<Records> {
     let mut records = Records::new();
     while let Some(r) = found.next().map_err(Error::backend)? {
         let get = |i| r.get::<_, String>(i).map_err(Error::backend);
-        let error: Option<String> = r.get(4).map_err(Error::backend)?;
+        let error: Option<String> = r.get(5).map_err(Error::backend)?;
         records.insert(
             InstanceId::new(get(0)?, get(1)?),
-            record_row(get(2)?, r.get(3).map_err(Error::backend)?, error.as_deref())?,
+            record_row(
+                get(2)?,
+                r.get(3).map_err(Error::backend)?,
+                r.get(4).map_err(Error::backend)?,
+                error.as_deref(),
+            )?,
         );
     }
     Ok(records)
@@ -1292,6 +1306,7 @@ fn write_records(
             id.key,
             record.definition,
             bigint(record.reflects)?,
+            record.frontier,
             record.error.as_ref().map(|e| e.to_text()),
             e,
             none
@@ -1349,6 +1364,13 @@ impl Store for DuckStore {
 
     fn retention(&self) -> Result<Epoch> {
         Ok(self.retention.load(Ordering::Acquire))
+    }
+
+    fn evaluated(&self) -> Result<Epoch> {
+        epoch_of(count(
+            &*self.reader()?,
+            "SELECT evaluated FROM store_state",
+        )?)
     }
 
     fn streams(&self) -> Result<Vec<StreamInfo>> {
@@ -1868,7 +1890,7 @@ impl Store for DuckStore {
         let mut statement = conn
             .prepare(
                 "SELECT epoch, first_request, last_request, activated, committed, \
-                        report::VARCHAR \
+                        report::VARCHAR, evaluated \
                  FROM epochs WHERE epoch > ? ORDER BY epoch LIMIT ?",
             )
             .map_err(Error::backend)?;
@@ -1881,6 +1903,7 @@ impl Store for DuckStore {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })
             .map_err(Error::backend)?

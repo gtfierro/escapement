@@ -102,6 +102,10 @@ pub struct Publication<'a> {
     /// The last request the epoch applies; it applies every pending one up
     /// to it. `None` applies none.
     pub through: Option<Sequence>,
+    /// The cursor `G` the epoch commits: the epoch whose sources the
+    /// derived values reflect, from the cursor before it up to the epoch.
+    /// `None` keeps the cursor where it is.
+    pub evaluated: Option<Epoch>,
     /// What the publisher notes in the epoch's record.
     pub note: Option<&'a EpochNote>,
 }
@@ -117,7 +121,16 @@ impl<'a> Publication<'a> {
             plan: None,
             records: &NO_RECORDS,
             through: None,
+            evaluated: None,
             note: None,
+        }
+    }
+
+    /// The same publication, moving the cursor `G` to `evaluated`.
+    pub const fn evaluating(self, evaluated: Epoch) -> Self {
+        Self {
+            evaluated: Some(evaluated),
+            ..self
         }
     }
 
@@ -168,6 +181,12 @@ pub trait Store: Send + Sync {
 
     /// Reads before this epoch are refused. 0 until the store is pruned.
     fn retention(&self) -> Result<Epoch>;
+
+    /// The cursor `G`: the epoch whose sources the derived values at the
+    /// published epoch reflect, 0 for an empty store. Never after the
+    /// published epoch; a publication moves it forward or keeps it
+    /// ([`Publication::evaluated`]).
+    fn evaluated(&self) -> Result<Epoch>;
 
     /// Every stream, ordered by id.
     fn streams(&self) -> Result<Vec<StreamInfo>>;
@@ -496,6 +515,19 @@ pub fn check_publish(epoch: Epoch, published: Epoch, publication: &Publication) 
         }
     }
     Ok(())
+}
+
+/// The cursor `G` epoch `epoch` commits, given `before`, the cursor at the
+/// epoch before it: `publication`'s, which must be from `before` to
+/// `epoch`, or `before` when it sets none.
+pub fn check_evaluated(epoch: Epoch, before: Epoch, publication: &Publication) -> Result<Epoch> {
+    match publication.evaluated {
+        None => Ok(before),
+        Some(g) if before <= g && g <= epoch => Ok(g),
+        Some(g) => Err(Error::Invalid(format!(
+            "epoch {epoch} cannot move the evaluated cursor from {before} to {g}"
+        ))),
+    }
 }
 
 /// `requests` grouped by stream, each stream's intervals merged; empty

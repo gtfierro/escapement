@@ -67,15 +67,26 @@ fn error() -> impl Strategy<Value = RecordError> {
     ]
 }
 
-/// Epochs of record changes: (instance, a record or a clearing) each.
-type Epochs = Vec<Vec<(usize, Option<(u8, u64, Option<RecordError>)>)>>;
+/// Epochs of record changes: (instance, a record or a clearing) each, a
+/// record as (definition, reflects, frontier, error).
+type Epochs = Vec<Vec<(usize, Option<(u8, u64, Option<i64>, Option<RecordError>)>)>>;
+
+/// A frontier, the ends of time among them.
+fn frontier() -> impl Strategy<Value = Option<i64>> {
+    prop::option::weighted(0.4, prop_oneof![Just(i64::MIN), Just(i64::MAX), -50i64..50])
+}
 
 fn epochs() -> impl Strategy<Value = Epochs> {
     let change = (
         0usize..3,
         prop::option::weighted(
             0.7,
-            (0u8..2, any::<u64>(), prop::option::weighted(0.6, error())),
+            (
+                0u8..2,
+                any::<u64>(),
+                frontier(),
+                prop::option::weighted(0.6, error()),
+            ),
         ),
     );
     prop::collection::vec(prop::collection::vec(change, 0..4), 1..8)
@@ -84,14 +95,17 @@ fn epochs() -> impl Strategy<Value = Epochs> {
 /// A row of `maintenance`: instance, record, since, until.
 type Row = (InstanceId, Record, Epoch, Option<Epoch>);
 
-const MAINTENANCE_SQL: &str = "SELECT template, instance, definition, reflects, error, since, \
-     until FROM maintenance ORDER BY template, instance, since";
+const MAINTENANCE_SQL: &str = "SELECT template, instance, definition, reflects, frontier, error, \
+     since, until FROM maintenance ORDER BY template, instance, since";
 
+/// A row of [`MAINTENANCE_SQL`], one argument a column.
+#[allow(clippy::too_many_arguments)]
 fn row(
     template: String,
     instance: String,
     definition: String,
     reflects: i64,
+    frontier: Option<i64>,
     error: Option<String>,
     since: i64,
     until: Option<i64>,
@@ -101,6 +115,7 @@ fn row(
         Record {
             definition,
             reflects: reflects as u64,
+            frontier,
             error: error.map(|e| RecordError::from_text(&e).expect("stored error")),
         },
         since as u64,
@@ -134,9 +149,10 @@ fn check(fixture: &dyn Fixture, sql: &Sql) {
                 let records: RecordChanges = changes
                     .into_iter()
                     .map(|(i, record)| {
-                        let record = record.map(|(d, r, error)| Record {
+                        let record = record.map(|(d, r, frontier, error)| Record {
                             definition: format!("d{d}"),
                             reflects: r % e,
+                            frontier,
                             error,
                         });
                         (ids()[i].clone(), record)
@@ -200,6 +216,7 @@ fn duckdb_maintenance_tables() {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 })
                 .unwrap()
@@ -245,6 +262,7 @@ fn postgres_maintenance_tables() {
                             r.get(4),
                             r.get(5),
                             r.get(6),
+                            r.get(7),
                         )
                     })
                     .collect()

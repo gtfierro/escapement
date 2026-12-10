@@ -2,12 +2,19 @@
 //! output is behind.
 //!
 //! The design is "Freshness and failure" in
-//! `docs/plans/data-processing-model.md`. A record states that an
+//! `docs/plans/data-processing-model.md`, and section 1 of
+//! `docs/evaluator-design.md` for the frontier. A record states that an
 //! instance's stored output is its function applied to the inputs as of
-//! `reflects`, under `definition`. No record means the output is current.
-//! Records are versioned by epoch like the plan: an epoch that changes one
-//! ends the old row and adds a new one, and the records as of any published
-//! epoch can be read.
+//! `reflects`, under `definition`; with a frontier, that holds from the
+//! frontier on, and the output before it is current. No record means the
+//! output is current. Records are versioned by epoch like the plan: an
+//! epoch that changes one ends the old row and adds a new one, and the
+//! records as of any published epoch can be read.
+//!
+//! Layout 9 stores the frontier in its own column, `NULL` for none, and
+//! the error JSON holds only a failure or a rejection. Today's engine sets
+//! a frontier only on an instance it is backfilling, and never with an
+//! error: a record has a frontier, an error, or neither.
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{Canonical, InstanceId, Json, Plan};
@@ -25,9 +32,27 @@ pub struct Record {
     /// The epoch whose inputs the output reflects. Always before the epoch
     /// that sets the record.
     pub reflects: Epoch,
+    /// The first anchor not yet built, for an instance being backfilled
+    /// across bounded epochs: every window anchored before it has been
+    /// evaluated and written. `Some(UNBOUNDED_START)` before the first
+    /// slice. `None` for a record with no built part, whose whole output is
+    /// behind.
+    pub frontier: Option<Time>,
     /// Why it is behind, if its own work failed. `None` for an instance
-    /// held by an upstream instance, or refreshed as of an earlier epoch.
+    /// being backfilled, held by an upstream instance, or refreshed as of
+    /// an earlier epoch.
     pub error: Option<RecordError>,
+}
+
+impl Record {
+    /// Whether the instance is only behind: its own work neither failed
+    /// nor is under way, so it is held by an upstream instance or was
+    /// refreshed as of an earlier epoch. False for a failed, rejected or
+    /// backfilling instance, which layout 8 told apart from this by an
+    /// error.
+    pub fn only_behind(&self) -> bool {
+        self.error.is_none() && self.frontier.is_none()
+    }
 }
 
 /// Why an instance's own work failed.
@@ -51,13 +76,6 @@ pub enum RecordError {
         reader: InstanceId,
         /// Its message.
         message: String,
-    },
-    /// The instance is being backfilled across bounded epochs. Every anchor
-    /// strictly before `cursor` (when `Some`) has already been evaluated and
-    /// written; `None` means no slice has run yet.
-    Backfilling {
-        /// Next anchor to backfill, or `None` to start from the earliest reading.
-        cursor: Option<Time>,
     },
 }
 
@@ -84,9 +102,6 @@ enum RecordErrorWire {
     Rejected {
         reader: [String; 2],
         message: String,
-    },
-    Backfilling {
-        cursor: Option<i64>,
     },
 }
 
@@ -149,7 +164,6 @@ impl RecordError {
                 reader: [reader.template.clone(), reader.key.clone()],
                 message: message.clone(),
             },
-            Self::Backfilling { cursor } => RecordErrorWire::Backfilling { cursor: *cursor },
         };
         serde_json::to_value(wire).expect("maintenance error serializes to JSON")
     }
@@ -174,14 +188,14 @@ impl RecordError {
                 reader: InstanceId::new(t, k),
                 message,
             },
-            RecordErrorWire::Backfilling { cursor } => Self::Backfilling { cursor },
         })
     }
 
     /// The error as the canonical JSON text the `maintenance` table holds:
-    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}`,
-    /// `{"rejected":{"message":..,"reader":[template, key]}}`, or
-    /// `{"backfilling":{"cursor":..}}`.
+    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}` or
+    /// `{"rejected":{"message":..,"reader":[template, key]}}`. Layout 8's
+    /// `{"backfilling":{"cursor":..}}` is refused: a backfill is a frontier
+    /// now, in a column of its own.
     pub fn to_text(&self) -> String {
         Canonical::new(&self.to_json()).as_str().to_owned()
     }
@@ -241,6 +255,32 @@ mod tests {
     use crate::geometry::{UNBOUNDED_END, UNBOUNDED_START};
 
     #[test]
+    fn only_a_record_with_neither_frontier_nor_error_is_only_behind() {
+        let held = Record {
+            definition: "d".into(),
+            reflects: 3,
+            frontier: None,
+            error: None,
+        };
+        assert!(held.only_behind());
+        for frontier in [UNBOUNDED_START, 0] {
+            let building = Record {
+                frontier: Some(frontier),
+                ..held.clone()
+            };
+            assert!(!building.only_behind());
+        }
+        let failed = Record {
+            error: Some(RecordError::Rejected {
+                reader: InstanceId::new("t", "k"),
+                message: String::new(),
+            }),
+            ..held
+        };
+        assert!(!failed.only_behind());
+    }
+
+    #[test]
     fn errors_round_trip_and_match_golden_json() {
         let failed = RecordError::Failed {
             kind: "raised".into(),
@@ -282,10 +322,6 @@ mod tests {
                 reader: InstanceId::new("t\"", "k/ü"),
                 message: "reader failed".into(),
             },
-            RecordError::Backfilling { cursor: None },
-            RecordError::Backfilling {
-                cursor: Some(1_704_067_200_000_000_000),
-            },
         ] {
             let text = error.to_text();
             assert_eq!(RecordError::from_text(&text).unwrap(), error, "{text}");
@@ -301,6 +337,9 @@ mod tests {
             r#"{"failed":{"kind":"x","message":"m","windows":[[3,3]]}}"#,
             r#"{"rejected":{"message":"m","reader":["t"]}}"#,
             r#"{"failed":{"kind":"x","message":"m","windows":[]},"rejected":{}}"#,
+            // Layout 8's backfill, a frontier in layout 9.
+            r#"{"backfilling":{"cursor":null}}"#,
+            r#"{"backfilling":{"cursor":1704067200000000000}}"#,
         ] {
             assert!(RecordError::from_text(text).is_err(), "{text}");
         }

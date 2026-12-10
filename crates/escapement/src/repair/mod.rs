@@ -654,11 +654,13 @@ fn rejection(
     let behind_since = matches!(after.get(id), Some(Some(_)));
     let record = if behind_since {
         Record {
+            frontier: None,
             error: None,
             ..before.clone()
         }
     } else {
         Record {
+            frontier: None,
             error: Some(RecordError::Rejected { reader, message }),
             ..before.clone()
         }
@@ -681,8 +683,15 @@ pub fn publish(store: &dyn Store, built: &Built, plan: Option<&Plan>) -> Result<
 
 /// What [`publish`] publishes, for a caller that adds to it: the requests
 /// the epoch applies, and its record.
+///
+/// The epoch moves the cursor `G` to itself: an epoch evaluates every
+/// instance on top of its own source changes, so the derived values it
+/// publishes reflect its sources. The evaluator of step 3 moves `G` in its
+/// own passes instead.
 pub fn publication<'a>(built: &'a Built, plan: Option<&'a Plan>) -> Publication<'a> {
-    let publication = Publication::new(&built.streams, &built.changes).recording(&built.records);
+    let publication = Publication::new(&built.streams, &built.changes)
+        .recording(&built.records)
+        .evaluating(built.changes.base() + 1);
     match plan {
         Some(plan) => publication.activating(plan),
         None => publication,

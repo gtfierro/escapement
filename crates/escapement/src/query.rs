@@ -906,8 +906,8 @@ fn behind(
 ) -> Option<Behind> {
     let record = records.get(id)?;
     let reason = match &record.error {
-        Some(RecordError::Backfilling { .. }) => Reason::Backfilling,
         Some(error) => Reason::Error(error.clone()),
+        None if record.frontier.is_some() => Reason::Backfilling,
         None => match holders(plan, records, owners, id) {
             by if !by.is_empty() || !asynchronous(plan, id) => Reason::Held { by },
             _ => Reason::Refreshing,
@@ -945,7 +945,8 @@ fn holders(
         if !seen.insert(next.clone()) {
             continue;
         }
-        if records[&next].error.is_some() {
+        // Failed, rejected or backfilling: its own work holds the readers.
+        if !records[&next].only_behind() {
             found.insert(next);
         } else {
             stack.extend(behind_upstream(&next));

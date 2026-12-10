@@ -903,9 +903,6 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
             row.set_item("reader", (reader.template, reader.key))?;
             row.set_item("message", message)?;
         }
-        engine::Reason::Error(engine::RecordError::Backfilling { .. }) => {
-            row.set_item("reason", "backfilling")?;
-        }
     }
     Ok(row)
 }

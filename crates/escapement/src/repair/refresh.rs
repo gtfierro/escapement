@@ -66,7 +66,7 @@ pub fn refresh(
     let Some(record) = records.get(instance) else {
         return nothing(Status::Current);
     };
-    if record.error.is_some() {
+    if !record.only_behind() {
         return nothing(Status::Kept);
     }
     if record.reflects > pinned {
@@ -187,7 +187,7 @@ pub(crate) fn applying(
     let behind = |pinned: Number| {
         records
             .get(id)
-            .is_some_and(|r| r.error.is_none() && r.reflects <= pinned)
+            .is_some_and(|r| r.only_behind() && r.reflects <= pinned)
     };
     match refresh {
         Refresh::Apply {

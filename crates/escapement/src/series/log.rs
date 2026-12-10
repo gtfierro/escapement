@@ -258,24 +258,30 @@ pub struct EpochRecord {
     pub requests: Option<(Sequence, Sequence)>,
     /// Whether it activated a plan.
     pub activated: bool,
+    /// The cursor `G` as of the epoch: the epoch whose sources the derived
+    /// values reflect. Today's engine evaluates inside every epoch, so it
+    /// is the epoch itself for every epoch the engine publishes.
+    pub evaluated: Epoch,
     /// What its publisher noted, if anything.
     pub note: Option<EpochNote>,
 }
 
 impl EpochRecord {
     /// The record of `epoch`, which applied the requests after `applied`
-    /// through `through`.
+    /// through `through` and left the cursor at `evaluated`.
     pub fn new(
         epoch: Epoch,
         applied: Sequence,
         through: Sequence,
         activated: bool,
+        evaluated: Epoch,
         note: Option<&EpochNote>,
     ) -> Self {
         Self {
             epoch,
             requests: (through > applied).then_some((applied + 1, through)),
             activated,
+            evaluated,
             note: note.cloned(),
         }
     }

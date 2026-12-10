@@ -84,7 +84,7 @@ fn due(shared: &Shared, published: Epoch) -> Result<Vec<InstanceId>> {
         .filter(|(_, id)| plan.templates[&id.template].freshness == Freshness::Asynchronous)
         .filter_map(|(n, id)| {
             let record = records.get(&id)?;
-            if record.error.is_some()
+            if !record.only_behind()
                 || state.idle.get(&id) == Some(&published)
                 || state
                     .refreshed

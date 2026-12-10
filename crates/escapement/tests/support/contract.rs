@@ -77,6 +77,7 @@ macro_rules! store_contract {
             plans_fit_the_streams,
             records_are_checked,
             rebased_changes_publish_over_other_streams,
+            evaluated_moves_forward_with_publications,
             large_activations_end_every_row,
             log_agrees_with_the_reference
         );
@@ -312,7 +313,7 @@ struct Step {
 #[derive(Clone, Debug)]
 struct RecordSlot {
     instance: usize,
-    record: Option<(u8, u64, Option<RecordError>)>,
+    record: Option<(u8, u64, Option<i64>, Option<RecordError>)>,
 }
 
 fn message() -> impl Strategy<Value = String> {
@@ -355,6 +356,10 @@ fn record_slots() -> impl Strategy<Value = Vec<RecordSlot>> {
             (
                 0u8..3,
                 any::<u64>(),
+                prop::option::weighted(
+                    0.3,
+                    prop_oneof![Just(i64::MIN), Just(i64::MAX), -1000i64..1000],
+                ),
                 prop::option::weighted(0.6, record_error()),
             ),
         ),
@@ -939,9 +944,10 @@ fn step_records(store: &dyn Store, step: &Step) -> Result<RecordChanges, Error> 
     if !ids.is_empty() {
         for slot in &step.records {
             let id = ids[slot.instance % ids.len()];
-            let record = slot.record.as_ref().map(|(d, r, error)| Record {
+            let record = slot.record.as_ref().map(|(d, r, frontier, error)| Record {
                 definition: format!("d{d}"),
                 reflects: r % (base + 1),
+                frontier: *frontier,
                 error: error.clone(),
             });
             changes.insert(id.clone(), record);
@@ -1418,6 +1424,7 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                     Some(Record {
                         definition: "d".into(),
                         reflects: p,
+                        frontier: Some(i64::MIN),
                         error: None,
                     }),
                 );
@@ -1789,6 +1796,75 @@ pub fn plans_fit_the_streams(fresh: &Fresh) {
 // ---------------------------------------------------------------------------
 // Maintenance records
 
+/// The cursor `G` starts at 0, moves to what a publication sets, anywhere
+/// from where it is to the epoch published, and stays where it is when a
+/// publication sets none. Each epoch's record holds the cursor as of it, and
+/// a publication that would move it back or past its epoch is refused and
+/// publishes nothing.
+pub fn evaluated_moves_forward_with_publications(fresh: &Fresh) {
+    check(
+        "evaluated_moves_forward_with_publications",
+        fresh,
+        cases(),
+        prop::collection::vec((any::<bool>(), 0u64..4, any::<bool>()), 1..8),
+        |fixture, steps| {
+            let store = fixture.store();
+            let reference = MemoryStore::new();
+            prop_assert_eq!(store.evaluated().map_err(fail)?, 0);
+            let mut want = Vec::new();
+            for (sets, back, wrong) in steps {
+                let p = store.published().map_err(fail)?;
+                let g = store.evaluated().map_err(fail)?;
+                let changes = Changes::new(p);
+                if wrong {
+                    // Behind the cursor, or past the epoch.
+                    let bad = if g > 0 && back % 2 == 0 { g - 1 } else { p + 2 };
+                    for s in [store, &reference as &dyn Store] {
+                        let refused =
+                            s.publish(p + 1, &Publication::new(&[], &changes).evaluating(bad));
+                        prop_assert!(refused.is_err(), "G {} moved to {} at {}", g, bad, p + 1);
+                        prop_assert_eq!(s.published().map_err(fail)?, p);
+                        prop_assert_eq!(s.evaluated().map_err(fail)?, g);
+                    }
+                }
+                let next = if sets {
+                    (p + 1).saturating_sub(back).max(g)
+                } else {
+                    g
+                };
+                let publication = Publication::new(&[], &changes);
+                let publication = if sets {
+                    publication.evaluating(next)
+                } else {
+                    publication
+                };
+                for s in [store, &reference as &dyn Store] {
+                    s.publish(p + 1, &publication).map_err(fail)?;
+                    prop_assert_eq!(s.evaluated().map_err(fail)?, next);
+                }
+                want.push((p + 1, next));
+            }
+            for s in [store, &reference as &dyn Store] {
+                let got: Vec<(Epoch, Epoch)> = s
+                    .epochs(0, usize::MAX)
+                    .map_err(fail)?
+                    .iter()
+                    .map(|r| (r.epoch, r.evaluated))
+                    .collect();
+                prop_assert_eq!(&got, &want);
+            }
+            if fixture.reopen() {
+                let store = fixture.store();
+                prop_assert_eq!(
+                    store.evaluated().map_err(fail)?,
+                    want.last().map_or(0, |w| w.1)
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
 /// Changes worked out at one epoch and rebased onto a later one publish as
 /// they would have, when the epochs in between touched other streams only.
 /// Rebased over an epoch that gave one of their keys a value, or took one
@@ -1906,6 +1982,7 @@ pub fn records_are_checked(fresh: &Fresh) {
                 Some(Record {
                     definition: "d".into(),
                     reflects,
+                    frontier: None,
                     error: None,
                 })
             };
@@ -2034,6 +2111,7 @@ pub fn large_activations_end_every_row(fresh: &Fresh) {
                 let record = (i < keep).then(|| Record {
                     definition: definition.into(),
                     reflects: 1,
+                    frontier: (i % 3 == 0).then_some(i as i64),
                     error: None,
                 });
                 (id.clone(), record)

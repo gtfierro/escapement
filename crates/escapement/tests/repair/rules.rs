@@ -8,7 +8,7 @@ use crate::support::repair::{
 };
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Failure, FailureKind};
-use escapement::geometry::{Interval, Time, Window};
+use escapement::geometry::{Interval, Time, UNBOUNDED_START, Window};
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
 };
@@ -812,10 +812,11 @@ fn chunked_backfill_slices_streams_catches_up_corrections_and_unblocks_readers()
     assert_eq!(status(&act, &b), Status::Backfilling);
     assert_eq!(status(&act, &bad), Status::Backfilling);
     assert_eq!(status(&act, &down), Status::Held);
-    assert!(matches!(
-        store.maintenance(act_epoch).unwrap()[&a].error,
-        Some(RecordError::Backfilling { cursor: None })
-    ));
+    let record = &store.maintenance(act_epoch).unwrap()[&a];
+    assert_eq!(
+        (record.frontier, &record.error),
+        (Some(UNBOUNDED_START), &None)
+    );
 
     // Step 1 advances `a` by one time slice (setting cursor: Some(..)).
     let (step1, e1) = epoch(
@@ -826,9 +827,10 @@ fn chunked_backfill_slices_streams_catches_up_corrections_and_unblocks_readers()
     )
     .unwrap();
     assert_eq!(status(&step1, &a), Status::Backfilling);
-    let cursor = match &store.maintenance(e1).unwrap()[&a].error {
-        Some(RecordError::Backfilling { cursor: Some(c) }) => *c,
-        other => panic!("expected cursor after first slice, got {other:?}"),
+    let record = &store.maintenance(e1).unwrap()[&a];
+    let cursor = match (record.frontier, &record.error) {
+        (Some(c), None) if c != UNBOUNDED_START => c,
+        other => panic!("expected a frontier after the first slice, got {other:?}"),
     };
     assert!(cursor > 0);
 

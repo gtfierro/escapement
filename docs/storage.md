@@ -11,10 +11,17 @@ Data:    readings (stream, event_time, value, text, since)   -- current version 
          streams  (id, name, kind)                           -- id -> name, source|derived
 
 Plan:    templates, instances, bindings                      -- versioned by (since, until)
-State:   maintenance (since, until)                          -- staleness & failure records
+State:   maintenance (frontier, error, since, until)         -- staleness & failure records
 Control: log, log_state, epochs, store_state                 -- inbox, epoch records, pointers
 Assets:  modules (by digest), catalogs (by digest)           -- immutable Python & catalog bytes
 ```
+
+`store_state` holds the layout, the published epoch, the retention point, the
+last request applied, and the cursor `G` (`evaluated`): the epoch whose sources
+the derived values reflect. Each `epochs` row keeps `G` as of its epoch. Today's
+engine evaluates inside every epoch, so `G` is the published epoch. This is
+layout 9; a store of another layout is refused on open, and no build upgrades
+one.
 
 Every reading version lives in **exactly one** of `readings` or `history`.
 Separating current rows from history avoids scanning dead versions on current
@@ -31,6 +38,12 @@ reads (roughly 20× faster for day-scale scans).
 | Value as of epoch $E$ | `readings` where `since <= E` $\cup$ `history` where `since <= E AND until > E` |
 | Changes made by epoch $E$ | added: `since = E`; removed: `history` with `until = E` |
 
+PostgreSQL indexes `readings (since)`, `history (since)` and `history (until)`,
+on every chunk of a hypertable with TimescaleDB, so that the changes made by a
+range of epochs are found without scanning either table. DuckDB has no index:
+it skips row groups by their `since` and `until` statistics, which follow the
+order rows were written in.
+
 Plan rows (`templates`, `instances`, `bindings`) and `maintenance` carry
 `since` and `until` epochs the same way, so historical plans and staleness are
 plain SQL queries.
@@ -42,7 +55,8 @@ Each epoch commits in one database transaction:
 1. Move every rewritten or deleted key from `readings` to `history` with
    `until = E`.
 2. Insert the epoch's new versions into `readings` with `since = E`.
-3. Write the `epochs` row, update `maintenance` and `store_state`, and clear
+3. Write the `epochs` row, update `maintenance` and `store_state` (`G` with
+   the published epoch), and clear
    the applied requests' payloads in `log` (retaining recent request identities
    for deduplication).
 

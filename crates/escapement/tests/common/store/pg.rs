@@ -178,6 +178,10 @@ impl Store for Compressed {
     fn retention(&self) -> R<Epoch> {
         self.0.pg().retention()
     }
+
+    fn evaluated(&self) -> R<Epoch> {
+        self.0.pg().evaluated()
+    }
     fn streams(&self) -> R<Vec<StreamInfo>> {
         self.0.pg().streams()
     }

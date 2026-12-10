@@ -37,7 +37,8 @@ const TABLES_SQL: &str = "SELECT stream, event_time, value, text, since, until F
      UNION ALL SELECT stream, event_time, value, text, since, NULL FROM readings";
 
 /// The records as of epoch `$1`.
-const RECORDS_SQL: &str = "SELECT template, instance, definition, reflects, error FROM maintenance
+const RECORDS_SQL: &str =
+    "SELECT template, instance, definition, reflects, frontier, error FROM maintenance
      WHERE since <= $1 AND (until IS NULL OR until > $1)";
 
 /// What SQL reads from a backend's tables.
@@ -75,6 +76,7 @@ fn record(
     instance: String,
     definition: String,
     reflects: i64,
+    frontier: Option<i64>,
     error: Option<String>,
 ) -> (InstanceId, Record) {
     (
@@ -82,6 +84,7 @@ fn record(
         Record {
             definition,
             reflects: reflects as u64,
+            frontier,
             error: error.map(|e| RecordError::from_text(&e).expect("a stored error")),
         },
     )
@@ -122,6 +125,7 @@ impl Tables for Duck {
                     r.get(2)?,
                     r.get(3)?,
                     r.get(4)?,
+                    r.get(5)?,
                 ))
             })
             .unwrap();
@@ -153,7 +157,7 @@ impl Tables for crate::common::store::Pg {
         let sql = RECORDS_SQL.replace("error FROM", "error::text FROM");
         let rows = self.client().query(&sql, &[&(epoch as i64)]).unwrap();
         rows.iter()
-            .map(|r| record(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+            .map(|r| record(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
             .collect()
     }
 }

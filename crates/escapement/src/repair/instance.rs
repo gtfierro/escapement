@@ -191,6 +191,7 @@ pub(crate) fn begin<'a>(
             definition: definition
                 .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default().to_owned()),
             reflects,
+            frontier: None,
             error: None,
         });
         return Ok(Begun::Done(Visited {
@@ -199,22 +200,20 @@ pub(crate) fn begin<'a>(
         }));
     }
     if shared.defer_backfill.contains(id) {
+        // Nothing built yet: the frontier at the earliest time.
         let record = Record {
             definition: shared.plan.digest(id).unwrap_or_default().to_owned(),
             reflects: shared.base,
-            error: Some(RecordError::Backfilling { cursor: None }),
+            frontier: Some(UNBOUNDED_START),
+            error: None,
         };
         return Ok(Begun::Done(Visited {
             record: Some(record),
             ..unchanged(Status::Backfilling)
         }));
     }
-    if let Some(
-        existing @ Record {
-            error: Some(RecordError::Backfilling { .. }),
-            ..
-        },
-    ) = record
+    if let Some(existing) = record
+        && existing.frontier.is_some()
         && shared.plan.digest(id) == Some(existing.definition.as_str())
     {
         return Ok(Begun::Done(Visited {
@@ -820,9 +819,10 @@ impl<'a> Work<'a> {
                 let record = record.expect("a refresh's instance is behind");
                 let due = match error {
                     RecordError::Failed { windows, .. } => self.due(windows, *pinned)?,
-                    RecordError::Rejected { .. } | RecordError::Backfilling { .. } => false,
+                    RecordError::Rejected { .. } => false,
                 };
                 let failed = Record {
+                    frontier: None,
                     error: Some(error.clone()),
                     ..record.clone()
                 };
@@ -836,17 +836,17 @@ impl<'a> Work<'a> {
         let plain = || Record {
             definition: self.cut_definition(),
             reflects: self.reflects,
+            frontier: None,
             error: None,
         };
         let record = match record {
             Some(r) => {
                 let due = match &r.error {
-                    None => false,
+                    // Switched from synchronous backfill to asynchronous: clear
+                    // the frontier so the refresher picks it up cleanly.
+                    None => r.frontier.is_some(),
                     Some(RecordError::Failed { windows, .. }) => self.due(windows, base)?,
                     Some(RecordError::Rejected { reader, .. }) => self.rejection_due(reader)?,
-                    // Switched from synchronous backfill to asynchronous: clear
-                    // the backfill cursor so the refresher picks it up cleanly.
-                    Some(RecordError::Backfilling { .. }) => true,
                 };
                 Some(if due { plain() } else { r.clone() })
             }
@@ -890,6 +890,7 @@ impl<'a> Work<'a> {
                 .unwrap_or_default()
                 .to_owned(),
             reflects: pinned,
+            frontier: None,
             error: None,
         });
         let mut owned = self.shared.owned(self.id)?;
@@ -1708,13 +1709,17 @@ impl<'a> Work<'a> {
             Err(stop) => {
                 let error = stop.error(dirty);
                 let record = match self.shared.records.get(self.id).cloned() {
+                    // A failure ends a backfill: the record loses its
+                    // frontier, as layout 8's error replaced the cursor.
                     Some(r) => Record {
+                        frontier: None,
                         error: Some(error),
                         ..r
                     },
                     None => Record {
                         definition: self.cut_definition(),
                         reflects: self.reflects,
+                        frontier: None,
                         error: Some(error),
                     },
                 };
