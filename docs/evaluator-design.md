@@ -1111,6 +1111,14 @@ scripts and never ships. Writing it is part of 3b.
 
 ---
 
+## Found while building 3a and 3b
+
+- **`frontier` is `Option<Time>` for now**, not `Time` as section 1 has it, so that 3b's engine can still tell a backfill from a held record. A backfill with no slice run is stored as `UNBOUNDED_START`. 3c makes the field non-optional.
+- **`Changes::rebase` is a weaker check in the SQL stores.** DuckDB and PostgreSQL refuse a rebase only when a key was inserted or deleted in between, because publication compares counts; a value replaced in between is refused only by the memory store. That holds while only the evaluator writes derived streams. 3c adds a value check at commit, or section 3's "the publish's count check refuses it" is read as covering inserts and deletes only.
+- **`to_layout9.py` drops backfilling records.** On a store that had them, a 3b engine would treat those instances as current with half-built output. The Eichler backup has none.
+- **`test_chunked_backfill_completes_across_epochs_and_live_writes` hangs about one run in 40 on a busy machine**, on the base commit as well. The activation epoch sticks in building and `close()` waits. 3c deletes the backfill path it tests.
+- **Activation wall time is 13.7 s** on Eichler after 3a, with publication 1.55 s; the rest is the driver still setting 30,079 records and running backfill admission, which 3c removes.
+
 ## Decisions
 
 Reviewed with the user on December 10:

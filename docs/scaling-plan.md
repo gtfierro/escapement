@@ -6,6 +6,18 @@ Both problems have one cause: an epoch that writes a reading also computes every
 
 This plan takes derived work out of the write and rests the engine on three ideas. It replaces the earlier seven-step plan, which is kept in `scaling-plan.previous.md`.
 
+## Progress
+
+| Step | Branch | Result |
+|---|---|---|
+| 1. Remove the change feed, add backup | `scaling/step-1-feed-backup` | Done. Acquirium's side is PR #161 |
+| 2. Batch, in today's engine | `scaling/step-2-batch` | Done. 300 dirty cleaners: 0.19 s, from 2.85 s; fixed cost 0.14 s, from 0.48 s; 2 store queries and 2 worker messages, from 601 and 300. Outputs identical on Eichler |
+| 3. The evaluator | `scaling/step-3` | 3a and 3b done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9. 3c to 3g to do |
+| 4. Change log and sorted readings | | Not started |
+| 5. Build throughput | | Not started |
+
+The branches stack in that order on `docs/scaling-plan`. Nothing is pushed.
+
 ## The three ideas
 
 | Idea | Borrowed from | What Escapement has today |
@@ -379,9 +391,9 @@ Unchanged from the earlier plan.
 
 No change in behaviour. This is the evaluator's read and evaluate path, built and measured first.
 
-- One query per template per epoch for the inputs of all dirty windows, and one for their stored outputs.
-- Several instances per worker message. This brings back what commit 552a0ee removed, but only for messages: each instance still gets its own outcome, through the per-instance mapping in `exec::isolate::run`, and failures stay attributed to their instance.
-- Hold the plan behind `Arc`, cache its digest, and stop copying it per epoch.
+- One `Store::range` call per group for the inputs and stored outputs of all its dirty windows together. A group is one template at one depth of the graph; the groups that commit 552a0ee removed come back for this.
+- Several instances per worker message. An instance keeps only a successful outcome from a shared message. If its function raised, or the message crashed or timed out, it runs again alone under today's rules, because a shared message's printed log covers every instance in it. Records and failure messages are then exactly as if it had never shared.
+- Hold the plan behind `Arc`, cache its digest, and stop copying it per epoch. Keep each template's execution context with the plan too: every epoch that evaluated anything rebuilt it, about 0.13 s at Eichler.
 - Replace the `max(event_time)` bound query on newest-first reads.
 - Docs: [Execution](execution.md#parallelism).
 - **Check, on the backup copy:**
