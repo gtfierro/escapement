@@ -35,6 +35,9 @@ release notes.
   `Executor` gains a `parallelism` method: the worker count for `Pool`, one
   for the reference executor, and unbounded by default, which keeps one
   instance to a run for executors that do not say.
+- On DuckDB, a read from an unbounded end (newest or oldest first) no longer
+  asks for the earliest or latest time in the tables each time: the store
+  asks once and widens the answer as it publishes.
 
 ## 0.4.5
 

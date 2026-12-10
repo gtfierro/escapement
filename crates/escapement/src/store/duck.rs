@@ -100,6 +100,11 @@ pub struct DuckStore {
     /// change them.
     current: Current,
     run_gap: i64,
+    /// Bounds on the times of every row `readings` and `history` hold,
+    /// for edge searches from an unbounded end ([`DuckStore::times`]):
+    /// `None` until the first such search, then the earliest and latest
+    /// time, or `None` inside for no rows.
+    times: Mutex<Option<Option<(i64, i64)>>>,
     // Dropped after the connections, so a new owner opens after shutdown.
     _file: Option<FileOwner>,
 }
@@ -310,57 +315,37 @@ fn uniform_edges(
     query_edges(conn, &query).map(Some)
 }
 
-/// Tightens a search that starts at an unbounded end. Both tables count:
-/// the newest or oldest value visible at a past epoch may be in history.
-/// When a `values` filter is set and neither table holds a single row of that
-/// kind, every request becomes empty so the caller skips the widening loop.
-fn bound_edges(conn: &Connection, requests: &[Edge], values: Option<Values>) -> Result<Vec<Edge>> {
-    let filter = match values {
-        None => "",
-        Some(Values::Number) => " WHERE value IS NOT NULL",
-        Some(Values::Text) => " WHERE text IS NOT NULL",
+/// Tightens a search that starts at an unbounded end to `times`, the
+/// earliest and latest time any row may have ([`DuckStore::times`]): both
+/// tables count, since the newest or oldest value visible at a past epoch
+/// may be in history. `times` is asked for only when some request starts
+/// at an unbounded end; when the tables hold no row, every request is empty
+/// and none is returned, so the caller skips the widening loop.
+fn bound_edges(
+    requests: &[Edge],
+    times: impl FnOnce() -> Result<Option<(i64, i64)>>,
+) -> Result<Vec<Edge>> {
+    let unbounded = |r: &Edge| {
+        r.limit > 0
+            && !r.interval.is_empty()
+            && match r.end {
+                End::Newest => r.interval.end == i64::MAX,
+                End::Oldest => r.interval.start == i64::MIN,
+            }
     };
-    let extreme = |end, unbounded, aggregate: &str| -> Result<Option<Option<i64>>> {
-        if !requests.iter().any(|r| {
-            r.end == end
-                && r.limit > 0
-                && !r.interval.is_empty()
-                && (if end == End::Newest {
-                    r.interval.end
-                } else {
-                    r.interval.start
-                }) == unbounded
-        }) {
-            return Ok(None);
-        }
-        let sql = format!(
-            "SELECT {aggregate}(t) FROM (SELECT {aggregate}(event_time) t FROM readings{filter} \
-             UNION ALL SELECT {aggregate}(event_time) FROM history{filter})"
-        );
-        conn.query_row(&sql, [], |r| r.get(0))
-            .map(Some)
-            .map_err(Error::backend)
-    };
-    let max = extreme(End::Newest, i64::MAX, "max")?;
-    let min = extreme(End::Oldest, i64::MIN, "min")?;
-    if matches!(max, Some(None)) || matches!(min, Some(None)) {
-        return Ok(Vec::new());
+    if !requests.iter().any(unbounded) {
+        return Ok(requests.to_vec());
     }
-    let max = max.flatten();
-    let min = min.flatten();
+    let Some((min, max)) = times()? else {
+        return Ok(Vec::new());
+    };
     Ok(requests
         .iter()
         .map(|r| {
             let mut e = *r;
-            if e.end == End::Newest
-                && e.interval.end == i64::MAX
-                && let Some(max) = max
-            {
+            if e.end == End::Newest && e.interval.end == i64::MAX {
                 e.interval.end = max + 1;
-            } else if e.end == End::Oldest
-                && e.interval.start == i64::MIN
-                && let Some(min) = min
-            {
+            } else if e.end == End::Oldest && e.interval.start == i64::MIN {
                 e.interval.start = min;
             }
             e
@@ -544,8 +529,58 @@ impl DuckStore {
             gate: Gate::default(),
             current: Current::new(published as u64),
             run_gap: options.run_gap,
+            times: Mutex::new(None),
             _file: file,
         })
+    }
+
+    /// The earliest and latest time of any row in `readings` or `history`,
+    /// or a wider span; `None` when neither table has a row.
+    ///
+    /// The first call asks the tables, which on a large store takes most
+    /// of a second: DuckDB cannot answer `min` and `max` from its
+    /// statistics once rows have been deleted from a row group. Every
+    /// publication then widens the span by the times it writes, and rows
+    /// that a publication or pruning removes leave it wider than it must
+    /// be, which an edge search only pays for in a wider first window.
+    /// The lock is held across the first query, so that a publication
+    /// that commits meanwhile widens what it finds rather than being
+    /// overwritten by it.
+    fn times(&self, conn: &Connection) -> Result<Option<(i64, i64)>> {
+        let mut times = lock(&self.times);
+        if let Some(known) = *times {
+            return Ok(known);
+        }
+        let found: (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT min(lo), max(hi) FROM ( \
+                   SELECT min(event_time) lo, max(event_time) hi FROM readings \
+                   UNION ALL SELECT min(event_time), max(event_time) FROM history)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Error::backend)?;
+        let known = match found {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        };
+        *times = Some(known);
+        Ok(known)
+    }
+
+    /// Widens [`DuckStore::times`], once known, by the times `changes`
+    /// writes. Called after the publication commits.
+    fn widen_times(&self, changes: &crate::series::Changes) {
+        let mut times = lock(&self.times);
+        let Some(known) = times.as_mut() else {
+            return;
+        };
+        for (key, _) in changes.began() {
+            *known = Some(match *known {
+                Some((lo, hi)) => (lo.min(key.time), hi.max(key.time)),
+                None => (key.time, key.time),
+            });
+        }
     }
 
     /// The file the store lives in.
@@ -714,6 +749,7 @@ impl DuckStore {
         }
         before_commit()?;
         tx.commit().map_err(Error::backend)?;
+        self.widen_times(changes);
         self.current.published(epoch, publication);
         self.published.store(epoch, Ordering::Release);
         Ok(())
@@ -1437,7 +1473,7 @@ impl Store for DuckStore {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
-                let bounded = bound_edges(conn, requests, values)?;
+                let bounded = bound_edges(requests, || self.times(conn))?;
                 let requests = bounded.as_slice();
                 let mut pending: Vec<usize> = (0..requests.len())
                     .filter(|&i| requests[i].limit > 0 && !requests[i].interval.is_empty())

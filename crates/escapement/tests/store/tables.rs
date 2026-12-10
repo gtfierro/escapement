@@ -16,8 +16,8 @@ use escapement::geometry::Interval;
 use escapement::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, TemplateRow};
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{
-    Changes, Dated, Edge, End, Op, PlanHistory, Publication, Store, StreamId, Value, Version,
-    plan_streams,
+    Changes, Dated, Edge, End, Op, PlanHistory, Publication, Store, StreamId, StreamInfo, Value,
+    Version, plan_streams,
 };
 #[cfg(feature = "postgres")]
 use escapement::store::Options;
@@ -582,6 +582,85 @@ fn timescale_many_requests() {
     };
     let fixture = Pg::new(server, timescale_options(1000));
     many_requests(fixture.store());
+}
+
+/// Reads from an unbounded end, newest and oldest first, of one stream and
+/// of three, with limits below, at and above each stream's row count:
+/// after the first publication, after one that writes later and earlier
+/// readings than any before, after one that deletes the newest, and at
+/// every epoch, all agree with the reference.
+fn unbounded_edges(store: &dyn Store) {
+    let reference = MemoryStore::new();
+    let puts = |times: &[i64]| -> Vec<Op> {
+        (0..3)
+            .flat_map(|s| {
+                times.iter().map(move |&t| Op::Put {
+                    stream: StreamId(s),
+                    time: t * (s as i64 + 1),
+                    value: Value::Number(t as f64),
+                })
+            })
+            .collect()
+    };
+    let check = |epoch: u64| {
+        let edges: Vec<Edge> = [vec![0], vec![0, 1, 2]]
+            .iter()
+            .flat_map(|streams| {
+                [0u64, 1, 4, 5, 6, 1000].into_iter().flat_map(move |limit| {
+                    [End::Newest, End::Oldest].into_iter().flat_map(move |end| {
+                        streams.iter().map(move |&s| Edge {
+                            stream: StreamId(s),
+                            interval: Interval::ALL,
+                            limit,
+                            end,
+                        })
+                    })
+                })
+            })
+            .collect();
+        for one in edges.chunks(1).chain([edges.as_slice()]) {
+            assert_eq!(
+                store.edges(epoch, one, None).unwrap(),
+                reference.edges(epoch, one, None).unwrap(),
+                "{one:?} at {epoch}"
+            );
+        }
+    };
+    let steps: Vec<(Vec<StreamInfo>, Vec<Op>)> = vec![
+        (streams(3), puts(&[10, 20, 30, 40, 50])),
+        (Vec::new(), puts(&[-7_000_000_000_000, 9_000_000_000_000])),
+        (
+            Vec::new(),
+            vec![Op::Delete {
+                stream: StreamId(2),
+                interval: Interval::new(20_000_000_000_000, i64::MAX),
+            }],
+        ),
+    ];
+    // Before any reading: every read is empty.
+    for target in [store, &reference as &dyn Store] {
+        apply_and_publish(target, &streams(0), &[]).unwrap();
+    }
+    check(1);
+    for (streams, ops) in &steps {
+        for target in [store, &reference as &dyn Store] {
+            apply_and_publish(target, streams, ops).unwrap();
+        }
+        for epoch in 1..=store.published().unwrap() {
+            check(epoch);
+        }
+    }
+}
+
+#[test]
+fn duckdb_unbounded_edges() {
+    unbounded_edges(Duck::new().store());
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_unbounded_edges() {
+    unbounded_edges(Pg::new(postgres(), Options::default()).store());
 }
 
 /// DuckDB's JSON functions are linked in, and the store's connections
