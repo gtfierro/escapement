@@ -1,0 +1,1135 @@
+# The evaluator: design for step 3
+
+This settles the details that step 3 of the [scaling plan](scaling-plan.md) left to
+the implementer. Nothing here is built yet. It is written to be reviewed before any
+code changes.
+
+File and line references are to `scaling/step-2-batch` at `98359eb`. Measurements
+marked **[measured]** were taken for this document on the December 8 backup, opened
+read-only; the scripts are in `/home/gabe/data/escapement-step3/`. Everything else
+about cost comes from `/home/gabe/data/escapement-exp-2026-12-10/findings.md`.
+
+## The design in one picture
+
+Three things carry the whole design. Everything below follows from them.
+
+1. **One cursor `G`.** The epoch whose sources every instance without a record
+   reflects. The evaluator owns it and moves it forward in live passes.
+2. **A frontier per record.** An instance that cannot be brought to `G` whole
+   gets a maintenance record. Its output is exact before the frontier and stale
+   after it. Every reason an instance falls behind (new, redefined, too much work,
+   a failure, an input that is behind) is a frontier somewhere.
+3. **Passes.** A live pass moves `G` and applies what changed to everything before
+   every frontier. A build pass moves frontiers forward at a fixed `G`. Each commits
+   as one ordinary epoch.
+
+```text
+                       sources as of G                    stale
+event time ──────────────────────────────────────────┬──────────────────►
+instance, no record   ████████████████████████████████████████████████████
+instance with record  ███████████████████████████████│░░░░░░░░░░░░░░░░░░░
+                                                     frontier
+            live pass:  applies (G, H] to every █, moves G to H
+            build pass: turns ░ into █ in slices, G stays
+```
+
+The rest of this document is those three ideas made concrete, in the order the
+task listed.
+
+---
+
+## 1. The maintenance record
+
+### Fields
+
+```rust
+pub struct Record {
+    /// The definition digest the output after the frontier was computed
+    /// under. "" for an instance that had no output before (new).
+    pub definition: String,
+    /// The cursor the output after the frontier reflects.
+    pub reflects: Epoch,
+    /// The first anchor not built. `UNBOUNDED_START` when nothing is built.
+    pub frontier: Time,
+    /// Why the frontier does not move, if it is stuck: a failure.
+    pub error: Option<Failure>,
+}
+
+pub struct Failure { kind: String, message: String, windows: IntervalSet }
+```
+
+An instance with no record has, in effect, its frontier at the end of time.
+
+### The invariant, each side of the frontier
+
+**Before the frontier (built).** Every window whose anchor is before the frontier
+holds the current definition applied to its inputs as of `G`: sources at `G`, and
+derived inputs as the evaluator left them when it committed `G`.
+
+**At or after the frontier (stale).** If `definition` is the instance's current
+definition, every window there holds the current definition's output on inputs as
+of `reflects` or later. If `definition` is not current, nothing is claimed.
+
+That second clause is deliberately weaker than today's "the output is the function
+applied to the inputs as of `reflects`" (`series/maintenance.rs:5-10`). It is what
+makes one rule possible for every case: **work that cannot be done now moves the
+frontier back to the first window not done.** Moving a frontier back never breaks
+the stale-side clause, because the windows it gives up were computed by the current
+definition on inputs as of a cursor at or after `reflects`. What a build does on the
+stale side follows directly:
+
+- `definition` is not current (new or redefined): evaluate every window.
+- `definition` is current (oversized, failed, held): evaluate the windows whose
+  inputs changed since `reflects`, which is today's dirty rule from a cut
+  (`repair/instance.rs:716-757`). Every stale window was computed at or after
+  `reflects`, so that set covers every window that can differ.
+
+### Why there is no `cursor` field
+
+The plan sketched `{ definition, reflects, frontier, cursor, error }`, with `cursor`
+for how current the built side is. In this design the built side is always exactly
+at `G`: every live pass applies every change behind every frontier, or, when that
+work is too large or fails, moves the frontier back to it. So the built side's cursor
+is always the shared one, and a per-record cursor would only ever repeat `G`.
+
+Leaving it out also removes the cost the plan wants gone: when `G` moves, no record
+changes. Today every write epoch rewrote or listed every backfilling record
+(findings 3.2).
+
+### Where it is stored
+
+Layout 9 adds one column to `maintenance` in both backends:
+
+```text
+maintenance (template, instance, definition, reflects,
+             frontier BIGINT,      -- NULL: nothing built
+             error JSON,           -- NULL, or {"failed": {kind, message, windows}}
+             since, until)
+```
+
+The row stays versioned by `since` and `until` like the plan, so the records at any
+epoch can still be read (`store/duck.rs:1171-1190`).
+
+Record writes become set-based. Today `write_records` loads every record at the
+previous epoch to check the changes, then ends each changed row with its own
+`UPDATE` (`store/duck.rs:1195-1240`). That is the shape that made the activation
+slow (section 6). The new write appends the changed ids to a temporary table, ends
+their rows with one `UPDATE ... FROM`, and appends the new rows. `check_records`
+(`series/maintenance.rs:204-238`) checks only the changed ids against the plan;
+the "a removed instance still has a record" check moves into the activation, which
+ends those rows itself (section 6).
+
+### Today's records, mapped
+
+| Today | Becomes | Why |
+|---|---|---|
+| `error: None`, held behind a failed input | `frontier: NULL`, `error: None`, same `definition` and `reflects` | Nothing built; the hold rule (below) caps it at its input's frontier |
+| `Failed { kind, message, windows }` | `frontier: NULL`, `error: Failed {..}` | Today a failure keeps the whole output at `reflects`: nothing is built |
+| `Rejected { reader, .. }` | `frontier: NULL`, `error: None` | Refreshes are gone; the instance builds from `reflects` like any held one |
+| `error: None`, asynchronous, refreshing | `frontier: NULL`, `error: None` | Same: a build from `reflects` |
+| `Backfilling { cursor }` | `frontier: NULL`, `error: None`, `definition` = the instance's digest in the plan at `reflects` | See below |
+
+Today's `Backfilling` record stores the *new* definition in `definition`
+(`repair/instance.rs:201-206`, `repair/backfill.rs:422-440`), and its built side was
+read at many different epochs while changes behind the cursor were ignored
+(findings 2.3, "contradicts"). Neither side satisfies the new invariant, so the
+migration restarts the build from the start with the old definition recorded. A new
+or redefined instance re-evaluates every window and writes only what differs, so the
+cost of the restart is Python time for the part already built, not storage.
+
+The migration runs when a layout-8 store is opened by a layout-9 build: it adds the
+columns, rewrites the active `maintenance` rows as above, and sets `G` to the
+published epoch. It touches at most one row per instance. A layout-8 build refuses
+the migrated store, as layouts already do (`store/duck.rs:509-511`).
+
+### Holds
+
+An instance that reads an instance with a record is held: its frontier is no later
+than the first of its own windows that would read the input's stale side.
+
+```text
+cap(B) = min over B's bindings to an output of A that has a record:
+           first anchor of readers_B(role, [body_A(frontier_A).start, end of time) ∩ span)
+frontier(B) <= cap(B)
+```
+
+`readers` and `body` are today's window arithmetic (`geometry/window.rs:319-356`,
+`repair/anchors.rs:7`). A role that reads back two days, as `kwh-daily` does, gets a
+cap two days behind its input's frontier, so a window that straddles the input's
+frontier is computed once, after the input's slice has covered it (findings 2.4,
+gap 1).
+
+The cap is worked out at each instance's turn in a pass, after its inputs' turns, as
+today's hold decision is (`repair/schedule.rs:203-211`). If an input's frontier moved
+back, the reader's frontier moves back to the new cap. If it moved forward, a build
+pass can move the reader forward to it in the same pass.
+
+`describe` gives the reason in today's order: `failed` if `error` is set, else
+`held` (with the failed or building instances that hold it) if an input has a record,
+else `backfilling`. All three report the frontier.
+
+---
+
+## 2. The cursor `G`
+
+### Stored
+
+- `store_state` gains `evaluated BIGINT`: the current `G`, read on open.
+- Each `epochs` row gains `evaluated BIGINT`: `G` as of that epoch. Driver epochs
+  copy the current value; the evaluator's live-pass epochs set the new one.
+- The migration sets `evaluated = epoch` for every existing epoch row, because
+  today's engine computed derived values in the same epoch as their sources.
+
+### Committed with the pass
+
+`Publication` (`series/store.rs:91-107`) gains `evaluated: Option<Epoch>`. A
+live pass publishes its differences, its record changes, `evaluated = H` and its
+note in one transaction, so `G` can never be ahead of, or behind, the derived values
+it describes. A crash before the commit leaves the old `G` and the old outputs
+together.
+
+### Waiting on it
+
+```rust
+/// The first epoch at which every instance without a record reflects the
+/// receipt's request: G at that epoch is at or after the epoch that applied it.
+pub fn snapshot_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot>;
+
+/// Today's `snapshot_after`: the epoch that applied the request.
+pub fn snapshot_applied(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot>;
+```
+
+The wait is `wait_until` on the state, as today (`lib.rs:689-717`), with the
+condition `status.evaluated >= epoch_of(receipt)` instead of `applied >= seq`. The
+snapshot it returns is the first epoch whose `epochs.evaluated` reaches that epoch,
+which is the evaluator epoch that committed it.
+
+In Python, `Engine.snapshot(after=receipt)` keeps its name and waits for `G` by
+default, with `derived=False` to get the applying epoch. That keeps every caller
+that writes and then reads a derived output correct without changes. Acquirium's
+`Core.wait` gets the new behaviour with no code change; one that only needs its own
+source rows can pass `derived=False`. This default is question 1 at the end.
+
+A receipt for an activation or a retry also works: once `G` passes its epoch, the
+evaluator has seen the plan change or the retry, and `describe` says where every
+instance it affected stands.
+
+### What `describe` reports
+
+- `Snapshot::evaluated()` (Python `snapshot.evaluated`): `G` as of the snapshot's
+  epoch, from `epochs.evaluated`.
+- For each derived stream, `behind` is `None` when its instance has no record: it
+  reflects the snapshot's `evaluated`. Otherwise `behind` gives `reason`
+  (`backfilling`, `held`, `failed`), `frontier`, `reflects`, and for `held` the
+  instances holding it.
+- An instance the plan at the snapshot changes or adds after `G` (an activation the
+  evaluator has not reached) reports `reason = "activating"`. `describe` sees this
+  by comparing the instance's digest at the snapshot with its digest at `G`.
+- `describe` uses `Store::active` rather than `Store::plan` (`query.rs:370`), which
+  today copies the 30,079-instance plan on every call.
+
+---
+
+## 3. A live pass
+
+### When it runs
+
+The evaluator thread waits on the engine's condition variable, as the refresher
+does today (`refresher.rs:27-48`), for **a source epoch after `G`**: an epoch the
+driver published. The state keeps `last_source_epoch`, set by the driver.
+
+It must not wake on "the published epoch is past `G`", as the plan says: the
+evaluator's own commit is always past `G`, so that condition would publish empty
+evaluator epochs forever.
+
+### Step by step
+
+```text
+  G = 2                                                       commit epoch 4
+    │                                                               ▲
+    ▼                                                               │
+ 1 pick H       2 what changed       3 index           4 groups in DAG order
+   H = 3   ──►  probe_1: {09:00:50} ──► tank_mean/a ──►  tank_mean   ──► high_alarm
+                (one query)              (no other        dirty 09:00     dirty 09:00
+                                          instance)       25.0 ≠ 21.0     0 = 0
+                                                          overlay +1      nothing
+                                                                     5 commit: mean = 25.0,
+                                                                       G = 3, one epoch
+```
+
+**1. Pick a read point `H`.** `P` is the published epoch at the start of the pass,
+pinned with a lease like any snapshot. `H` is the latest source epoch at or before
+`P` that the budget allows (section 4), and at least the first source epoch after `G`.
+
+**2. What changed after `G`.** One query on today's tables, with no stream filter,
+built from today's `sql::touched` (`store/sql.rs:171-180`):
+
+```sql
+SELECT stream, count(*) AS keys, min(event_time), max(event_time)
+FROM (SELECT stream, event_time FROM readings WHERE since > G AND since <= H
+      UNION ALL
+      SELECT stream, event_time FROM history
+       WHERE (since > G AND since <= H) OR (until > G AND until <= H))
+GROUP BY stream
+```
+
+**[measured]** On the backup this took 15 ms for one epoch, 17 ms for 10, 60 ms for
+100 epochs (58 million keys) and 191 ms for 1,000 epochs (286 million keys), because
+`since` and `until` follow insertion order and DuckDB prunes row groups on them
+(`changed_summary_cost.py`).
+
+Derived streams are dropped from the answer: their changes reach readers through the
+pass's own overlay. For each source stream with at most `CHANGED_POINTS` (1,024) keys
+a second query fetches the exact times, as `Store::changed` does now. For a larger
+one it groups the times into at most 1,024 buckets between its first and last time
+and returns each bucket's hull, which over-approximates as `changed_from_touched`
+already may (`series/store.rs:492-502`). This becomes `Store::changed_since(after,
+through) -> BTreeMap<StreamId, (u64, IntervalSet)>`, with a contract case that it
+covers `Store::changed` for every stream.
+
+PostgreSQL has no index for this. Layout 9 adds `readings (since)`, `history (since)`
+and `history (until)` on plain PostgreSQL. With TimescaleDB, still not the focus,
+the same indexes go on the hypertables.
+
+**3. The stream-to-instance index.** `Active` (`plan/active.rs`) gains a map from
+bound stream name to `(instance, binding)`, worked out once per plan like its digests.
+The changed source streams give the first candidates. Others join the pass for
+reasons the evaluator already knows:
+
+- readers of an instance whose turn produced differences (from the same index);
+- instances an activation in `(G, H]` added, redefined or rebound (section 6);
+- instances a retry in `(G, H]` names, read from the driver's epoch notes.
+
+No other instance is visited. Today every epoch walks all 30,079 instances
+(`repair/schedule.rs:131-165`), at 75 ms.
+
+**4. Dependency order.** The groups stay as step 2 made them: one template at one
+depth of the DAG (`repair/schedule.rs:96-128`). They are worked out once per plan and
+kept in `Active`; a pass skips a group with no candidate. Within a group, each
+candidate's turn is `instance::begin` (`repair/instance.rs:174-251`) with three
+changes:
+
+- Its cut is `(G, plan at G)` if it has no record, and the record's
+  `(definition, reflects)` otherwise. This is the existing rule: "only the starting
+  cut varies" ([Execution](execution.md#other-kinds-of-change)).
+- Its frontier is `min(record frontier, cap)`. The dirty set is cut at the
+  frontier: windows after it are skipped, and a building instance's later
+  windows wait for the build.
+- `Status::Backfilling`, `asynchronous()` and the `defer_backfill` branch go.
+
+Its reads are the group reads of step 2: one `Store::range` call for the inputs and
+stored outputs of a part, one `Store::edges` call for `Latest` roles
+(`repair/prefetch.rs:145-191`), then one worker message per worker
+(`repair/schedule.rs:291-319`). A live pass is today's epoch build with a different
+cut and a smaller set of instances.
+
+**5. The read view.** The pass reads sources at `H` and derived streams at `P`. A
+wrapper store, `PassStore`, sits under `Prefetched` and answers every read the
+instance code makes at epoch `H` by splitting the request by stream kind: sources at
+`H`, derived at `P`. Derived streams change only in the evaluator's own commits, so
+`P` holds the latest derived values however many source epochs publish during the
+pass. `PassStore::changed` answers:
+
+- for an instance with no record (`after = G`): source streams from the one query in
+  step 2; derived streams with nothing, because every derived change after `G`
+  either came from the previous live pass, whose readers already saw it in that pass,
+  or from a build pass, which writes only where held readers look;
+- for an instance with a record (`after = reflects`): the store's own `changed`,
+  sources up to `H` and derived up to `P`.
+
+Today's code reads through `View::building(changes)` at `changes.base()`
+(`series/view.rs:36-41`); with the overlay's base set to `H` and the store set to
+`PassStore`, no instance code changes how it reads.
+
+**6. Differences flow in memory.** The overlay is today's `Board.changes`
+(`repair/schedule.rs:50-59`): each instance reads `changes.restrict(touched)` and its
+differences are merged with `replace` (`repair/schedule.rs:422-440`). A reader later
+in the pass sees them through the view, exactly as a downstream instance sees an
+upstream one inside today's epoch.
+
+**7. Commit.** The evaluator publishes its own epoch, holding the driver's
+`stepping` lock (`lib.rs:348-349`) so that one epoch publishes at a time, as the
+plan's "hand all differences to the epoch driver" asks:
+
+1. Rebase the overlay from `H` onto the published epoch `C - 1`. Nothing but the
+   evaluator writes a derived stream, so every `before` value is still right.
+   `Changes::rebase` is new; the publish's existing count check
+   (`store/duck.rs:744-746`) refuses it if that were ever false.
+2. Drop the changes and record updates of every instance the plan at `C - 1` no
+   longer has (see below).
+3. Publish epoch `C`: derived changes, changed records, `evaluated = H`, no requests,
+   and a note listing only the instances whose output or record changed, with the
+   pass kind, `G`, `H`, rows read and differences.
+
+If nothing differs, the epoch still publishes, to store `G`.
+
+### An activation between `H` and the commit
+
+Say the pass read at `H` under plan `p`, and an activation at `A` (`H < A < C`)
+published plan `p'`.
+
+- **Instances `p'` keeps**, whatever it did to them: their results stand. They are
+  the definition at `G = H` applied to sources at `H`, which is what the invariant
+  says. The next pass covers `(H, H']`, which holds `A`, and gives a redefined
+  instance its frontier and a rebound one its dirty spans, as for any activation.
+- **Instances `p'` removes**: their changes and record updates are dropped, since
+  `check_records` refuses a record for an instance the plan does not have
+  (`series/maintenance.rs:210-216`), and their streams stop being read at `A`
+  (section 6). Their readers in `p` were either removed too, or `p'` rebound them,
+  and the next pass recomputes the rebound spans.
+
+The plan said to drop results for any instance whose definition or bindings changed
+after `H`. That would break the invariant for their readers, which consumed those
+results in the same pass. Keeping them is both simpler and correct.
+
+### What a pass holds in memory
+
+- the overlay: every difference the pass has made, until the commit;
+- the rows of the current read part, cleared between parts
+  (`repair/schedule.rs:262-283`);
+- the changed map: at most 1,024 intervals for each changed source stream;
+- every record, kept by the evaluator since it is their only writer (about 6 MB at
+  30,000 records), loaded once on open, not every epoch;
+- the plan behind `Arc`, and one plan comparison for each distinct `reflects` among
+  the records, kept until the next activation. Today each distinct `reflects` cost a
+  plan load and a full comparison in every epoch, 1.19 s at Eichler (findings 2.2).
+
+---
+
+## 4. The budget
+
+### What it counts
+
+One number, `pass_rows`, default 500,000. A pass charges:
+
+- every row it reads, at every level: inputs and the stored outputs it compares with;
+- every difference it holds in the overlay until the commit.
+
+The rows of a read part are charged when the part is read, and the differences of an
+instance when its turn merges. The budget is checked before each part is read and
+before each instance starts, so a pass exceeds it by at most one read part, which
+`read_span` already bounds (`repair/mod.rs:107-113`).
+
+500,000 is the Python binding's backfill default today. Counting inputs, stored
+outputs and differences together, it lets a build pass evaluate about 170,000 cleaner
+input rows, which is about 1.8 s of Python at two workers (findings 3.3: 21.6 µs per
+output row). That is how far live derived values can trail during a build. The number
+is a setting; the step 3 checks measure it.
+
+The per-instance `Limits` (`repair/mod.rs:70-91`) stay as failure limits, applied per
+instance per live pass and per build slice.
+
+### Pulling `H` back
+
+The driver records in each epoch's note how many keys it wrote (`Changes::len`). The
+evaluator reads the notes of `(G, P]` with one `Store::epochs` call and takes the
+latest `H` for which those keys are at most `pass_rows / 8`, and always at least one
+source epoch. A changed key costs several rows (the rest of its window, the stored
+output, the difference), so the divisor keeps `H` honest; it is tuned by the checks.
+
+Under the December 7 load (one write a second, 20 keys each) `H` is always `P`. Under
+a bulk import, each 1.28-million-key epoch (128 requests of 10,000 rows,
+`lib.rs:120`, `lib.rs:123`) gets a pass of its own.
+
+### When an instance gets a frontier instead
+
+Pulling `H` back cannot make one epoch's work smaller, and a cap on keys says nothing
+about how much each key costs. So the pass also sizes each instance by real rows:
+
+- An instance whose reads fit in a shared part (`Dirty::size`,
+  `repair/instance.rs:303-317`) is read with its group and charged what it read.
+- An instance that would read alone, because its reads span more than `read_span`,
+  is first counted with one `Store::extent` call over what it would read. If that is
+  more than the budget has left, it is not read: it gets a frontier at its earliest
+  dirty window.
+- Once the budget is spent, every instance whose turn comes later and has work gets a
+  frontier at its earliest dirty window, and its readers are held behind it.
+
+```text
+                         budget left
+group 0  cleaners  ███████████████████░░░░░░  300 dirty, 280 fit; 20 large ones
+                                              → frontier at earliest dirty window
+group 1  kwh-*     ███░                       readers of the 280: fit
+                                              readers of the 20: held behind them
+commit             G = H, 20 + their readers get records
+```
+
+`G` always moves. The work that did not fit is now a build, which the plan already
+said: "its work in a pass exceeds the budget … the frontier starts at its earliest
+dirty window." A record with `definition` current builds only the windows whose
+inputs changed since `reflects`, so if only a few windows were dirty, the build takes
+one or two build passes and clears the record.
+
+---
+
+## 5. A build pass
+
+A build pass reads sources at `G`, derived streams at `P` (the same `PassStore`), and
+moves frontiers forward. It does not move `G`.
+
+### Which instances build
+
+An instance is a **root** if it has a record with no error (or a failed one that is
+due, section 7) and its frontier is below its cap. A held instance whose cap is at
+its frontier is not a root: it builds when its inputs do.
+
+The pass:
+
+1. Orders roots by how many instances are held behind them (most first), then by
+   DAG depth, then by id. At Eichler this puts the 75 cleaners that the `kwh-*`
+   instances read ahead of the other 30,004, so the energy sensors come back first.
+2. Gives roots at most half the budget. It takes roots in that order, sizing each
+   one's slice (below), until the half is planned. The first root always gets at
+   least one anchor, so every pass makes progress.
+3. Walks the DAG groups in order with the chosen roots and every instance held
+   behind them. A held instance's cap is worked out after its inputs' turns; if it
+   moved forward, the instance takes a slice up to the new cap from the remaining
+   budget. Inputs always come before their readers, so a chain moves forward a slice
+   at a time instead of level by level (findings 2.2).
+
+This replaces `backfill::step` (`repair/backfill.rs:205-393`), its 128-candidate
+window and its one extent query.
+
+### Sizing a slice from real row counts
+
+Today's slice width assumes readings are spread evenly over a stream's life
+(`repair/instance.rs:1570-1594`), so a stream that got denser lately gets slices far
+over budget (findings 2.1).
+
+A build pass instead asks for a histogram, once for all its candidate roots, at `G`:
+
+```sql
+SELECT stream, event_time // 86400e9 AS day, count(*)
+FROM (<rows as of G of the candidates' bound streams,
+       event_time in [frontier, frontier + horizon)>)
+GROUP BY stream, day
+```
+
+The horizon starts at 8 days and doubles while the previous slice of the same
+instance came in under its share, up to the end of the stream. Each root takes whole
+days until the next day would pass its share, then rounds down to its own anchor grid
+(6 hours for the cleaners, 15 minutes or a day for `kwh-*`). One day that is over
+the share on its own is split once more by hour. The slice always holds at least one
+anchor. Rows the slice's windows read before its start (their look-back) are small
+next to a day and are charged when read.
+
+The final slice is `[frontier, end of time)`: it is taken when the histogram shows
+no rows after the slice, and it bounds its candidates by the driving extent, as
+`Work::hull` does today (`repair/instance.rs:908-926`).
+
+### What a slice evaluates
+
+A slice is a dirty set that happens to be an interval, so it goes through the same
+`begin`, group read, `start` and message code as live work, and shares reads with the
+other slices of its group:
+
+- `definition` not current (new, redefined): dirty = every anchor in
+  `[frontier, slice end)`;
+- `definition` current (oversized, held, retried): dirty = the readers of what
+  changed since `reflects`, within the slice, plus the rebound spans since
+  `reflects` from the cached comparison.
+
+`prepare` already retracts the bodies of dirty anchors whose windows no longer exist
+(`repair/instance.rs:1823-1828`), which is how a slice clears the old definition's
+leftover rows. Compared with stored output, only differences are written, so a
+redefinition that changes nothing writes nothing.
+
+Today's first slice also deletes every output the previous definition wrote that the
+new one does not (`repair/instance.rs:1609-1615`). That is an unbounded delete. It
+goes: a stream no instance outputs is no longer read (section 6).
+
+### Holds stay behind their inputs
+
+A held instance's slice ends at `min(its share, its cap)`. Its cap is computed from
+its input's frontier *after* the input's slice in the same pass, so it never reads
+the input's stale side. Its own dirty rule from `reflects` finds every window whose
+input the input's slice rewrote, because those rows have versions after `reflects`.
+
+```text
+event time ─────────────────────────────────────────────────────────────►
+cleaner A   ███████████████████████████████│░░░░░░░░░░░░░░░░   frontier_A
+                                   2 days ←┤
+kwh-daily B ██████████████████████████│░░░░░░░░░░░░░░░░░░░░░   cap = frontier_A − look-back
+                                      frontier_B
+```
+
+### Alternation
+
+```text
+time ────────────────────────────────────────────────────────────────►
+evaluator   [live]  [build]  [live]  [build]  [build]  [live] ...
+driver      ▲w  ▲w        ▲w     ▲w                ▲w
+```
+
+The evaluator runs a live pass whenever there is a source epoch after `G`, and
+otherwise a build pass if any root exists. After a build pass it always checks for
+live work first. So a write waits at most for the build pass in progress plus one
+live pass before its derived values publish. Each pass commits on its own.
+
+### An instance that reads its own output
+
+A running total `R` builds the same way, with three differences from other
+instances, all of which already exist in today's code in another form:
+
+- **In order.** Its windows run in anchor order, each reading the previous one's
+  output (`repair/instance.rs:1776-1783`, the carry at 846-903). Its scope is the
+  slice, not `[first dirty anchor, end of time)`: `prepare` is given the slice end, and
+  the carry stops there.
+- **Across slices.** The previous slice's output is published before the next slice
+  reads it, which is what `stored` needs (`repair/instance.rs:1213-1289`, findings
+  2.2). The next slice always evaluates the anchor at the frontier, so the carry
+  crosses the boundary.
+- **A change behind the frontier.** In a live pass `R` carries the change forward from
+  its window, in order, as today. If the carry reaches the frontier, it stops: the
+  rest is stale anyway. If it runs out of budget first, the frontier moves back to the
+  next window it would have evaluated. That is the general rule, not a special one:
+  `R` rewinds only when the work is too large, never for a small late correction.
+
+A caught-up `R` with a correction a year back is the same case with no record: the
+carry runs as far as the budget allows, and if early cutoff has not stopped it by
+then, `R` gets a frontier there. Everything after it is stale until the build passes
+reach it, and `describe` says so.
+
+---
+
+## 6. Activation
+
+### What it writes
+
+The driver applies an activation (`Request::Activate`, or `Request::Catalog` with a
+plan) as an epoch of its own, as `compose` already arranges (`driver.rs:143-161`).
+The epoch:
+
+1. ends and adds the plan rows that differ, as `write_plan` does now
+   (`store/duck.rs:1081-1168`), set-based;
+2. adds the streams the plan needs (`series/store.rs:553-581`);
+3. ends the maintenance rows of instances the plan removes, set-based;
+4. writes the epoch row and the activation's note.
+
+It evaluates nothing, reads no readings, and runs no `should_defer` extent (2.9 s at
+Eichler, findings 3.2). The evaluator's next live pass sees `activated` on an epoch
+in `(G, H]`, compares the plan at `G` with the plan at `H` once (the comparison is
+cached), and:
+
+- gives each **new** instance a record `{definition: "", reflects: G, frontier: start}`;
+- gives each **redefined** instance `{definition: digest at G, reflects: G, frontier: start}`;
+  one already building gets the same, with its frontier back at the start;
+- applies a **rebound** instance's rebound spans as live work: dirty, read and
+  evaluated within the budget, or a frontier at the earliest rebound window if not.
+  The plan said a rebound instance always gets a frontier; doing small rebinds live
+  is cheaper and gives the same result;
+- drops the records of **removed** instances from its memory (the activation has
+  already ended them in storage).
+
+Activating the previous plan again is another redefinition: the instance builds again
+from the start and rewrites only what differs. Past its old frontier the stored output
+is still the first definition's, so nothing there was lost; before it, the build puts
+it back (findings 2.4, gap 4, last bullet).
+
+### Ending removed streams without moving readings
+
+Step 4 gives `streams` a `since` and `until`. Until then, step 3 uses a rule that
+needs no new column:
+
+> A derived stream is readable at epoch `E` only while the plan at `E` has an
+> instance that outputs it.
+
+Every read on a snapshot resolves names through `Snapshot::known`
+(`query.rs:474-483`) and `Snapshot::all`; both filter derived streams by the outputs
+of the plan at the snapshot's epoch, from `Store::active`, which is cached for the
+current plan. A read at an earlier epoch loads the plan at that epoch once; `Current`
+keeps the last few plans by activation epoch (`store/current.rs`).
+
+The rule gives the same answers as today at every epoch already published: today a
+removed instance's output was retracted in the epoch that removed it, so it read as
+empty from then on, and before that the instance was in the plan. The readings
+themselves stay in `readings` until step 4's retention reclaims ended streams. At
+Eichler that is the 1.57 billion cleaner outputs that the December 8 activation tried
+to move into `history` in one epoch.
+
+A name that a later plan outputs again is readable again, with the old readings, and
+its new instance builds over them from the start, writing only what differs. Before
+its frontier it holds new values; after it, the old instance's. That is the same as a
+redefinition, and `describe` reports it as building. Step 4 gives a re-added name a
+new id, which makes the stale side empty instead.
+
+### Why the publication took 28 s, and the fix
+
+`write_plan` ends every changed plan row with its own prepared `UPDATE`
+(`store/duck.rs:1091-1122`), and the PostgreSQL store does the same
+(`store/pg.rs:729-780`). DuckDB has no index on these tables, so each `UPDATE` scans
+the table. In the findings' redefinition every one of the 30,079 instance rows
+changed (their `parameters` did), so the epoch ran 30,079 of them.
+
+**[measured]** On a copy of the backup's plan tables, one prepared `UPDATE` per
+instance row took 1.26 ms, about 38 s for all 30,079. One `UPDATE ... FROM` a
+temporary table holding the same 30,079 keys took 0.01 s (`plan_update_cost.py`).
+PostgreSQL's tables have no index on these columns either, so there each `UPDATE` is
+a sequential scan as well.
+
+The fix: `write_plan` appends the ended rows' keys to a temporary table, per plan
+table, and ends them with one `UPDATE ... FROM` each, checking that the count matches,
+as the readings path already does (`store/duck.rs:721-746`). The added rows are
+already appended. The same applies to `write_records`. The real December 8 change ends
+30,079 instance rows and 30,079 binding rows, which today would be over a minute.
+
+The other parts of the 35 s are gone with step 3: the `should_defer` extent, and the
+inline evaluation and record setting of 30,079 instances.
+
+---
+
+## 7. Failures and restarts
+
+### A failure keeps or sets the frontier
+
+A function's failure sets the frontier at the first failed window, if that is before
+the current frontier, and records the failure:
+
+- **Named windows** (`raised`, `invalid`): the windows the pass evaluated before the
+  first failed one keep their results; the failed one and everything after it are
+  stale. The record names every failed window, as today's runs do
+  (`repair/instance.rs:1891-1935`).
+- **Unnamed** (`load`, `crashed` twice, `timed_out` twice, `limit`): the frontier is
+  the earliest dirty window and nothing of this pass is kept.
+- **In a build slice**: the failed windows are at or after the frontier, so the
+  frontier stays, and the built side keeps getting live work in every pass. Today a
+  failure mid-build overwrote the `Backfilling` cursor and lost it
+  (`repair/instance.rs:1708-1720`, findings 2.3).
+
+An error stops the frontier, not the built side. A held reader of a failed instance
+keeps updating before its cap and is reported `held`, with the failed instance in
+`by`. Today's readers of a failed instance freeze entirely, and `describe` called
+them held while they computed (findings 2.4, gap 5).
+
+A function that cannot load does not run every pass: its frontier sits at its
+earliest dirty window, and new readings land after it, where nothing is evaluated.
+
+This changes one thing users can see: today a failure discards the instance's whole
+epoch; with this rule, the windows before the first failure publish. That is
+question 3 at the end.
+
+### Retries
+
+A failed instance's frontier moves again when it is **due**, under today's rule
+(`repair/instance.rs:765-779`):
+
+- `retry()` names it, or retries all: the driver records the ids in its epoch note,
+  and the next live pass reads them;
+- an activation in `(G, H]` redefines or rebinds it;
+- a live pass's dirty set, worked out across the whole instance (the part after the
+  frontier included, which costs no reads), meets a failed window. For an instance
+  that reads its own output, any dirty window at or before the last failed one.
+
+When due, the live pass clears `error` and the next build pass continues from the
+frontier. Transient failures are still retried once at once on a solo run
+(`repair/instance.rs:1399-1403`).
+
+The plan's "a record whose `reflects` is older than the retention point rebuilds
+from the start" stays as a guard: pruning never passes the oldest `reflects`
+(`lib.rs:424-426`), but if it ever had, the record's `definition` is set to `""` so
+its stale side is evaluated whole.
+
+### Restarts
+
+- **A crash mid-pass loses at most that pass.** Nothing of a pass is visible until
+  its epoch commits. On open the evaluator reads `G` and the records and starts the
+  next pass from them; the same `(G, H]` gives the same results.
+- **A crash mid-build resumes at the stored frontier.** Every build pass commits its
+  frontiers with its slices' differences.
+- **A failed commit** (the database refuses) leaves `G`, the records and the outputs
+  as they were. The evaluator records `evaluator_fault` in the status and tries again
+  after a pause that doubles up to `fault_backoff`, as the driver does
+  (`driver.rs:85-93`).
+- **Closing** with `drain` applies every pending request, then runs live passes until
+  `G` reaches the last source epoch, so that derived values reflect every applied
+  write when it returns, as today. It does not wait for builds. A close without drain
+  abandons the pass in progress, which is a crash as far as the store is concerned.
+- **Retention** keeps every epoch from `min(G, oldest reflects)`: the pass's
+  `changed(G, H)` needs the history after `G`.
+
+---
+
+## 8. The epoch driver after the change
+
+### What it still does
+
+- Takes pending requests in order (`driver.rs:143-161`), up to `epoch_requests`,
+  ending a batch at an activation or a catalog publish.
+- Applies writes: resolves names, creates source streams, and computes the epoch's
+  source changes with `view::apply` (`driver.rs:196-254`). This still looks up and
+  moves replaced keys, until step 4's change log.
+- Applies activations and catalogs as in section 6, and retries as a note.
+- Publishes the epoch with its requests and a note `{keys, retry}`, copies `G` into
+  the epoch row, sets `last_source_epoch`, prunes under `history_epochs`, and wakes
+  waiters.
+
+### What it stops doing
+
+- `repair::build_with_progress` (`driver.rs:275-281`): no plan load, no plan copy, no
+  plan walk, no comparisons, no derived evaluation.
+- The backfill alternation: `MAX_LIVE_STREAK`, `prefer_backfill` and
+  `backfill_and_publish` (`driver.rs:37-39`, `63-64`, `307-351`).
+- Counting backfilling instances after every activation or record change, which
+  loads the plan and every record (`driver.rs:293-303`).
+- Reporting every instance that is not current in every epoch's note
+  (`driver.rs:369-391`). Driver epochs list no instances; evaluator epochs list only
+  those whose output or record changed.
+
+A one-reading write is then: admission, one key lookup, one transaction. The plan's
+size does not enter it.
+
+### Admission
+
+Admission validates a write against the kinds of the streams it names, never the plan
+(`admission.rs:88-109`). That does not change. What changes is the plan it holds: the
+`Book` keeps a full `Plan` clone of the last accepted activation
+(`admission.rs:49-55`, `133`) and reads one from the store on open and after a failed
+append (`admission.rs:67`). It needs only the instance ids, to refuse a retry of an
+instance the plan lacks (`admission.rs:136-146`). The `Book` keeps a set of instance
+ids instead, read through `Store::active`.
+
+---
+
+## 9. What is deleted
+
+### Engine, file by file
+
+| File | Deleted |
+|---|---|
+| `refresher.rs` | the whole file: the refresher thread, `due`, `refresh_once` |
+| `repair/refresh.rs` | the whole file: `refresh`, `Refreshed`, `applying` |
+| `repair/backfill.rs` | the whole file: `should_defer`, `step`, `run_task`, `remaining`, `MAX_STEP_CANDIDATES` |
+| `repair/mod.rs` | `Epoch` with its `refresh`, `backfill` and `activate` fields (a `Pass` replaces it); `build_on`'s per-epoch plan load, plan copies per `reflects`, comparisons, removed-instance retraction (`442-578`); `rejection` (`637-671`); `Settings::backfill_budget_rows`; statuses `Skipped`, `Applied`, `Rejected`, `Kept` |
+| `repair/instance.rs` | `Applying`, `Stage`, `RefreshOutcome`, `asynchronous`, `install`, `refresh`, `rejection_due`, `bring_backfill_slice`, `SliceOutcome`, `finish_ok`, `finish_err`, `Shared::defer_backfill`, the `Backfilling` and asynchronous branches of `begin` |
+| `repair/schedule.rs` | the freshness test in the hold decision; the walk of every group (only groups with candidates are visited) |
+| `driver.rs` | `MAX_LIVE_STREAK`, `prefer_backfill`, `backfill_and_publish`, the `Refresh` arm of `compose`, the call to `repair::build_with_progress`, the backfilling count, the per-instance report |
+| `lib.rs` | the refresher thread, `Executors::refresh`, `Engine::refresh_once`, `Backfilling` as a count of the driver's, `Status::refreshing` and `refresh_fault`, `State::refreshed` and `idle`, the refresh pin in `prune` (`421-423`), `Settings::refresh_interval` |
+| `series/log.rs`, `series/write_ipc.rs` | `Request::Refresh`, `Refresh`, its wire and IPC encodings. A pending refresh request in a migrated store is applied as a no-op epoch |
+| `series/maintenance.rs` | `RecordError::Rejected` and `Backfilling` (read once, by the migration) |
+| `plan/model.rs`, `plan/json.rs` | `Freshness` and `Template::freshness`. Plan JSON with `freshness` is still accepted and the field ignored, because stored template rows carry it and Acquirium sends it until it is updated; it is never written |
+| `query.rs` | `Reason::Refreshing`; `describe`'s plan copy |
+| `bin/*_bench.rs` | their freshness and refresh settings |
+
+### Tests
+
+`tests/engine/refresh.rs` goes. In `tests/repair/rules.rs` the refresh and rejection
+cases go (`493-680`), and `chunked_backfill_slices_streams_catches_up_corrections_and_unblocks_readers`
+(`777`) is replaced by the build tests of section 11. `the_maintenance_law_with_refreshes`
+and `rejected_refreshes_keep_the_law` in `tests/repair/laws.rs` go.
+
+### Python API
+
+- `Engine.open` loses `refresh_workers`, `refresh_interval` and
+  `backfill_budget_rows`, and gains `pass_rows=500_000`. `workers` now sizes the
+  evaluator's pool, the only one.
+- `Engine.snapshot(after=receipt)` waits for `G` by default; `derived=False` gives
+  the applying epoch (question 1).
+- `Snapshot.evaluated`: `G` at the snapshot.
+- `status()` loses `refreshing` and `refresh_fault`; gains `evaluated`,
+  `evaluating` (the pass in progress: kind, `G`, `H`, instances and rows so far) and
+  `evaluator_fault`. `backfilling` keeps its name and becomes the number of instances
+  with a frontier and no error, so Acquirium's readiness check keeps working.
+- `describe` reasons are `backfilling`, `held`, `failed` and `activating`, each with
+  `frontier` and `reflects`. `refreshing` and `rejected` go.
+- Plan templates lose `freshness` in [Python](python.md) and [API](api.md).
+- `crates/python/src/lib.rs`: the `open` signature (`221-297`), `status` keys
+  (`496-501`), and the reason mapping (`877`).
+
+---
+
+## 10. The hard cases
+
+Each case from findings 2.4, then the three the task adds.
+
+**1. Chain A → B, A building.** B is held: its frontier is at most the first of its
+windows that reads A's stale side (section 1, holds). B never computes from A's old
+definition. Each build pass moves A a slice and then moves B up to the new cap in the
+same pass. A window of B that straddles A's frontier through its look-back is behind
+B's cap until A's slice covers its whole read, so it is computed once. A reader that
+waits for `G` gets B's built side consistent with the sources at `G`, and `describe`
+reports B `held` by A with its frontier. The invariant is about B's built side only,
+which is exactly what is true.
+
+**2. Diamond D reads A (building) and C (current).** D is held at its cap from A. C's
+changes before the cap are applied in every live pass. C's changes after it wait for
+the build, as the plan's hold rule decided: a building input delays the live values
+of its siblings' readers past its frontier.
+
+**3. Running total R.** Builds in order, a slice at a time, the carry crossing slices
+through the published output (section 5). A correction behind R's frontier is live
+work: R carries it forward within the budget and stops at the frontier. Only if the
+carry outruns the budget does R's frontier move back to it. Repeated small late
+corrections therefore never stop R's build. Large ones, arriving faster than one build
+pass's progress, could; that is inherent in "every later output may depend on it",
+and `describe` shows the frontier not moving.
+
+**4. A plan change while a pass is in flight.** The commit keeps every result for an
+instance the new plan still has: it is the definition at `G = H` on sources at `H`.
+It drops only removed instances. The next pass applies the activation: frontiers for
+new and redefined instances, rebound spans for rebound ones. Readers at the commit
+epoch see sources at `C` and derived values at `H`, which `Snapshot.evaluated` says,
+and instances the activation changed report `activating` until the next pass.
+Activating the previous plan again rebuilds from the start and rewrites only what
+differs (section 6).
+
+**5. Failure mid-build.** The frontier stays; the failure is recorded with its
+windows; the built side keeps getting live work; readers are held at their caps and
+keep updating behind them. A retry continues from the frontier, not from the start,
+and only when an input to a failed window changes, the plan changes it, or `retry()`
+is called (section 7).
+
+**6. A correction behind the frontier.** Live work in the next pass, charged against
+the same budget as everything else. If it does not fit, the frontier moves back to its
+window, which loses build progress but never correctness. A burst of old corrections
+plus a slice cannot exceed the pass budget, because both are charged to it.
+
+**7. A correction ahead of the frontier.** Skipped for this instance only. Every
+other instance that reads the stream and is current gets it in the next live pass:
+the skip is per instance, not per change. The building instance's readers see stale
+output past its frontier until the build arrives, and `describe` says how far it is
+built. For step 4: the change log settles behind the shared `G`, never a building
+instance's frontier; a slice reads `readings` by event time at `G`.
+
+**8. A delete that removes a window's last driving reading.** Before the frontier, or
+for an instance with no record: the group read fetches the stored output of the dirty
+windows with the inputs (step 2's one `range` call), existence fails, and `prepare`
+retracts the window's body. After the frontier: skipped; the orphaned output stays
+until the build reaches it and retracts it the same way. A range delete over years,
+or a stream deleted and rewritten, is too large for a pass for every reader; each gets
+a frontier at the start of the delete, which is the bounded form of today's unbounded
+recompute.
+
+**9. Budget semantics.** One pass-level budget over rows read at every level and
+differences held (section 4). Build passes choose roots by how much they hold up,
+then DAG order; roots get half the budget and their held readers the rest, in the
+same pass (section 5).
+
+**10. Fairness to live work.** Live and build passes alternate, live first whenever a
+source epoch is waiting, and a build pass is bounded by the budget: about 2 s at
+Eichler. A write's derived values wait for at most the build pass in progress and one
+live pass. Builds always get every other pass, so live work cannot starve them; a live
+pass is small unless writes are large, and then the large part becomes builds.
+
+**A delete that removes a window's last driving reading** is case 8.
+
+**A bulk import of old readings onto 300 cleaner inputs.**
+
+- The driver writes it in epochs of at most 1.28 million rows; each write costs what
+  it writes. Its memory is the epoch's changes, as today.
+- The live pass for the first such epoch: the changed summary lists 300 streams with
+  many keys over old spans. Each cleaner's dirty windows span weeks, so its reads
+  exceed `read_span` and it is counted first; most counts exceed what the budget has
+  left, and those cleaners get frontiers at their earliest dirty window without
+  reading anything. Their readers are held. The pass commits `G` and the records.
+- Build passes then evaluate only the windows whose inputs changed since `reflects`,
+  a slice at a time, oldest first.
+- What the pass holds: at most 1,024 intervals per changed stream, plus the budget.
+  Memory stays under it.
+
+**The December 8 plan change, replayed.**
+
+| | Today | Step 3 |
+|---|---|---|
+| Activation epoch | ran out of memory retiring 1.57 billion rows; 35 s and 24.6 GiB in the findings' variant | plan rows (30,079 + 30,079 ended, 30,154 + 30,154 added, set-based), 30,154 streams added; nothing read, nothing evaluated, no readings moved. Expected well under a second |
+| Five Niagara writes | never published | the next epochs, at baseline write cost |
+| Old cleaner outputs | moved to `history` in the activation | stay in `readings`, unreadable from the activation on |
+| New cleaners and `kwh-*` | built inline or deferred | the next live pass gives 30,154 records, frontier at the start, in one epoch; the 75 `kwh-*` are held behind their cleaners |
+| Building | 9-11 h, 9.3 s steps, live writes at 8.7-14.7 s | build passes of about 2 s; the 75 cleaners with readers first, `kwh-*` right behind them; about 4.7 h of Python at two workers in total |
+| Live writes meanwhile | median 11.8 s to visible | baseline to visible; derived values of built instances one build pass behind; of building ones, when the build reaches them |
+
+---
+
+## 11. How the work splits
+
+Every sub-step leaves the engine working and the whole suite passing on the memory
+store, DuckDB and PostgreSQL. Commit messages follow the repository's style.
+
+### 3a. Store groundwork
+
+No change in behaviour.
+
+- Set-based `write_plan` and `write_records` in both stores.
+- `Store::changed_since(after, through)`: the per-stream summary and intervals of
+  section 3, in both stores and the memory store.
+- `Changes::rebase`.
+- `Active` keeps the stream-to-instance index and the groups.
+- `describe` and the admission `Book` use `Store::active`.
+
+Tests: contract cases in `tests/support/contract.rs` for `changed_since` against
+`changed` on random histories; for `rebase` publishing over epochs that touched other
+streams, and refused over one that touched the same key; for an activation that ends
+every row of a large plan, checked row for row. **On the backup copy:** the December 8
+activation with today's engine, publication time before and after.
+
+### 3b. Layout 9
+
+No change in behaviour.
+
+- `maintenance.frontier`, `store_state.evaluated`, `epochs.evaluated`; PostgreSQL's
+  `since` and `until` indexes; the record shape of section 1.
+- The migration from layout 8, run on open.
+- Today's engine on the new shape: `Backfilling { cursor }` is a record with a
+  frontier and no error, `G` is kept equal to the published epoch.
+
+Tests: golden JSON for the new error shape (`series/maintenance.rs` tests); a
+layout-8 fixture store holding one record of every kind, migrated and compared field
+by field (`tests/store/maintenance.rs`); the existing suite unchanged.
+
+### 3c. The evaluator, live passes
+
+- The evaluator thread, `PassStore`, live passes, the commit, `snapshot_after` on
+  `G`, `Snapshot::evaluated`, the read rule for removed instances' streams.
+- The driver commits sources only.
+- Deleted: the refresher, refresh requests, freshness, `Rejected`, the asynchronous
+  path, `should_defer`, the backfill alternation.
+- New and redefined instances are still computed whole, inside a live pass. That is
+  today's Rust default (`backfill_budget_rows = usize::MAX`, `repair/mod.rs:131`), so
+  the laws hold unchanged in meaning.
+
+Tests:
+
+- `the_function_law` and `the_maintenance_law` (`tests/repair/laws.rs`) restated for
+  the cursor: after every pass, every instance without a record equals the oracle's
+  recomputation from sources at `G` under the plan at `G`. The oracle helpers in
+  `tests/support/repair.rs` (`recompute_instance`, `check_maintenance`) take the
+  cursor's view: sources at the cursor, derived as committed with it.
+- `the_tank_example_takes_one_pass`: epoch 3 holds only the late reading; epoch 4 the
+  mean of 25.0 and `G = 3`; the alarm is evaluated and writes nothing.
+- `a_write_epoch_reads_no_plan`: a store wrapper counts `plan` and `active` calls;
+  a write epoch makes none.
+- `an_activation_during_a_pass_drops_only_removed_instances`, with a gated executor
+  as in `tests/engine/epochs.rs:159`.
+- `a_crash_between_read_and_commit_computes_the_same_pass`
+  (`tests/engine/recovery.rs` style, a child process killed before commit).
+- `snapshot_after_waits_for_the_cursor`; `a_removed_instances_stream_reads_empty_from_its_removal`.
+
+### 3d. Building
+
+- Records with frontiers are built: build passes, holds with caps, slices sized from
+  row counts, the own-output slice rules, failures that keep or set the frontier,
+  retries from the frontier, frontiers moving back.
+- New and redefined instances get frontiers instead of being computed whole.
+
+Tests:
+
+- `the_frontier_law`: a property test on the memory store with the reference executor
+  and a small `pass_rows`, over random plans, writes, corrections, deletes, failures
+  and activations. After every epoch: every built side equals the oracle at `G`;
+  every stale side, for a record with the current definition, equals the oracle at
+  some cursor at or after `reflects`, window by window; every held frontier is at most
+  its cap. Once writes stop and failures are lifted, passes run until no record is
+  left, and every stream equals the oracle.
+- `a_chain_never_reads_an_unbuilt_input` and `a_diamond_waits_for_its_building_input`:
+  the plan's check, run at every epoch with a recording executor that refuses any
+  window whose input rows include a stale-side value.
+- `a_running_total_builds_in_slices_and_rewinds`.
+- `a_failure_mid_build_keeps_the_frontier`, `a_crash_mid_build_resumes_at_the_frontier`.
+- `slices_follow_real_row_counts`: a stream ten times denser in its last month; no
+  slice reads more than its share plus one window.
+- `corrections_on_either_side_of_a_frontier`, `a_delete_of_a_windows_last_reading`,
+  `reactivating_the_previous_plan_rewrites_only_differences`.
+
+### 3e. The budget
+
+- `H` pulled back by keys; oversized live work becomes a frontier; budget charged at
+  every level; epoch notes list only what changed.
+
+Tests: `a_bulk_import_becomes_builds_within_the_budget` (rows charged per pass never
+exceed `pass_rows` plus one part); `the_read_point_is_pulled_back`;
+`an_epoch_record_lists_only_changed_instances`.
+
+### 3f. Python, Acquirium-facing API, and docs
+
+The API of section 9; `crates/python/tests/test_bindings.py` and
+`test_api_reference.py` updated. [Execution](execution.md) and
+[Failures and refreshes](freshness.md) rewritten around passes, records with
+frontiers and holds (the second retitled "Failures and builds");
+[Python](python.md) and [API](api.md) lose `freshness` and the refresh calls.
+
+### 3g. The step 3 checks on the backup
+
+Scripts go in `/home/gabe/data/escapement-step3/scripts/`, results in
+`/home/gabe/data/escapement-step3/results.md`. Each copy of the backup is about 29 GB,
+so at most one copy at a time under the 60 GB limit; DuckDB's memory limit is 40 GB
+or less; `workers=2`; CPython 3.12.14 with acquirium 0.4.3b2 from `venv312/`.
+`prepare_copy.py` removes the catalog request for every check but the replay.
+
+| Plan's check | How it is run |
+|---|---|
+| A one-reading epoch costs the same with 30,000 and 300,000 instances | On a prepared copy, write one reading to a cleaner input 50 times and time write-to-visible and write-to-`G`. Then activate a plan adding 270,000 instances of a trivial template, each bound to its own new, empty source stream, so their builds finish at once; repeat. Both medians within noise of each other |
+| The December 7 load keeps up with 10× headroom | One write a second, each to 20 cleaner inputs at their newest time, for 10 minutes; record write-to-visible and write-to-`G`. Repeat at ten writes a second. `G` lag stays bounded (no growth over the run) and the 1/s medians are under a second |
+| Replaying December 8 publishes the activation in under a second, and the five writes right behind it | A copy **without** `prepare_copy.py`, so the catalog request is applied on open, as `replay_retirement.py` in the backup's directory does. Time each epoch from the notes; check the plan counts and the five writes' epochs |
+| Write latency at baseline during the build; live derived values trail by at most one build pass | Continue from the replay: writes every 2 s to 20 inputs of cleaners already built and 20 not yet built. Write-to-visible against the 0.86 s baseline; write-to-`G` against the longest build pass in the notes |
+| Memory under its limit through a bulk import onto 300 cleaner inputs | 30 days of one-minute readings, older than anything stored, onto 300 cleaner inputs, as `write_group` requests. Sample RSS each second; check every pass note's rows against `pass_rows` |
+| A crash or a failure mid-build resumes at the frontier | `kill -9` during the replay's build; reopen; frontiers equal the last committed note's and the build continues. Then activate a variant whose function raises after a chosen date for one cleaner: its frontier stops there, `describe` says `failed`, `retry()` after fixing the plan continues from it |
+| A chain and a diamond never publish a value from a part-built input | During the build, after every build pass, recompute a sample of built `kwh-*` windows from the cleaner outputs at that epoch with the stored module, and compare. The exhaustive form is the property test in 3d |
+| The tank example gives the pass shown | The unit test in 3c |
+
+---
+
+## 12. Risks, and where this differs from the plan
+
+### Where I think the plan is wrong or incomplete
+
+1. **"Layout 9" is taken.** Step 3 changes the stored records and adds `G`, so it
+   needs a layout of its own: step 3 becomes layout 9, and step 4's sorted readings
+   layout 10.
+2. **The record needs no `cursor`.** Because every change behind a frontier is
+   applied in the next pass or moves the frontier back, the built side always reflects
+   the shared `G` (section 1).
+3. **"Drop results for an instance whose definition or bindings changed after `H`"**
+   would break the invariant for its readers in the same pass. Only removed instances
+   are dropped (section 3).
+4. **"The evaluator wakes because the published epoch is past its cursor"** would
+   loop on its own epochs. It wakes on a source epoch after `G`.
+5. **"If nothing differs, only `G` is stored"** still costs an epoch, because `G` is
+   committed with an epoch. Under steady writes there are about twice as many epochs.
+   `history_epochs` counts epochs, so it keeps half as much time until step 4's
+   retention window, a duration, replaces it.
+6. **A rebound instance need not always get a frontier.** Small rebinds are live work
+   (section 6).
+7. **"Ending a stream writes one row" needs step 4's schema.** Step 3 uses the read
+   rule of section 6 instead; it reclaims no disk.
+
+### Risks
+
+- **The failure rule is a visible change**: the windows before a failure publish
+  (question 3).
+- **Range deletes are still unbounded in the driver.** `view::apply` reads every key a
+  range delete removes into the epoch's changes (`series/view.rs:261-275`), and
+  publication moves them all to `history`. A stream deleted and rewritten, as
+  Acquirium's `replace=` does, can still make one large epoch. The evaluator bounds
+  everything after it; the epoch itself waits for step 4's range-delete rows.
+- **Long builds hide live values.** During the 4.7 h cleaner rebuild, live writes to
+  an unbuilt cleaner's input publish their derived value only when the build reaches
+  it. The plan accepted this; it is the cost of rolling forward.
+- **History is pinned by `G` and by the oldest `reflects`.** A stalled evaluator, or a
+  long build of a held instance, keeps history from being pruned for as long.
+- **The histogram query is new per-pass cost** (section 5). On today's unsorted table
+  an extent over 20 whole streams took 1 s (findings, section 4), so the horizon is kept
+  short. If it shows in the checks, slices can be sized from the previous slice's
+  rows instead, with the histogram only for a new frontier; step 5 overlaps it with
+  the workers anyway.
+- **Stale sides mix definitions.** A reader that reads past a frontier gets values
+  from an older definition or older inputs; `describe` is the only signal.
+- **`PassStore`'s rule for derived streams** rests on one fact: only the evaluator
+  writes derived readings. Anything that breaks that later (a retraction in the
+  driver, say) must go through the evaluator, or the rebase check refuses its commit.
+- **Two queries instead of one** when a group reads both source and derived streams,
+  because they are read at different epochs.
+
+---
+
+## Questions for you
+
+1. **Should `snapshot(after=receipt)` wait for derived values by default?** I
+   recommend yes, with `derived=False` for the applying epoch: it keeps every caller
+   that writes then reads a derived value correct with no change, and `Core.wait`
+   needs nothing new.
+2. **Should a layout-8 store migrate on open?** I recommend yes. It is a few
+   statements and at most one row per instance, and an old build refuses the result
+   with a clear message. Step 4's rewrite of `readings` is different and stays an
+   explicit command.
+3. **May the windows before a failure publish?** I recommend yes: it is what lets one
+   rule (a frontier at the first window not done) cover failures, and it keeps the
+   built side and the readers of a failing instance live instead of frozen.
