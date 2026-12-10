@@ -15,7 +15,13 @@
 //! - each template's execution context ([`Active::context`]): every
 //!   instance's parameters, outputs and bindings, and the JSON and digest
 //!   a worker is sent, which at 30,079 instances took tens of milliseconds
-//!   to build and to free in every epoch that evaluated anything.
+//!   to build and to free in every epoch that evaluated anything;
+//! - the groups instances are visited in ([`Active::groups`]): one
+//!   template at one depth of the graph, in an order where every group
+//!   comes after those it reads from;
+//! - the stream-to-instance index ([`Active::bound`]): each bound stream's
+//!   bindings, so that what changed on a stream leads straight to the
+//!   instances that read it, without walking every instance.
 //!
 //! Each is computed at most once per `Active`, by whichever thread asks
 //! first; the others wait for it. A store keeps the `Active` for its
@@ -25,11 +31,11 @@
 
 use crate::exec::Context;
 use crate::plan::compare::{Comparison, compare_rows};
-use crate::plan::model::{InstanceId, Plan};
+use crate::plan::model::{Binding, InstanceId, Plan};
 use crate::plan::rows::Rows;
 use crate::plan::validate::{Dag, Invalid};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 /// A plan that no longer changes, with its digests, rows and graph worked
@@ -39,8 +45,69 @@ pub struct Active {
     digests: OnceLock<BTreeMap<InstanceId, String>>,
     rows: OnceLock<Rows>,
     dag: OnceLock<Result<Dag, Invalid>>,
+    groups: OnceLock<Result<Groups, Invalid>>,
+    /// Each bound stream's bindings, in the plan's order.
+    bound: OnceLock<BTreeMap<String, Vec<Binding>>>,
     /// Each template's context, or `None` for one it cannot build.
     contexts: OnceLock<BTreeMap<String, OnceLock<Option<Context>>>>,
+}
+
+/// A plan's instances in the groups they are visited in.
+///
+/// A group is the instances of one template at one depth of the graph, its
+/// longest path from an instance that reads no other. No instance of a
+/// group reads another, since that would put them at different depths, so
+/// a group's instances can be brought in parallel once every group they
+/// read from has had its turn. Groups are ordered by depth, then template,
+/// so every group comes after the groups it reads from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Groups {
+    /// Each group's instances, each group in the graph's order.
+    pub groups: Vec<Vec<InstanceId>>,
+    /// For each group, the groups that read from it.
+    pub readers: Vec<Vec<usize>>,
+    /// Each instance's group.
+    pub of: BTreeMap<InstanceId, usize>,
+}
+
+impl Groups {
+    /// The groups of the instances `dag` orders.
+    pub fn new(dag: &Dag) -> Self {
+        let mut depth: BTreeMap<&InstanceId, usize> = BTreeMap::new();
+        let mut keys: BTreeMap<(usize, &str), Vec<InstanceId>> = BTreeMap::new();
+        for id in dag.order() {
+            let d = dag
+                .sources(id)
+                .iter()
+                .map(|s| depth[s] + 1)
+                .max()
+                .unwrap_or(0);
+            depth.insert(id, d);
+            keys.entry((d, &id.template)).or_default().push(id.clone());
+        }
+        let groups: Vec<Vec<InstanceId>> = keys.into_values().collect();
+        let of: BTreeMap<InstanceId, usize> = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, ids)| ids.iter().map(move |id| (id.clone(), g)))
+            .collect();
+        let readers = groups
+            .iter()
+            .map(|ids| {
+                let readers: BTreeSet<usize> = ids
+                    .iter()
+                    .flat_map(|id| dag.readers(id))
+                    .map(|r| of[r])
+                    .collect();
+                readers.into_iter().collect()
+            })
+            .collect();
+        Self {
+            groups,
+            readers,
+            of,
+        }
+    }
 }
 
 impl Active {
@@ -51,6 +118,8 @@ impl Active {
             digests: OnceLock::new(),
             rows: OnceLock::new(),
             dag: OnceLock::new(),
+            groups: OnceLock::new(),
+            bound: OnceLock::new(),
             contexts: OnceLock::new(),
         }
     }
@@ -88,6 +157,32 @@ impl Active {
             .get_or_init(|| self.plan.validate())
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The groups the plan's instances are visited in ([`Groups`]), worked
+    /// out once from its graph. Refused, as [`Active::dag`] is, for a plan
+    /// that is not valid.
+    pub fn groups(&self) -> Result<&Groups, Invalid> {
+        self.groups
+            .get_or_init(|| self.dag().map(Groups::new))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// The bindings of `stream`: every instance that reads it, with the
+    /// role and the span it reads it in, in the plan's order. Empty for a
+    /// stream no instance binds. The first call indexes every binding.
+    pub fn bound(&self, stream: &str) -> &[Binding] {
+        self.bound
+            .get_or_init(|| {
+                let mut index: BTreeMap<String, Vec<Binding>> = BTreeMap::new();
+                for b in &self.plan.bindings {
+                    index.entry(b.stream.clone()).or_default().push(b.clone());
+                }
+                index
+            })
+            .get(stream)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The execution context of `template`, as [`Context::new`] builds it,

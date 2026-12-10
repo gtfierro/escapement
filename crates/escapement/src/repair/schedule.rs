@@ -42,7 +42,7 @@ use crate::repair::{Error, InstanceReport, Part, Result};
 use crate::series::{Changes, Record, RecordChanges};
 use rayon::prelude::*;
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -62,9 +62,9 @@ struct Job<'a> {
     shared: &'a Shared<'a>,
     board: Mutex<Board>,
     /// Each group's instances, in DAG order.
-    groups: Vec<Vec<InstanceId>>,
+    groups: &'a [Vec<InstanceId>],
     /// The groups that read from each group.
-    readers: Vec<Vec<usize>>,
+    readers: &'a [Vec<usize>],
     /// For each group, how many of those it reads from have not had their
     /// turn.
     waiting: Vec<AtomicUsize>,
@@ -91,50 +91,18 @@ fn pool(threads: usize) -> Result<Arc<ThreadPool>> {
     Ok(pool)
 }
 
-/// The groups of the plan's instances, in DAG order, and the groups that
-/// read from each.
-fn groups(shared: &Shared) -> (Vec<Vec<InstanceId>>, Vec<Vec<usize>>) {
-    let dag = shared.dag;
-    let mut depth: BTreeMap<&InstanceId, usize> = BTreeMap::new();
-    let mut keys: BTreeMap<(usize, &str), Vec<InstanceId>> = BTreeMap::new();
-    for id in dag.order() {
-        let d = dag
-            .sources(id)
-            .iter()
-            .map(|s| depth[s] + 1)
-            .max()
-            .unwrap_or(0);
-        depth.insert(id, d);
-        keys.entry((d, &id.template)).or_default().push(id.clone());
-    }
-    let groups: Vec<Vec<InstanceId>> = keys.into_values().collect();
-    let of: BTreeMap<&InstanceId, usize> = groups
-        .iter()
-        .enumerate()
-        .flat_map(|(g, ids)| ids.iter().map(move |id| (id, g)))
-        .collect();
-    let readers = groups
-        .iter()
-        .map(|ids| {
-            let readers: BTreeSet<usize> = ids
-                .iter()
-                .flat_map(|id| dag.readers(id))
-                .map(|r| of[r])
-                .collect();
-            readers.into_iter().collect()
-        })
-        .collect();
-    (groups, readers)
-}
-
 /// Visits every instance of the plan, on top of `changes`.
 pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
     if let Some(progress) = shared.progress {
         progress.set_instances_total(shared.dag.order().len() as u64);
     }
-    let (groups, readers) = groups(shared);
-    let mut waiting: Vec<usize> = vec![0; groups.len()];
-    for r in readers.iter().flatten() {
+    // Kept with the plan: worked out once, not in every epoch.
+    let groups = shared
+        .plan
+        .groups()
+        .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
+    let mut waiting: Vec<usize> = vec![0; groups.groups.len()];
+    for r in groups.readers.iter().flatten() {
         waiting[*r] += 1;
     }
     let job = Job {
@@ -146,8 +114,8 @@ pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
             report: BTreeMap::new(),
             error: None,
         }),
-        groups,
-        readers,
+        groups: &groups.groups,
+        readers: &groups.readers,
         waiting: waiting.iter().map(|w| AtomicUsize::new(*w)).collect(),
     };
     pool(shared.settings.threads)?.scope(|scope| {

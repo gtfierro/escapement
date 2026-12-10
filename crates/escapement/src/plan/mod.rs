@@ -25,7 +25,7 @@ mod model;
 mod rows;
 mod validate;
 
-pub use active::{Active, compare_active};
+pub use active::{Active, Groups, compare_active};
 pub use compare::{Class, Comparison, compare};
 pub use json::{Canonical, DecodeError};
 pub use model::{

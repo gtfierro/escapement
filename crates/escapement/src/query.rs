@@ -367,7 +367,9 @@ impl Snapshot {
                 .map(|(&name, &(_, kind))| (name.to_owned(), kind))
                 .collect(),
         };
-        let plan = self.store.plan(self.epoch)?;
+        // Shared with the store, not copied: a copy of Eichler's plan cost
+        // 90 ms in every call.
+        let plan = self.store.active(self.epoch)?;
         let records = self.store.maintenance(self.epoch)?;
         let owners: BTreeMap<&str, &InstanceId> =
             plan.outputs().map(|(stream, id, _)| (stream, id)).collect();

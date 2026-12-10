@@ -6,10 +6,10 @@
 //! request in order against what the requests accepted before it settled,
 //! appends those that pass in one transaction, and hands every caller its
 //! answer. What a request settles (the kinds of the streams it names, the
-//! plan it activates) is kept in a book, read again from the store when an
-//! append fails.
+//! instances of the plan it activates) is kept in a book, read again from
+//! the store when an append fails.
 
-use crate::plan::{Plan, sha256_hex};
+use crate::plan::{InstanceId, Plan, sha256_hex};
 use crate::series::{
     Catalog, Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind,
     plan_streams,
@@ -49,9 +49,11 @@ type Answers = Vec<(u64, Result<Receipt>)>;
 struct Book {
     /// Every stream name a request has settled, with its kind.
     kinds: BTreeMap<String, StreamKind>,
-    /// The plan the last accepted activation activates, or the published
-    /// one.
-    plan: Plan,
+    /// The instances of the plan the last accepted activation activates,
+    /// or of the published one: all a retry is checked against. Only the
+    /// ids are kept, read through [`Store::active`], which shares the
+    /// store's plan rather than copying it.
+    instances: BTreeSet<InstanceId>,
 }
 
 impl Book {
@@ -64,7 +66,12 @@ impl Book {
                 .into_iter()
                 .map(|s| (s.name, s.kind))
                 .collect(),
-            plan: store.plan(store.published()?)?,
+            instances: store
+                .active(store.published()?)?
+                .instances
+                .keys()
+                .cloned()
+                .collect(),
         };
         for (seq, request) in store.pending(store.applied()?, usize::MAX)? {
             // Accepted requests passed these checks; module bytes were
@@ -130,14 +137,11 @@ impl Book {
                 for s in new {
                     self.kinds.insert(s.name, s.kind);
                 }
-                self.plan = plan.clone();
+                self.instances = plan.instances.keys().cloned().collect();
                 Ok(modules)
             }
             Request::Retry(instances) => {
-                if let Some(id) = instances
-                    .iter()
-                    .find(|id| !self.plan.instances.contains_key(id))
-                {
+                if let Some(id) = instances.iter().find(|id| !self.instances.contains(*id)) {
                     return Err(format!(
                         "{id} is not an instance of the plan it would be retried under"
                     ));

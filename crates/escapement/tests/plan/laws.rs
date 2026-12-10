@@ -3,7 +3,8 @@
 use crate::support::plan::{apply, edits, plan_and_edit, plans};
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Plan, RoleSpec, compare,
+    Active, Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Plan, RoleSpec,
+    compare,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -258,5 +259,42 @@ proptest! {
             Err(other) => prop_assert!(false, "refused for {}", other),
             Ok(_) => prop_assert!(!overlaps && !cyclic),
         }
+    }
+
+    /// Every instance is in exactly one group, of its own template; no
+    /// instance reads another of its group; every group comes after the
+    /// groups it reads from, and lists them as readers.
+    #[test]
+    fn groups_follow_the_graph(plan in plans()) {
+        let active = Active::new(plan.clone());
+        let dag = active.dag().expect("a valid plan");
+        let groups = active.groups().expect("a valid plan");
+        let all: Vec<&InstanceId> = groups.groups.iter().flatten().collect();
+        prop_assert_eq!(all.len(), plan.instances.len());
+        for (g, ids) in groups.groups.iter().enumerate() {
+            prop_assert!(!ids.is_empty());
+            for id in ids {
+                prop_assert_eq!(groups.of[id], g);
+                prop_assert_eq!(&id.template, &ids[0].template);
+                for source in dag.sources(id) {
+                    let s = groups.of[source];
+                    prop_assert!(s < g, "{} reads {} of a later group", id, source);
+                    prop_assert!(groups.readers[s].contains(&g));
+                }
+            }
+        }
+    }
+
+    /// The index lists, under each stream, exactly the bindings of it.
+    #[test]
+    fn the_stream_index_lists_every_binding(plan in plans()) {
+        let active = Active::new(plan.clone());
+        let streams: BTreeSet<&str> = plan.bindings.iter().map(|b| b.stream.as_str()).collect();
+        for stream in &streams {
+            let want: Vec<&Binding> = plan.bindings.iter().filter(|b| b.stream == *stream).collect();
+            let got: Vec<&Binding> = active.bound(stream).iter().collect();
+            prop_assert_eq!(got, want);
+        }
+        prop_assert!(active.bound("no such stream").is_empty());
     }
 }
