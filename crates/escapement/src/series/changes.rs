@@ -175,6 +175,29 @@ impl Changes {
         Ok(())
     }
 
+    /// Moves the changes onto the later published epoch `base`, to publish
+    /// as `base + 1`. Refuses a base before the present one.
+    ///
+    /// Nothing is read or checked: the caller states that no epoch in
+    /// between touched a key these changes alter, so every `before` value
+    /// still holds. The evaluator relies on it for derived streams, which
+    /// only it writes: it reads at one epoch and commits after the driver
+    /// has published others. A publication refuses rebased changes when an
+    /// epoch in between gave a key they alter a value or took its value
+    /// away, because the keys it would move no longer match the keys it
+    /// ends. The reference store also refuses a value replaced in between;
+    /// the SQL stores, which compare only which keys hold a value, do not.
+    pub fn rebase(&mut self, base: Epoch) -> Result<()> {
+        if base < self.base {
+            return Err(Error::Invalid(format!(
+                "changes on top of epoch {} cannot be moved back to epoch {base}",
+                self.base
+            )));
+        }
+        self.base = base;
+        Ok(())
+    }
+
     /// The keys and intervals `ops` touch: a point for each put, the
     /// interval of each delete. To apply `ops`, read the published readings
     /// there.
@@ -322,6 +345,17 @@ mod tests {
         // Changes to a stream not replaced, or on another base, are refused.
         assert!(c.replace(&[t].into(), &replacement).is_err());
         assert!(c.replace(&[S].into(), &Changes::new(3)).is_err());
+    }
+
+    #[test]
+    fn rebasing_moves_the_base_forward_only() {
+        let mut c = Changes::new(2);
+        c.apply_rows(&[put(1, 1.0)], &[]).unwrap();
+        c.rebase(5).unwrap();
+        assert_eq!(c.base(), 5);
+        assert_eq!(c.len(), 1);
+        assert!(c.rebase(4).is_err());
+        assert_eq!(c.base(), 5);
     }
 
     #[test]

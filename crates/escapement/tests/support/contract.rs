@@ -76,6 +76,7 @@ macro_rules! store_contract {
             batches_are_well_formed,
             plans_fit_the_streams,
             records_are_checked,
+            rebased_changes_publish_over_other_streams,
             large_activations_end_every_row,
             log_agrees_with_the_reference
         );
@@ -1787,6 +1788,93 @@ pub fn plans_fit_the_streams(fresh: &Fresh) {
 
 // ---------------------------------------------------------------------------
 // Maintenance records
+
+/// Changes worked out at one epoch and rebased onto a later one publish as
+/// they would have, when the epochs in between touched other streams only.
+/// Rebased over an epoch that gave one of their keys a value, or took one
+/// away, they are refused and change nothing.
+pub fn rebased_changes_publish_over_other_streams(fresh: &Fresh) {
+    // Ops on stream 1 alone, and ops on every other stream.
+    let on = |ops: Vec<Op>, one: bool| -> Vec<Op> {
+        ops.into_iter()
+            .filter(|op| {
+                let stream = match op {
+                    Op::Put { stream, .. } | Op::Delete { stream, .. } => *stream,
+                };
+                (stream == StreamId(1)) == one
+            })
+            .collect()
+    };
+    check(
+        "rebased_changes_publish_over_other_streams",
+        fresh,
+        cases(),
+        (
+            history(1..5),
+            epoch_ops(),
+            prop::collection::vec(epoch_ops(), 0..3),
+            probes(),
+        ),
+        |fixture, (history, mine, others, probes)| {
+            let store = fixture.store();
+            let reference = MemoryStore::new();
+            publish_history(&[store, &reference], &history, 0)?;
+            let p = store.published().map_err(fail)?;
+            let mut changes = Changes::new(p);
+            view::apply(store, &mut changes, &on(mine, true)).map_err(fail)?;
+            for ops in others {
+                for s in [store, &reference as &dyn Store] {
+                    apply_and_publish(s, &[], &on(ops.clone(), false)).map_err(fail)?;
+                }
+            }
+            let q = store.published().map_err(fail)?;
+            changes.rebase(q).map_err(fail)?;
+            for s in [store, &reference as &dyn Store] {
+                s.publish(q + 1, &Publication::new(&[], &changes))
+                    .map_err(fail)?;
+            }
+            compare_all(store, &reference, &probes)
+        },
+    );
+    // A key given a value in between, and a key whose value was taken.
+    let Some(fixture) = fresh() else {
+        return;
+    };
+    let store = fixture.store();
+    let reference = MemoryStore::new();
+    let put = |time, x| Op::Put {
+        stream: StreamId(1),
+        time,
+        value: Value::Number(x),
+    };
+    let delete = |time| Op::Delete {
+        stream: StreamId(1),
+        interval: Interval::point(time),
+    };
+    for s in [store, &reference as &dyn Store] {
+        apply_and_publish(s, &new_streams(0), &[put(10, 1.0)]).expect("publish");
+    }
+    for (mine, between) in [(put(20, 2.0), put(20, 3.0)), (delete(10), delete(10))] {
+        let p = store.published().expect("published");
+        let mut changes = Changes::new(p);
+        view::apply(store, &mut changes, std::slice::from_ref(&mine)).expect("apply");
+        for s in [store, &reference as &dyn Store] {
+            apply_and_publish(s, &[], std::slice::from_ref(&between)).expect("publish");
+        }
+        changes.rebase(p + 1).expect("rebase");
+        for s in [store, &reference as &dyn Store] {
+            let result = s.publish(p + 2, &Publication::new(&[], &changes));
+            assert!(
+                matches!(result, Err(Error::Conflict(_))),
+                "rebased {mine:?} over {between:?}: {result:?}"
+            );
+        }
+        let probes = [everything()];
+        if let Err(e) = compare_all(store, &reference, &probes) {
+            panic!("rebased_changes_publish_over_other_streams: {e}");
+        }
+    }
+}
 
 /// Clears the record, as of `epoch`, of every instance `plan` does not have.
 fn clearing_removed(store: &dyn Store, epoch: Epoch, plan: &Plan) -> Result<RecordChanges, Error> {
