@@ -11,14 +11,19 @@
 //!
 //! - every instance's definition digest ([`Active::digest`]);
 //! - the plan's rows ([`Active::rows`]), which [`compare_active`] diffs;
-//! - its validation and graph ([`Active::dag`]).
+//! - its validation and graph ([`Active::dag`]);
+//! - each template's execution context ([`Active::context`]): every
+//!   instance's parameters, outputs and bindings, and the JSON and digest
+//!   a worker is sent, which at 30,079 instances took tens of milliseconds
+//!   to build and to free in every epoch that evaluated anything.
 //!
 //! Each is computed at most once per `Active`, by whichever thread asks
 //! first; the others wait for it. A store keeps the `Active` for its
 //! active plan until a publication activates another
 //! ([`crate::store`]'s `Current`), so an epoch that activates nothing
-//! reuses all three.
+//! reuses all of them.
 
+use crate::exec::Context;
 use crate::plan::compare::{Comparison, compare_rows};
 use crate::plan::model::{InstanceId, Plan};
 use crate::plan::rows::Rows;
@@ -34,6 +39,8 @@ pub struct Active {
     digests: OnceLock<BTreeMap<InstanceId, String>>,
     rows: OnceLock<Rows>,
     dag: OnceLock<Result<Dag, Invalid>>,
+    /// Each template's context, or `None` for one it cannot build.
+    contexts: OnceLock<BTreeMap<String, OnceLock<Option<Context>>>>,
 }
 
 impl Active {
@@ -44,6 +51,7 @@ impl Active {
             digests: OnceLock::new(),
             rows: OnceLock::new(),
             dag: OnceLock::new(),
+            contexts: OnceLock::new(),
         }
     }
 
@@ -80,6 +88,24 @@ impl Active {
             .get_or_init(|| self.plan.validate())
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The execution context of `template`, as [`Context::new`] builds it,
+    /// built on its first use: a template none of whose instances runs is
+    /// never serialized. `None` when the plan has no such template, or
+    /// [`Context::new`] refuses it, which it does not for a valid plan.
+    pub fn context(&self, template: &str) -> Option<&Context> {
+        let contexts = self.contexts.get_or_init(|| {
+            self.plan
+                .templates
+                .keys()
+                .map(|t| (t.clone(), OnceLock::new()))
+                .collect()
+        });
+        contexts
+            .get(template)?
+            .get_or_init(|| Context::new(&self.plan, template).ok())
+            .as_ref()
     }
 }
 

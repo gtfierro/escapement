@@ -17,8 +17,9 @@ release notes.
   returns, while epochs keep publishing; an engine opened on the copy resumes
   at that epoch. A PostgreSQL store refuses and names `pg_dump`. `Store` gains
   a `backup` method that refuses by default.
-- Keep the active plan behind `Arc`, with its instance digests, rows and DAG
-  computed once, instead of copying it into every epoch. `Store` gains an
+- Keep the active plan behind `Arc`, with its instance digests, rows, DAG and
+  templates' execution contexts computed once, instead of copying it and
+  rebuilding the contexts in every epoch. `Store` gains an
   `active` method that returns it, and `plan::Active` and
   `plan::compare_active` are new.
 - Read the dirty instances of one template together: an epoch reads the

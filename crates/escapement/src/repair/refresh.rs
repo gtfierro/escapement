@@ -1,13 +1,13 @@
 //! Asynchronous refresh: computing one apart from epochs into memory, and
 //! what an epoch that applies a queued refresh installs.
 
-use crate::exec::{Context, Executor};
+use crate::exec::Executor;
 use crate::plan::{Active, Freshness, InstanceId, Plan};
 use crate::repair::instance::{Applying, Shared, Work};
 use crate::repair::{Error, InstanceReport, Limits, Number, Refresh, Result, Settings, Status};
 use crate::series::{Changes, RecordError, Records, Store};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// What a refresh did, and what it asks an epoch to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,8 +110,6 @@ pub fn refresh(
             (e, c)
         })
         .collect();
-    let contexts: BTreeMap<String, OnceLock<Context>> =
-        [(instance.template.clone(), OnceLock::new())].into();
     let ids = store
         .streams()?
         .into_iter()
@@ -137,7 +135,6 @@ pub fn refresh(
         records: &records,
         retry: &retry,
         ids: &ids,
-        contexts: &contexts,
         plans: &plans,
         comparisons: &comparisons,
         applying: None,

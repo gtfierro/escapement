@@ -17,7 +17,6 @@ use crate::series::{
     Value, by_stream,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 /// What every instance's task in an epoch shares.
 pub(crate) struct Shared<'a> {
@@ -37,9 +36,6 @@ pub(crate) struct Shared<'a> {
     pub retry: &'a BTreeSet<InstanceId>,
     /// Every stream's id, by name, with the streams the epoch adds.
     pub ids: &'a BTreeMap<String, StreamId>,
-    /// The context of each template of the plan, built lazily on first run so
-    /// templates with no dirty instances skip canonical JSON serialization.
-    pub contexts: &'a BTreeMap<String, OnceLock<Context>>,
     /// The plan at each cut, and at the base.
     pub plans: &'a BTreeMap<Number, std::sync::Arc<Active>>,
     /// How the plan built differs from each of `plans`.
@@ -112,11 +108,12 @@ impl<'a> Shared<'a> {
             .ok_or_else(|| Error::Invalid(format!("no stream {name:?}")))
     }
 
-    /// The execution context for `template`, built once on demand.
+    /// The execution context for `template`, kept with the plan
+    /// ([`Active::context`]) from one epoch to the next.
     pub fn context(&self, template: &str) -> &'a Context {
-        self.contexts[template].get_or_init(|| {
-            Context::new(self.plan, template).expect("a validated plan builds a context")
-        })
+        self.plan
+            .context(template)
+            .expect("a validated plan builds a context")
     }
 
     /// The streams `id` owns in the epoch.

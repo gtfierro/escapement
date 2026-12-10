@@ -20,7 +20,7 @@ pub(crate) use backfill::remaining as backfilling_remaining;
 pub use preview::{InstancePreview, Preview, preview};
 pub use refresh::{Refreshed, refresh};
 
-use crate::exec::{Context, Executor};
+use crate::exec::Executor;
 use crate::geometry::Time;
 use crate::plan::{Active, Class, Comparison, InstanceId, Plan, Rows as PlanRows};
 use crate::series::view::{self, View};
@@ -28,8 +28,8 @@ use crate::series::{
     Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Refresh, Store,
     StreamId, StreamKind, plan_streams,
 };
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// A published epoch's number.
 pub type Number = crate::series::Epoch;
@@ -562,11 +562,6 @@ fn build_on(
             (e, c)
         })
         .collect();
-    let contexts: BTreeMap<String, OnceLock<Context>> = plan
-        .templates
-        .keys()
-        .map(|t| (t.clone(), OnceLock::new()))
-        .collect();
     let outputs = plan.outputs().map(|(s, _, _)| s).collect();
     let defer_backfill = if epoch.activate.is_some() {
         backfill::should_defer(
@@ -593,7 +588,6 @@ fn build_on(
         records: &records,
         retry: &retry,
         ids: &ids,
-        contexts: &contexts,
         plans: &plans,
         comparisons: &comparisons,
         applying: applying.as_ref(),
