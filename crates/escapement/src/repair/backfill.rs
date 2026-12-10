@@ -10,7 +10,7 @@
 //! and progress survives restarts.
 
 use crate::geometry::{Interval, Time};
-use crate::plan::{Class, Comparison, Freshness, InstanceId, Plan, Reads};
+use crate::plan::{Active, Class, Comparison, Freshness, InstanceId, Plan, Reads};
 use crate::repair::instance::{Shared, SliceOutcome, Visited, Work};
 use crate::repair::{Built, InstanceReport, Part, Report, Result, Status, building};
 use crate::series::view;
@@ -68,11 +68,11 @@ fn is_synchronous(plan: &Plan, id: &InstanceId) -> bool {
 /// Instances that failed (`RecordError::Failed` / `Rejected`) or are held by a
 /// failed upstream are excluded so the driver stops once all healthy backfill
 /// work has finished.
-pub(crate) fn remaining(plan: &Plan, records: &Records) -> u64 {
+pub(crate) fn remaining(plan: &Active, records: &Records) -> u64 {
     if records.is_empty() {
         return 0;
     }
-    let Ok(dag) = plan.validate() else {
+    let Ok(dag) = plan.dag() else {
         return 0;
     };
     let mut has_failed_ancestor: BTreeMap<&InstanceId, bool> = BTreeMap::new();
@@ -419,7 +419,7 @@ fn run_task(
         return work.bring();
     }
 
-    let definition = shared.plan.digest(id).unwrap_or_default();
+    let definition = shared.plan.digest(id).unwrap_or_default().to_owned();
     let outcome = work.bring_backfill_slice(cursor, budget, extents_map)?;
     match outcome {
         SliceOutcome::Done => {

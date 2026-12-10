@@ -1,9 +1,14 @@
 //! The active plan and the streams, kept in memory between publications.
 //!
 //! Only a publication changes either, and one store has one publisher, so
-//! the store answers [`Store::plan`](crate::series::Store::plan) and
+//! the store answers [`Store::active`](crate::series::Store::active),
+//! [`Store::plan`](crate::series::Store::plan) and
 //! [`Store::streams`](crate::series::Store::streams) from here, and
 //! reads the tables only after a publication that changed them.
+//!
+//! The plan is kept as one [`Active`] behind `Arc`: every epoch built on it
+//! shares it, with the digests and graph worked out from it, rather than
+//! copying it.
 //!
 //! A plan read for epoch `e` holds at every later epoch until a plan is
 //! activated. `activated` is the latest epoch that could have activated
@@ -12,11 +17,11 @@
 //! raced an activation cannot leave the plan it replaced behind. The
 //! streams carry a generation for the same purpose.
 
-use crate::plan::Plan;
+use crate::plan::{Active, Plan};
 use crate::series::{Epoch, Publication, Result, StreamId, StreamInfo};
 use crate::store::lock;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct Current {
     plan: Mutex<Plans>,
@@ -26,7 +31,7 @@ pub(crate) struct Current {
 struct Plans {
     activated: Epoch,
     /// The plan, and the first epoch it is known to hold at.
-    kept: Option<(Epoch, Plan)>,
+    kept: Option<(Epoch, Arc<Active>)>,
 }
 
 #[derive(Default)]
@@ -61,16 +66,21 @@ impl Current {
 
     /// The plan active at `epoch`, which the caller has checked is
     /// published; `load` reads it from the tables when it is not kept.
-    pub(crate) fn plan(&self, epoch: Epoch, load: impl FnOnce() -> Result<Plan>) -> Result<Plan> {
+    /// Shared, not copied: the caller gets the store's own `Arc`.
+    pub(crate) fn plan(
+        &self,
+        epoch: Epoch,
+        load: impl FnOnce() -> Result<Plan>,
+    ) -> Result<Arc<Active>> {
         if let Some((from, plan)) = &lock(&self.plan).kept
             && epoch >= *from
         {
-            return Ok(plan.clone());
+            return Ok(Arc::clone(plan));
         }
-        let plan = load()?;
+        let plan = Arc::new(Active::new(load()?));
         let mut plans = lock(&self.plan);
         if epoch >= plans.activated {
-            plans.kept = Some((epoch, plan.clone()));
+            plans.kept = Some((epoch, Arc::clone(&plan)));
         }
         Ok(plan)
     }

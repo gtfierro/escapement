@@ -292,7 +292,7 @@ fn build_and_publish(shared: &Shared, prefer_backfill: bool) -> Result<Option<Pu
         .map_err(Error::from)?;
     let backfilling = if !built.records.is_empty() || plan.is_some() {
         let count = crate::repair::backfilling_remaining(
-            &store.plan(next_epoch)?,
+            &*store.active(next_epoch)?,
             &store.maintenance(next_epoch)?,
         );
         (count > 0).then_some(Backfilling {
@@ -341,7 +341,7 @@ fn backfill_and_publish(
         .publish(next_epoch, &publication)
         .map_err(Error::from)?;
     let count = crate::repair::backfilling_remaining(
-        &store.plan(next_epoch)?,
+        &*store.active(next_epoch)?,
         &store.maintenance(next_epoch)?,
     );
     let backfilling = (count > 0).then_some(Backfilling {

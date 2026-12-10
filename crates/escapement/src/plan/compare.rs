@@ -39,8 +39,29 @@ pub struct Comparison {
 /// redefined when it is in both plans.
 pub fn compare(active: &Plan, new: &Plan) -> Comparison {
     let (before, after) = (active.rows(), new.rows());
-    let ended = before.difference(&after);
-    let added = after.difference(&before);
+    let (a, b) = (
+        |id: &InstanceId| active.digest(id),
+        |id: &InstanceId| new.digest(id),
+    );
+    compare_rows(active, &before, a, new, &after, b)
+}
+
+/// [`compare`], given each plan's rows and a way to get each instance's
+/// definition digest, so that a caller that keeps them
+/// ([`crate::plan::Active`]) does not work them out again.
+pub(crate) fn compare_rows<A, B>(
+    active: &Plan,
+    before: &Rows,
+    active_digest: impl Fn(&InstanceId) -> Option<A>,
+    new: &Plan,
+    after: &Rows,
+    new_digest: impl Fn(&InstanceId) -> Option<B>,
+) -> Comparison
+where
+    A: PartialEq<B>,
+{
+    let ended = before.difference(after);
+    let added = after.difference(before);
 
     let mut changed_bindings: BTreeSet<InstanceId> = BTreeSet::new();
     for row in ended.bindings.iter().chain(&added.bindings) {
@@ -59,7 +80,7 @@ pub fn compare(active: &Plan, new: &Plan) -> Comparison {
             } else if !new.instances.contains_key(id) {
                 Class::Removed
             } else {
-                match (active.digest(id), new.digest(id)) {
+                match (active_digest(id), new_digest(id)) {
                     (Some(a), Some(b)) if a == b && changed_bindings.contains(id) => Class::Rebound,
                     (Some(a), Some(b)) if a == b => Class::Unchanged,
                     _ => Class::Redefined,

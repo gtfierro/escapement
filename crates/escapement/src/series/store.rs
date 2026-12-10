@@ -1,7 +1,7 @@
 //! The storage interface every backend implements.
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use crate::plan::Plan;
+use crate::plan::{Active, Plan};
 use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::changes::Changes;
 use crate::series::error::{Error, Result};
@@ -12,6 +12,7 @@ use crate::series::log::{
 use crate::series::maintenance::{RecordChanges, Records};
 use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind, Values};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Up to this many touched keys, [`Store::changed`] returns them exactly.
 pub const CHANGED_POINTS: usize = 1024;
@@ -268,6 +269,14 @@ pub trait Store: Send + Sync {
     /// epoch can be read, even before the retention point, because pruning
     /// removes no plan rows.
     fn plan(&self, epoch: Epoch) -> Result<Plan>;
+
+    /// [`Store::plan`], shared rather than copied, with what is worked out
+    /// from it kept between calls ([`Active`]). A store that keeps its
+    /// active plan returns the same `Arc` for every epoch until another
+    /// plan is activated; by default each call reads the plan again.
+    fn active(&self, epoch: Epoch) -> Result<Arc<Active>> {
+        Ok(Arc::new(Active::new(self.plan(epoch)?)))
+    }
 
     /// Every row the plan tables have held that the snapshot at `through`
     /// can see, with its epochs; a row that ends after `through` has no

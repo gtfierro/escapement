@@ -5,7 +5,7 @@ use crate::exec::{Context, Executor, FailureKind, InputRow, Outcome, OutputRow, 
 use crate::geometry::{
     Anchors, Interval, IntervalSet, Reach, Role, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
 };
-use crate::plan::{Class, Comparison, Dag, Freshness, InstanceId, Plan, Reads, Template};
+use crate::plan::{Active, Class, Comparison, Dag, Freshness, InstanceId, Plan, Reads, Template};
 use crate::repair::anchors;
 use crate::repair::{
     Clock, Error, InstanceReport, Number, Part, Progress, Result, Settings, Status, building,
@@ -25,9 +25,9 @@ pub(crate) struct Shared<'a> {
     pub settings: &'a Settings,
     /// The published epoch the epoch is built on.
     pub base: Number,
-    pub base_plan: &'a Plan,
+    pub base_plan: &'a Active,
     /// The plan of the epoch being built.
-    pub plan: &'a Plan,
+    pub plan: &'a Active,
     /// Every stream the plan outputs.
     pub outputs: &'a BTreeSet<&'a str>,
     pub dag: &'a Dag,
@@ -40,7 +40,7 @@ pub(crate) struct Shared<'a> {
     /// templates with no dirty instances skip canonical JSON serialization.
     pub contexts: &'a BTreeMap<String, OnceLock<Context>>,
     /// The plan at each cut, and at the base.
-    pub plans: &'a BTreeMap<Number, Plan>,
+    pub plans: &'a BTreeMap<Number, std::sync::Arc<Active>>,
     /// How the plan built differs from each of `plans`.
     pub comparisons: &'a BTreeMap<Number, Comparison>,
     /// What the epoch does with an asynchronous instance's refresh.
@@ -184,7 +184,7 @@ pub(crate) fn visit(
     if held {
         let record = record.cloned().unwrap_or_else(|| Record {
             definition: definition
-                .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default()),
+                .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default().to_owned()),
             reflects,
             error: None,
         });
@@ -195,7 +195,7 @@ pub(crate) fn visit(
     }
     if shared.defer_backfill.contains(id) {
         let record = Record {
-            definition: shared.plan.digest(id).unwrap_or_default(),
+            definition: shared.plan.digest(id).unwrap_or_default().to_owned(),
             reflects: shared.base,
             error: Some(RecordError::Backfilling { cursor: None }),
         };
@@ -210,7 +210,7 @@ pub(crate) fn visit(
             ..
         },
     ) = record
-        && shared.plan.digest(id).as_deref() == Some(existing.definition.as_str())
+        && shared.plan.digest(id) == Some(existing.definition.as_str())
     {
         return Ok(Visited {
             record: Some(existing.clone()),
@@ -422,9 +422,12 @@ impl<'a> Work<'a> {
     }
 
     fn cut_definition(&self) -> String {
-        self.definition
-            .clone()
-            .unwrap_or_else(|| self.shared.base_plan.digest(self.id).unwrap_or_default())
+        self.definition.clone().unwrap_or_else(|| {
+            (self.shared.base_plan)
+                .digest(self.id)
+                .unwrap_or_default()
+                .to_owned()
+        })
     }
 
     /// The anchors whose windows may differ between epoch `after` and the
@@ -601,7 +604,12 @@ impl<'a> Work<'a> {
         self.apply(&ops)?;
         let behind = self.dirty(pinned)?.is_none_or(|d| !d.is_empty());
         let record = behind.then(|| Record {
-            definition: self.shared.plan.digest(self.id).unwrap_or_default(),
+            definition: self
+                .shared
+                .plan
+                .digest(self.id)
+                .unwrap_or_default()
+                .to_owned(),
             reflects: pinned,
             error: None,
         });

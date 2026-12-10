@@ -2,7 +2,7 @@
 //! installed.
 
 use crate::geometry::{Interval, IntervalSet, Time};
-use crate::plan::{InstanceId, Plan};
+use crate::plan::{Active, InstanceId, Plan};
 use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
@@ -24,8 +24,8 @@ use postgres::types::Type;
 use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The advisory lock class held by the store's owner; the key is derived
@@ -510,7 +510,7 @@ impl PostgresStore {
                     let names = names(&mut tx)?;
                     load_plan(&mut tx, epoch - 1, &names)
                 })?;
-                Some(&active)
+                Some(active.plan())
             }
         };
         write_records(&mut tx, epoch, publication, checked)?;
@@ -1329,6 +1329,10 @@ impl Store for PostgresStore {
     /// Reads in one snapshot, without waiting for compression: the plan
     /// tables are never compressed.
     fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        Ok(self.active(epoch)?.plan().clone())
+    }
+
+    fn active(&self, epoch: Epoch) -> Result<Arc<Active>> {
         check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
         self.current.plan(epoch, || {
             self.snapshot(|client| {

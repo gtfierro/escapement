@@ -21,14 +21,14 @@ pub use refresh::{Refreshed, refresh};
 
 use crate::exec::{Context, Executor};
 use crate::geometry::Time;
-use crate::plan::{Class, Comparison, InstanceId, Plan, Rows as PlanRows};
+use crate::plan::{Active, Class, Comparison, InstanceId, Plan, Rows as PlanRows};
 use crate::series::view::{self, View};
 use crate::series::{
     Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Refresh, Store,
     StreamId, StreamKind, plan_streams,
 };
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A published epoch's number.
 pub type Number = crate::series::Epoch;
@@ -420,7 +420,10 @@ fn build_on(
             "an epoch that backfills has no source changes, refresh, or plan activation".into(),
         ));
     }
-    let base_plan = store.plan(base)?;
+    // Shared with the store and every epoch built on the same plan, never
+    // copied: at 30,079 instances a copy and its freeing cost more than
+    // the rest of an epoch that changes one reading.
+    let base_plan = store.active(base)?;
     let records = store.maintenance(base)?;
     let mut retry = epoch.retry.clone();
     if epoch.retry_failed {
@@ -440,9 +443,12 @@ fn build_on(
         Some(r) => refresh::applying(store, base, &base_plan, &records, r)?,
         None => None,
     };
-    let plan = epoch.activate.unwrap_or(&base_plan);
+    // A plan activated now is held for this epoch alone: the store keeps
+    // its own once the activation is published.
+    let activating = epoch.activate.map(|p| Arc::new(Active::new(p.clone())));
+    let plan: &Active = activating.as_deref().unwrap_or(&base_plan);
     let dag = plan
-        .validate()
+        .dag()
         .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     let known = store.streams()?;
     for s in &epoch.streams {
@@ -512,7 +518,7 @@ fn build_on(
     view::apply(store, &mut changes, &retract)?;
 
     // The plans at the cuts, and how the plan built differs from each.
-    let mut plans: BTreeMap<Number, Plan> = BTreeMap::new();
+    let mut plans: BTreeMap<Number, Arc<Active>> = BTreeMap::new();
     for reflects in records
         .values()
         .map(|r| r.reflects)
@@ -521,9 +527,9 @@ fn build_on(
     {
         if let std::collections::btree_map::Entry::Vacant(e) = plans.entry(reflects) {
             e.insert(if reflects == base {
-                base_plan.clone()
+                Arc::clone(&base_plan)
             } else {
-                store.plan(reflects)?
+                store.active(reflects)?
             });
         }
     }
@@ -535,7 +541,7 @@ fn build_on(
             let c = if e == base && epoch.activate.is_none() {
                 unchanged_comparison(plan)
             } else {
-                crate::plan::compare(p, plan)
+                crate::plan::compare_active(p, plan)
             };
             (e, c)
         })
@@ -567,7 +573,7 @@ fn build_on(
         base_plan: &base_plan,
         plan,
         outputs: &outputs,
-        dag: &dag,
+        dag,
         records: &records,
         retry: &retry,
         ids: &ids,

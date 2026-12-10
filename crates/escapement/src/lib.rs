@@ -528,7 +528,7 @@ impl Engine {
         }
         let published = store.published()?;
         let initial_backfilling = crate::repair::backfilling_remaining(
-            &store.plan(published)?,
+            &*store.active(published)?,
             &store.maintenance(published)?,
         );
         let state = State {

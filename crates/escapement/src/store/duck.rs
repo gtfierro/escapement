@@ -1,7 +1,7 @@
 //! The storage interface on a DuckDB file.
 
 use crate::geometry::{Interval, IntervalSet};
-use crate::plan::{InstanceId, Plan};
+use crate::plan::{Active, InstanceId, Plan};
 use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
@@ -619,7 +619,7 @@ impl DuckStore {
                 active = self
                     .current
                     .plan(epoch - 1, || load_plan(&tx, epoch - 1, &names(&tx)?))?;
-                Some(&active)
+                Some(active.plan())
             }
         };
         write_records(&tx, epoch, publication, checked)?;
@@ -1553,6 +1553,10 @@ impl Store for DuckStore {
     /// before, with an `until`, if any, after it. So the three queries need
     /// no common snapshot, and pruning cannot reach them.
     fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        Ok(self.active(epoch)?.plan().clone())
+    }
+
+    fn active(&self, epoch: Epoch) -> Result<Arc<Active>> {
         check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
         self.current.plan(epoch, || {
             let conn = self.reader()?;

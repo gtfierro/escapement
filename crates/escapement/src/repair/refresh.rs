@@ -2,12 +2,12 @@
 //! what an epoch that applies a queued refresh installs.
 
 use crate::exec::{Context, Executor};
-use crate::plan::{Freshness, InstanceId, Plan};
+use crate::plan::{Active, Freshness, InstanceId, Plan};
 use crate::repair::instance::{Applying, Shared, Work};
 use crate::repair::{Error, InstanceReport, Limits, Number, Refresh, Result, Settings, Status};
 use crate::series::{Changes, RecordError, Records, Store};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// What a refresh did, and what it asks an epoch to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,7 +49,7 @@ pub fn refresh(
             request: None,
         })
     };
-    let plan = store.plan(pinned)?;
+    let plan = store.active(pinned)?;
     let Some(template) = plan
         .templates
         .get(&instance.template)
@@ -76,7 +76,7 @@ pub fn refresh(
         )));
     }
     let dag = plan
-        .validate()
+        .dag()
         .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     let held = dag.sources(instance).iter().any(|s| {
         plan.templates[&s.template].freshness == Freshness::Synchronous && records.contains_key(s)
@@ -85,28 +85,27 @@ pub fn refresh(
         return nothing(Status::Held);
     }
 
-    let definition = plan.digest(instance).unwrap_or_default();
-    let replaced =
-        |current| -> Result<bool> {
-            Ok(current != pinned
-                && store.plan(current)?.digest(instance).as_ref() != Some(&definition))
-        };
+    let definition = plan.digest(instance).unwrap_or_default().to_owned();
+    let replaced = |current| -> Result<bool> {
+        Ok(current != pinned
+            && store.active(current)?.digest(instance) != Some(definition.as_str()))
+    };
     if replaced(published)? {
         return nothing(Status::Current);
     }
 
-    let mut plans: BTreeMap<Number, Plan> = BTreeMap::new();
+    let mut plans: BTreeMap<Number, Arc<Active>> = BTreeMap::new();
     if record.reflects != pinned {
-        plans.insert(record.reflects, store.plan(record.reflects)?);
+        plans.insert(record.reflects, store.active(record.reflects)?);
     }
-    plans.insert(pinned, plan.clone());
+    plans.insert(pinned, Arc::clone(&plan));
     let comparisons = plans
         .iter()
         .map(|(&e, p)| {
             let c = if e == pinned {
                 crate::repair::unchanged_comparison(&plan)
             } else {
-                crate::plan::compare(p, &plan)
+                crate::plan::compare_active(p, &plan)
             };
             (e, c)
         })
@@ -134,7 +133,7 @@ pub fn refresh(
         base_plan: &plan,
         plan: &plan,
         outputs: &outputs,
-        dag: &dag,
+        dag,
         records: &records,
         retry: &retry,
         ids: &ids,
@@ -228,7 +227,7 @@ pub(crate) fn applying(
             }
             let current = asynchronous
                 && behind(*pinned)
-                && store.plan(*pinned)?.digest(id) == plan.digest(id);
+                && store.active(*pinned)?.digest(id) == plan.digest(id).as_deref();
             Ok(current.then(|| Applying::Failed {
                 id: id.clone(),
                 pinned: *pinned,

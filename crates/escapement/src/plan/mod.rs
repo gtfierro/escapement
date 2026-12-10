@@ -14,15 +14,18 @@
 //! ([`Dag`]), digests each instance's definition ([`Plan::digest`]),
 //! compares a new plan with the active one ([`compare`]), and turns plans
 //! into the rows of the plan tables and back ([`Plan::rows`],
-//! [`Plan::from_rows`]). It does no I/O, and names streams rather than
-//! numbering them.
+//! [`Plan::from_rows`]). An [`Active`] holds a plan that no longer changes
+//! and keeps its digests, rows and graph once worked out. The module does
+//! no I/O, and names streams rather than numbering them.
 
+mod active;
 mod compare;
 mod json;
 mod model;
 mod rows;
 mod validate;
 
+pub use active::{Active, compare_active};
 pub use compare::{Class, Comparison, compare};
 pub use json::{Canonical, DecodeError};
 pub use model::{
