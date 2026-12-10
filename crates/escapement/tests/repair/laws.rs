@@ -199,6 +199,40 @@ proptest! {
         }
     }
 
+    /// Shared reads are invisible: the same history, with each group's
+    /// reads made together in parts of random sizes, builds the same epochs
+    /// as with every instance reading alone, down to the rows each read.
+    /// Histories delete readings, including the last of a window, write
+    /// numbers and text, and leave windows empty; plans read with
+    /// lookbacks, Latest roles and overlapping windows, and several
+    /// instances of a template share an input.
+    #[test]
+    fn shared_reads_are_invisible(
+        plan in plans().prop_map(|p| prepare_with(p, MIXED)),
+        steps in refreshing_steps(6),
+        spans in prop::collection::vec(prop_oneof![1u64..40, 40u64..400, Just(u64::MAX)], 3..=3),
+        threads in 1usize..5,
+    ) {
+        let one = |read_span: u64| {
+            let store = MemoryStore::new();
+            let mut builts = Vec::new();
+            let settings = Settings {
+                read_span,
+                threads,
+                ..settings()
+            };
+            run_history(&store, &functions(), &settings, plan.clone(), &steps, MIXED, |_, _, built| {
+                builts.push(built.clone());
+                Ok::<(), TestCaseError>(())
+            }).unwrap();
+            builts
+        };
+        let alone = one(0);
+        for span in &spans {
+            prop_assert_eq!(&one(*span), &alone, "read_span {}", span);
+        }
+    }
+
     /// The same writes in one epoch or in many give the same snapshot.
     #[test]
     fn order_does_not_matter(plan in prepared_plans(), writes in crate::support::repair::writes(12)) {

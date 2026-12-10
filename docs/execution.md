@@ -172,19 +172,31 @@ One rule handles every event; only the starting cut varies:
 
 ## Parallelism
 
-Instances are scheduled individually in DAG order:
+Instances are scheduled in **groups**, in DAG order. A group is the instances
+of one template at one depth of the DAG, the length of the longest chain of
+instances that leads to them. No instance of a group reads another, since
+that would put them at different depths:
 
 ```text
-  upstream:    [tank_mean/a]     [tank_mean/b]     [tank_mean/c] ──► Python pool
-                     │
-  downstream:  [high_alarm/a] ──────────────────────────────────────► Python pool
-                     │
-               deterministic merge (stream, key order) ─────────────► atomic publish
+  depth 0:  tank_mean  [a] [b] [c]  ── one read ──► Python pool
+                        │
+  depth 1:  high_alarm [a]          ── one read ──► Python pool
+                        │
+            deterministic merge (stream, key order) ──► atomic publish
 ```
 
-- An instance becomes **ready** once every instance it reads from finishes.
-- Ready instances build runs of their own dirty windows up to the row budget
-  and execute concurrently across the Rayon and Python worker pools.
+- A group becomes **ready** once every group it reads from finishes.
+- Its instances first find their dirty windows, in parallel. The group then
+  reads, in one query, the inputs of every dirty window and the stored
+  outputs those windows will replace, and each instance takes its own part
+  of the result. Shared reads change how many queries an epoch makes, never
+  what it builds.
+- A group's reads come in parts of at most `read_span` of stream time
+  (1,024 stream-hours by default) so that what it holds in memory stays
+  bounded. An instance that reads more than that, reads its own output, or
+  is computed whole reads alone, as before.
+- Instances build runs of their own dirty windows up to the row budget and
+  execute concurrently across the Rayon and Python worker pools.
 - Tasks read only the published snapshot plus finished upstream changes and
   write only their own output streams—no locks, deterministic merge.
 

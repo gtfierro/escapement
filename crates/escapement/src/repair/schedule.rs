@@ -1,23 +1,42 @@
 //! Instances visited in DAG order, those that are ready at once in
 //! parallel, on a rayon pool of the epoch's own (decision 5).
 //!
-//! Each instance is scheduled individually as soon as every instance it reads
-//! from has had its turn. Each task reads the epoch so far on the streams it
+//! Instances are visited in groups: the instances of one template at one
+//! depth of the DAG, its longest path from an instance that reads no
+//! other. No instance of a group reads another, since that would put them
+//! at different depths. A group is ready when every group it reads from has
+//! had its turn. Each instance reads the epoch so far on the streams it
 //! touches, which holds the changes of every instance it reads from, and
-//! writes only the streams it owns, so merging ready instances in any order
-//! gives the same epoch.
+//! writes only the streams it owns, so merging them in any order gives the
+//! same epoch.
 //!
-//! TODO: If plans with tens of thousands of short streams (especially on
-//! Postgres) become query- or IPC-bound, consider maintaining lightweight
-//! per-stream `(count, min_time, max_time)` stats to plan bulk reads and
-//! pack small same-template instances into multi-instance runs.
+//! A group's turn has three steps:
+//!
+//! ```text
+//!   begin     each instance, in parallel: held, kept, current, or its
+//!             dirty windows (instance::begin)
+//!   read      what the dirty ones will read, in parts of at most
+//!             Settings::read_span of stream time: one Store::range call for the
+//!             inputs and stored outputs of a part, one Store::edges call
+//!             for its Latest roles (prefetch::Prefetched)
+//!   bring     each dirty instance of the part, in parallel, reading from
+//!             memory what was read for it
+//! ```
+//!
+//! Grouping changes how many queries an epoch issues, never what it
+//! builds: an instance reads the same rows whether they come from its own
+//! query or the group's, and one whose reads cannot be told in advance (it
+//! reads its own output, or is computed whole, or reads too much) reads
+//! alone through the same store.
 
 use crate::plan::{Freshness, InstanceId};
-use crate::repair::instance::{self, Shared, Visited};
+use crate::repair::instance::{self, Begun, Dirty, Shared, Visited};
+use crate::repair::prefetch::{Prefetched, Wanted};
 use crate::repair::{Error, InstanceReport, Part, Result};
 use crate::series::{Changes, Record, RecordChanges};
+use rayon::prelude::*;
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,11 +55,11 @@ pub(crate) struct Board {
 struct Job<'a> {
     shared: &'a Shared<'a>,
     board: Mutex<Board>,
-    /// Instances in DAG order.
-    instances: Vec<InstanceId>,
-    /// The instances that read from each instance, by index in `instances`.
+    /// Each group's instances, in DAG order.
+    groups: Vec<Vec<InstanceId>>,
+    /// The groups that read from each group.
     readers: Vec<Vec<usize>>,
-    /// For each instance, how many of those it reads from have not had their
+    /// For each group, how many of those it reads from have not had their
     /// turn.
     waiting: Vec<AtomicUsize>,
 }
@@ -66,23 +85,49 @@ fn pool(threads: usize) -> Result<Arc<ThreadPool>> {
     Ok(pool)
 }
 
-/// Visits every instance of the plan, on top of `changes`.
-pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
+/// The groups of the plan's instances, in DAG order, and the groups that
+/// read from each.
+fn groups(shared: &Shared) -> (Vec<Vec<InstanceId>>, Vec<Vec<usize>>) {
     let dag = shared.dag;
-    let instances: Vec<InstanceId> = dag.order().to_vec();
-    if let Some(progress) = shared.progress {
-        progress.set_instances_total(instances.len() as u64);
+    let mut depth: BTreeMap<&InstanceId, usize> = BTreeMap::new();
+    let mut keys: BTreeMap<(usize, &str), Vec<InstanceId>> = BTreeMap::new();
+    for id in dag.order() {
+        let d = dag
+            .sources(id)
+            .iter()
+            .map(|s| depth[s] + 1)
+            .max()
+            .unwrap_or(0);
+        depth.insert(id, d);
+        keys.entry((d, &id.template)).or_default().push(id.clone());
     }
-    let of: BTreeMap<&InstanceId, usize> = instances
+    let groups: Vec<Vec<InstanceId>> = keys.into_values().collect();
+    let of: BTreeMap<&InstanceId, usize> = groups
         .iter()
         .enumerate()
-        .map(|(i, id)| (id, i))
+        .flat_map(|(g, ids)| ids.iter().map(move |id| (id, g)))
         .collect();
-    let readers: Vec<Vec<usize>> = instances
+    let readers = groups
         .iter()
-        .map(|id| dag.readers(id).iter().map(|r| of[r]).collect())
+        .map(|ids| {
+            let readers: BTreeSet<usize> = ids
+                .iter()
+                .flat_map(|id| dag.readers(id))
+                .map(|r| of[r])
+                .collect();
+            readers.into_iter().collect()
+        })
         .collect();
-    let mut waiting: Vec<usize> = vec![0; instances.len()];
+    (groups, readers)
+}
+
+/// Visits every instance of the plan, on top of `changes`.
+pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
+    if let Some(progress) = shared.progress {
+        progress.set_instances_total(shared.dag.order().len() as u64);
+    }
+    let (groups, readers) = groups(shared);
+    let mut waiting: Vec<usize> = vec![0; groups.len()];
     for r in readers.iter().flatten() {
         waiting[*r] += 1;
     }
@@ -95,14 +140,14 @@ pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
             report: BTreeMap::new(),
             error: None,
         }),
-        instances,
+        groups,
         readers,
         waiting: waiting.iter().map(|w| AtomicUsize::new(*w)).collect(),
     };
     pool(shared.settings.threads)?.scope(|scope| {
-        for (i, w) in waiting.iter().enumerate() {
+        for (g, w) in waiting.iter().enumerate() {
             if *w == 0 {
-                spawn(scope, &job, i);
+                spawn(scope, &job, g);
             }
         }
     });
@@ -113,10 +158,10 @@ pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
     }
 }
 
-fn spawn<'s>(scope: &Scope<'s>, job: &'s Job<'s>, index: usize) {
+fn spawn<'s>(scope: &Scope<'s>, job: &'s Job<'s>, group: usize) {
     scope.spawn(move |scope| {
-        job.visit(index);
-        for &reader in &job.readers[index] {
+        job.visit(group);
+        for &reader in &job.readers[group] {
             if job.waiting[reader].fetch_sub(1, Ordering::AcqRel) == 1 {
                 spawn(scope, job, reader);
             }
@@ -125,42 +170,142 @@ fn spawn<'s>(scope: &Scope<'s>, job: &'s Job<'s>, index: usize) {
 }
 
 impl Job<'_> {
-    fn visit(&self, index: usize) {
-        let id = &self.instances[index];
-        let visited = self.visit_one(id);
-        let mut board = self.board.lock().expect("the board's lock");
-        match visited {
-            Ok(Some(v)) => {
-                if let Err(e) = self.merge(&mut board, id, v) {
-                    board.error.get_or_insert(e);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                board.error.get_or_insert(e);
-            }
+    fn visit(&self, group: usize) {
+        let ids = &self.groups[group];
+        if let Err(e) = self.visit_group(ids) {
+            let mut board = self.board.lock().expect("the board's lock");
+            board.error.get_or_insert(e);
         }
     }
 
-    /// One instance's turn; `None` once the epoch has failed.
-    fn visit_one(&self, id: &InstanceId) -> Result<Option<Visited>> {
+    /// Each instance's turn in group `ids`, merged into the board as it
+    /// ends. Stops early once the epoch has failed.
+    fn visit_group(&self, ids: &[InstanceId]) -> Result<()> {
         let shared = self.shared;
-        let touched = shared.touched(id)?;
-        let (held, changes) = {
+        let touched = ids
+            .par_iter()
+            .map(|id| shared.touched(id))
+            .collect::<Result<Vec<_>>>()?;
+        let starts: Vec<(bool, Changes)> = {
             let board = self.board.lock().expect("the board's lock");
             if board.error.is_some() {
-                return Ok(None);
+                return Ok(());
             }
-            // Decision 10: held while a synchronous instance it reads has a
-            // record. An asynchronous one never holds it.
-            let held = shared.dag.sources(id).iter().any(|s| {
-                let synchronous =
-                    shared.plan.templates[&s.template].freshness == Freshness::Synchronous;
-                synchronous && matches!(board.after.get(s), Some(Some(_)))
-            });
-            (held, board.changes.restrict(&touched))
+            ids.iter()
+                .zip(&touched)
+                .map(|(id, touched)| {
+                    // Decision 10: held while a synchronous instance it
+                    // reads has a record. An asynchronous one never holds
+                    // it.
+                    let held = shared.dag.sources(id).iter().any(|s| {
+                        let synchronous =
+                            shared.plan.templates[&s.template].freshness == Freshness::Synchronous;
+                        synchronous && matches!(board.after.get(s), Some(Some(_)))
+                    });
+                    (held, board.changes.restrict(touched))
+                })
+                .collect()
         };
-        Ok(Some(instance::visit(shared, id, held, changes)?))
+        // Every instance of the group reads through this one store, which
+        // holds what is read for the part being brought; declared before
+        // the instances' work, which borrows it.
+        let prefetched = Prefetched::new(shared.store, shared.base);
+        let begun = ids
+            .par_iter()
+            .zip(starts)
+            .map(|(id, (held, changes))| instance::begin(shared, &prefetched, id, held, changes))
+            .collect::<Result<Vec<_>>>()?;
+        let mut dirty: Vec<Dirty> = Vec::new();
+        let mut done: Vec<(&InstanceId, Visited)> = Vec::new();
+        for (id, b) in ids.iter().zip(begun) {
+            match b {
+                Begun::Done(v) => done.push((id, v)),
+                Begun::Dirty(d) => dirty.push(d),
+            }
+        }
+        self.merge_all(done)?;
+        if dirty.is_empty() {
+            return Ok(());
+        }
+
+        // The parts: consecutive instances that read together, each part
+        // at most `read_span` of stream time. Those whose reads cannot be
+        // told, or are larger, are brought with the first part, reading
+        // through to the store.
+        let limit = u128::from(shared.settings.read_span);
+        let sizes: Vec<Option<u128>> = dirty.par_iter().map(Dirty::size).collect();
+        let mut alone: Vec<Dirty> = Vec::new();
+        let mut parts: Vec<Vec<Dirty>> = Vec::new();
+        let mut held = 0;
+        for (d, size) in dirty.into_iter().zip(sizes) {
+            let Some(size) = size else {
+                alone.push(d);
+                continue;
+            };
+            if parts.is_empty() || held + size > limit {
+                parts.push(Vec::new());
+                held = 0;
+            }
+            held += size;
+            parts.last_mut().expect("a part").push(d);
+        }
+        if parts.is_empty() {
+            parts.push(Vec::new());
+        }
+        let mut alone = Some(alone);
+        for mut part in parts {
+            if self.failed() {
+                return Ok(());
+            }
+            prefetched.clear();
+            self.read(&prefetched, &part)?;
+            part.extend(alone.take().into_iter().flatten());
+            let visited = part
+                .into_par_iter()
+                .map(|d| Ok((d.id(), d.bring()?)))
+                .collect::<Result<Vec<_>>>()?;
+            self.merge_all(visited)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what the instances of `part`, every one sharing its reads,
+    /// will read into `prefetched`: for instant anchors their candidates
+    /// first, then their inputs and stored outputs.
+    fn read(&self, prefetched: &Prefetched, part: &[Dirty]) -> Result<()> {
+        let clock = self.shared.clock;
+        let candidates: Vec<_> = part.iter().flat_map(Dirty::candidate_reads).collect();
+        if !candidates.is_empty() {
+            clock.time(Part::Reads, || {
+                prefetched.read(&Wanted {
+                    inputs: candidates,
+                    ..Wanted::default()
+                })
+            })?;
+        }
+        let wanted = part
+            .par_iter()
+            .map(Dirty::wanted)
+            .collect::<Result<Vec<_>>>()?;
+        let mut all = Wanted::default();
+        for w in &wanted {
+            all.extend(w);
+        }
+        clock.time(Part::Reads, || prefetched.read(&all))?;
+        Ok(())
+    }
+
+    fn failed(&self) -> bool {
+        self.board.lock().expect("the board's lock").error.is_some()
+    }
+
+    /// Takes each of `visited` into the epoch, in order.
+    fn merge_all(&self, visited: Vec<(&InstanceId, Visited)>) -> Result<()> {
+        let mut board = self.board.lock().expect("the board's lock");
+        for (id, v) in visited {
+            self.merge(&mut board, id, v)?;
+        }
+        Ok(())
     }
 
     /// Takes instance `id`'s turn into the epoch.

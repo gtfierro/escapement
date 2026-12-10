@@ -17,6 +17,17 @@ release notes.
   returns, while epochs keep publishing; an engine opened on the copy resumes
   at that epoch. A PostgreSQL store refuses and names `pg_dump`. `Store` gains
   a `backup` method that refuses by default.
+- Keep the active plan behind `Arc`, with its instance digests, rows and DAG
+  computed once, instead of copying it into every epoch. `Store` gains an
+  `active` method that returns it, and `plan::Active` and
+  `plan::compare_active` are new.
+- Read the dirty instances of one template together: an epoch reads the
+  inputs and stored outputs of every dirty window of a template at one depth
+  of the DAG with one `Store::range` call, rather than two per instance. The
+  new `repair::Settings::read_span` bounds the stream time one shared read
+  covers; `0` reads every instance alone. DuckDB joins the requested
+  intervals beyond 8 of them, rather than writing a predicate term for each
+  of up to 64. Published results are unchanged.
 
 ## 0.4.5
 

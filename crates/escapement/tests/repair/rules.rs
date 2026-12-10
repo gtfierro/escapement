@@ -876,3 +876,55 @@ fn chunked_backfill_slices_streams_catches_up_corrections_and_unblocks_readers()
         );
     }
 }
+
+/// Fifteen instances of a template, three to each source stream, each
+/// dirtied in one window by an epoch: with shared reads their inputs and
+/// stored outputs come from one `range` call, where reading alone takes
+/// one call for each; and both build the same epoch.
+#[test]
+fn a_group_reads_together() {
+    let mut plan = Plan::default();
+    plan.templates.insert("avg".into(), template(false));
+    for k in 0..15 {
+        add(
+            &mut plan,
+            "avg",
+            &format!("i{k:02}"),
+            &[&format!("src:{}", k % 5)],
+        );
+    }
+    plan.validate().unwrap();
+    let late: Vec<Write> = (0..5)
+        .map(|n| Write::Put(n, 42, Value::Number(n as f64)))
+        .collect();
+    let run = |read_span: u64| {
+        let store = crate::common::faulty::Faulty::new(Arc::new(MemoryStore::new()));
+        sources(&*store);
+        let settings = Settings {
+            read_span,
+            threads: 2,
+            ..Settings::default()
+        };
+        let e = Epoch::new(changes(&*store, &every_five(&[0, 1, 2, 3, 4]))).activating(&plan);
+        epoch(&*store, &functions(), &settings, e).unwrap();
+        let e = Epoch::new(changes(&*store, &late));
+        store.recount();
+        let (built, n) = epoch(&*store, &functions(), &settings, e).unwrap();
+        let calls = store.calls("range");
+        for r in built.report.instances.values() {
+            assert_eq!(r.status, Status::Evaluated);
+        }
+        let outputs: Vec<Series> = plan
+            .instances
+            .keys()
+            .map(|i| stored(&*store, n, &out(i)))
+            .collect();
+        (calls, built, outputs)
+    };
+    let (together, built, outputs) = run(Settings::default().read_span);
+    let (alone, built_alone, outputs_alone) = run(0);
+    assert_eq!(built, built_alone);
+    assert_eq!(outputs, outputs_alone);
+    assert!(together <= 2, "{together} range calls together");
+    assert!(alone >= 15, "{alone} range calls alone");
+}

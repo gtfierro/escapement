@@ -77,8 +77,15 @@ pub struct Selection {
     pub intervals: Vec<(u32, i64, i64)>,
 }
 
-/// The predicate selecting `merged`.
+/// The predicate selecting `merged`, exact up to [`LITERAL_TERMS`]
+/// intervals.
 pub fn select(merged: &BTreeMap<StreamId, IntervalSet>) -> Selection {
+    select_with(merged, LITERAL_TERMS)
+}
+
+/// The predicate selecting `merged`, exact up to `literal_terms` intervals
+/// and beyond that a superset to join with `intervals`.
+pub fn select_with(merged: &BTreeMap<StreamId, IntervalSet>, literal_terms: usize) -> Selection {
     let intervals: Vec<(u32, i64, i64)> = merged
         .iter()
         .flat_map(|(s, set)| {
@@ -90,7 +97,7 @@ pub fn select(merged: &BTreeMap<StreamId, IntervalSet>) -> Selection {
         && merged
             .values()
             .all(|set| set.iter().count() == 1 && set.hull() == Some(Interval::ALL));
-    let exact = intervals.len() <= LITERAL_TERMS || all_unbounded;
+    let exact = intervals.len() <= literal_terms || all_unbounded;
     let mut terms = Vec::new();
     // Streams whose readings are selected at any time.
     let mut whole = Vec::new();

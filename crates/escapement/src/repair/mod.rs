@@ -11,6 +11,7 @@
 mod anchors;
 mod backfill;
 mod instance;
+mod prefetch;
 mod preview;
 mod refresh;
 mod schedule;
@@ -103,17 +104,32 @@ pub struct Settings {
     /// budget defers them into bounded `Backfilling` epochs instead of
     /// computing all history in memory at once.
     pub backfill_budget_rows: usize,
+    /// The most stream time, in nanoseconds, that one shared read may
+    /// cover. The dirty instances of one template at one depth of the DAG
+    /// read storage together, one query for many, in parts of at most this
+    /// much; an instance that alone reads more reads by itself. `0` reads
+    /// every instance by itself. Sharing changes how many queries an epoch
+    /// issues, never what it builds.
+    pub read_span: u64,
 }
 
+/// The default [`Settings::read_span`]: 1,024 stream-hours. A live epoch
+/// dirties a window or two of each instance it touches, so this holds
+/// hundreds of instances' reads; a backfill or a long late write reads
+/// alone, as every instance once did.
+pub const READ_SPAN: u64 = 1024 * 3_600_000_000_000;
+
 impl Default for Settings {
-    /// No limits, runs of up to 100,000 rows, a thread for each core, and
-    /// inline single-epoch activations (`backfill_budget_rows = usize::MAX`).
+    /// No limits, runs of up to 100,000 rows, a thread for each core,
+    /// inline single-epoch activations (`backfill_budget_rows = usize::MAX`),
+    /// and shared reads of up to [`READ_SPAN`].
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             row_budget: 100_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             backfill_budget_rows: usize::MAX,
+            read_span: READ_SPAN,
         }
     }
 }

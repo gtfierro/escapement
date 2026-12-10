@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub struct Faulty {
     pub inner: Arc<dyn Store>,
     failing: Mutex<BTreeMap<&'static str, usize>>,
+    /// How many times each call was made.
+    calls: Mutex<BTreeMap<&'static str, usize>>,
     publisher: Option<Box<Publish>>,
 }
 
@@ -25,6 +27,7 @@ impl Faulty {
         Arc::new(Self {
             inner,
             failing: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(BTreeMap::new()),
             publisher: None,
         })
     }
@@ -36,6 +39,7 @@ impl Faulty {
         Arc::new(Self {
             inner,
             failing: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(BTreeMap::new()),
             publisher: Some(Box::new(publish)),
         })
     }
@@ -50,7 +54,18 @@ impl Faulty {
         self.failing.lock().unwrap().clear();
     }
 
+    /// How many times `call` was made since the last [`Faulty::recount`].
+    pub fn calls(&self, call: &'static str) -> usize {
+        self.calls.lock().unwrap().get(call).copied().unwrap_or(0)
+    }
+
+    /// Counts calls from zero.
+    pub fn recount(&self) {
+        self.calls.lock().unwrap().clear();
+    }
+
     fn check(&self, call: &'static str) -> Result<()> {
+        *self.calls.lock().unwrap().entry(call).or_default() += 1;
         let mut failing = self.failing.lock().unwrap();
         match failing.get_mut(call) {
             Some(n) if *n > 0 => {

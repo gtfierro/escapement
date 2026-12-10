@@ -476,6 +476,14 @@ fn probe() -> impl Strategy<Value = Probe> {
             values_kind.clone(),
         )
             .prop_map(|(r, v)| Probe::FilteredRange(r, v)),
+        // Enough intervals that a store reads them as a group does: past
+        // DuckDB's literal terms, joined to a table of intervals.
+        prop::collection::vec((stream.clone(), interval()), 9..80).prop_map(Probe::Range),
+        (
+            prop::collection::vec((stream.clone(), interval()), 9..80),
+            values_kind.clone(),
+        )
+            .prop_map(|(r, v)| Probe::FilteredRange(r, v)),
         (
             distinct_streams,
             interval(),

@@ -205,6 +205,15 @@ fn fill_requests(
     Ok(())
 }
 
+/// Beyond this many intervals, [`Store::range`] filters on the hull and
+/// joins the intervals rather than writing one predicate term each. DuckDB
+/// checks every term against the statistics of every row group, so the
+/// predicate's cost grows with its terms. On a table of 3 billion readings,
+/// for one-hour windows: 20 intervals took 28 ms as terms and 23 ms joined,
+/// 64 took 40 ms and 26 ms, 300 took 217 ms and 30 ms. With a single
+/// interval the two are within a millisecond.
+const RANGE_TERMS: usize = 8;
+
 /// The first `limit` readings of each request from its requested end, in
 /// one query. Requests are numbered by their index in the call.
 fn edges_query(
@@ -1265,7 +1274,7 @@ impl Store for DuckStore {
                 if merged.is_empty() {
                     return Ok(Vec::new());
                 }
-                let selection = sql::select(&merged);
+                let selection = sql::select_with(&merged, RANGE_TERMS);
                 let inner = sql::as_of(
                     epoch,
                     "stream, event_time, value, text",

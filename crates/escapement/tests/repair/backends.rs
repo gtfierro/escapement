@@ -21,10 +21,13 @@ use escapement::series::{Record, RecordError, Records, Refresh, Store, Version};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
+/// Shared reads of at most 60 units of stream time, so that a group's
+/// reads come in several parts and some instances read alone.
 fn settings(row_budget: usize) -> Settings {
     Settings {
         threads: 2,
         row_budget,
+        read_span: 60,
         ..Settings::default()
     }
 }
@@ -208,8 +211,14 @@ fn in_step(
     };
     let (mut ours, built, n) =
         History::start(fixture.store(), &functions, &settings, plan.clone(), flavor).unwrap();
+    // The memory store reads each instance alone, so the backend's shared
+    // reads are checked against reads made one instance at a time.
+    let alone = Settings {
+        read_span: 0,
+        ..settings
+    };
     let (mut theirs, reference, _) =
-        History::start(&memory, &functions, &settings, plan, flavor).unwrap();
+        History::start(&memory, &functions, &alone, plan, flavor).unwrap();
     check(fixture, ours.plan(), n, built, reference)?;
     for (step, reopen) in steps
         .iter()

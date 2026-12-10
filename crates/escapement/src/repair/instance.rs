@@ -7,13 +7,14 @@ use crate::geometry::{
 };
 use crate::plan::{Active, Class, Comparison, Dag, Freshness, InstanceId, Plan, Reads, Template};
 use crate::repair::anchors;
+use crate::repair::prefetch::Wanted;
 use crate::repair::{
     Clock, Error, InstanceReport, Number, Part, Progress, Result, Settings, Status, building,
 };
 use crate::series::view;
 use crate::series::{
     Changes, Edge, End, Extent, Key, Op, Reading, Record, RecordError, Records, Store, StreamId,
-    Value,
+    Value, by_stream,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -165,21 +166,28 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// `id`'s turn in the epoch: `held` when a synchronous instance it reads
-/// has a record, `changes` the epoch so far on the streams it touches.
-pub(crate) fn visit(
-    shared: &Shared,
-    id: &InstanceId,
+/// `id`'s turn in the epoch, as far as its reads: `held` when a synchronous
+/// instance it reads has a record, `changes` the epoch so far on the
+/// streams it touches. Every read the turn makes goes to `store`, which
+/// must answer as the epoch's store would.
+///
+/// The turn is over unless the instance has dirty windows to bring
+/// ([`Begun::Dirty`]), which the scheduler reads for together with the
+/// others of its group before it goes on.
+pub(crate) fn begin<'a>(
+    shared: &'a Shared<'a>,
+    store: &'a dyn Store,
+    id: &'a InstanceId,
     held: bool,
     changes: Changes,
-) -> Result<Visited> {
+) -> Result<Begun<'a>> {
     let template = &shared.plan.templates[&id.template];
     let record = shared.records.get(id);
     let (reflects, definition) = shared.cut(id);
     let unchanged = |status| Visited::unchanged(record.cloned(), status);
     if template.freshness == Freshness::Asynchronous {
-        let work = Work::new(shared, id, template, changes, reflects, definition)?;
-        return work.asynchronous(record);
+        let work = Work::new(shared, id, template, changes, reflects, definition)?.reading(store);
+        return Ok(Begun::Done(work.asynchronous(record)?));
     }
     if held {
         let record = record.cloned().unwrap_or_else(|| Record {
@@ -188,10 +196,10 @@ pub(crate) fn visit(
             reflects,
             error: None,
         });
-        return Ok(Visited {
+        return Ok(Begun::Done(Visited {
             record: Some(record),
             ..unchanged(Status::Held)
-        });
+        }));
     }
     if shared.defer_backfill.contains(id) {
         let record = Record {
@@ -199,10 +207,10 @@ pub(crate) fn visit(
             reflects: shared.base,
             error: Some(RecordError::Backfilling { cursor: None }),
         };
-        return Ok(Visited {
+        return Ok(Begun::Done(Visited {
             record: Some(record),
             ..unchanged(Status::Backfilling)
-        });
+        }));
     }
     if let Some(
         existing @ Record {
@@ -212,21 +220,157 @@ pub(crate) fn visit(
     ) = record
         && shared.plan.digest(id) == Some(existing.definition.as_str())
     {
-        return Ok(Visited {
+        return Ok(Begun::Done(Visited {
             record: Some(existing.clone()),
             ..unchanged(Status::Backfilling)
-        });
+        }));
     }
-    let work = Work::new(shared, id, template, changes, reflects, definition)?;
+    // The common case, decided without building the instance's work: no
+    // record, a definition and bindings the epoch leaves alone, and no
+    // change so far on any stream it touches. The dirty rule would read
+    // nothing and find no window, so the instance is current.
+    if record.is_none()
+        && changes.is_empty()
+        && shared.comparisons[&shared.base].instances.get(id) == Some(&Class::Unchanged)
+    {
+        return Ok(Begun::Done(Visited::unchanged(None, Status::Current)));
+    }
+    let work = Work::new(shared, id, template, changes, reflects, definition)?.reading(store);
     if let Some(Record {
         error: Some(RecordError::Failed { windows, .. }),
         ..
     }) = record
         && !work.due(windows, shared.base)?
     {
-        return Ok(unchanged(Status::Kept));
+        return Ok(Begun::Done(unchanged(Status::Kept)));
     }
-    work.bring()
+    let dirty = work.dirty(work.reflects)?;
+    let whole = dirty.is_none();
+    let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
+    if dirty.is_empty() {
+        return Ok(Begun::Done(Visited::unchanged(None, Status::Current)));
+    }
+    Ok(Begun::Dirty(Dirty { work, whole, dirty }))
+}
+
+/// How far an instance's turn got before its reads.
+pub(crate) enum Begun<'a> {
+    /// The turn is over.
+    Done(Visited),
+    /// It has dirty windows to bring.
+    Dirty(Dirty<'a>),
+}
+
+/// An instance with dirty windows, before it reads them.
+pub(crate) struct Dirty<'a> {
+    work: Work<'a>,
+    /// Whether every window is dirty: its definition is not the cut's.
+    whole: bool,
+    dirty: IntervalSet,
+}
+
+impl<'a> Dirty<'a> {
+    /// The instance.
+    pub fn id(&self) -> &'a InstanceId {
+        self.work.id
+    }
+
+    /// Whether its reads can be made with others': it is not computed
+    /// whole, does not read its own output, and its dirty anchors are
+    /// bounded, so that what it reads is known before it reads it.
+    fn shareable(&self) -> bool {
+        let w = &self.work;
+        !self.whole
+            && w.own.is_empty()
+            && w.stage.is_none()
+            && self
+                .dirty
+                .hull()
+                .is_some_and(|h| h.start > UNBOUNDED_START && h.end < UNBOUNDED_END)
+    }
+
+    /// For instant anchors, what finding its candidate windows reads: the
+    /// driving bindings over its dirty anchors. Empty for a grid, whose
+    /// candidates read nothing, and for an instance that reads alone.
+    pub fn candidate_reads(&self) -> Vec<(StreamId, Interval)> {
+        if !self.shareable() || !matches!(self.work.window.anchors(), Anchors::Instant) {
+            return Vec::new();
+        }
+        self.work.candidate_requests(&self.dirty)
+    }
+
+    /// How much its reads hold, in stream time, for cutting a group's
+    /// reads into parts of at most [`Settings::read_span`]; `None` when it
+    /// reads alone. For a grid, the times its windows' inputs cover; for
+    /// instant anchors, the times its candidates are found in.
+    pub fn size(&self) -> Option<u128> {
+        let limit = u128::from(self.work.shared.settings.read_span);
+        if limit == 0 || !self.shareable() {
+            return None;
+        }
+        let size = match self.work.window.anchors() {
+            Anchors::Instant => span(&self.candidate_reads()),
+            Anchors::Grid { .. } => {
+                let anchors = anchors::grid(&self.work.window, &self.dirty).expect("a grid");
+                let (spans, _, _) = self.work.requests(&anchors);
+                spans.iter().flat_map(IntervalSet::iter).map(width).sum()
+            }
+        };
+        (size <= limit).then_some(size)
+    }
+
+    /// What its turn will read at the base, in the shapes its own reads
+    /// take: its windows' inputs, and its stored output over the bodies of
+    /// its dirty anchors, which it replaces or retracts. Instant anchors'
+    /// candidates are found through its store, so read
+    /// [`Dirty::candidate_reads`] into that store first.
+    pub fn wanted(&self) -> Result<Wanted> {
+        let w = &self.work;
+        let candidates = w.candidates(&self.dirty)?;
+        let (spans, edges, _) = w.requests(&candidates);
+        let inputs = w
+            .bound
+            .iter()
+            .zip(&spans)
+            .flat_map(|(b, set)| set.iter().map(move |i| (b.id, *i)))
+            .collect();
+        // `view::apply` reads at most `READ_INTERVALS` intervals of a
+        // stream, filling the gaps between them; past that many, the hull
+        // holds whatever it reads.
+        let mut bodies = anchors::bodies(&w.window, &self.dirty);
+        if bodies.len() > view::READ_INTERVALS {
+            bodies = bodies.hull().map(IntervalSet::from).unwrap_or_default();
+        }
+        let outputs = w
+            .output_streams()
+            .flat_map(|stream| bodies.iter().map(move |i| (stream, *i)))
+            .collect();
+        Ok(Wanted {
+            inputs,
+            edges,
+            outputs,
+        })
+    }
+
+    /// Brings the instance from its cut to the epoch being built.
+    pub fn bring(mut self) -> Result<Visited> {
+        let stopped = self.work.evaluate_dirty(self.whole, &self.dirty)?;
+        self.work.finish(stopped, self.dirty)
+    }
+}
+
+/// The length of `i`, in nanoseconds.
+fn width(i: &Interval) -> u128 {
+    (i.end as i128 - i.start as i128) as u128
+}
+
+/// The stream time `requests` cover, each stream's times counted once.
+pub(crate) fn span(requests: &[(StreamId, Interval)]) -> u128 {
+    by_stream(requests.iter().copied())
+        .values()
+        .flat_map(IntervalSet::iter)
+        .map(width)
+        .sum()
 }
 
 /// A binding of a bound role.
@@ -299,6 +443,9 @@ impl Stop {
 
 pub(crate) struct Work<'a> {
     shared: &'a Shared<'a>,
+    /// Where it reads: the epoch's store, or a [`Prefetched`] over it that
+    /// holds what a group of instances read together.
+    store: &'a dyn Store,
     id: &'a InstanceId,
     template: &'a Template,
     window: Window,
@@ -396,6 +543,7 @@ impl<'a> Work<'a> {
         }
         Ok(Self {
             shared,
+            store: shared.store,
             id,
             template,
             window: template.window,
@@ -414,7 +562,13 @@ impl<'a> Work<'a> {
     }
 
     fn store(&self) -> &'a dyn Store {
-        self.shared.store
+        self.store
+    }
+
+    /// The same work, reading from `store`, which must answer every read
+    /// as the epoch's store would.
+    pub(crate) fn reading(self, store: &'a dyn Store) -> Self {
+        Self { store, ..self }
     }
 
     fn context(&self) -> &'a Context {
@@ -646,6 +800,18 @@ impl<'a> Work<'a> {
         Ok(Some(hull))
     }
 
+    /// For instant anchors, what finding the candidates in `scope` reads:
+    /// every driving binding over `scope`, within its span.
+    fn candidate_requests(&self, scope: &IntervalSet) -> Vec<(StreamId, Interval)> {
+        let mut requests = Vec::new();
+        for b in self.bound.iter().filter(|b| b.geometry.driving) {
+            for i in scope.intersect(&b.span.into()).iter() {
+                requests.push((b.id, *i));
+            }
+        }
+        requests
+    }
+
     /// The anchors to consider within `scope`: for a grid, those in the
     /// hull; for instant anchors, the times of driving readings.
     fn candidates(&self, scope: &IntervalSet) -> Result<Vec<Time>> {
@@ -664,12 +830,7 @@ impl<'a> Work<'a> {
                 };
                 return Ok(anchors::grid(&self.window, &scope).expect("a grid"));
             }
-            let mut requests = Vec::new();
-            for b in self.bound.iter().filter(|b| b.geometry.driving) {
-                for i in scope.intersect(&b.span.into()).iter() {
-                    requests.push((b.id, *i));
-                }
-            }
+            let requests = self.candidate_requests(scope);
             if requests.is_empty() {
                 return Ok(Vec::new());
             }
@@ -697,6 +858,34 @@ impl<'a> Work<'a> {
         self.window.reads(&b.geometry, t).intersect(&b.span)
     }
 
+    /// What the windows at `anchors` read, by binding: the times each
+    /// `Span` binding covers, and a request for the latest reading each
+    /// window's `Latest` binding covers, with the binding it is for.
+    fn requests(&self, anchors: &[Time]) -> (Vec<IntervalSet>, Vec<Edge>, Vec<usize>) {
+        let mut spans: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
+        let (mut edges, mut owners) = (Vec::new(), Vec::new());
+        for &t in anchors {
+            for (k, b) in self.bound.iter().enumerate() {
+                let covers = self.covers(k, t);
+                if covers.is_empty() {
+                    continue;
+                }
+                if b.latest {
+                    edges.push(Edge {
+                        stream: b.id,
+                        interval: covers,
+                        limit: 1,
+                        end: End::Newest,
+                    });
+                    owners.push(k);
+                } else {
+                    spans[k].insert(covers);
+                }
+            }
+        }
+        (spans, edges, owners)
+    }
+
     /// The readings `anchors` read, by binding: every reading a `Span`
     /// binding covers, and the latest each window's `Latest` binding covers.
     fn read(&self, anchors: &[Time]) -> Result<Rows> {
@@ -706,27 +895,7 @@ impl<'a> Work<'a> {
             if anchors.is_empty() {
                 return Ok(rows);
             }
-            let mut spans: Vec<IntervalSet> = vec![IntervalSet::new(); self.bound.len()];
-            let (mut edges, mut owners) = (Vec::new(), Vec::new());
-            for &t in anchors {
-                for (k, b) in self.bound.iter().enumerate() {
-                    let covers = self.covers(k, t);
-                    if covers.is_empty() {
-                        continue;
-                    }
-                    if b.latest {
-                        edges.push(Edge {
-                            stream: b.id,
-                            interval: covers,
-                            limit: 1,
-                            end: End::Newest,
-                        });
-                        owners.push(k);
-                    } else {
-                        spans[k].insert(covers);
-                    }
-                }
-            }
+            let (spans, edges, owners) = self.requests(anchors);
             let view = building(&self.changes);
             let requests: Vec<(StreamId, Interval)> = self
                 .bound
