@@ -9,13 +9,11 @@
 //! does, with what `build` returned.
 
 mod anchors;
-mod backfill;
 mod instance;
 mod prefetch;
 mod preview;
 mod schedule;
 
-pub(crate) use backfill::remaining as backfilling_remaining;
 pub use preview::{InstancePreview, Preview, preview};
 
 use crate::exec::Executor;
@@ -97,11 +95,6 @@ pub struct Settings {
     pub row_budget: usize,
     /// Threads building runs, reading and comparing.
     pub threads: usize,
-    /// Input rows per chunked backfill epoch. When smaller than `usize::MAX`,
-    /// an activation whose new or redefined synchronous instances exceed this
-    /// budget defers them into bounded `Backfilling` epochs instead of
-    /// computing all history in memory at once.
-    pub backfill_budget_rows: usize,
     /// The most stream time, in nanoseconds, that one shared read may
     /// cover. The dirty instances of one template at one depth of the DAG
     /// read storage together, one query for many, in parts of at most this
@@ -113,20 +106,18 @@ pub struct Settings {
 
 /// The default [`Settings::read_span`]: 1,024 stream-hours. A live epoch
 /// dirties a window or two of each instance it touches, so this holds
-/// hundreds of instances' reads; a backfill or a long late write reads
+/// hundreds of instances' reads; a new instance or a long late write reads
 /// alone, as every instance once did.
 pub const READ_SPAN: u64 = 1024 * 3_600_000_000_000;
 
 impl Default for Settings {
-    /// No limits, runs of up to 100,000 rows, a thread for each core,
-    /// inline single-epoch activations (`backfill_budget_rows = usize::MAX`),
-    /// and shared reads of up to [`READ_SPAN`].
+    /// No limits, runs of up to 100,000 rows, a thread for each core, and
+    /// shared reads of up to [`READ_SPAN`].
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             row_budget: 100_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
-            backfill_budget_rows: usize::MAX,
             read_span: READ_SPAN,
         }
     }
@@ -145,9 +136,6 @@ pub struct Epoch<'a> {
     pub retry: BTreeSet<InstanceId>,
     /// Also retry every instance whose record has an error.
     pub retry_failed: bool,
-    /// Advance chunked background backfill by one bounded step. An epoch that
-    /// backfills has no source changes and activates no plan.
-    pub backfill: bool,
 }
 
 impl<'a> Epoch<'a> {
@@ -159,7 +147,6 @@ impl<'a> Epoch<'a> {
             activate: None,
             retry: BTreeSet::new(),
             retry_failed: false,
-            backfill: false,
         }
     }
 
@@ -192,14 +179,6 @@ impl<'a> Epoch<'a> {
             ..self
         }
     }
-
-    /// An epoch of its own that advances chunked backfill by one bounded step.
-    pub fn backfilling(base: Number) -> Self {
-        Self {
-            backfill: true,
-            ..Self::new(Changes::new(base))
-        }
-    }
 }
 
 /// What one instance did in an epoch.
@@ -215,8 +194,6 @@ pub enum Status {
     Failed,
     /// Failed earlier, and not due for a retry: its record is kept.
     Kept,
-    /// Deferred into or advancing through chunked background backfill.
-    Backfilling,
     /// Removed by the plan activated: its output is retracted.
     Removed,
 }
@@ -396,13 +373,6 @@ fn build_on(
             epoch.changes.base()
         )));
     }
-    if epoch.backfill
-        && (!epoch.changes.is_empty() || epoch.activate.is_some() || !epoch.streams.is_empty())
-    {
-        return Err(Error::Invalid(
-            "an epoch that backfills has no source changes or plan activation".into(),
-        ));
-    }
     // Shared with the store and every epoch built on the same plan, never
     // copied: at 30,079 instances a copy and its freeing cost more than
     // the rest of an epoch that changes one reading.
@@ -520,19 +490,6 @@ fn build_on(
         })
         .collect();
     let outputs = plan.outputs().map(|(s, _, _)| s).collect();
-    let defer_backfill = if epoch.activate.is_some() {
-        backfill::should_defer(
-            store,
-            plan,
-            &comparisons[&base],
-            &records,
-            &ids,
-            &changes,
-            settings.backfill_budget_rows,
-        )?
-    } else {
-        BTreeSet::new()
-    };
     let shared = instance::Shared {
         store,
         executor,
@@ -548,11 +505,7 @@ fn build_on(
         comparisons: &comparisons,
         clock,
         progress,
-        defer_backfill: &defer_backfill,
     };
-    if epoch.backfill {
-        return backfill::step(&shared, changes);
-    }
     let board = schedule::run(&shared, changes)?;
     report.instances.extend(board.report);
     for (id, change) in board.records {

@@ -78,16 +78,9 @@ fn correction_input_change_deletion_and_restart() {
 
 /// Today's engine evaluates inside every epoch it publishes, so the cursor
 /// `G` is the published epoch after each one, and each epoch's record holds
-/// its own epoch: writes, an activation, a deletion, a backfill in bounded
-/// epochs, and a restart.
+/// its own epoch: writes, an activation, a deletion, and a restart.
 fn evaluated_follows_publication(mut backend: Backend) {
-    let s = Settings {
-        repair: escapement::repair::Settings {
-            backfill_budget_rows: 2,
-            ..settings(true).repair
-        },
-        ..settings(true)
-    };
+    let s = settings(true);
     let check = |backend: &Backend| {
         let store = backend.store();
         assert_eq!(
@@ -117,7 +110,7 @@ fn evaluated_follows_publication(mut backend: Backend) {
     write(&engine, "after", vec![put("src", 16, 1.0)]);
     engine.step().unwrap();
     check(&backend);
-    assert!(backend.store().published().unwrap() >= 6);
+    assert_eq!(backend.store().published().unwrap(), 5);
 }
 
 #[test]

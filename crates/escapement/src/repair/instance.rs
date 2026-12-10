@@ -13,7 +13,7 @@ use crate::repair::{
 };
 use crate::series::view;
 use crate::series::{
-    Changes, Edge, End, Extent, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
+    Changes, Edge, End, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
     by_stream,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,8 +42,6 @@ pub(crate) struct Shared<'a> {
     pub clock: &'a Clock,
     /// Optional live progress counters updated as instances finish.
     pub progress: Option<&'a Progress>,
-    /// Instances deferred into chunked `Backfilling` epochs during this activation.
-    pub defer_backfill: &'a BTreeSet<InstanceId>,
 }
 
 /// What one instance's turn produced.
@@ -163,28 +161,6 @@ pub(crate) fn begin<'a>(
         return Ok(Begun::Done(Visited {
             record: Some(record),
             ..unchanged(Status::Held)
-        }));
-    }
-    if shared.defer_backfill.contains(id) {
-        // Nothing built yet: the frontier at the earliest time.
-        let record = Record {
-            definition: shared.plan.digest(id).unwrap_or_default().to_owned(),
-            reflects: shared.base,
-            frontier: Some(UNBOUNDED_START),
-            error: None,
-        };
-        return Ok(Begun::Done(Visited {
-            record: Some(record),
-            ..unchanged(Status::Backfilling)
-        }));
-    }
-    if let Some(existing) = record
-        && existing.frontier.is_some()
-        && shared.plan.digest(id) == Some(existing.definition.as_str())
-    {
-        return Ok(Begun::Done(Visited {
-            record: Some(existing.clone()),
-            ..unchanged(Status::Backfilling)
         }));
     }
     // The common case, decided without building the instance's work: no
@@ -503,16 +479,6 @@ pub(crate) struct Stop {
     windows: IntervalSet,
     /// Whether the function named the windows it failed on.
     named: bool,
-}
-
-/// Outcome of one chunked backfill slice for an instance.
-pub(crate) enum SliceOutcome {
-    /// Every anchor of the instance is now current as of `shared.base`.
-    Done,
-    /// Anchors strictly before `Time` are written; continue from `Time` next.
-    More(Time),
-    /// The instance failed or hit a limit.
-    Failed(Stop),
 }
 
 impl Stop {
@@ -1265,266 +1231,6 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Brings the instance from its cut to the epoch being built.
-    pub(crate) fn bring(mut self) -> Result<Visited> {
-        let dirty = self.dirty(self.reflects)?;
-        let whole = dirty.is_none();
-        let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
-        if dirty.is_empty() {
-            return Ok(Visited::unchanged(None, Status::Current));
-        }
-        let stopped = self.evaluate_dirty(whole, &dirty)?;
-        self.finish(stopped, dirty)
-    }
-
-    /// Packages a successful `Work` turn into a `Visited` with its owned
-    /// stream changes restricted and evaluated anchors sorted.
-    pub(crate) fn finish_ok(mut self, owned: BTreeSet<StreamId>) -> Visited {
-        let changes = self.changes.restrict(&owned);
-        self.report.evaluated.sort_unstable();
-        Visited {
-            changes: Some(changes),
-            owned,
-            record: None,
-            report: self.report,
-        }
-    }
-
-    /// Packages a failed `Work` turn into a `Visited` carrying the recorded
-    /// failure.
-    pub(crate) fn finish_err(self, stop: Stop, dirty: IntervalSet) -> Result<Visited> {
-        self.finish(Err(stop), dirty)
-    }
-
-    /// Advances a non-own-ports instance by one bounded backfill slice starting
-    /// at `cursor`, reading at most roughly `budget` input rows into memory.
-    ///
-    /// On the final slice of a multi-slice backfill (`cursor.is_some()`), also
-    /// catches up any earlier anchors `< cursor` dirtied by live writes since
-    /// `self.reflects`.
-    pub(crate) fn bring_backfill_slice(
-        &mut self,
-        cursor: Option<Time>,
-        budget: usize,
-        extents_map: &BTreeMap<StreamId, Extent>,
-    ) -> Result<SliceOutcome> {
-        // Determine driving bounds and total row count as of `shared.base`.
-        let mut first_opt: Option<Time> = None;
-        let mut last_opt: Option<Time> = None;
-        let mut total_count = 0u64;
-        for b in self.bound.iter().filter(|b| b.geometry.driving) {
-            if b.span == Interval::ALL
-                && let Some(ext) = extents_map.get(&b.id)
-            {
-                first_opt = Some(first_opt.map_or(ext.first, |v| v.min(ext.first)));
-                last_opt = Some(last_opt.map_or(ext.last, |v| v.max(ext.last)));
-                total_count = total_count.saturating_add(ext.count);
-                continue;
-            }
-            let found = view::extent(
-                self.store(),
-                &building(&self.changes),
-                Some(&[b.id]),
-                b.span,
-            )?;
-            for ext in found {
-                first_opt = Some(first_opt.map_or(ext.first, |v| v.min(ext.first)));
-                last_opt = Some(last_opt.map_or(ext.last, |v| v.max(ext.last)));
-                total_count = total_count.saturating_add(ext.count);
-            }
-        }
-
-        // Empty driving stream: clear any old outputs and finish.
-        let (Some(first), Some(last)) = (first_opt, last_opt) else {
-            let ops: Vec<Op> = self
-                .output_streams()
-                .chain(self.orphaned.iter().copied())
-                .map(|stream| Op::Delete {
-                    stream,
-                    interval: Interval::ALL,
-                })
-                .collect();
-            self.apply(&ops)?;
-            return Ok(SliceOutcome::Done);
-        };
-
-        // Fast path: entire stream fits in one backfill slice.
-        if cursor.is_none() && total_count <= budget as u64 {
-            return match self.evaluate_dirty(true, &Interval::ALL.into())? {
-                Ok(()) => Ok(SliceOutcome::Done),
-                Err(stop) => Ok(SliceOutcome::Failed(stop)),
-            };
-        }
-
-        // Multi-slice path: determine anchor bounds for the stream.
-        let (domain_start, domain_end, grid_step) = match self.window.anchors() {
-            Anchors::Grid { step, .. } => {
-                let hull = self.hull()?.expect("a grid");
-                let bounds = hull
-                    .hull()
-                    .and_then(|h| self.window.anchors_in(h))
-                    .and_then(|r| Some((r.first()?, r.last()?)));
-                let Some((first_a, last_a)) = bounds else {
-                    let ops: Vec<Op> = self
-                        .output_streams()
-                        .chain(self.orphaned.iter().copied())
-                        .map(|stream| Op::Delete {
-                            stream,
-                            interval: Interval::ALL,
-                        })
-                        .collect();
-                    self.apply(&ops)?;
-                    return Ok(SliceOutcome::Done);
-                };
-                let end_a =
-                    (i128::from(last_a) + i128::from(step)).min(i128::from(UNBOUNDED_END)) as Time;
-                (first_a, end_a, Some(step))
-            }
-            Anchors::Instant => (first, last.saturating_add(1), None),
-        };
-
-        let mut cur = cursor;
-        let mut retracted_orphans = cursor.is_some();
-
-        loop {
-            let slice_start = cur.unwrap_or(domain_start);
-            if slice_start >= domain_end {
-                let retract = Interval::new(slice_start, UNBOUNDED_END);
-                let ops: Vec<Op> = self
-                    .output_streams()
-                    .map(|stream| Op::Delete {
-                        stream,
-                        interval: retract,
-                    })
-                    .collect();
-                self.apply(&ops)?;
-                break;
-            }
-
-            let (slice_end, is_final) = match grid_step {
-                Some(step) => {
-                    let total_anchors = ((i128::from(domain_end) - i128::from(domain_start))
-                        / i128::from(step))
-                    .max(1);
-                    let rows_per_anchor = (i128::from(total_count) / total_anchors).max(1);
-                    let anchors_in_slice = (budget as i128 / rows_per_anchor).max(1);
-                    let raw_end = i128::from(slice_start) + anchors_in_slice * i128::from(step);
-                    if raw_end >= i128::from(domain_end) {
-                        (domain_end, true)
-                    } else {
-                        (raw_end as Time, false)
-                    }
-                }
-                None => {
-                    let span = (i128::from(domain_end) - i128::from(domain_start)).max(1);
-                    let width = ((span * budget as i128) / i128::from(total_count).max(1)).max(1);
-                    let raw_end = i128::from(slice_start) + width;
-                    if raw_end >= i128::from(domain_end) {
-                        (domain_end, true)
-                    } else {
-                        (raw_end as Time, false)
-                    }
-                }
-            };
-
-            let retract = match (cur.is_none(), is_final) {
-                (true, true) => Interval::ALL,
-                (true, false) => Interval::new(UNBOUNDED_START, slice_end),
-                (false, true) => Interval::new(slice_start, UNBOUNDED_END),
-                (false, false) => Interval::new(slice_start, slice_end),
-            };
-            let mut ops: Vec<Op> = self
-                .output_streams()
-                .map(|stream| Op::Delete {
-                    stream,
-                    interval: retract,
-                })
-                .collect();
-            if !retracted_orphans {
-                retracted_orphans = true;
-                ops.extend(self.orphaned.iter().copied().map(|stream| Op::Delete {
-                    stream,
-                    interval: Interval::ALL,
-                }));
-            }
-            self.apply(&ops)?;
-
-            let slice_scope: IntervalSet = Interval::new(slice_start, slice_end).into();
-            let candidates = self.candidates(&slice_scope)?;
-            let rows = self.read(&candidates)?;
-            let exists = self.existing(&candidates, &rows)?;
-            if exists.is_empty() && !is_final {
-                // Skip empty gaps without burning an extra epoch.
-                cur = Some(slice_end);
-                continue;
-            }
-            if let (Some(&f), Some(&l)) = (exists.first(), exists.last()) {
-                self.range = Interval::new(f, l.saturating_add(1));
-            }
-            let limits = self.shared.settings.limits;
-            if exists.len() as u64 > limits.windows {
-                return Ok(SliceOutcome::Failed(self.limit("windows", limits.windows)));
-            }
-            let read: usize = rows.iter().map(Vec::len).sum();
-            if read as u64 > limits.input_rows {
-                return Ok(SliceOutcome::Failed(
-                    self.limit("input_rows", limits.input_rows),
-                ));
-            }
-            if !exists.is_empty()
-                && let Err(stop) = self.runs(Prepared {
-                    exists,
-                    rows,
-                    pending: slice_scope,
-                })?
-            {
-                return Ok(SliceOutcome::Failed(stop));
-            }
-            if !is_final {
-                return Ok(SliceOutcome::More(slice_end));
-            }
-            break;
-        }
-
-        // Final slice finished: catch up any anchors strictly before the cursor
-        // passed into this step whose inputs changed between `self.reflects`
-        // and `self.shared.base`.
-        if let Some(prev_cursor) = cursor {
-            let mut unique: Vec<StreamId> = Vec::with_capacity(self.bound.len());
-            let mut index: Vec<usize> = Vec::with_capacity(self.bound.len());
-            for b in &self.bound {
-                if let Some(pos) = unique.iter().position(|&s| s == b.id) {
-                    index.push(pos);
-                } else {
-                    index.push(unique.len());
-                    unique.push(b.id);
-                }
-            }
-            let changed = view::changed(
-                self.store(),
-                &building(&self.changes),
-                &unique,
-                self.reflects,
-            )?;
-            let earlier: IntervalSet = Interval::new(UNBOUNDED_START, prev_cursor).into();
-            let mut catchup = IntervalSet::new();
-            for (b, pos) in self.bound.iter().zip(index) {
-                if changed[pos].is_empty() {
-                    continue;
-                }
-                let set = changed[pos].intersect(&b.span.into());
-                catchup = catchup.union(&anchors::readers(&self.window, &b.geometry, &set));
-            }
-            catchup = catchup.intersect(&earlier);
-            if !catchup.is_empty()
-                && let Err(stop) = self.evaluate_dirty(false, &catchup)?
-            {
-                return Ok(SliceOutcome::Failed(stop));
-            }
-        }
-        Ok(SliceOutcome::Done)
-    }
-
     /// The instance's turn, from how its work stopped, if it did.
     fn finish(mut self, stopped: Stopped<()>, dirty: IntervalSet) -> Result<Visited> {
         match stopped {
@@ -1542,8 +1248,6 @@ impl<'a> Work<'a> {
             Err(stop) => {
                 let error = stop.error(dirty);
                 let record = match self.shared.records.get(self.id).cloned() {
-                    // A failure ends a backfill: the record loses its
-                    // frontier, as layout 8's error replaced the cursor.
                     Some(r) => Record {
                         frontier: None,
                         error: Some(error),
@@ -1566,13 +1270,6 @@ impl<'a> Work<'a> {
                     report,
                 })
             }
-        }
-    }
-
-    fn evaluate_dirty(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<()>> {
-        match self.prepare(whole, dirty)? {
-            Ok(prepared) => self.runs(prepared),
-            Err(stop) => Ok(Err(stop)),
         }
     }
 
@@ -1648,16 +1345,6 @@ impl<'a> Work<'a> {
                 ..WindowRef::new(&self.id.key, t)
             })
             .collect()
-    }
-
-    /// Every run, one after another.
-    fn runs(&mut self, prepared: Prepared) -> Result<Stopped<()>> {
-        let Prepared {
-            exists,
-            rows,
-            mut pending,
-        } = prepared;
-        self.runs_from(&exists, &rows, 0, &mut pending, None)
     }
 
     /// The runs from window `i` of `exists`, after a raise if `raised`.

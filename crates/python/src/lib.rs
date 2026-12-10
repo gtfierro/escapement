@@ -218,7 +218,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, history_epochs=None, backfill_budget_rows=None, memory_limit=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, history_epochs=None, memory_limit=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -231,14 +231,10 @@ impl NativeEngine {
         max_request_rows: usize,
         batch_rows: usize,
         history_epochs: Option<u64>,
-        backfill_budget_rows: Option<usize>,
         memory_limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if workers == 0 || batch_rows == 0 {
             return Err(Refused::new_err("workers and batch_rows must be positive"));
-        }
-        if backfill_budget_rows == Some(0) {
-            return Err(Refused::new_err("backfill_budget_rows must be positive"));
         }
         let memory_limit = match memory_limit {
             None => None,
@@ -278,9 +274,6 @@ impl NativeEngine {
         // histories in memory waiting on `Pool::lease`.
         let max_threads = std::thread::available_parallelism().map_or(1, usize::from);
         settings.repair.threads = workers.saturating_mul(2).min(max_threads).max(1);
-        if let Some(budget) = backfill_budget_rows {
-            settings.repair.backfill_budget_rows = budget;
-        }
         let store = engine::StoreOptions {
             schema,
             memory_limit,

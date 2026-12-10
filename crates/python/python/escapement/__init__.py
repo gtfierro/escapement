@@ -95,7 +95,6 @@ class Engine:
         max_request_rows=10_000,
         batch_rows=65_536,
         history_epochs=None,
-        backfill_budget_rows=500_000,
         memory_limit=None,
     ):
         """Open the store at `target` and start the epoch driver.
@@ -118,11 +117,6 @@ class Engine:
           before them, as `prune` would, never past an epoch a live
           snapshot or an unfinished read still needs. `None`
           keeps every epoch until `prune` is called.
-        - `backfill_budget_rows`: input-row budget per chunked backfill epoch
-          for large plan activations (default 500,000). Activations whose new
-          or redefined synchronous instances exceed this budget publish their
-          plan immediately and backfill across bounded epochs; `None` forces
-          inline single-epoch activation.
         - `memory_limit`: DuckDB only, upper bound on DuckDB's buffer manager
           memory, as a positive byte count (`int`) or size string such as
           `"8GB"` or `"512MiB"`. `None` checks the
@@ -137,8 +131,7 @@ class Engine:
             paths=paths, workers=workers,
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
-            history_epochs=history_epochs,
-            backfill_budget_rows=backfill_budget_rows, memory_limit=memory_limit,
+            history_epochs=history_epochs, memory_limit=memory_limit,
         )
         return cls(inner, paths)
 
@@ -260,8 +253,9 @@ class Engine:
         - `building`: a dictionary describing the epoch currently being built
           (`epoch`, `phase`, `instances_total`, `instances_done`,
           `windows_done`, `output_rows`), or `None` when idle;
-        - `backfilling`: `{"instances_remaining": N}` while chunked backfill
-          is in progress, or `None` when no instances are backfilling.
+        - `backfilling`: `{"instances_remaining": N}`, the instances behind
+          with no failure of their own (held by an input that is behind), or
+          `None` when there are none.
         """
         return self._inner.status()
 

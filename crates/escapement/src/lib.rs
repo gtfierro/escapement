@@ -176,11 +176,21 @@ pub struct Receipt {
     pub sequence: Sequence,
 }
 
-/// Progress of chunked background backfill, when any instances are backfilling.
+/// How many instances are behind with no error of their own: each has a
+/// maintenance record with no error, and so waits for its inputs or its
+/// build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backfilling {
-    /// Synchronous instances still waiting to finish backfilling.
+    /// The instances with a record and no error.
     pub instances_remaining: u64,
+}
+
+/// [`Backfilling`] for `records`: `None` when every record has an error.
+pub(crate) fn backfilling(records: &crate::series::Records) -> Option<Backfilling> {
+    let count = records.values().filter(|r| r.error.is_none()).count() as u64;
+    (count > 0).then_some(Backfilling {
+        instances_remaining: count,
+    })
 }
 
 /// Progress of the epoch currently being built or published.
@@ -250,7 +260,7 @@ pub struct Status {
     pub prune_fault: Option<String>,
     /// The epoch currently being built or published, if any.
     pub building: Option<Building>,
-    /// Chunked background backfill progress, when any instances are backfilling.
+    /// How many instances have a record with no error, when any do.
     pub backfilling: Option<Backfilling>,
 }
 
@@ -492,10 +502,6 @@ impl Engine {
             ));
         }
         let published = store.published()?;
-        let initial_backfilling = crate::repair::backfilling_remaining(
-            &*store.active(published)?,
-            &store.maintenance(published)?,
-        );
         let state = State {
             catalog: catalog_revision(&*store, published)?,
             status: Status {
@@ -503,9 +509,7 @@ impl Engine {
                 retention: store.retention()?,
                 accepted: store.accepted()?,
                 applied: store.applied()?,
-                backfilling: (initial_backfilling > 0).then_some(Backfilling {
-                    instances_remaining: initial_backfilling,
-                }),
+                backfilling: backfilling(&store.maintenance(published)?),
                 ..Status::default()
             },
             ..State::default()
