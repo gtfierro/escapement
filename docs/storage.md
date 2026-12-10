@@ -46,6 +46,13 @@ Each epoch commits in one database transaction:
    the applied requests' payloads in `log` (retaining recent request identities
    for deduplication).
 
+An epoch that activates a plan also ends the plan rows the new plan lacks and
+adds the rows it has, and ends the records of the instances it removes. Plan
+rows and records are written set-based, as readings are: the keys of the rows
+to end go to a temporary table and one `UPDATE ... FROM` ends them, so an
+activation that changes all 30,079 instances of a plan costs one statement per
+table rather than one per row.
+
 ```{figure} _generated/diagrams/versions.svg
 :label: fig-versions
 :alt: The readings and history tables before and after epoch 3 in the tank example. After epoch 2, readings holds probe_1 at 09:00:10, probe_2 at 09:00:40, tank_a.mean at 09:00 with value 21.0 and tank_a.alarm at 09:00 with 0, all since epoch 2, and history is empty. Epoch 3 inserts probe_1 at 09:00:50 with 33.0 and tank_a.mean 25.0, both since 3, and moves the old mean row to history with until 3. A snapshot at epoch 2 still reads 21.0 by combining both tables; a snapshot at epoch 3 reads 25.0.

@@ -197,16 +197,14 @@ impl RecordError {
 // Checks every store applies
 
 /// Refuses record changes for epoch `epoch` that the plan after it, `plan`,
-/// does not allow: a record for an instance the plan does not have, a
-/// record that reflects `epoch` or later, and a plan that removes an
-/// instance with a record, `before`, without clearing it. Returns the
-/// changes that alter a record, the others dropped.
-pub fn check_records(
-    epoch: Epoch,
-    plan: &Plan,
-    before: &Records,
-    changes: &RecordChanges,
-) -> Result<RecordChanges> {
+/// does not allow: a record for an instance the plan does not have, and a
+/// record that reflects `epoch` or later.
+///
+/// Only the changed instances are checked, so a store never loads every
+/// record to publish a few. A plan that removes an instance with a record
+/// needs no clearing from the publisher: the epoch that activates it ends
+/// that record itself ([`Store::publish`](crate::series::Store::publish)).
+pub fn check_records(epoch: Epoch, plan: &Plan, changes: &RecordChanges) -> Result<()> {
     for (id, change) in changes {
         if let Some(record) = change {
             if !plan.instances.contains_key(id) {
@@ -222,19 +220,19 @@ pub fn check_records(
             }
         }
     }
-    if let Some(id) = before
-        .keys()
-        .find(|id| !plan.instances.contains_key(*id) && !matches!(changes.get(*id), Some(None)))
-    {
-        return Err(Error::Invalid(format!(
-            "the plan removes {id} without clearing its record"
-        )));
-    }
-    Ok(changes
+    Ok(())
+}
+
+/// The changes that alter a record, given `before`, the records the
+/// changed instances hold when the epoch is published (any others may be
+/// left out). Setting the record an instance has, or clearing one it does
+/// not have, is dropped.
+pub fn altering(before: &Records, changes: &RecordChanges) -> RecordChanges {
+    changes
         .iter()
         .filter(|(id, change)| before.get(*id) != change.as_ref())
         .map(|(id, change)| (id.clone(), change.clone()))
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]

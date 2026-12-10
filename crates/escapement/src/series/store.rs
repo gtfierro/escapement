@@ -254,9 +254,15 @@ pub trait Store: Send + Sync {
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published
     /// versions its changes list, begins their new ones, activates its
-    /// plan, sets and clears its records, marks the requests it applies
-    /// applied and deletes their payloads, and adds the epoch's
-    /// [`EpochRecord`]. An epoch with no changes still publishes.
+    /// plan, ends the records of the instances that plan removes, sets and
+    /// clears its records, marks the requests it applies applied and
+    /// deletes their payloads, and adds the epoch's [`EpochRecord`]. An
+    /// epoch with no changes still publishes.
+    ///
+    /// Plan rows and records are written set-based: the ended rows' keys go
+    /// to a temporary table, one `UPDATE ... FROM` ends them, and the count
+    /// it reports must match, as for readings. Setting the record an
+    /// instance has, or clearing one it does not have, writes no row.
     /// Refuses changes worked out against another snapshot, a plan
     /// [`check_plan`] refuses against the streams as they would be, records
     /// [`check_records`] refuses, and requests [`check_through`] refuses.

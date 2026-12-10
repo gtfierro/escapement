@@ -33,7 +33,7 @@ pub use duck::DuckStore;
 pub use pg::PostgresStore;
 
 use crate::geometry::{IntervalSet, Time};
-use crate::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow};
+use crate::plan::{Active, BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow};
 use crate::series::{
     Changes, Dated, Entry, Epoch, EpochNote, EpochRecord, Error, Record, RecordError, Request,
     RequestId, Result, Sequence, Store, StreamId, StreamInfo, StreamKind, changed_from_touched,
@@ -351,10 +351,17 @@ fn binding_row(names: &Names, stored: StoredBinding) -> Result<BindingRow> {
 /// The rows a publication activating `plan` ends and adds, given the plan
 /// active before it and the streams as they will be. Refuses a plan that
 /// does not fit the streams.
-fn plan_changes(active: &Plan, plan: &Plan, names: &Names) -> Result<(Rows, Rows)> {
+///
+/// Only rows are compared: which instances are new or redefined does not
+/// matter to the tables, so no definition is digested. The active plan's
+/// rows are the ones its [`Active`] keeps.
+fn plan_changes(active: &Active, plan: &Plan, names: &Names) -> Result<(Rows, Rows)> {
     crate::series::check_plan(plan, |name| names.kind(name))?;
-    let c = crate::plan::compare(active, plan);
-    Ok((c.ended, c.added))
+    let rows = plan.rows();
+    Ok((
+        active.rows().difference(&rows),
+        rows.difference(active.rows()),
+    ))
 }
 
 /// The error for ending a plan row that is not active: the tables do not

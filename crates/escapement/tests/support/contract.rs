@@ -18,8 +18,11 @@
 
 use crate::support::memory::MemoryStore;
 use crate::support::plan::{Edit, apply as edit_plan, edits, fit, plans};
+use escapement::geometry::Window;
 use escapement::geometry::{Interval, IntervalSet, Time};
-use escapement::plan::{Binding, InstanceId, Json, Plan};
+use escapement::plan::{
+    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
+};
 use escapement::series::Error;
 use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::view::{self, View, apply_and_publish};
@@ -72,6 +75,7 @@ macro_rules! store_contract {
             batches_are_well_formed,
             plans_fit_the_streams,
             records_are_checked,
+            large_activations_end_every_row,
             log_agrees_with_the_reference
         );
     };
@@ -1710,16 +1714,17 @@ fn clearing_removed(store: &dyn Store, epoch: Epoch, plan: &Plan) -> Result<Reco
         .collect())
 }
 
-/// A record for an instance the plan does not have, a record that reflects
-/// the epoch it is set in or a later one, and a plan that removes an instance
-/// with a record without clearing it are each refused and change nothing.
+/// A record for an instance the plan does not have, and a record that
+/// reflects the epoch it is set in or a later one, are each refused and
+/// change nothing. A plan that removes an instance with a record ends the
+/// record itself, whether or not the publication also clears it.
 pub fn records_are_checked(fresh: &Fresh) {
     check(
         "records_are_checked",
         fresh,
         cases(),
-        (history(1..5), probes()),
-        |fixture, (history, probes)| {
+        (history(1..5), probes(), any::<bool>()),
+        |fixture, (history, probes, also_clear)| {
             let store = fixture.store();
             let reference = MemoryStore::new();
             publish_history(&[store, &reference], &history, 0)?;
@@ -1770,15 +1775,11 @@ pub fn records_are_checked(fresh: &Fresh) {
             let p = p + 1;
             let empty = Plan::default();
             let changes = Changes::new(p);
-            let result = store.publish(p + 1, &Publication::new(&[], &changes).activating(&empty));
-            prop_assert!(
-                matches!(result, Err(Error::Invalid(_))),
-                "a plan removing an instance with a record returned {:?}",
-                result.map_err(|e| e.to_string())
-            );
-            compare_all(store, &reference, &probes)?;
-            let clear = clearing_removed(store, p, &empty).map_err(fail)?;
-            prop_assert!(clear.contains_key(&id));
+            let clear: RecordChanges = if also_clear {
+                [(id.clone(), None)].into()
+            } else {
+                RecordChanges::new()
+            };
             let publication = Publication::new(&[], &changes)
                 .activating(&empty)
                 .recording(&clear);
@@ -1789,9 +1790,122 @@ pub fn records_are_checked(fresh: &Fresh) {
                 &store.maintenance(p).map_err(fail)?[&id],
                 &record(p - 1).unwrap()
             );
+            compare_records(store, &reference)?;
             compare_all(store, &reference, &probes)
         },
     );
+}
+
+/// A plan of `n` instances of one template, each reading `s0` or `s2` as
+/// `bound` says and with parameter `v`, under a template annotated `note`.
+fn large_plan(n: usize, v: i64, bound: &str, note: &str) -> Plan {
+    let mut plan = Plan::default();
+    plan.templates.insert(
+        "mean".into(),
+        Template {
+            function: Function {
+                module: "means.py".into(),
+                name: "mean".into(),
+                digest: "0".into(),
+            },
+            window: Window::buckets(0, 10).expect("a window"),
+            roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
+            ports: ["mean".to_string()].into(),
+            freshness: Freshness::Synchronous,
+            annotations: Json::from(note),
+        },
+    );
+    for i in 0..n {
+        let id = InstanceId::new("mean", format!("k{i:05}"));
+        plan.instances.insert(
+            id.clone(),
+            Instance {
+                parameters: [("v".to_string(), Json::from(v))].into_iter().collect(),
+                outputs: [("mean".to_string(), format!("out:{i}"))].into(),
+                annotations: Json::Null,
+            },
+        );
+        plan.bindings.insert(Binding::new(id, "x", bound));
+    }
+    plan
+}
+
+/// An activation that ends every row of a large plan, and epochs that set,
+/// change and end thousands of records, leave every plan and record row as
+/// the reference has it, at every epoch: the set-based writes end exactly
+/// the rows the row-at-a-time ones did.
+pub fn large_activations_end_every_row(fresh: &Fresh) {
+    let Some(fixture) = fresh() else {
+        eprintln!("large_activations_end_every_row: skipped, no store is available");
+        return;
+    };
+    let store = fixture.store();
+    let reference = MemoryStore::new();
+    let n = 3000;
+    let both = |f: &dyn Fn(&dyn Store) -> Result<Epoch, Error>| {
+        let a = f(store).expect("the store publishes");
+        let b = f(&reference).expect("the reference publishes");
+        assert_eq!(a, b);
+        a
+    };
+    both(&|s| apply_and_publish(s, &new_streams(0), &[]));
+    let first = large_plan(n, 1, "s0", "first");
+    both(&|s| view::activate(s, &first));
+    // Every instance gets a record, then a different one, then half lose
+    // theirs: each a set of thousands of rows.
+    let ids: Vec<InstanceId> = first.instances.keys().cloned().collect();
+    for (definition, keep) in [("d1", n), ("d2", n), ("d2", n / 2)] {
+        let records: RecordChanges = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let record = (i < keep).then(|| Record {
+                    definition: definition.into(),
+                    reflects: 1,
+                    error: None,
+                });
+                (id.clone(), record)
+            })
+            .collect();
+        both(&|s| {
+            let p = s.published()?;
+            s.publish(
+                p + 1,
+                &Publication::new(&[], &Changes::new(p)).recording(&records),
+            )?;
+            Ok(p + 1)
+        });
+    }
+    // Every template, instance and binding row ends: new parameters, a new
+    // annotation and every binding moved to another stream.
+    let second = large_plan(n, 2, "s2", "second");
+    let e = both(&|s| view::activate(s, &second));
+    let history = store.plan_versions(e, Some(e - 1)).expect("versions");
+    let ended = |rows: usize| rows * 2;
+    assert_eq!(history.templates.len(), ended(1));
+    assert_eq!(history.instances.len(), ended(n));
+    assert_eq!(history.bindings.len(), ended(n));
+    // A plan without the first half removes them and ends their records.
+    let mut third = second.clone();
+    for id in &ids[..n / 4] {
+        third.instances.remove(id);
+        third.bindings.retain(|b| &b.instance != id);
+    }
+    both(&|s| view::activate(s, &third));
+    assert_eq!(
+        store
+            .maintenance(store.published().expect("published"))
+            .expect("records")
+            .len(),
+        n / 2 - n / 4
+    );
+    let check = |result: Checked<()>| {
+        if let Err(e) = result {
+            panic!("large_activations_end_every_row: {e}");
+        }
+    };
+    check(compare_plans(store, &reference));
+    check(compare_records(store, &reference));
 }
 
 /// The log agrees with the reference through appends, epochs that apply

@@ -6,7 +6,7 @@ use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::{
     Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, Key, Module, PlanHistory,
     Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, Value, Values, changed_from_touched, check_append, check_plan,
+    StreamId, StreamInfo, Value, Values, altering, changed_from_touched, check_append, check_plan,
     check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
     check_span, check_through, check_versions, epoch_of,
 };
@@ -353,12 +353,17 @@ impl Store for MemoryStore {
             None => None,
         };
         let after = publication.plan.unwrap_or(&active);
-        let records = check_records(
-            epoch,
-            after,
-            &inner.records_at(inner.published),
-            publication.records,
-        )?;
+        check_records(epoch, after, publication.records)?;
+        // An activation ends the records of the instances it removes; the
+        // publication's own changes then apply to what is left.
+        let mut current = inner.records_at(inner.published);
+        let mut records: RecordChanges = current
+            .keys()
+            .filter(|id| !after.instances.contains_key(*id))
+            .map(|id| (id.clone(), None))
+            .collect();
+        current.retain(|id, _| after.instances.contains_key(id));
+        records.extend(altering(&current, publication.records));
         let (applied, accepted) = (inner.log.applied, inner.log.accepted);
         let through = publication.through.unwrap_or(applied);
         check_through(through, applied, accepted)?;

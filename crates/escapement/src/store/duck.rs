@@ -6,8 +6,9 @@ use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, check_plan_read, check_plan_versions, check_prune,
-    check_publish, check_read, check_records, check_span, check_through, check_versions,
+    StreamInfo, StreamKind, Value, Values, altering, check_plan_read, check_plan_versions,
+    check_prune, check_publish, check_read, check_records, check_span, check_through,
+    check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -512,10 +513,19 @@ impl DuckStore {
                 path.display()
             )));
         }
+        // The publisher's scratch tables: the keys an epoch alters and its
+        // new versions, and the keys of the plan rows and records it ends.
         conn.execute_batch(
             "CREATE TEMP TABLE keys (stream INTEGER, event_time BIGINT);
              CREATE TEMP TABLE began (stream INTEGER, event_time BIGINT, value DOUBLE,
-                                      text VARCHAR);",
+                                      text VARCHAR);
+             CREATE TEMP TABLE ended_templates (id VARCHAR);
+             CREATE TEMP TABLE ended_instances (template VARCHAR, key VARCHAR);
+             CREATE TEMP TABLE ended_bindings (template VARCHAR, instance VARCHAR,
+                                               role VARCHAR, stream INTEGER,
+                                               valid_from BIGINT, valid_to BIGINT,
+                                               context VARCHAR);
+             CREATE TEMP TABLE record_ids (template VARCHAR, instance VARCHAR);",
         )
         .map_err(Error::backend)?;
         Ok(Self {
@@ -653,20 +663,21 @@ impl DuckStore {
         if let Some(plan) = publication.plan {
             write_plan(&tx, epoch, plan, &self.current)?;
         }
-        // The plan the records are checked against: the one activated, or
-        // the active one.
-        let active;
-        let checked = match publication.plan {
-            Some(plan) => Some(plan),
-            None if publication.records.is_empty() => None,
-            None => {
-                active = self
-                    .current
-                    .plan(epoch - 1, || load_plan(&tx, epoch - 1, &names(&tx)?))?;
-                Some(active.plan())
-            }
-        };
-        write_records(&tx, epoch, publication, checked)?;
+        if !publication.records.is_empty() {
+            // Checked against the plan after the epoch: the one activated,
+            // or the active one, which the store keeps.
+            let active;
+            let plan = match publication.plan {
+                Some(plan) => plan,
+                None => {
+                    active = self
+                        .current
+                        .plan(epoch - 1, || load_plan(&tx, epoch - 1, &names(&tx)?))?;
+                    active.plan()
+                }
+            };
+            write_records(&tx, epoch, publication, plan)?;
+        }
         let altered = changes.streams();
         if !altered.is_empty() {
             let mut found = tx
@@ -1077,49 +1088,73 @@ fn load_history(
 }
 
 /// Ends the active plan rows `plan` lacks and adds the rows it has that the
-/// active plan lacks, at `epoch`. The publication's streams are added.
+/// active plan lacks, at `epoch`, then ends the records of the instances it
+/// removes. The publication's streams are added.
+///
+/// Set-based, because DuckDB has no index on the plan tables: an `UPDATE`
+/// per ended row scans its table each time, 1.26 ms a row on Eichler's
+/// 30,079 instances, about 38 s for all of them. Instead the ended rows'
+/// keys are appended to a temporary table and one `UPDATE ... FROM` per
+/// plan table ends them, 0.01 s for the same rows. Each ended row must be
+/// exactly one active row, so the count ended must be the count asked.
 fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan, current: &Current) -> Result<()> {
     let names = names(tx)?;
     let active = current.plan(epoch - 1, || load_plan(tx, epoch - 1, &names))?;
     let (ended, added) = plan_changes(&active, plan, &names)?;
-    let e = epoch as i64;
-    // Each ended row must be exactly one active row.
-    let one = |n: duckdb::Result<usize>, table: &str| match n.map_err(Error::backend)? {
-        1 => Ok(()),
-        _ => Err(plan_moved(table)),
+    let e = bigint(epoch)?;
+    tx.execute_batch(
+        "DELETE FROM ended_templates; DELETE FROM ended_instances; DELETE FROM ended_bindings;",
+    )
+    .map_err(Error::backend)?;
+    {
+        let mut keys = tx
+            .appender_to_catalog_and_db("ended_templates", "temp", "main")
+            .map_err(Error::backend)?;
+        for r in &ended.templates {
+            keys.append_row(params![r.id]).map_err(Error::backend)?;
+        }
+        keys.flush().map_err(Error::backend)?;
+        let mut keys = tx
+            .appender_to_catalog_and_db("ended_instances", "temp", "main")
+            .map_err(Error::backend)?;
+        for r in &ended.instances {
+            keys.append_row(params![r.template, r.key])
+                .map_err(Error::backend)?;
+        }
+        keys.flush().map_err(Error::backend)?;
+        let mut keys = tx
+            .appender_to_catalog_and_db("ended_bindings", "temp", "main")
+            .map_err(Error::backend)?;
+        for r in &ended.bindings {
+            keys.append_row(params![
+                r.template,
+                r.instance,
+                r.role,
+                names.id(&r.stream)?,
+                r.valid_from,
+                r.valid_to,
+                r.context
+            ])
+            .map_err(Error::backend)?;
+        }
+        keys.flush().map_err(Error::backend)?;
+    }
+    let end = |table: &str, expected: usize| -> Result<()> {
+        if expected == 0 {
+            return Ok(());
+        }
+        let n = tx
+            .execute(&sql::end_plan_rows(table, epoch), [])
+            .map_err(Error::backend)?;
+        if n == expected {
+            Ok(())
+        } else {
+            Err(plan_moved(table))
+        }
     };
-    let mut end = tx
-        .prepare("UPDATE templates SET until = ? WHERE id = ? AND until IS NULL")
-        .map_err(Error::backend)?;
-    for r in &ended.templates {
-        one(end.execute(params![e, r.id]), "templates")?;
-    }
-    let mut end = tx
-        .prepare("UPDATE instances SET until = ? WHERE template = ? AND key = ? AND until IS NULL")
-        .map_err(Error::backend)?;
-    for r in &ended.instances {
-        one(end.execute(params![e, r.template, r.key]), "instances")?;
-    }
-    let mut end = tx
-        .prepare(
-            "UPDATE bindings SET until = ? WHERE template = ? AND instance = ? AND role = ? \
-             AND stream = ? AND valid_from IS NOT DISTINCT FROM ? \
-             AND valid_to IS NOT DISTINCT FROM ? AND context = ? AND until IS NULL",
-        )
-        .map_err(Error::backend)?;
-    for r in &ended.bindings {
-        let n = end.execute(params![
-            e,
-            r.template,
-            r.instance,
-            r.role,
-            names.id(&r.stream)?,
-            r.valid_from,
-            r.valid_to,
-            r.context
-        ]);
-        one(n, "bindings")?;
-    }
+    end("templates", ended.templates.len())?;
+    end("instances", ended.instances.len())?;
+    end("bindings", ended.bindings.len())?;
     // Appended: a prepared insert per row costs a millisecond in DuckDB.
     let none: Option<i64> = None;
     let mut add = tx.appender("templates").map_err(Error::backend)?;
@@ -1164,16 +1199,23 @@ fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan, current: &Current) -> 
         .map_err(Error::backend)?;
     }
     add.flush().map_err(Error::backend)?;
+    tx.execute(&sql::end_removed_records(epoch), [])
+        .map_err(Error::backend)?;
     Ok(())
 }
 
 /// The records active at `epoch`.
 fn load_records(conn: &Connection, epoch: Epoch) -> Result<Records> {
+    records_where(conn, &active_at(epoch))
+}
+
+/// The records in the rows of `maintenance` that satisfy `filter`, which
+/// names the table `m`.
+fn records_where(conn: &Connection, filter: &str) -> Result<Records> {
     let mut statement = conn
         .prepare(&format!(
-            "SELECT template, instance, definition, reflects, error::VARCHAR FROM maintenance \
-             WHERE {}",
-            active_at(epoch)
+            "SELECT template, instance, definition, reflects, error::VARCHAR \
+             FROM maintenance m WHERE {filter}"
         ))
         .map_err(Error::backend)?;
     let mut found = statement.query([]).map_err(Error::backend)?;
@@ -1189,54 +1231,74 @@ fn load_records(conn: &Connection, epoch: Epoch) -> Result<Records> {
     Ok(records)
 }
 
+/// Replaces the rows of the temporary table `record_ids` with `ids`.
+fn fill_record_ids<'a>(
+    tx: &Connection,
+    ids: impl IntoIterator<Item = &'a InstanceId>,
+) -> Result<()> {
+    tx.execute_batch("DELETE FROM record_ids")
+        .map_err(Error::backend)?;
+    let mut keys = tx
+        .appender_to_catalog_and_db("record_ids", "temp", "main")
+        .map_err(Error::backend)?;
+    for id in ids {
+        keys.append_row(params![id.template, id.key])
+            .map_err(Error::backend)?;
+    }
+    keys.flush().map_err(Error::backend)
+}
+
 /// Sets and clears the publication's records at `epoch`, checked against
-/// `checked`, the plan after it, which is given when the epoch activates a
-/// plan or changes records. Runs after the plan is written.
+/// `plan`, the plan after it. Runs after the plan is written, so the
+/// records of the instances it removed are already ended.
+///
+/// Set-based, like [`write_plan`]: the changed ids go to a temporary table,
+/// one query reads the records they hold now, one `UPDATE ... FROM` ends
+/// those that change, and the new rows are appended. No other record is
+/// read.
 fn write_records(
     tx: &Connection,
     epoch: Epoch,
     publication: &Publication,
-    checked: Option<&Plan>,
+    plan: &Plan,
 ) -> Result<()> {
+    let changes = publication.records;
+    check_records(epoch, plan, changes)?;
     let e = bigint(epoch)?;
-    if let Some(after) = checked {
-        let before = load_records(tx, epoch - 1)?;
-        let changes = check_records(epoch, after, &before, publication.records)?;
-        let mut end = tx
-            .prepare(
-                "UPDATE maintenance SET until = ? WHERE template = ? AND instance = ? \
-                 AND until IS NULL",
-            )
+    fill_record_ids(tx, changes.keys())?;
+    let before = records_where(tx, sql::CURRENT_RECORDS_OF_IDS)?;
+    let changes = altering(&before, changes);
+    let ending: Vec<&InstanceId> = changes
+        .keys()
+        .filter(|id| before.contains_key(*id))
+        .collect();
+    if !ending.is_empty() {
+        fill_record_ids(tx, ending.iter().copied())?;
+        let n = tx
+            .execute(&sql::end_records(epoch), [])
             .map_err(Error::backend)?;
-        for id in changes.keys().filter(|id| before.contains_key(*id)) {
-            match end
-                .execute(params![e, id.template, id.key])
-                .map_err(Error::backend)?
-            {
-                1 => {}
-                _ => return Err(plan_moved("maintenance")),
-            }
+        if n != ending.len() {
+            return Err(plan_moved("maintenance"));
         }
-        let none: Option<i64> = None;
-        let mut add = tx.appender("maintenance").map_err(Error::backend)?;
-        for (id, record) in changes
-            .iter()
-            .filter_map(|(id, change)| Some((id, change.as_ref()?)))
-        {
-            add.append_row(params![
-                id.template,
-                id.key,
-                record.definition,
-                bigint(record.reflects)?,
-                record.error.as_ref().map(|e| e.to_text()),
-                e,
-                none
-            ])
-            .map_err(Error::backend)?;
-        }
-        add.flush().map_err(Error::backend)?;
     }
-    Ok(())
+    let none: Option<i64> = None;
+    let mut add = tx.appender("maintenance").map_err(Error::backend)?;
+    for (id, record) in changes
+        .iter()
+        .filter_map(|(id, change)| Some((id, change.as_ref()?)))
+    {
+        add.append_row(params![
+            id.template,
+            id.key,
+            record.definition,
+            bigint(record.reflects)?,
+            record.error.as_ref().map(|e| e.to_text()),
+            e,
+            none
+        ])
+        .map_err(Error::backend)?;
+    }
+    add.flush().map_err(Error::backend)
 }
 
 /// Adds `streams`, refusing an id or name already taken.

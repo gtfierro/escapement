@@ -283,6 +283,54 @@ pub fn runs_predicate(runs: &[(StreamId, Interval)], prefix: &str) -> String {
     )
 }
 
+/// Ends, at `epoch`, the active rows of the plan table `table` whose keys
+/// the temporary table `ended_<table>` holds: a template's id, an
+/// instance's template and key, or every column of a binding. Each key is
+/// at most one active row, so the count ended is the count of keys when
+/// the tables hold the plan they were read as holding.
+pub fn end_plan_rows(table: &str, epoch: Epoch) -> String {
+    let on = match table {
+        "templates" => "t.id = k.id",
+        "instances" => "t.template = k.template AND t.key = k.key",
+        "bindings" => {
+            "t.template = k.template AND t.instance = k.instance AND t.role = k.role \
+             AND t.stream = k.stream AND t.valid_from IS NOT DISTINCT FROM k.valid_from \
+             AND t.valid_to IS NOT DISTINCT FROM k.valid_to AND t.context = k.context"
+        }
+        _ => unreachable!("{table} is not a plan table"),
+    };
+    format!(
+        "UPDATE {table} AS t SET until = {epoch} FROM ended_{table} k \
+         WHERE {on} AND t.until IS NULL"
+    )
+}
+
+/// Ends, at `epoch`, the active records of instances that no active
+/// instance row has. Run in an epoch that activates a plan, once its rows
+/// are written: those are the instances the plan removes, and their records
+/// end with them.
+pub fn end_removed_records(epoch: Epoch) -> String {
+    format!(
+        "UPDATE maintenance SET until = {epoch} WHERE until IS NULL AND NOT EXISTS ( \
+           SELECT 1 FROM instances i WHERE i.template = maintenance.template \
+             AND i.key = maintenance.instance AND i.until IS NULL)"
+    )
+}
+
+/// Selects, from `maintenance m`, the active records of the instances the
+/// temporary table `record_ids` holds.
+pub const CURRENT_RECORDS_OF_IDS: &str = "m.until IS NULL AND EXISTS (SELECT 1 FROM record_ids k \
+       WHERE k.template = m.template AND k.instance = m.instance)";
+
+/// Ends, at `epoch`, the active records of the instances the temporary
+/// table `record_ids` holds.
+pub fn end_records(epoch: Epoch) -> String {
+    format!(
+        "UPDATE maintenance AS m SET until = {epoch} FROM record_ids k \
+         WHERE m.template = k.template AND m.instance = k.instance AND m.until IS NULL"
+    )
+}
+
 /// Inserts the epoch's new versions, from the temporary table `began`.
 pub fn insert_began(epoch: Epoch) -> String {
     format!("INSERT INTO readings SELECT stream, event_time, value, text, {epoch} FROM began")

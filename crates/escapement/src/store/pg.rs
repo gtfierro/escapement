@@ -6,9 +6,10 @@ use crate::plan::{Active, InstanceId, Plan};
 use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
-    Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo,
-    StreamKind, Value, Values, check_plan_read, check_plan_versions, check_prune, check_publish,
-    check_read, check_records, check_span, check_through, check_versions,
+    Publication, Record, Records, Request, RequestId, Result, Sequence, Store, StreamId,
+    StreamInfo, StreamKind, Value, Values, altering, check_plan_read, check_plan_versions,
+    check_prune, check_publish, check_read, check_records, check_span, check_through,
+    check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -20,7 +21,7 @@ use crate::store::{
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
-use postgres::types::Type;
+use postgres::types::{ToSql, Type};
 use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -273,7 +274,24 @@ impl PostgresStore {
             .batch_execute(
                 "CREATE TEMP TABLE keys (stream INTEGER, event_time BIGINT) ON COMMIT DELETE ROWS;
                  CREATE TEMP TABLE began (stream INTEGER, event_time BIGINT,
-                     value DOUBLE PRECISION, text TEXT) ON COMMIT DELETE ROWS;",
+                     value DOUBLE PRECISION, text TEXT) ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE ended_templates (id TEXT COLLATE \"C\") ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE ended_instances (template TEXT COLLATE \"C\",
+                     key TEXT COLLATE \"C\") ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE ended_bindings (template TEXT COLLATE \"C\",
+                     instance TEXT COLLATE \"C\", role TEXT COLLATE \"C\", stream INTEGER,
+                     valid_from BIGINT, valid_to BIGINT, context TEXT) ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE added_templates (id TEXT, definition TEXT, annotations TEXT)
+                     ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE added_instances (template TEXT, key TEXT, parameters TEXT,
+                     outputs TEXT, annotations TEXT) ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE added_bindings (template TEXT, instance TEXT, role TEXT,
+                     stream INTEGER, valid_from BIGINT, valid_to BIGINT, context TEXT)
+                     ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE record_ids (template TEXT COLLATE \"C\",
+                     instance TEXT COLLATE \"C\") ON COMMIT DELETE ROWS;
+                 CREATE TEMP TABLE added_records (template TEXT, instance TEXT,
+                     definition TEXT, reflects BIGINT, error TEXT) ON COMMIT DELETE ROWS;",
             )
             .map_err(Error::backend)?;
         let mut logger = Client::connect(url, NoTls).map_err(Error::backend)?;
@@ -499,21 +517,22 @@ impl PostgresStore {
         if let Some(plan) = publication.plan {
             write_plan(&mut tx, epoch, plan, &self.current)?;
         }
-        // The plan the records are checked against: the one activated, or
-        // the active one.
-        let active;
-        let checked = match publication.plan {
-            Some(plan) => Some(plan),
-            None if publication.records.is_empty() => None,
-            None => {
-                active = self.current.plan(epoch - 1, || {
-                    let names = names(&mut tx)?;
-                    load_plan(&mut tx, epoch - 1, &names)
-                })?;
-                Some(active.plan())
-            }
-        };
-        write_records(&mut tx, epoch, publication, checked)?;
+        if !publication.records.is_empty() {
+            // Checked against the plan after the epoch: the one activated,
+            // or the active one, which the store keeps.
+            let active;
+            let plan = match publication.plan {
+                Some(plan) => plan,
+                None => {
+                    active = self.current.plan(epoch - 1, || {
+                        let names = names(&mut tx)?;
+                        load_plan(&mut tx, epoch - 1, &names)
+                    })?;
+                    active.plan()
+                }
+            };
+            write_records(&mut tx, epoch, publication, plan)?;
+        }
         let altered: Vec<i32> = changes.streams().iter().map(|s| s.0 as i32).collect();
         if !altered.is_empty() {
             let present: BTreeSet<i32> = tx
@@ -725,7 +744,15 @@ fn load_history(
 }
 
 /// Ends the active plan rows `plan` lacks and adds the rows it has that the
-/// active plan lacks, at `epoch`. The publication's streams are added.
+/// active plan lacks, at `epoch`, then ends the records of the instances it
+/// removes. The publication's streams are added.
+///
+/// Set-based: the plan tables have no index, so an `UPDATE` per ended row
+/// is a sequential scan each time, and an `INSERT` per added row a round
+/// trip. The ended rows' keys and the added rows are copied into temporary
+/// tables in one `COPY` each; one `UPDATE ... FROM` per plan table ends the
+/// rows, and one `INSERT ... SELECT` adds them. Each ended row must be
+/// exactly one active row, so the count ended must be the count asked.
 fn write_plan(
     tx: &mut Transaction<'_>,
     epoch: Epoch,
@@ -735,117 +762,185 @@ fn write_plan(
     let names = names(tx)?;
     let active = current.plan(epoch - 1, || load_plan(tx, epoch - 1, &names))?;
     let (ended, added) = plan_changes(&active, plan, &names)?;
-    let e = epoch as i64;
-    // Each ended row must be exactly one active row.
-    let one = |n: std::result::Result<u64, postgres::Error>, table: &str| match n
-        .map_err(Error::backend)?
-    {
-        1 => Ok(()),
-        _ => Err(plan_moved(table)),
-    };
-    let end = tx
-        .prepare("UPDATE templates SET until = $1 WHERE id = $2 AND until IS NULL")
-        .map_err(Error::backend)?;
-    for r in &ended.templates {
-        one(tx.execute(&end, &[&e, &r.id]), "templates")?;
-    }
-    let end = tx
-        .prepare(
-            "UPDATE instances SET until = $1 WHERE template = $2 AND key = $3 AND until IS NULL",
-        )
-        .map_err(Error::backend)?;
-    for r in &ended.instances {
-        one(tx.execute(&end, &[&e, &r.template, &r.key]), "instances")?;
-    }
-    let end = tx
-        .prepare(
-            "UPDATE bindings SET until = $1 WHERE template = $2 AND instance = $3 AND role = $4 \
-             AND stream = $5 AND valid_from IS NOT DISTINCT FROM $6 \
-             AND valid_to IS NOT DISTINCT FROM $7 AND context = $8 AND until IS NULL",
-        )
-        .map_err(Error::backend)?;
-    for r in &ended.bindings {
-        let stream = names.id(&r.stream)?;
-        let n = tx.execute(
-            &end,
-            &[
-                &e,
-                &r.template,
+    let e = bigint(epoch)?;
+    // Every scratch table starts empty: they are emptied at each commit.
+    copy_rows(
+        tx,
+        "ended_templates",
+        &[Type::TEXT],
+        ended
+            .templates
+            .iter()
+            .map(|r| vec![&r.id as &(dyn ToSql + Sync)]),
+    )?;
+    copy_rows(
+        tx,
+        "ended_instances",
+        &[Type::TEXT, Type::TEXT],
+        ended
+            .instances
+            .iter()
+            .map(|r| vec![&r.template as &(dyn ToSql + Sync), &r.key]),
+    )?;
+    let ended_streams = ended
+        .bindings
+        .iter()
+        .map(|r| names.id(&r.stream))
+        .collect::<Result<Vec<i32>>>()?;
+    copy_rows(
+        tx,
+        "ended_bindings",
+        &BINDING_TYPES,
+        ended.bindings.iter().zip(&ended_streams).map(|(r, s)| {
+            vec![
+                &r.template as &(dyn ToSql + Sync),
                 &r.instance,
                 &r.role,
-                &stream,
+                s,
                 &r.valid_from,
                 &r.valid_to,
                 &r.context,
-            ],
-        );
-        one(n, "bindings")?;
+            ]
+        }),
+    )?;
+    for (table, expected) in [
+        ("templates", ended.templates.len()),
+        ("instances", ended.instances.len()),
+        ("bindings", ended.bindings.len()),
+    ] {
+        if expected == 0 {
+            continue;
+        }
+        let n = tx
+            .execute(&sql::end_plan_rows(table, epoch), &[])
+            .map_err(Error::backend)?;
+        if n != expected as u64 {
+            return Err(plan_moved(table));
+        }
     }
-    let add = tx
-        .prepare(
-            "INSERT INTO templates VALUES ($1, CAST($2::text AS json), CAST($3::text AS json), \
-             $4, NULL)",
-        )
-        .map_err(Error::backend)?;
-    for r in &added.templates {
-        tx.execute(
-            &add,
-            &[&r.id, &r.definition.as_str(), &r.annotations.as_str(), &e],
-        )
-        .map_err(Error::backend)?;
-    }
-    let add = tx
-        .prepare(
-            "INSERT INTO instances VALUES ($1, $2, CAST($3::text AS json), \
-             CAST($4::text AS json), CAST($5::text AS json), $6, NULL)",
-        )
-        .map_err(Error::backend)?;
-    for r in &added.instances {
-        let outputs = names.outputs_json(&r.outputs)?;
-        tx.execute(
-            &add,
-            &[
-                &r.template,
-                &r.key,
-                &r.parameters.as_str(),
-                &outputs,
-                &r.annotations.as_str(),
-                &e,
-            ],
-        )
-        .map_err(Error::backend)?;
-    }
-    let add = tx
-        .prepare("INSERT INTO bindings VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)")
-        .map_err(Error::backend)?;
-    for r in &added.bindings {
-        let stream = names.id(&r.stream)?;
-        tx.execute(
-            &add,
-            &[
-                &r.template,
+    let templates: Vec<[&str; 3]> = added
+        .templates
+        .iter()
+        .map(|r| [r.id.as_str(), r.definition.as_str(), r.annotations.as_str()])
+        .collect();
+    copy_rows(
+        tx,
+        "added_templates",
+        &[Type::TEXT, Type::TEXT, Type::TEXT],
+        templates
+            .iter()
+            .map(|row| row.iter().map(|c| c as &(dyn ToSql + Sync)).collect()),
+    )?;
+    let outputs = added
+        .instances
+        .iter()
+        .map(|r| names.outputs_json(&r.outputs))
+        .collect::<Result<Vec<String>>>()?;
+    let instances: Vec<[&str; 5]> = added
+        .instances
+        .iter()
+        .zip(&outputs)
+        .map(|(r, o)| {
+            [
+                r.template.as_str(),
+                r.key.as_str(),
+                r.parameters.as_str(),
+                o.as_str(),
+                r.annotations.as_str(),
+            ]
+        })
+        .collect();
+    copy_rows(
+        tx,
+        "added_instances",
+        &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+        instances
+            .iter()
+            .map(|row| row.iter().map(|c| c as &(dyn ToSql + Sync)).collect()),
+    )?;
+    let added_streams = added
+        .bindings
+        .iter()
+        .map(|r| names.id(&r.stream))
+        .collect::<Result<Vec<i32>>>()?;
+    copy_rows(
+        tx,
+        "added_bindings",
+        &BINDING_TYPES,
+        added.bindings.iter().zip(&added_streams).map(|(r, s)| {
+            vec![
+                &r.template as &(dyn ToSql + Sync),
                 &r.instance,
                 &r.role,
-                &stream,
+                s,
                 &r.valid_from,
                 &r.valid_to,
                 &r.context,
-                &e,
-            ],
-        )
-        .map_err(Error::backend)?;
+            ]
+        }),
+    )?;
+    tx.batch_execute(&format!(
+        "INSERT INTO templates SELECT id, definition::json, annotations::json, {e}, NULL \
+           FROM added_templates; \
+         INSERT INTO instances SELECT template, key, parameters::json, outputs::json, \
+           annotations::json, {e}, NULL FROM added_instances; \
+         INSERT INTO bindings SELECT template, instance, role, stream, valid_from, valid_to, \
+           context, {e}, NULL FROM added_bindings; \
+         {}",
+        sql::end_removed_records(epoch)
+    ))
+    .map_err(Error::backend)?;
+    Ok(())
+}
+
+/// The column types of a binding row: template, instance, role, stream,
+/// valid_from, valid_to, context.
+const BINDING_TYPES: [Type; 7] = [
+    Type::TEXT,
+    Type::TEXT,
+    Type::TEXT,
+    Type::INT4,
+    Type::INT8,
+    Type::INT8,
+    Type::TEXT,
+];
+
+/// Copies `rows`, each of `types`, into the temporary table `table` in one
+/// `COPY`. Nothing is sent for no rows.
+fn copy_rows<'a>(
+    tx: &mut Transaction<'_>,
+    table: &str,
+    types: &[Type],
+    rows: impl IntoIterator<Item = Vec<&'a (dyn ToSql + Sync)>>,
+) -> Result<()> {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return Ok(());
     }
+    let writer = tx
+        .copy_in(&format!("COPY {table} FROM STDIN BINARY"))
+        .map_err(Error::backend)?;
+    let mut writer = BinaryCopyInWriter::new(writer, types);
+    for row in rows {
+        writer.write(&row).map_err(Error::backend)?;
+    }
+    writer.finish().map_err(Error::backend)?;
     Ok(())
 }
 
 /// The records active at `epoch`.
 fn load_records(client: &mut impl GenericClient, epoch: Epoch) -> Result<Records> {
+    records_where(client, &active_at(epoch))
+}
+
+/// The records in the rows of `maintenance` that satisfy `filter`, which
+/// names the table `m`.
+fn records_where(client: &mut impl GenericClient, filter: &str) -> Result<Records> {
     let rows = client
         .query(
             &format!(
-                "SELECT template, instance, definition, reflects, error::text FROM maintenance \
-                 WHERE {}",
-                active_at(epoch)
+                "SELECT template, instance, definition, reflects, error::text \
+                 FROM maintenance m WHERE {filter}"
             ),
             &[],
         )
@@ -860,57 +955,90 @@ fn load_records(client: &mut impl GenericClient, epoch: Epoch) -> Result<Records
         .collect()
 }
 
+/// Replaces the rows of the temporary table `record_ids` with `ids`.
+fn fill_record_ids<'a>(
+    tx: &mut Transaction<'_>,
+    ids: impl IntoIterator<Item = &'a InstanceId>,
+) -> Result<()> {
+    tx.batch_execute("DELETE FROM record_ids")
+        .map_err(Error::backend)?;
+    copy_rows(
+        tx,
+        "record_ids",
+        &[Type::TEXT, Type::TEXT],
+        ids.into_iter()
+            .map(|id| vec![&id.template as &(dyn ToSql + Sync), &id.key]),
+    )
+}
+
 /// Sets and clears the publication's records at `epoch`, checked against
-/// `checked`, the plan after it, which is given when the epoch activates a
-/// plan or changes records. Runs after the plan is written.
+/// `plan`, the plan after it. Runs after the plan is written, so the
+/// records of the instances it removed are already ended.
+///
+/// Set-based, like [`write_plan`]: the changed ids are copied to a
+/// temporary table, one query reads the records they hold now, one
+/// `UPDATE ... FROM` ends those that change, and one `COPY` adds the new
+/// rows. No other record is read.
 fn write_records(
     tx: &mut Transaction<'_>,
     epoch: Epoch,
     publication: &Publication,
-    checked: Option<&Plan>,
+    plan: &Plan,
 ) -> Result<()> {
+    let changes = publication.records;
+    check_records(epoch, plan, changes)?;
     let e = bigint(epoch)?;
-    if let Some(after) = checked {
-        let before = load_records(tx, epoch - 1)?;
-        let changes = check_records(epoch, after, &before, publication.records)?;
-        let end = tx
-            .prepare(
-                "UPDATE maintenance SET until = $1 WHERE template = $2 AND instance = $3 \
-                 AND until IS NULL",
-            )
+    fill_record_ids(tx, changes.keys())?;
+    let before = records_where(tx, sql::CURRENT_RECORDS_OF_IDS)?;
+    let changes = altering(&before, changes);
+    let ending: Vec<&InstanceId> = changes
+        .keys()
+        .filter(|id| before.contains_key(*id))
+        .collect();
+    if !ending.is_empty() {
+        fill_record_ids(tx, ending.iter().copied())?;
+        let n = tx
+            .execute(&sql::end_records(epoch), &[])
             .map_err(Error::backend)?;
-        for id in changes.keys().filter(|id| before.contains_key(*id)) {
-            match tx
-                .execute(&end, &[&e, &id.template, &id.key])
-                .map_err(Error::backend)?
-            {
-                1 => {}
-                _ => return Err(plan_moved("maintenance")),
-            }
+        if n != ending.len() as u64 {
+            return Err(plan_moved("maintenance"));
         }
-        let add = tx
-            .prepare(
-                "INSERT INTO maintenance VALUES ($1, $2, $3, $4, CAST($5::text AS json), $6, NULL)",
-            )
-            .map_err(Error::backend)?;
-        for (id, record) in changes
-            .iter()
-            .filter_map(|(id, change)| Some((id, change.as_ref()?)))
-        {
-            let error = record.error.as_ref().map(|e| e.to_text());
-            tx.execute(
-                &add,
-                &[
-                    &id.template,
-                    &id.key,
-                    &record.definition,
-                    &bigint(record.reflects)?,
-                    &error,
-                    &e,
-                ],
-            )
-            .map_err(Error::backend)?;
-        }
+    }
+    let set: Vec<(&InstanceId, &Record, i64, Option<String>)> = changes
+        .iter()
+        .filter_map(|(id, change)| Some((id, change.as_ref()?)))
+        .map(|(id, r)| {
+            Ok((
+                id,
+                r,
+                bigint(r.reflects)?,
+                r.error.as_ref().map(|e| e.to_text()),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    copy_rows(
+        tx,
+        "added_records",
+        &[Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT],
+        set.iter().map(|(id, r, reflects, error)| {
+            vec![
+                &id.template as &(dyn ToSql + Sync),
+                &id.key,
+                &r.definition,
+                reflects,
+                error,
+            ]
+        }),
+    )?;
+    if !set.is_empty() {
+        tx.execute(
+            &format!(
+                "INSERT INTO maintenance SELECT template, instance, definition, reflects, \
+                 error::json, {e}, NULL FROM added_records"
+            ),
+            &[],
+        )
+        .map_err(Error::backend)?;
     }
     Ok(())
 }

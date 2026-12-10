@@ -36,7 +36,7 @@ pub use log::{
     check_append, check_through, epoch_of, plan_from_text, plan_json,
 };
 pub use maintenance::{
-    Record, RecordChanges, RecordError, Records, check_records, intervals_from_json,
+    Record, RecordChanges, RecordError, Records, altering, check_records, intervals_from_json,
     intervals_from_text, intervals_json, intervals_text,
 };
 pub use store::{
