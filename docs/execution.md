@@ -91,6 +91,17 @@ budget. Overlapping read intervals are merged so each reading is fetched from
 storage once; each run travels to a Python worker as Arrow IPC tables
 (`windows`, `inputs`, `rows`, `stored`).
 
+When several instances of one template each have a single run, their runs
+travel together: one message carries the runs of many instances, up to the
+row budget, and an epoch sends at least one message for each worker so that
+none sits idle. The worker still evaluates each instance on its own, and
+each instance takes its own answer from the reply. An instance keeps only a
+successful answer from a shared message. If its function raised, or the
+whole message failed (the worker crashed, or the message ran past its time
+allowance), the instance runs again alone, so its record is exactly what it
+would have been had it never shared a message. A crash or a timeout delays
+the other instances of its message by one try.
+
 The worker calls the function once per window and returns rows tagged by
 port. Every returned row is checked:
 - declared port, and every declared port present;
@@ -195,8 +206,11 @@ that would put them at different depths:
   (1,024 stream-hours by default) so that what it holds in memory stays
   bounded. An instance that reads more than that, reads its own output, or
   is computed whole reads alone, as before.
-- Instances build runs of their own dirty windows up to the row budget and
-  execute concurrently across the Rayon and Python worker pools.
+- Instances build runs of their own dirty windows up to the row budget. The
+  single runs of a group's instances are sent together, in messages of up
+  to the row budget, at least one for each Python worker; an instance with
+  more than one run sends them alone, one after another. Messages execute
+  concurrently across the Rayon and Python worker pools.
 - Tasks read only the published snapshot plus finished upstream changes and
   write only their own output streams—no locks, deterministic merge.
 

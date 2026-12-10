@@ -352,10 +352,138 @@ impl<'a> Dirty<'a> {
         })
     }
 
-    /// Brings the instance from its cut to the epoch being built.
-    pub fn bring(mut self) -> Result<Visited> {
-        let stopped = self.work.evaluate_dirty(self.whole, &self.dirty)?;
-        self.work.finish(stopped, self.dirty)
+    /// Brings the instance from its cut to the epoch being built, or, when
+    /// its dirty windows fit in one run, as far as that run, for the
+    /// scheduler to send in one message with others of its group.
+    pub fn start(self) -> Result<Started<'a>> {
+        let Self {
+            mut work,
+            whole,
+            dirty,
+        } = self;
+        let prepared = match work.prepare(whole, &dirty)? {
+            Ok(p) => p,
+            Err(stop) => return Ok(Started::Done(work.finish(Err(stop), dirty)?)),
+        };
+        let Some(start) = next(&prepared.exists, &prepared.pending, 0) else {
+            let stopped = work.conclude(None)?;
+            return Ok(Started::Done(work.finish(stopped, dirty)?));
+        };
+        let (end, input) = work.take(&prepared.exists, start, &prepared.rows);
+        let windows = work.windows(&prepared.exists[start..end], &prepared.pending);
+        if next(&prepared.exists, &prepared.pending, end).is_none() {
+            let stored = work.stored(&windows)?;
+            return Ok(Started::Run(Pending {
+                work,
+                prepared,
+                end,
+                windows,
+                input,
+                stored,
+                dirty,
+            }));
+        }
+        // More than one run: the first, already taken, and then the rest,
+        // one after another, as `Work::runs` makes them.
+        let Prepared {
+            exists,
+            rows,
+            mut pending,
+        } = prepared;
+        let step = work.evaluate(windows, &input)?;
+        let mut raised = None;
+        let stopped = match work.absorb(&exists, end, step, &mut raised, &mut pending)? {
+            Some(stop) => Err(stop),
+            None => work.runs_from(&exists, &rows, end, &mut pending, raised)?,
+        };
+        Ok(Started::Done(work.finish(stopped, dirty)?))
+    }
+}
+
+/// How far an instance got towards its runs.
+// Each lives only until its part's messages are answered.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Started<'a> {
+    /// Its turn is over.
+    Done(Visited),
+    /// It waits for its one run, which may share a message.
+    Run(Pending<'a>),
+}
+
+/// An instance waiting for its one run.
+pub(crate) struct Pending<'a> {
+    work: Work<'a>,
+    prepared: Prepared,
+    /// Where in `prepared.exists` the run's windows end.
+    end: usize,
+    windows: Vec<WindowRef>,
+    input: Vec<InputRow>,
+    /// For an instance that reads its own output, the stored rows the run
+    /// compares with.
+    stored: Vec<OutputRow>,
+    dirty: IntervalSet,
+}
+
+impl<'a> Pending<'a> {
+    /// The instance.
+    pub fn id(&self) -> &'a InstanceId {
+        self.work.id
+    }
+
+    /// Its template's context, which a message of its group shares.
+    pub fn context(&self) -> &'a Context {
+        self.work.context()
+    }
+
+    /// The run's windows.
+    pub fn windows(&self) -> &[WindowRef] {
+        &self.windows
+    }
+
+    /// The run's input rows.
+    pub fn input(&self) -> &[InputRow] {
+        &self.input
+    }
+
+    /// The run's stored rows.
+    pub fn stored(&self) -> &[OutputRow] {
+        &self.stored
+    }
+
+    /// The instance's turn, given what the message it was sent in answered
+    /// for it: its `Done` outcome and its output rows, or `None` when the
+    /// message gave no answer it can keep, and its run is then made alone,
+    /// with a crash or a timeout tried again once, as if it had never been
+    /// shared. An instance that reads its own output and carries a change
+    /// past the run's windows goes on alone.
+    pub fn finish(self, answer: Option<(&Outcome, Vec<OutputRow>)>) -> Result<Visited> {
+        let Self {
+            mut work,
+            prepared,
+            end,
+            windows,
+            input,
+            dirty,
+            ..
+        } = self;
+        let step = match answer {
+            Some((outcome, output)) => match work.answer(Some(outcome), output, input.len())? {
+                Some(step) => step,
+                None => work.evaluate(windows, &input)?,
+            },
+            None => work.evaluate(windows, &input)?,
+        };
+        let Prepared {
+            exists,
+            rows,
+            mut pending,
+        } = prepared;
+        let mut raised = None;
+        let stopped = match work.absorb(&exists, end, step, &mut raised, &mut pending)? {
+            Some(stop) => Err(stop),
+            None => work.runs_from(&exists, &rows, end, &mut pending, raised)?,
+        };
+        work.finish(stopped, dirty)
     }
 }
 

@@ -12,7 +12,7 @@ use crate::support::repair::{
     Write, changes, epoch, functions, prepared_plans, sources, with_parameter, without_work, writes,
 };
 use escapement::exec::reference::Reference;
-use escapement::exec::{Executor, Held, Pool, Source, Sourced};
+use escapement::exec::{Attempt, Executor, Held, Pool, Source, Sourced};
 use escapement::geometry::Window;
 use escapement::plan::{
     Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
@@ -263,4 +263,192 @@ fn a_timeout_is_recorded() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// An executor that counts the runs it evaluates.
+struct Counting<'a>(&'a Pool, std::sync::atomic::AtomicUsize);
+
+impl Executor for Counting<'_> {
+    fn evaluate(&self, run: &escapement::exec::Run) -> escapement::exec::Result<Attempt> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.evaluate(run)
+    }
+
+    fn parallelism(&self) -> usize {
+        self.0.parallelism()
+    }
+}
+
+/// Instances of one `summary` template, each reading `src:0` in buckets
+/// of 10, with their parameters.
+fn several(digest: &str, instances: &[(&str, &[(&str, Json)])]) -> Plan {
+    let (mut plan, first) = one(digest, &[]);
+    plan.instances.clear();
+    plan.bindings.clear();
+    for (key, parameters) in instances {
+        let id = InstanceId::new(&first.template, *key);
+        let mut instance = Instance {
+            outputs: [("p".to_string(), format!("out:{key}"))].into(),
+            ..Instance::default()
+        };
+        instance
+            .parameters
+            .insert("ports".into(), Json::from(vec!["p"]));
+        for (name, value) in parameters.iter() {
+            instance.parameters.insert((*name).into(), value.clone());
+        }
+        plan.instances.insert(id.clone(), instance);
+        plan.bindings.insert(Binding::new(id, "x", "src:0"));
+    }
+    plan
+}
+
+/// `plan` activated with [`some_readings`] through a pool of `workers`
+/// workers, with runs of 500 ms and a row budget that holds every
+/// instance's run: what was built, the records published, the outputs,
+/// and how many runs the pool evaluated.
+fn through(
+    workers: usize,
+    plan: &Plan,
+) -> (
+    Built,
+    escapement::series::Records,
+    Vec<crate::support::repair::Series>,
+    usize,
+) {
+    let (_dir, pool, digest) = pool(|s| {
+        s.workers = workers;
+        s.run_allowance = Duration::from_millis(500);
+        s.window_allowance = Duration::from_millis(1);
+    });
+    let plan = at_digest(plan.clone(), &digest);
+    let settings = Settings {
+        threads: 2,
+        row_budget: 1000,
+        ..Settings::default()
+    };
+    let store = MemoryStore::new();
+    sources(&store);
+    let counting = Counting(&pool, Default::default());
+    let e = Epoch::new(changes(&store, &some_readings())).activating(&plan);
+    let (built, n) = epoch(&store, &counting, &settings, e).unwrap();
+    let outputs = plan
+        .instances
+        .values()
+        .map(|i| crate::support::repair::stored(&store, n, &i.outputs["p"]))
+        .collect();
+    // A traceback names the pool's temporary directories, which differ
+    // from pool to pool.
+    let unplaced = |record: &mut escapement::series::Record| {
+        if let Some(RecordError::Failed { message, .. }) = &mut record.error {
+            *message = message
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("File \""))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    };
+    let mut built = built;
+    built.records.values_mut().flatten().for_each(unplaced);
+    let mut records = store.maintenance(n).unwrap();
+    records.values_mut().for_each(unplaced);
+    (built, records, outputs, counting.1.into_inner())
+}
+
+/// What `key`'s report and record say: its status, runs, and the kind of
+/// its failure.
+fn said(built: &Built, records: &escapement::series::Records, key: &str) -> (Status, u64, String) {
+    let id = InstanceId::new("t", key);
+    let report = &built.report.instances[&id];
+    let kind = match records.get(&id).and_then(|r| r.error.as_ref()) {
+        Some(RecordError::Failed { kind, .. }) => kind.clone(),
+        None => String::new(),
+        other => panic!("{key}: {other:?}"),
+    };
+    (report.status, report.runs, kind)
+}
+
+/// One worker message carries three instances, one of which raises. The
+/// well two keep their answers from the message; the raising one runs
+/// again alone. Every record, report and output is what five workers, one
+/// message for each instance, make.
+#[test]
+fn a_raise_in_a_shared_message() {
+    let anchors: Vec<i64> = (-80..160).collect();
+    let plan = several(
+        "",
+        &[
+            ("a", &[("raise_at", Json::from(anchors))]),
+            ("d", &[]),
+            ("e", &[]),
+        ],
+    );
+    let (built, records, outputs, runs) = through(1, &plan);
+    // The shared message, and a's run alone.
+    assert_eq!(runs, 2);
+    assert_eq!(
+        said(&built, &records, "a"),
+        (Status::Failed, 1, "raised".into())
+    );
+    for key in ["d", "e"] {
+        assert_eq!(
+            said(&built, &records, key),
+            (Status::Evaluated, 1, "".into())
+        );
+    }
+    let (alone, alone_records, alone_outputs, alone_runs) = through(5, &plan);
+    assert_eq!(alone_runs, 3);
+    assert_eq!(built, alone);
+    assert_eq!(records, alone_records);
+    assert_eq!(outputs, alone_outputs);
+    assert!(outputs[1..].iter().all(|o| !o.is_empty()));
+}
+
+/// One worker message carries five instances: one raises, one crashes its
+/// worker, one sleeps past its allowance, and two are well. The crash
+/// fails the whole message, so each instance runs again alone and comes
+/// to what it comes to alone: the raise once, the crash and the timeout
+/// after a second try, the well ones their output. Every record, report
+/// and output is what five workers, one message for each instance, make.
+#[test]
+fn a_raise_a_crash_and_a_timeout_in_a_shared_message() {
+    let anchors: Vec<i64> = (-80..160).collect();
+    let plan = several(
+        "",
+        &[
+            ("a", &[("raise_at", Json::from(anchors))]),
+            ("b", &[("exit", Json::from(true))]),
+            ("c", &[("sleep", Json::from(3))]),
+            ("d", &[]),
+            ("e", &[]),
+        ],
+    );
+    let (built, records, outputs, runs) = through(1, &plan);
+    // The shared message; then a's run, b's and c's two each, and d's and
+    // e's.
+    assert_eq!(runs, 8);
+    assert_eq!(
+        said(&built, &records, "a"),
+        (Status::Failed, 1, "raised".into())
+    );
+    assert_eq!(
+        said(&built, &records, "b"),
+        (Status::Failed, 2, "crashed".into())
+    );
+    assert_eq!(
+        said(&built, &records, "c"),
+        (Status::Failed, 2, "timed_out".into())
+    );
+    for key in ["d", "e"] {
+        assert_eq!(
+            said(&built, &records, key),
+            (Status::Evaluated, 1, "".into())
+        );
+    }
+    let (alone, alone_records, alone_outputs, alone_runs) = through(5, &plan);
+    assert_eq!(alone_runs, 7);
+    assert_eq!(built, alone);
+    assert_eq!(records, alone_records);
+    assert_eq!(outputs, alone_outputs);
+    assert!(outputs[3..].iter().all(|o| !o.is_empty()));
 }

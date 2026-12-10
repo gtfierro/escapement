@@ -203,6 +203,16 @@ pub trait Executor: Send + Sync {
     /// Evaluates `run` once: [`crate::exec::run`] converts a whole-run
     /// failure into per-instance [`Outcome::Failed`].
     fn evaluate(&self, run: &Run) -> Result<Attempt>;
+
+    /// How many runs it evaluates at once. The repair scheduler packs the
+    /// runs of many instances into at least this many runs, when there are
+    /// as many instances, so that none of its workers sits idle.
+    ///
+    /// Unbounded by default: an executor that does not say gets one run
+    /// for each instance, as it always has, never a run of several.
+    fn parallelism(&self) -> usize {
+        usize::MAX
+    }
 }
 
 type StreamRows = BTreeMap<String, BTreeMap<Time, Value>>;

@@ -10,7 +10,7 @@
 //! writes only the streams it owns, so merging them in any order gives the
 //! same epoch.
 //!
-//! A group's turn has three steps:
+//! A group's turn has four steps:
 //!
 //! ```text
 //!   begin     each instance, in parallel: held, kept, current, or its
@@ -19,18 +19,24 @@
 //!             Settings::read_span of stream time: one Store::range call for the
 //!             inputs and stored outputs of a part, one Store::edges call
 //!             for its Latest roles (prefetch::Prefetched)
-//!   bring     each dirty instance of the part, in parallel, reading from
-//!             memory what was read for it
+//!   start     each dirty instance of the part, in parallel, reading from
+//!             memory what was read for it, as far as its one run; one
+//!             with more runs than one makes them alone (Dirty::start)
+//!   send      the waiting runs, packed into messages of up to the row
+//!             budget, at least one for each run the executor makes at
+//!             once; each instance then takes its answer (Job::message)
 //! ```
 //!
-//! Grouping changes how many queries an epoch issues, never what it
-//! builds: an instance reads the same rows whether they come from its own
-//! query or the group's, and one whose reads cannot be told in advance (it
-//! reads its own output, or is computed whole, or reads too much) reads
-//! alone through the same store.
+//! Grouping changes how many queries and worker messages an epoch makes,
+//! never what it builds: an instance reads the same rows whether they come
+//! from its own query or the group's, one whose reads cannot be told in
+//! advance (it reads its own output, or is computed whole, or reads too
+//! much) reads alone through the same store, and one that does not get a
+//! `Done` answer from a shared message runs alone again.
 
+use crate::exec::{Attempt, Outcome, OutputRow, Run};
 use crate::plan::{Freshness, InstanceId};
-use crate::repair::instance::{self, Begun, Dirty, Shared, Visited};
+use crate::repair::instance::{self, Begun, Dirty, Pending, Shared, Started, Visited};
 use crate::repair::prefetch::{Prefetched, Wanted};
 use crate::repair::{Error, InstanceReport, Part, Result};
 use crate::series::{Changes, Record, RecordChanges};
@@ -260,13 +266,117 @@ impl Job<'_> {
             prefetched.clear();
             self.read(&prefetched, &part)?;
             part.extend(alone.take().into_iter().flatten());
-            let visited = part
+            let started = part
                 .into_par_iter()
-                .map(|d| Ok((d.id(), d.bring()?)))
+                .map(|d| Ok((d.id(), d.start()?)))
                 .collect::<Result<Vec<_>>>()?;
+            let mut visited = Vec::with_capacity(started.len());
+            let mut pending = Vec::new();
+            for (id, s) in started {
+                match s {
+                    Started::Done(v) => visited.push((id, v)),
+                    Started::Run(p) => pending.push(p),
+                }
+            }
+            visited.extend(self.send(pending)?);
             self.merge_all(visited)?;
         }
         Ok(())
+    }
+
+    /// Evaluates the runs of `pending`, packed in order into messages of up
+    /// to the row budget, and at least as many messages as the executor
+    /// evaluates at once when there are that many instances: each
+    /// instance's turn.
+    fn send<'p>(&self, pending: Vec<Pending<'p>>) -> Result<Vec<(&'p InstanceId, Visited)>> {
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let budget = self.shared.settings.row_budget;
+        let most = pending
+            .len()
+            .div_ceil(self.shared.executor.parallelism().max(1));
+        let mut messages: Vec<Vec<Pending>> = Vec::new();
+        let mut rows = 0usize;
+        for p in pending {
+            let n = p.input().len();
+            match messages.last_mut() {
+                Some(m) if m.len() < most && rows + n <= budget => {
+                    rows += n;
+                    m.push(p);
+                }
+                _ => {
+                    rows = n;
+                    messages.push(vec![p]);
+                }
+            }
+        }
+        let visited = messages
+            .into_par_iter()
+            .map(|m| self.message(m))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(visited.into_iter().flatten().collect())
+    }
+
+    /// Evaluates one message of the runs of `pending`, all of one template.
+    ///
+    /// An instance keeps only a `Done` outcome from a message it shares
+    /// with others. Any other answer, its own failure or the whole
+    /// message's, and its run is made again alone under the rules every run
+    /// alone follows: a crash or a timeout tried once more, a raise naming
+    /// its windows. Its record and report are then what they would have
+    /// been had it never shared a message, failure messages included, which
+    /// carry what the run printed. What sharing costs a failure is time:
+    /// the others of a message that crashes or times out run again alone,
+    /// after waiting for it.
+    fn message<'p>(&self, mut pending: Vec<Pending<'p>>) -> Result<Vec<(&'p InstanceId, Visited)>> {
+        if pending.len() == 1 {
+            let p = pending.pop().expect("one instance");
+            return Ok(vec![(p.id(), p.finish(None)?)]);
+        }
+        let run = Run {
+            context: pending[0].context(),
+            windows: pending.iter().flat_map(|p| p.windows()).cloned().collect(),
+            rows: pending.iter().flat_map(|p| p.input()).cloned().collect(),
+            stored: pending.iter().flat_map(|p| p.stored()).cloned().collect(),
+        };
+        let executor = self.shared.executor;
+        let attempt = (self.shared.clock).time(Part::Executor, || executor.evaluate(&run))?;
+        drop(run);
+        let (mut outcomes, mut outputs) = match attempt {
+            Attempt::Finished(result) => {
+                let mut outputs: BTreeMap<String, Vec<OutputRow>> = BTreeMap::new();
+                for row in result.outputs {
+                    outputs.entry(row.instance.clone()).or_default().push(row);
+                }
+                (result.instances, outputs)
+            }
+            Attempt::Failed(_) => (BTreeMap::new(), BTreeMap::new()),
+        };
+        let answered: Vec<_> = pending
+            .into_iter()
+            .map(|p| {
+                let key = &p.id().key;
+                let answer = match outcomes.remove(key) {
+                    Some(o @ Outcome::Done { .. }) => {
+                        Some((o, outputs.remove(key).unwrap_or_default()))
+                    }
+                    _ => None,
+                };
+                (p, answer)
+            })
+            .collect();
+        answered
+            .into_par_iter()
+            .map(|(p, answer)| {
+                let id = p.id();
+                let visited = match answer {
+                    Some((outcome, rows)) => p.finish(Some((&outcome, rows)))?,
+                    None => p.finish(None)?,
+                };
+                Ok((id, visited))
+            })
+            .collect()
     }
 
     /// Reads what the instances of `part`, every one sharing its reads,

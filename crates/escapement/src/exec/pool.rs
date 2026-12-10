@@ -387,6 +387,11 @@ impl Executor for Pool {
         self.give_back(worker, healthy);
         Ok(attempt)
     }
+
+    /// One run for each worker.
+    fn parallelism(&self) -> usize {
+        self.settings.workers
+    }
 }
 
 fn append_log(attempt: &mut Attempt, log: &str) {

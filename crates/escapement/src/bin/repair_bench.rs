@@ -178,6 +178,10 @@ impl Executor for Calls<'_> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.evaluate(run)
     }
+
+    fn parallelism(&self) -> usize {
+        self.inner.parallelism()
+    }
 }
 
 /// One epoch's figures.

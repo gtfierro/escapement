@@ -61,6 +61,13 @@ impl Executor for Reference {
         };
         Ok(per_window(&prepared, f))
     }
+
+    /// One: it evaluates on the caller's thread, so runs are packed by the
+    /// row budget alone, and the tests that use it see runs of several
+    /// instances.
+    fn parallelism(&self) -> usize {
+        1
+    }
 }
 
 fn checked(prepared: &Prepared, t: Time, ports: &Ports) -> std::result::Result<(), String> {

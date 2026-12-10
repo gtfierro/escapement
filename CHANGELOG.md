@@ -28,6 +28,13 @@ release notes.
   covers; `0` reads every instance alone. DuckDB joins the requested
   intervals beyond 8 of them, rather than writing a predicate term for each
   of up to 64. Published results are unchanged.
+- Send the single runs of many instances of one template to a worker in one
+  message, at least one message for each worker. An instance keeps only a
+  successful answer from a shared message; one that raises, or whose
+  message crashes or times out, runs again alone, so records are unchanged.
+  `Executor` gains a `parallelism` method: the worker count for `Pool`, one
+  for the reference executor, and unbounded by default, which keeps one
+  instance to a run for executors that do not say.
 
 ## 0.4.5
 

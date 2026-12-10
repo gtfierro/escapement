@@ -60,6 +60,10 @@ impl Executor for Stopping<'_> {
         }
         self.shared.executors.refresh.evaluate(run)
     }
+
+    fn parallelism(&self) -> usize {
+        self.shared.executors.refresh.parallelism()
+    }
 }
 
 /// The asynchronous instances due for a refresh at `published`, most
