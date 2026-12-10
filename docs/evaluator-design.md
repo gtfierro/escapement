@@ -1119,6 +1119,84 @@ scripts and never ships. Writing it is part of 3b.
 - **`test_chunked_backfill_completes_across_epochs_and_live_writes` hangs about one run in 40 on a busy machine**, on the base commit as well. The activation epoch sticks in building and `close()` waits. 3c deletes the backfill path it tests.
 - **Activation wall time is 13.7 s** on Eichler after 3a, with publication 1.55 s; the rest is the driver still setting 30,079 records and running backfill admission, which 3c removes.
 
+## Found while building 3c
+
+What 3c does differently from the sections above, and why.
+
+- **Every source epoch is followed by a pass epoch**, even with no plan, since only a
+  commit moves `G`. Epoch numbers about double. The tank picture in section 3 starts
+  at `G = 2` with the late reading in epoch 3; with a pass epoch after every source
+  epoch, the pass that moved `G` to 2 is itself an epoch, so the unit test
+  (`the_tank_example_takes_one_pass`) has the late reading in epoch 4 and the pass in
+  epoch 5 with `G = 4`.
+- **`H` is the latest source epoch at or before `P`.** There is no budget yet (3e).
+- **Records are read once per pass, at `P`**, not kept by the evaluator between
+  passes, and filtered to the plan at `H`.
+- **Comparisons are cached by plan identity.** The cache keys on the `Arc` pair
+  (`then`, `now`) and drops entries a pass did not use. The stores cache only the
+  current plan as `Active`, so a pass whose `G` is under an older plan loads that plan
+  each time.
+- **The instance visit's `Current` fast path is gone.** It assumed a source change
+  was in the overlay; in a pass it is in the store, so the path marked dirty
+  instances current.
+- **A named failure re-evaluates the failed run's windows before the failed one**,
+  alone. Without that, the frontier and the kept windows depended on how the windows
+  were divided into runs (`runs_are_invisible` caught it). An unnamed failure keeps
+  nothing and sets the frontier to the start of what was dirty.
+- **A not-due failed record gets the live work before its frontier**: dirty since `G`
+  within `[START, frontier)`. A failure there moves the frontier to the earliest of
+  the new failure, the limit and the old frontier, and unions the error windows.
+- **Moving a frontier back can leave two definitions on the stale side.** When the
+  plan at `G` defines the instance differently from the record's `definition`, the
+  windows given up were computed by the newer definition and the rest by the older.
+  The record then names no definition (`""`), which claims nothing and is evaluated
+  whole when due. The maintenance law found this.
+- **The dirty rule for a record is two-sided**: the stale side from the record's cut,
+  and whole unless the record names the current definition; the built side from `G`
+  under the plan at `G`. Section 1 states the invariant; this is how a pass keeps it.
+- **An instance that reads its own output keeps nothing on failure** (frontier
+  `START`): its carry compares each window with the stored one before it, which a
+  frontier would leave at two cursors. Building it in slices is 3d's.
+- **Held records get frontier `START`.** Caps are 3d's.
+- **`Store::stream_kinds`** resolves names to ids and kinds in one call, for the read
+  rule. The stores' `Current` cache keeps the kind next to the id.
+- **The read rule hides a removed stream's history from `versions` and
+  `changed_since`** at a snapshot whose plan does not output it. A feed pulled after a
+  removal never carries the removed stream; the feed test compares the follower only
+  on streams readable where it pulled. `describe` still describes such a stream, with
+  no instance and no `behind`. Step 4's `until` fixes this properly.
+- **Retention stops at `G`**: the next pass reads what changed after it.
+- **Executor faults are the evaluator's.** `Status::evaluator_fault` reports them and
+  the driver keeps applying writes; `Status::fault` is the driver's alone. A drain
+  retries a paused pass at once.
+- **`status.building` describes the pass**, as epoch `P + 1`.
+- **`Engine::step`** (manual engines) publishes one source epoch and then runs passes
+  until `G` reaches it, returning the last epoch published.
+- **A pass's note carries the catalog revision** in effect at `P`, since a snapshot
+  reads its catalog from its epoch's note.
+- **No value check at commit.** The rebase item under "Found while building 3a and
+  3b" stays as it was: the commit checks that the cursor is still the pass's `G`,
+  passes run one at a time, and only the evaluator writes derived streams, so a value
+  replaced between `H` and the commit cannot happen today.
+- **`describe` has no `activating` reason yet** (section 2). Left for 3f.
+
+On the Eichler backup (layout-9 copy, `workers=2`, DuckDB `memory_limit` 32 GiB), the
+step 2 write sequence, medians of five live epochs:
+
+| cleaner inputs written | write to visible (source epoch) | write to `G` (pass) | step 2, write to visible |
+|---|---|---|---|
+| 0 (an unbound stream) | 0.034 s | 0.103 s | |
+| 1 | 0.095 s | 0.258 s | 0.20 s |
+| 20 | 0.120 s | 0.303 s | 0.27 s |
+| 300 | 0.119 s | 0.389 s | 0.33 s |
+
+Sources are visible in about 0.1 s at every size. Derived values reach `G` 0.03 to
+0.06 s later than step 2 made them visible: the pass is a second epoch, with its own
+wake, `changed_since`, record and plan reads and publication, about 0.07 s with
+nothing to evaluate. The derived readings and versions written are identical to step
+2's: 1,408 current readings and 1 ended version, and the same value sequence for every
+key.
+
 ## Decisions
 
 Reviewed with the user on December 10:

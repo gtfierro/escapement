@@ -12,7 +12,7 @@ This plan takes derived work out of the write and rests the engine on three idea
 |---|---|---|
 | 1. Remove the change feed, add backup | `scaling/step-1-feed-backup` | Done. Acquirium's side is PR #161 |
 | 2. Batch, in today's engine | `scaling/step-2-batch` | Done. 300 dirty cleaners: 0.19 s, from 2.85 s; fixed cost 0.14 s, from 0.48 s; 2 store queries and 2 worker messages, from 601 and 300. Outputs identical on Eichler |
-| 3. The evaluator | `scaling/step-3` | 3a and 3b done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9. 3c to 3g to do |
+| 3. The evaluator | `scaling/step-3` | 3a to 3c done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9; the evaluator's live passes, with sources visible in 0.12 s and derived values at `G` in 0.39 s for 300 cleaner inputs (step 2: 0.33 s), outputs identical on Eichler. 3d to 3g to do |
 | 4. Change log and sorted readings | | Not started |
 | 5. Build throughput | | Not started |
 
