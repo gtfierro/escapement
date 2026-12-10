@@ -140,6 +140,14 @@ impl Store for Faulty {
         self.check("changed")?;
         self.inner.changed(streams, after, through)
     }
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<std::collections::BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.check("changed_since")?;
+        self.inner.changed_since(after, through)
+    }
     fn versions(
         &self,
         through: Epoch,

@@ -239,6 +239,26 @@ pub trait Store: Send + Sync {
         through: Epoch,
     ) -> Result<Vec<IntervalSet>>;
 
+    /// Every stream that changed in `(after, through]`, each with how many
+    /// of its versions began or ended in those epochs (a version that did
+    /// both counts once) and a set of times that holds every key whose
+    /// value differs between epochs `after` and `through`.
+    ///
+    /// Unlike [`Store::changed`] it names no streams: it finds them, in one
+    /// query that stores answer from the `since` and `until` columns alone,
+    /// which follow the order rows were written in. A stream with at most
+    /// [`CHANGED_POINTS`] such versions gets the exact times of its touched
+    /// keys; a larger one gets at most that many intervals, the hulls of its
+    /// touched keys in equal buckets between the first and the last
+    /// ([`changed_buckets`]). Either way the set covers what
+    /// [`Store::changed`] returns for the stream. Source and derived
+    /// streams alike are returned.
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<BTreeMap<StreamId, (u64, IntervalSet)>>;
+
     /// Every version the snapshot at `through` can see, with keys in
     /// `interval`, ordered by `(stream, time, since)`. A version that ends
     /// after `through` is reported with no `until`. With `after`, only
@@ -505,6 +525,43 @@ pub fn changed_from_touched(times: impl IntoIterator<Item = Time>) -> IntervalSe
     } else {
         set
     }
+}
+
+/// The width of the buckets [`Store::changed_since`] groups a stream's
+/// touched keys into, given how many versions were touched and the first
+/// and last touched time: 1, for exact times, up to [`CHANGED_POINTS`]
+/// versions, and otherwise the narrowest width that splits `[first, last]`
+/// into at most [`CHANGED_POINTS`] buckets. Bucket `b` holds the times `t`
+/// with `(t - first) / width == b`.
+pub fn changed_width(versions: u64, first: Time, last: Time) -> i64 {
+    if versions <= CHANGED_POINTS as u64 {
+        return 1;
+    }
+    let span = last as i128 - first as i128 + 1;
+    let buckets = CHANGED_POINTS as i128;
+    ((span + buckets - 1) / buckets).max(1) as i64
+}
+
+/// [`Store::changed_since`]'s set for one stream, from the times of its
+/// touched versions, one time for each: each bucket's hull, the buckets as
+/// [`changed_width`] sets them. Every store answers with exactly this, so
+/// the reference store can be compared with them.
+pub fn changed_buckets(times: &[Time]) -> IntervalSet {
+    let (Some(&first), Some(&last)) = (times.iter().min(), times.iter().max()) else {
+        return IntervalSet::new();
+    };
+    let width = changed_width(times.len() as u64, first, last) as i128;
+    let mut hulls: BTreeMap<i128, (Time, Time)> = BTreeMap::new();
+    for &t in times {
+        let hull = hulls
+            .entry((t as i128 - first as i128) / width)
+            .or_insert((t, t));
+        *hull = (hull.0.min(t), hull.1.max(t));
+    }
+    hulls
+        .into_values()
+        .map(|(lo, hi)| Interval::new(lo, hi + 1))
+        .collect()
 }
 
 /// Refuses a plan that is not valid, or that does not fit the streams:

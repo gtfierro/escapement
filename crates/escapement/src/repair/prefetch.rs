@@ -295,6 +295,14 @@ impl Store for Prefetched<'_> {
         self.inner.changed(streams, after, through)
     }
 
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.inner.changed_since(after, through)
+    }
+
     fn versions(
         &self,
         through: Epoch,

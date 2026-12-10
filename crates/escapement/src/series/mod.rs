@@ -41,7 +41,8 @@ pub use maintenance::{
 };
 pub use store::{
     CHANGED_POINTS, Edge, End, LatestRequest, Publication, ReadingPages, Store, by_stream,
-    changed_from_touched, check_plan, check_plan_read, check_plan_versions, check_prune,
-    check_publish, check_read, check_span, check_versions, plan_streams,
+    changed_buckets, changed_from_touched, changed_width, check_plan, check_plan_read,
+    check_plan_versions, check_prune, check_publish, check_read, check_span, check_versions,
+    plan_streams,
 };
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};

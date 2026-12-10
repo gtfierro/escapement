@@ -220,6 +220,13 @@ impl Store for Compressed {
     fn changed(&self, streams: &[StreamId], after: Epoch, through: Epoch) -> R<Vec<IntervalSet>> {
         self.0.pg().changed(streams, after, through)
     }
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> R<std::collections::BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.0.pg().changed_since(after, through)
+    }
     fn versions(
         &self,
         through: Epoch,

@@ -27,8 +27,8 @@ use escapement::series::Error;
 use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::view::{self, View, apply_and_publish};
 use escapement::series::{
-    CHANGED_POINTS, Edge, End, LatestRequest, Publication, Store, changed_from_touched,
-    plan_streams,
+    CHANGED_POINTS, Edge, End, LatestRequest, Publication, Store, changed_buckets,
+    changed_from_touched, plan_streams,
 };
 use escapement::series::{Changes, Op};
 use escapement::series::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
@@ -65,6 +65,7 @@ macro_rules! store_contract {
             agrees_with_the_reference,
             equal_writes_make_no_version,
             changed_is_sound_and_tight,
+            changed_since_covers_changed,
             versions_rebuild_the_store,
             view_equals_the_next_epoch,
             publication_is_atomic,
@@ -1141,6 +1142,89 @@ pub fn changed_is_sound_and_tight(fresh: &Fresh) {
         assert!((0..1500).all(|k| got[0].contains(k * 3)));
         assert_eq!(got[0], changed_from_touched((0..1500).map(|k| k * 3)));
         assert_eq!(got[1], IntervalSet::from(Interval::point(5)));
+    }
+}
+
+/// `changed_since` finds every stream `changed` reports a change for and
+/// covers its answer, is exact for a stream with few touched versions, and
+/// agrees with the reference on every count and set. Many touched keys are
+/// grouped into at most `CHANGED_POINTS` intervals that still hold them.
+pub fn changed_since_covers_changed(fresh: &Fresh) {
+    check(
+        "changed_since_covers_changed",
+        fresh,
+        cases(),
+        history(1..8),
+        |fixture, history| {
+            let store = fixture.store();
+            let reference = MemoryStore::new();
+            publish_history(&[store, &reference], &history, 0)?;
+            let p = store.published().map_err(fail)?;
+            let streams: Vec<StreamId> = (0..PROBED).map(StreamId).collect();
+            for through in 0..=p {
+                for after in 0..=through {
+                    let got = store.changed_since(after, through).map_err(fail)?;
+                    prop_assert_eq!(
+                        &got,
+                        &reference.changed_since(after, through).map_err(fail)?,
+                        "changed_since({}, {})",
+                        after,
+                        through
+                    );
+                    let changed = store.changed(&streams, after, through).map_err(fail)?;
+                    for (stream, set) in streams.iter().zip(&changed) {
+                        let Some((versions, since)) = got.get(stream) else {
+                            prop_assert!(set.is_empty(), "{:?} is missing", stream);
+                            continue;
+                        };
+                        prop_assert!(*versions > 0);
+                        prop_assert!(set.subtract(since).is_empty(), "{:?}", stream);
+                        if *versions <= CHANGED_POINTS as u64 {
+                            prop_assert_eq!(since, set);
+                        }
+                    }
+                }
+            }
+            prop_assert!(
+                store.changed_since(p, p + 1).is_err(),
+                "{}",
+                "changes through an unpublished epoch were not refused"
+            );
+            Ok(())
+        },
+    );
+    // Many touched keys in one stream, far apart, and one at each end.
+    if let Some(fixture) = fresh() {
+        let store = fixture.store();
+        let mut ops: Vec<Op> = (0..1500)
+            .map(|k| Op::Put {
+                stream: StreamId(0),
+                time: k * 1_000_003 - 700_000_000,
+                value: Value::Number(k as f64),
+            })
+            .collect();
+        for time in [i64::MIN + 1, i64::MAX - 1] {
+            ops.push(Op::Put {
+                stream: StreamId(2),
+                time,
+                value: Value::Number(1.0),
+            });
+        }
+        apply_and_publish(store, &new_streams(0), &ops).expect("publish");
+        let got = store.changed_since(0, 1).expect("changed_since");
+        let (versions, set) = &got[&StreamId(0)];
+        assert_eq!(*versions, 1500);
+        assert!(set.len() <= CHANGED_POINTS);
+        assert!((0..1500).all(|k| set.contains(k * 1_000_003 - 700_000_000)));
+        let times: Vec<i64> = (0..1500).map(|k| k * 1_000_003 - 700_000_000).collect();
+        assert_eq!(set, &changed_buckets(&times));
+        assert_eq!(
+            got[&StreamId(2)].1,
+            [Interval::point(i64::MIN + 1), Interval::point(i64::MAX - 1)]
+                .into_iter()
+                .collect::<IntervalSet>()
+        );
+        assert_eq!(got.len(), 2);
     }
 }
 

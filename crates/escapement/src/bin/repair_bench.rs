@@ -424,6 +424,13 @@ impl Store for Counting<'_> {
     fn changed(&self, streams: &[StreamId], after: u64, through: u64) -> R<Vec<IntervalSet>> {
         self.count("changed", || self.inner.changed(streams, after, through))
     }
+    fn changed_since(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> R<std::collections::BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.count("changed_since", || self.inner.changed_since(after, through))
+    }
     fn versions(
         &self,
         through: u64,

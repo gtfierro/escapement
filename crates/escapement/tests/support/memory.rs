@@ -6,9 +6,9 @@ use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::{
     Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, Key, Module, PlanHistory,
     Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, Value, Values, altering, changed_from_touched, check_append, check_plan,
-    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
-    check_span, check_through, check_versions, epoch_of,
+    StreamId, StreamInfo, Value, Values, altering, changed_buckets, changed_from_touched,
+    check_append, check_plan, check_plan_read, check_plan_versions, check_prune, check_publish,
+    check_read, check_records, check_span, check_through, check_versions, epoch_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -265,6 +265,28 @@ impl Store for MemoryStore {
                         .map(|(k, _)| k.time),
                 )
             })
+            .collect())
+    }
+
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<BTreeMap<StreamId, (u64, IntervalSet)>> {
+        let inner = self.read();
+        check_span(after, through, inner.published, inner.retention)?;
+        let touched = |e: Epoch| after < e && e <= through;
+        let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
+        for (key, held) in &inner.versions {
+            for h in held {
+                if touched(h.since) || h.until.is_some_and(touched) {
+                    times.entry(key.stream).or_default().push(key.time);
+                }
+            }
+        }
+        Ok(times
+            .into_iter()
+            .map(|(stream, t)| (stream, (t.len() as u64, changed_buckets(&t))))
             .collect())
     }
 

@@ -6,9 +6,9 @@ use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, altering, check_plan_read, check_plan_versions,
-    check_prune, check_publish, check_read, check_records, check_span, check_through,
-    check_versions,
+    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_plan_read,
+    check_plan_versions, check_prune, check_publish, check_read, check_records, check_span,
+    check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -1627,6 +1627,65 @@ impl Store for DuckStore {
                     }
                 }
                 Ok(changed_sets(streams, times))
+            },
+        )
+    }
+
+    /// Two queries over the touched rows, which DuckDB finds by pruning row
+    /// groups on `since` and `until`: they follow the order rows were
+    /// written in. The first counts each stream's versions and bounds their
+    /// times; the second groups each stream's times into its buckets
+    /// ([`changed_width`], 1 wide for exact times) through the reader's
+    /// `requests` table, one row a stream: `lo` the first time and `lim`
+    /// the width.
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.read(
+            |p, r| check_span(after, through, p, r),
+            |conn| {
+                let touched = sql::touched("TRUE", after, through);
+                let summary = query_extents(
+                    conn,
+                    &format!(
+                        "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), \
+                           max(event_time) FROM ({touched}) x GROUP BY stream"
+                    ),
+                )?;
+                if summary.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                fill_requests(
+                    conn,
+                    summary.iter().enumerate().map(|(i, e)| {
+                        let width = changed_width(e.count, e.first, e.last);
+                        (i, e.stream.0, e.first, 0, width, false)
+                    }),
+                )?;
+                let mut statement = conn
+                    .prepare(&format!(
+                        "SELECT x.stream::UINTEGER, min(x.event_time), max(x.event_time) \
+                         FROM ({touched}) x JOIN requests q ON x.stream = q.stream \
+                         GROUP BY x.stream, (x.event_time::HUGEINT - q.lo) // q.lim"
+                    ))
+                    .map_err(Error::backend)?;
+                let mut out: BTreeMap<StreamId, (u64, IntervalSet)> = summary
+                    .iter()
+                    .map(|e| (e.stream, (e.count, IntervalSet::new())))
+                    .collect();
+                for b in statement.query_arrow([]).map_err(Error::backend)? {
+                    let stream = b.column(0).as_primitive::<UInt32Type>();
+                    let lo = b.column(1).as_primitive::<Int64Type>();
+                    let hi = b.column(2).as_primitive::<Int64Type>();
+                    for i in 0..b.num_rows() {
+                        if let Some((_, set)) = out.get_mut(&StreamId(stream.value(i))) {
+                            set.insert(Interval::new(lo.value(i), hi.value(i) + 1));
+                        }
+                    }
+                }
+                Ok(out)
             },
         )
     }

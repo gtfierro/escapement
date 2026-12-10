@@ -7,9 +7,9 @@ use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, Record, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, altering, check_plan_read, check_plan_versions,
-    check_prune, check_publish, check_read, check_records, check_span, check_through,
-    check_versions,
+    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_plan_read,
+    check_plan_versions, check_prune, check_publish, check_read, check_records, check_span,
+    check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -1406,6 +1406,65 @@ impl Store for PostgresStore {
             },
         )?;
         Ok(changed_sets(streams, times))
+    }
+
+    /// Two queries over the touched rows, found through the `since` and
+    /// `until` indexes: the first counts each stream's versions and bounds
+    /// their times, the second groups each stream's times into its buckets
+    /// ([`changed_width`], 1 wide for exact times), the streams' first
+    /// times and widths passed as arrays.
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.read(
+            |p, r| check_span(after, through, p, r),
+            |client| {
+                let touched = sql::touched("TRUE", after, through);
+                let summary = client
+                    .query(
+                        &format!(
+                            "SELECT stream, count(*), min(event_time), max(event_time) \
+                             FROM ({touched}) x GROUP BY stream"
+                        ),
+                        &[],
+                    )
+                    .map_err(Error::backend)?;
+                if summary.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                let mut out: BTreeMap<StreamId, (u64, IntervalSet)> = BTreeMap::new();
+                let (mut streams, mut firsts, mut widths) = (Vec::new(), Vec::new(), Vec::new());
+                for r in &summary {
+                    let (stream, count, first, last): (i32, i64, i64, i64) =
+                        (r.get(0), r.get(1), r.get(2), r.get(3));
+                    out.insert(StreamId(stream as u32), (count as u64, IntervalSet::new()));
+                    streams.push(stream);
+                    firsts.push(first);
+                    widths.push(changed_width(count as u64, first, last));
+                }
+                let buckets = client
+                    .query(
+                        &format!(
+                            "SELECT x.stream, min(x.event_time), max(x.event_time) \
+                             FROM ({touched}) x \
+                             JOIN unnest($1::int4[], $2::int8[], $3::int8[]) AS q(stream, lo, width) \
+                               ON x.stream = q.stream \
+                             GROUP BY x.stream, div(x.event_time::numeric - q.lo, q.width)"
+                        ),
+                        &[&streams, &firsts, &widths],
+                    )
+                    .map_err(Error::backend)?;
+                for r in &buckets {
+                    let (stream, lo, hi): (i32, i64, i64) = (r.get(0), r.get(1), r.get(2));
+                    if let Some((_, set)) = out.get_mut(&StreamId(stream as u32)) {
+                        set.insert(Interval::new(lo, hi + 1));
+                    }
+                }
+                Ok(out)
+            },
+        )
     }
 
     fn versions(
