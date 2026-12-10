@@ -15,7 +15,7 @@ pub enum Class {
     /// In both, with the same definition and different bindings.
     Rebound,
     /// In both, with the same definition and bindings. Its annotations or
-    /// its template's freshness or annotations may differ.
+    /// its template's annotations may differ.
     Unchanged,
     /// Only in the active plan.
     Removed,

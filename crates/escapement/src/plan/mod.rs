@@ -3,8 +3,8 @@
 //! A plan is the complete description of what the engine computes, in three
 //! relations:
 //!
-//! - a [`Template`] is one calculation: its function, window, roles, ports
-//!   and freshness;
+//! - a [`Template`] is one calculation: its function, window, roles and
+//!   ports;
 //! - an [`Instance`] applies a template to one group, with parameters, and
 //!   owns one stream per port;
 //! - a [`Binding`] feeds a stream to an instance in a role, over a span of
@@ -28,9 +28,7 @@ mod validate;
 pub use active::{Active, Groups, compare_active};
 pub use compare::{Class, Comparison, compare};
 pub use json::{Canonical, DecodeError};
-pub use model::{
-    Binding, Freshness, Function, Instance, InstanceId, Plan, Reads, RoleSpec, Template,
-};
+pub use model::{Binding, Function, Instance, InstanceId, Plan, Reads, RoleSpec, Template};
 pub use rows::{BindingRow, InstanceRow, Rows, TemplateRow};
 pub use validate::{Dag, Invalid};
 

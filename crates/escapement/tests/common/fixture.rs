@@ -7,7 +7,7 @@ use escapement::exec::reference::{PerWindow, Ports, Raise, Reference};
 use escapement::geometry::Time;
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
+    Binding, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
 };
 use escapement::series::Value;
 use escapement::{Engine, Executors, Range, Read, Receipt, RequestId, Row, Snapshot};
@@ -206,16 +206,9 @@ impl Builder {
                     .map(|(n, r)| (n.to_string(), r.clone()))
                     .collect(),
                 ports: ports.iter().map(|p| p.to_string()).collect(),
-                freshness: Freshness::Synchronous,
                 annotations: Json::Null,
             },
         );
-        self
-    }
-
-    /// Makes template `id` asynchronous.
-    pub fn asynchronous(mut self, id: &str) -> Self {
-        self.0.templates.get_mut(id).unwrap().freshness = Freshness::Asynchronous;
         self
     }
 

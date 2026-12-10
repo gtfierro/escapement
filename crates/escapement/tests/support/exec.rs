@@ -15,8 +15,7 @@ use escapement::geometry::{
     Anchors, Interval, Reach, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
 };
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, Reads, RoleSpec,
-    Template,
+    Binding, Function, Instance, InstanceId, Json, Object, Plan, Reads, RoleSpec, Template,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,7 +179,6 @@ fn template(kind: Kind, window: Window, mut roles: Vec<RoleSpec>, own: (Reach, b
         window,
         roles,
         ports,
-        freshness: Freshness::Synchronous,
         annotations: Json::Null,
     }
 }

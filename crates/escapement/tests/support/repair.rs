@@ -12,7 +12,7 @@ use escapement::exec::{
     Context, Executor, Failure, FailureKind, InputRow, Outcome, Run, WindowCall, WindowRef,
 };
 use escapement::geometry::{Anchors, Interval, Time};
-use escapement::plan::{Freshness, InstanceId, Json, Plan, Reads};
+use escapement::plan::{InstanceId, Json, Plan, Reads};
 use escapement::repair::Settings;
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{Changes, Epoch, Op, Store, StreamId, StreamInfo, StreamKind, Value};
@@ -108,61 +108,18 @@ pub fn functions() -> Reference {
 pub struct Flavor {
     /// Some templates that read their own output call `signed`.
     pub signed: bool,
-    /// About a third of the templates are asynchronous.
-    pub asynchronous: bool,
 }
 
 impl Flavor {
-    /// Only synchronous templates, none `signed`.
-    pub const PLAIN: Flavor = Flavor {
-        signed: false,
-        asynchronous: false,
-    };
-    /// Some asynchronous templates.
-    pub const ASYNCHRONOUS: Flavor = Flavor {
-        signed: false,
-        asynchronous: true,
-    };
-    /// Some `signed` templates and some asynchronous ones.
-    pub const MIXED: Flavor = Flavor {
-        signed: true,
-        asynchronous: true,
-    };
-}
-
-/// Whether a template with function digest `digest` is asynchronous in an
-/// asynchronous flavor, `read` when another template reads it: about half
-/// of those, so that most have synchronous readers, and a few others. A
-/// redefinition can change it.
-fn asynchronous(digest: &str, read: bool) -> bool {
-    let hash = digest.bytes().map(u32::from).sum::<u32>();
-    if read { hash % 2 == 0 } else { hash % 5 == 0 }
-}
-
-/// The templates whose output an instance of another template reads.
-fn read_templates(plan: &Plan) -> BTreeSet<String> {
-    let owner: BTreeMap<&str, &str> = plan
-        .instances
-        .iter()
-        .flat_map(|(id, i)| {
-            i.outputs
-                .values()
-                .map(move |s| (s.as_str(), id.template.as_str()))
-        })
-        .collect();
-    plan.bindings
-        .iter()
-        .filter_map(|b| {
-            let t = owner.get(b.stream.as_str())?;
-            (*t != b.instance.template).then(|| (*t).to_owned())
-        })
-        .collect()
+    /// No `signed` templates.
+    pub const PLAIN: Flavor = Flavor { signed: false };
+    /// Some `signed` templates.
+    pub const SIGNED: Flavor = Flavor { signed: true };
 }
 
 /// `plan` made to run on [`functions`]: each template calls the test
 /// function for its shape, and its own-ports role is named [`PREV`]; each
-/// instance's `ports` parameter lists its ports. Templates are synchronous
-/// unless `flavor` makes some asynchronous.
+/// instance's `ports` parameter lists its ports.
 ///
 /// A template that reads its own output calls `running`. With
 /// `flavor.signed`, some call `signed` instead, which tells `-0.0` from
@@ -171,8 +128,7 @@ fn read_templates(plan: &Plan) -> BTreeSet<String> {
 /// law cannot hold for it; that runs are invisible still does.
 pub fn prepare_with(mut plan: Plan, flavor: Flavor) -> Plan {
     let signed = flavor.signed;
-    let read = read_templates(&plan);
-    for (name, template) in &mut plan.templates {
+    for template in plan.templates.values_mut() {
         if let Some(own) = template.roles.remove("own") {
             template.roles.insert(PREV.into(), own);
         }
@@ -191,12 +147,6 @@ pub fn prepare_with(mut plan: Plan, flavor: Flavor) -> Plan {
             "summary"
         }
         .into();
-        let asynchronous = asynchronous(&template.function.digest, read.contains(name));
-        template.freshness = if flavor.asynchronous && asynchronous {
-            Freshness::Asynchronous
-        } else {
-            Freshness::Synchronous
-        };
     }
     let ports: BTreeMap<String, Vec<String>> = plan
         .templates
@@ -483,9 +433,7 @@ pub enum Step {
     /// Instance `n` raises at its anchors in `[from, to)`.
     Raise(usize, Time, Time, Vec<Write>),
     /// Instance `n` raises at windows that read more than `k` rows, for `k`
-    /// below 4, and otherwise on about one derived number in `k - 1`: the
-    /// `n`th synchronous instance that reads an asynchronous one, if there
-    /// is one, so that refreshes are rejected.
+    /// below 4, and otherwise on about one derived number in `k - 1`.
     Overload(usize, u64, Vec<Write>),
     /// Instance `n` crashes every run it is in.
     Crash(usize, Vec<Write>),
@@ -493,10 +441,6 @@ pub enum Step {
     Lift(usize, Vec<Write>),
     /// Instances `n` are retried on request; no plan is activated.
     Retry(Vec<usize>, Vec<Write>),
-    /// Asynchronous instance `n` is refreshed, pinned `lag` epochs back
-    /// but not before the epoch it reflects, and an epoch of its own
-    /// applies what the refresh asks for.
-    Refresh(usize, u64),
 }
 
 /// Random histories of up to `epochs` epochs with no failures, about one
@@ -526,16 +470,6 @@ pub fn failing_steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 1..=epochs)
 }
 
-/// [`failing_steps`], with refreshes of asynchronous instances.
-pub fn refreshing_steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
-    let step = prop_oneof![
-        4 => failing_steps(1).prop_map(|mut s| s.remove(0)),
-        2 => (any::<usize>(), 0u64..8, writes(2)).prop_map(|(n, k, w)| Step::Overload(n, k, w)),
-        4 => (any::<usize>(), prop_oneof![Just(0u64), 0u64..4]).prop_map(|(n, lag)| Step::Refresh(n, lag)),
-    ];
-    prop::collection::vec(step, 1..=epochs)
-}
-
 fn nth(plan: &Plan, n: usize) -> BTreeSet<InstanceId> {
     plan.instances
         .keys()
@@ -550,7 +484,7 @@ fn nth(plan: &Plan, n: usize) -> BTreeSet<InstanceId> {
 pub fn after(plan: &Plan, step: &Step, flavor: Flavor) -> (Option<Plan>, BTreeSet<InstanceId>) {
     let one = |n| nth(plan, n);
     match step {
-        Step::Write(_) | Step::Refresh(..) => (None, BTreeSet::new()),
+        Step::Write(_) => (None, BTreeSet::new()),
         Step::Activate(edits, _) => (Some(edit_with(plan, edits, flavor)), BTreeSet::new()),
         Step::Raise(n, from, to, _) => {
             let range = Json::from(vec![*from, *to]);
@@ -558,11 +492,7 @@ pub fn after(plan: &Plan, step: &Step, flavor: Flavor) -> (Option<Plan>, BTreeSe
             (Some(plan), BTreeSet::new())
         }
         Step::Overload(n, k, _) => {
-            let readers = readers_of_asynchronous(plan);
-            let ids = match readers.len() {
-                0 => one(*n),
-                len => [readers[n % len].clone()].into(),
-            };
+            let ids = one(*n);
             let (name, k) = match k {
                 0..4 => ("raise_over", *k),
                 _ => ("raise_value", k - 1),
@@ -589,105 +519,6 @@ pub fn step_writes(step: &Step) -> &[Write] {
         | Step::Crash(_, w)
         | Step::Lift(_, w)
         | Step::Retry(_, w) => w,
-        Step::Refresh(..) => &[],
-    }
-}
-
-/// The synchronous instances of `plan` that read an asynchronous one.
-pub fn readers_of_asynchronous(plan: &Plan) -> Vec<InstanceId> {
-    let dag = plan.validate().expect("a valid plan");
-    let asynchronous =
-        |id: &InstanceId| plan.templates[&id.template].freshness == Freshness::Asynchronous;
-    dag.order()
-        .iter()
-        .filter(|id| !asynchronous(id) && dag.sources(id).iter().any(asynchronous))
-        .cloned()
-        .collect()
-}
-
-/// The asynchronous instances of `plan`, in DAG order.
-pub fn asynchronous_instances(plan: &Plan) -> Vec<InstanceId> {
-    let dag = plan.validate().expect("a valid plan");
-    dag.order()
-        .iter()
-        .filter(|id| plan.templates[&id.template].freshness == Freshness::Asynchronous)
-        .cloned()
-        .collect()
-}
-
-/// Refreshes `id` pinned `lag` epochs back, but not before the epoch it
-/// reflects, and returns the epoch that applies what the refresh asks for:
-/// an empty one if nothing.
-pub fn refresh_epoch(
-    store: &dyn Store,
-    executor: &dyn Executor,
-    settings: &Settings,
-    id: &InstanceId,
-    lag: u64,
-) -> Result<
-    (
-        escapement::repair::Refreshed,
-        escapement::repair::Epoch<'static>,
-    ),
-    escapement::repair::Error,
-> {
-    let published = store.published()?;
-    let records = store.maintenance(published)?;
-    let pinned = match records.get(id) {
-        Some(r) => published.saturating_sub(lag).max(r.reflects),
-        None => published,
-    };
-    let refreshed = escapement::repair::refresh(store, executor, settings, id, pinned)?;
-    let epoch = match &refreshed.request {
-        Some(request) => escapement::repair::Epoch::refreshing(published, request.clone()),
-        None => escapement::repair::Epoch::new(Changes::new(published)),
-    };
-    Ok((refreshed, epoch))
-}
-
-/// Refreshes every asynchronous instance of the published plan, in DAG
-/// order, each pinned at the published epoch and applied in an epoch of its
-/// own. The last epoch published.
-pub fn refresh_all(
-    store: &dyn Store,
-    executor: &dyn Executor,
-    settings: &Settings,
-) -> Result<Epoch, escapement::repair::Error> {
-    let plan = store.plan(store.published()?)?;
-    for id in asynchronous_instances(&plan) {
-        let (_, e) = refresh_epoch(store, executor, settings, &id, 0)?;
-        epoch(store, executor, settings, e)?;
-    }
-    Ok(store.published()?)
-}
-
-/// An executor that fails, as one that cannot attempt a run, once it has
-/// evaluated a number of runs: a refresh interrupted after any run.
-pub struct Interrupting<'a> {
-    inner: &'a dyn Executor,
-    left: std::sync::Mutex<usize>,
-}
-
-impl<'a> Interrupting<'a> {
-    /// `inner`, failing after `runs` runs.
-    pub fn new(inner: &'a dyn Executor, runs: usize) -> Self {
-        Self {
-            inner,
-            left: std::sync::Mutex::new(runs),
-        }
-    }
-}
-
-impl Executor for Interrupting<'_> {
-    fn evaluate(&self, run: &Run) -> escapement::exec::Result<escapement::exec::Attempt> {
-        {
-            let mut left = self.left.lock().expect("the count's lock");
-            if *left == 0 {
-                return Err(escapement::exec::Error::Worker("interrupted".into()));
-            }
-            *left -= 1;
-        }
-        self.inner.evaluate(run)
     }
 }
 
@@ -755,13 +586,6 @@ impl<'a> History<'a> {
         step: &Step,
     ) -> Result<(escapement::repair::Built, Epoch), escapement::repair::Error> {
         let (executor, settings) = (self.executor, self.settings);
-        if let Step::Refresh(k, lag) = step {
-            let e = match asynchronous_instances(&self.plan) {
-                ids if ids.is_empty() => escapement::repair::Epoch::new(changes(store, &[])),
-                ids => refresh_epoch(store, executor, settings, &ids[k % ids.len()], *lag)?.1,
-            };
-            return epoch(store, executor, settings, e);
-        }
         let (next, retry) = after(&self.plan, step, self.flavor);
         let mut e =
             escapement::repair::Epoch::new(changes(store, step_writes(step))).retrying(retry);
@@ -816,9 +640,8 @@ pub fn output_of(
 /// record has stored output equal to [`recompute_instance`] at its
 /// `reflects` under the plan active then, whose definition it names; each
 /// without one equals it at the epoch. A record with no error belongs to an
-/// asynchronous instance or to one a synchronous instance with a record
-/// holds, and no synchronous instance without a record reads a synchronous
-/// one with a record.
+/// instance that an instance with a record holds, and no instance without a
+/// record reads one with a record.
 pub fn check_maintenance(
     store: &dyn Store,
     executor: &dyn Executor,
@@ -854,19 +677,15 @@ pub fn check_maintenance(
         let held_by = dag
             .sources(id)
             .iter()
-            .filter(|s| {
-                plan.templates[&s.template].freshness == Freshness::Synchronous
-                    && records.contains_key(*s)
-            })
+            .filter(|s| records.contains_key(*s))
             .count();
-        let asynchronous = plan.templates[&id.template].freshness == Freshness::Asynchronous;
         match records.get(id) {
-            Some(r) if r.error.is_none() && held_by == 0 && !asynchronous => {
+            Some(r) if r.error.is_none() && held_by == 0 => {
                 return Err(format!(
                     "{id} has a record with no error, and nothing holds it"
                 ));
             }
-            None if held_by > 0 && !asynchronous => {
+            None if held_by > 0 => {
                 return Err(format!(
                     "{id} has no record, and reads an instance with one"
                 ));

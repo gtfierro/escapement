@@ -9,7 +9,7 @@
 
 use escapement::geometry::{Anchors, Interval, Reach, UNBOUNDED_END, UNBOUNDED_START, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
+    Binding, Function, Instance, InstanceId, Json, Object, Plan, RoleSpec, Template,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -80,7 +80,6 @@ struct RawTemplate {
     roles: Vec<RoleSpec>,
     ports: usize,
     own: Option<(Reach, u8)>,
-    freshness: Freshness,
     annotations: Json,
     digest: u8,
 }
@@ -91,17 +90,15 @@ fn raw_template() -> impl Strategy<Value = RawTemplate> {
         prop::collection::vec(bound_role(), 1..4),
         1usize..4,
         prop::option::of((own_reach(), any::<u8>())),
-        prop_oneof![Just(Freshness::Synchronous), Just(Freshness::Asynchronous)],
         json(),
         0u8..3,
     )
         .prop_map(
-            |(window, roles, ports, own, freshness, annotations, digest)| RawTemplate {
+            |(window, roles, ports, own, annotations, digest)| RawTemplate {
                 window,
                 roles,
                 ports,
                 own,
-                freshness,
                 annotations,
                 digest,
             },
@@ -153,7 +150,6 @@ fn template(raw: RawTemplate) -> Template {
         window: raw.window,
         roles,
         ports: ports.into_iter().collect(),
-        freshness: raw.freshness,
         annotations: raw.annotations,
     }
 }
@@ -288,8 +284,6 @@ pub enum Edit {
     InstanceAnnotations(usize, Json),
     /// Replaces a template's annotations.
     TemplateAnnotations(usize, Json),
-    /// Flips a template's freshness.
-    Freshness(usize),
     /// Changes a template's function digest: a redefinition of its
     /// instances.
     Function(usize),
@@ -315,7 +309,6 @@ pub fn edits() -> impl Strategy<Value = Vec<Edit>> {
         (any::<usize>(), "[a-d]{1,2}", json()).prop_map(|(i, k, v)| Edit::Parameter(i, k, v)),
         (any::<usize>(), json()).prop_map(|(i, v)| Edit::InstanceAnnotations(i, v)),
         (any::<usize>(), json()).prop_map(|(i, v)| Edit::TemplateAnnotations(i, v)),
-        any::<usize>().prop_map(Edit::Freshness),
         any::<usize>().prop_map(Edit::Function),
         any::<usize>().prop_map(Edit::Output),
         any::<usize>().prop_map(Edit::RemoveInstance),
@@ -351,15 +344,6 @@ pub fn apply(plan: &Plan, edits: &[Edit]) -> Plan {
             Edit::TemplateAnnotations(i, value) => {
                 if let Some(id) = nth(&plan.templates, *i) {
                     plan.templates.get_mut(&id).expect("exists").annotations = value.clone();
-                }
-            }
-            Edit::Freshness(i) => {
-                if let Some(id) = nth(&plan.templates, *i) {
-                    let t = plan.templates.get_mut(&id).expect("exists");
-                    t.freshness = match t.freshness {
-                        Freshness::Synchronous => Freshness::Asynchronous,
-                        Freshness::Asynchronous => Freshness::Synchronous,
-                    };
                 }
             }
             Edit::Function(i) => {

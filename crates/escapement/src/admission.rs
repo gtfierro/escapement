@@ -148,7 +148,7 @@ impl Book {
                 }
                 Ok(Vec::new())
             }
-            Request::Refresh(_) | Request::Catalog { plan: None, .. } => Ok(Vec::new()),
+            Request::Catalog { plan: None, .. } => Ok(Vec::new()),
         }
     }
 }
@@ -274,7 +274,7 @@ impl Shared {
     ) -> Result<Receipt> {
         let settings = &self.settings;
         let size = entry.payload().len();
-        // Plans and refresh results must be admitted whole. The admission
+        // Plans must be admitted whole. The admission
         // batch budget gives large requests their own transaction.
         if matches!(entry.request(), Request::Write { .. } | Request::Retry(_))
             && size > settings.max_request_bytes
@@ -400,11 +400,8 @@ impl Shared {
                 }
                 continue;
             }
-            // The refresher's requests are the engine's own, one at a time:
-            // a full inbox does not refuse them.
             let pending = accepted - applied + entries.len() as u64;
-            let refresh = matches!(w.entry.request(), Request::Refresh(_));
-            if !refresh && pending >= self.settings.max_pending {
+            if pending >= self.settings.max_pending {
                 answers.push((w.ticket, Err(Error::Capacity { pending })));
                 continue;
             }

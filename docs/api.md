@@ -23,8 +23,7 @@ The engine, open on one store.
 Writers submit requests (`write`, `activate`, `retry`) and get a
 `Receipt` once the request is durable. A background driver applies
 pending requests in order, a batch to an epoch, and publishes each epoch
-whole; a refresher keeps asynchronous instances current. Readers take a
-`Snapshot` and never wait for an epoch.
+whole. Readers take a `Snapshot` and never wait for an epoch.
 
 Use `Engine.open`, ideally as a context manager: leaving the block closes
 the engine, applying the pending requests unless the block raised.
@@ -32,17 +31,16 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, refresh_workers=1, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, refresh_interval=1.0, history_epochs=None, backfill_budget_rows=500000, memory_limit=None)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, backfill_budget_rows=500000, memory_limit=None)
 ```
 
-Open the store at `target` and start the epoch driver and refresher.
+Open the store at `target` and start the epoch driver.
 
 - `target`: a DuckDB file path, created if needed, or a `postgres://`
   URL.
 - `python`: the interpreter that runs functions; the caller's by
   default.
-- `workers`, `refresh_workers`: the Python worker processes for
-  epochs and for refreshes, kept apart so refreshes never delay epochs.
+- `workers`: the Python worker processes that run functions.
 - `schema`: the PostgreSQL schema to use, the default one if `None`.
 - `module_paths`: where `activate` looks for function modules;
   `sys.path` by default.
@@ -51,12 +49,10 @@ Open the store at `target` and start the epoch driver and refresher.
   raises `Capacity`.
 - `max_request_rows`: the most rows and range deletes in one write.
 - `batch_rows`: the most rows in one Arrow batch a read returns.
-- `refresh_interval`: the fewest seconds between refreshes of one
-  asynchronous instance.
 - `history_epochs`: keep the last this many published epochs
   readable. As each epoch publishes, the driver prunes the history
   before them, as `prune` would, never past an epoch a live
-  snapshot, an unfinished read or a refresh still needs. `None`
+  snapshot or an unfinished read still needs. `None`
   keeps every epoch until `prune` is called.
 - `backfill_budget_rows`: input-row budget per chunked backfill epoch
   for large plan activations (default 500,000). Activations whose new
@@ -199,9 +195,6 @@ What the engine is doing, as a dictionary.
 - `pending`: requests accepted and not yet applied;
 - `admissions`: admission transactions committed since opening;
 - `fault`: why the epoch driver is paused, or `None`;
-- `refreshing`: the `((template, key), epoch)` being refreshed, or
-  `None`;
-- `refresh_fault`: the refresher's last fault, or `None`;
 - `prune_fault`: why the last prune `history_epochs` asked for
   failed, or `None`. Retention stays put and the next epoch retries;
 - `building`: a dictionary describing the epoch currently being built
@@ -241,8 +234,8 @@ Engine.prune(before)
 Delete the versions that ended at or before epoch `before`.
 
 The retention point moves to `before`, or to an earlier epoch the
-engine still needs: one a refresh reads, one a stale instance's
-output reflects, or one a live snapshot or unfinished read holds.
+engine still needs: one a stale instance's output reflects, or one a
+live snapshot or unfinished read holds.
 Snapshots before the point raise `Refused`. Returns the new retention
 point. An engine opened with `history_epochs` does this itself.
 
@@ -272,7 +265,7 @@ copy leaves nothing at `path`.
 Engine.close(*, drain=True, timeout=None)
 ```
 
-Stop the epoch driver and refresher, and return whether they
+Stop the epoch driver, and return whether it
 stopped within `timeout` seconds; `None` waits as long as it takes.
 
 With `drain`, first applies every pending request; otherwise stops
@@ -314,8 +307,7 @@ Snapshot.applied
 ```
 
 The sequence of the last request the snapshot reflects, 0 for none.
-It reflects that request and every one before it, including the
-requests refreshes submit.
+It reflects that request and every one before it.
 
 ### `Snapshot.catalog_revision`
 
@@ -394,10 +386,8 @@ Returns a list of dictionaries in name order, for every stream when
 - `behind`: `None` when the stream reflects the snapshot. Otherwise a
   dictionary with `reflects`, the epoch its stored output reflects,
   and `reason`: `"failed"` (with `kind`, `message` and the failed
-  `windows`), `"rejected"` (with the `reader` that rejected it and a
-  `message`), `"held"` (with `by`, the failed instances upstream), or
-  `"refreshing"` for an asynchronous instance whose refresh has not
-  been applied.
+  `windows`), `"held"` (with `by`, the failed instances upstream), or
+  `"backfilling"`.
 
 Raises `NotFound` for a name no stream has.
 

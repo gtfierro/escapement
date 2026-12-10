@@ -14,9 +14,7 @@ use crate::support::repair::{
 use escapement::exec::reference::Reference;
 use escapement::exec::{Attempt, Executor, Held, Pool, Source, Sourced};
 use escapement::geometry::Window;
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use escapement::repair::{Built, Epoch, Settings, Status};
 use escapement::series::{RecordError, Store, Value};
 use proptest::strategy::{Strategy, ValueTree};
@@ -199,7 +197,6 @@ fn one(digest: &str, parameters: &[(&str, Json)]) -> (Plan, InstanceId) {
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["p".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );
@@ -363,7 +360,6 @@ fn said(built: &Built, records: &escapement::series::Records, key: &str) -> (Sta
     let kind = match records.get(&id).and_then(|r| r.error.as_ref()) {
         Some(RecordError::Failed { kind, .. }) => kind.clone(),
         None => String::new(),
-        other => panic!("{key}: {other:?}"),
     };
     (report.status, report.runs, kind)
 }

@@ -22,9 +22,7 @@ use escapement::exec::{
     Context, InputRow, Outcome, OutputRow, Run, RunResult, Value, WindowRef, run,
 };
 use escapement::geometry::{Interval, Time, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -68,7 +66,6 @@ fn template(name: &str, window: Window, roles: Vec<(&str, RoleSpec)>) -> Templat
         window,
         roles: roles.into_iter().map(|(n, r)| (n.to_string(), r)).collect(),
         ports: ["p".to_string()].into(),
-        freshness: Freshness::Synchronous,
         annotations: Json::Null,
     }
 }

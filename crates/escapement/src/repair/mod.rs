@@ -13,20 +13,18 @@ mod backfill;
 mod instance;
 mod prefetch;
 mod preview;
-mod refresh;
 mod schedule;
 
 pub(crate) use backfill::remaining as backfilling_remaining;
 pub use preview::{InstancePreview, Preview, preview};
-pub use refresh::{Refreshed, refresh};
 
 use crate::exec::Executor;
 use crate::geometry::Time;
 use crate::plan::{Active, Class, Comparison, InstanceId, Plan, Rows as PlanRows};
 use crate::series::view::{self, View};
 use crate::series::{
-    Changes, NewStream, Op, Publication, Record, RecordChanges, RecordError, Refresh, Store,
-    StreamId, StreamKind, plan_streams,
+    Changes, NewStream, Op, Publication, RecordChanges, RecordError, Store, StreamId, StreamKind,
+    plan_streams,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,14 +141,10 @@ pub struct Epoch<'a> {
     pub changes: Changes,
     /// A plan to activate with this epoch, whole.
     pub activate: Option<&'a Plan>,
-    /// Failed instances to retry on request, and asynchronous instances
-    /// whose refresh failed or was rejected, to refresh again.
+    /// Failed instances to retry on request.
     pub retry: BTreeSet<InstanceId>,
     /// Also retry every instance whose record has an error.
     pub retry_failed: bool,
-    /// A refresh to apply, which [`refresh`] asked for. An epoch that
-    /// applies one has no source changes and activates no plan.
-    pub refresh: Option<Refresh>,
     /// Advance chunked background backfill by one bounded step. An epoch that
     /// backfills has no source changes and activates no plan.
     pub backfill: bool,
@@ -165,7 +159,6 @@ impl<'a> Epoch<'a> {
             activate: None,
             retry: BTreeSet::new(),
             retry_failed: false,
-            refresh: None,
             backfill: false,
         }
     }
@@ -200,14 +193,6 @@ impl<'a> Epoch<'a> {
         }
     }
 
-    /// An epoch of its own that applies `refresh`.
-    pub fn refreshing(base: Number, refresh: Refresh) -> Self {
-        Self {
-            refresh: Some(refresh),
-            ..Self::new(Changes::new(base))
-        }
-    }
-
     /// An epoch of its own that advances chunked backfill by one bounded step.
     pub fn backfilling(base: Number) -> Self {
         Self {
@@ -224,22 +209,14 @@ pub enum Status {
     Evaluated,
     /// Not dirty: its output was already the epoch's.
     Current,
-    /// A synchronous instance it reads has a record, so it waits.
+    /// An instance it reads has a record, so it waits.
     Held,
     /// Evaluated, and failed: its output is kept, with a record.
     Failed,
     /// Failed earlier, and not due for a retry: its record is kept.
     Kept,
-    /// Asynchronous: refreshed apart from epochs.
-    Skipped,
     /// Deferred into or advancing through chunked background backfill.
     Backfilling,
-    /// Asynchronous: its refresh is installed.
-    Applied,
-    /// Asynchronous: a reader failed on its refresh, so the epoch publishes
-    /// nothing but its record. The other reports say what the instances
-    /// did, none of which is published.
-    Rejected,
     /// Removed by the plan activated: its output is retracted.
     Removed,
 }
@@ -419,21 +396,11 @@ fn build_on(
             epoch.changes.base()
         )));
     }
-    if epoch.refresh.is_some()
+    if epoch.backfill
         && (!epoch.changes.is_empty() || epoch.activate.is_some() || !epoch.streams.is_empty())
     {
         return Err(Error::Invalid(
-            "an epoch that applies a refresh has no source changes and activates no plan".into(),
-        ));
-    }
-    if epoch.backfill
-        && (!epoch.changes.is_empty()
-            || epoch.activate.is_some()
-            || !epoch.streams.is_empty()
-            || epoch.refresh.is_some())
-    {
-        return Err(Error::Invalid(
-            "an epoch that backfills has no source changes, refresh, or plan activation".into(),
+            "an epoch that backfills has no source changes or plan activation".into(),
         ));
     }
     // Shared with the store and every epoch built on the same plan, never
@@ -446,19 +413,10 @@ fn build_on(
         retry.extend(
             records
                 .iter()
-                .filter(|(_, r)| {
-                    matches!(
-                        r.error,
-                        Some(RecordError::Failed { .. } | RecordError::Rejected { .. })
-                    )
-                })
+                .filter(|(_, r)| matches!(r.error, Some(RecordError::Failed { .. })))
                 .map(|(id, _)| id.clone()),
         );
     }
-    let applying = match &epoch.refresh {
-        Some(r) => refresh::applying(store, base, &base_plan, &records, r)?,
-        None => None,
-    };
     // A plan activated now is held for this epoch alone: the store keeps
     // its own once the activation is published.
     let activating = epoch.activate.map(|p| Arc::new(Active::new(p.clone())));
@@ -538,7 +496,6 @@ fn build_on(
     for reflects in records
         .values()
         .map(|r| r.reflects)
-        .chain(applying.as_ref().map(|a| a.pinned()))
         .chain(std::iter::once(base))
     {
         if let std::collections::btree_map::Entry::Vacant(e) = plans.entry(reflects) {
@@ -588,9 +545,7 @@ fn build_on(
         records: &records,
         retry: &retry,
         ids: &ids,
-        plans: &plans,
         comparisons: &comparisons,
-        applying: applying.as_ref(),
         clock,
         progress,
         defer_backfill: &defer_backfill,
@@ -598,25 +553,8 @@ fn build_on(
     if epoch.backfill {
         return backfill::step(&shared, changes);
     }
-    // A refresh epoch has no source changes: a rejected one publishes none.
-    let unchanged = Changes::new(changes.base());
     let board = schedule::run(&shared, changes)?;
     report.instances.extend(board.report);
-    if let Some(instance::Applying::Rows { id, .. }) = &applying
-        && let Some(rejected) = rejection(id, &records, &board.records, &board.after)
-    {
-        report
-            .instances
-            .get_mut(id)
-            .expect("the refreshed instance's report")
-            .status = Status::Rejected;
-        return Ok(Built {
-            streams,
-            changes: unchanged,
-            records: rejected,
-            report,
-        });
-    }
     for (id, change) in board.records {
         record_changes.insert(id, change);
     }
@@ -626,50 +564,6 @@ fn build_on(
         records: record_changes,
         report,
     })
-}
-
-/// When an instance that had no record at the base fails in an epoch that
-/// installs `id`'s refresh, the refresh is rejected: the records that
-/// epoch publishes instead. The instance keeps its cut. Its record names
-/// the first instance that failed, unless what it reads has changed since
-/// its refresh was pinned, which tries it again (`after` holds its record
-/// as installed, which says so).
-fn rejection(
-    id: &InstanceId,
-    records: &crate::series::Records,
-    changed: &RecordChanges,
-    after: &BTreeMap<InstanceId, Option<Record>>,
-) -> Option<RecordChanges> {
-    let (reader, message) = changed.iter().find_map(|(reader, record)| {
-        let Some(Record {
-            error: Some(RecordError::Failed { message, .. }),
-            ..
-        }) = record
-        else {
-            return None;
-        };
-        (!records.contains_key(reader)).then(|| (reader.clone(), message.clone()))
-    })?;
-    let before = records[id].clone();
-    let behind_since = matches!(after.get(id), Some(Some(_)));
-    let record = if behind_since {
-        Record {
-            frontier: None,
-            error: None,
-            ..before.clone()
-        }
-    } else {
-        Record {
-            frontier: None,
-            error: Some(RecordError::Rejected { reader, message }),
-            ..before.clone()
-        }
-    };
-    let mut out = RecordChanges::new();
-    if record != before {
-        out.insert(id.clone(), Some(record));
-    }
-    Some(out)
 }
 
 /// Publishes `built` as the next epoch, activating `plan`, which must be

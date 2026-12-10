@@ -1,6 +1,6 @@
 //! Retention that follows publication: an engine opened with
 //! `history_epochs` keeps that many epochs readable, prunes as each epoch
-//! publishes, and never prunes past what a reader or a refresh holds.
+//! publishes, and never prunes past what a reader or a record holds.
 
 use crate::common::fixture::{numbers_of, put, write};
 use crate::common::{Backend, eventually, reference, settings};

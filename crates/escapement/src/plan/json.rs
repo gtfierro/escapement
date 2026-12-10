@@ -6,7 +6,7 @@
 
 use crate::geometry::{Anchors, Body, Reach, Window};
 use crate::plan::Json;
-use crate::plan::model::{Freshness, Function, Reads, RoleSpec, Template};
+use crate::plan::model::{Function, Reads, RoleSpec, Template};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -179,6 +179,10 @@ struct RoleWire {
     reads: ReadsWire,
 }
 
+/// A template's `freshness`, which plans before step 3 carried: every
+/// instance was evaluated in epochs, or refreshed in the background. The
+/// evaluator treats every instance alike, so it is read and ignored, and
+/// never written.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FreshnessWire {
@@ -193,7 +197,8 @@ struct TemplateWire {
     window: WindowWire,
     roles: BTreeMap<String, RoleWire>,
     ports: Vec<String>,
-    freshness: FreshnessWire,
+    #[serde(rename = "freshness", default, skip_serializing)]
+    _freshness: Option<FreshnessWire>,
 }
 
 fn to_function_wire(f: &Function) -> FunctionWire {
@@ -313,10 +318,7 @@ pub(crate) fn template(t: &Template) -> Json {
             .map(|(k, r)| (k.clone(), to_role_wire(r)))
             .collect(),
         ports: t.ports.iter().cloned().collect(),
-        freshness: match t.freshness {
-            Freshness::Synchronous => FreshnessWire::Synchronous,
-            Freshness::Asynchronous => FreshnessWire::Asynchronous,
-        },
+        _freshness: None,
     })
 }
 
@@ -339,10 +341,6 @@ pub(crate) fn decode_template(definition: &Json, annotations: Json) -> Decoded<T
         window: from_window_wire(w.window)?,
         roles,
         ports: unique_names(w.ports, "ports")?,
-        freshness: match w.freshness {
-            FreshnessWire::Synchronous => Freshness::Synchronous,
-            FreshnessWire::Asynchronous => Freshness::Asynchronous,
-        },
         annotations,
     })
 }
@@ -376,15 +374,13 @@ mod tests {
             ]
             .into(),
             ports: ["mean".into()].into(),
-            freshness: Freshness::Asynchronous,
             annotations: Json::Null,
         };
         let canonical = Canonical::new(&template(&t));
         assert_eq!(
             canonical.as_str(),
             concat!(
-                r#"{"freshness":"asynchronous","#,
-                r#""function":{"digest":"abc","module":"functions","name":"mean"},"#,
+                r#"{"function":{"digest":"abc","module":"functions","name":"mean"},"#,
                 r#""ports":["mean"],"#,
                 r#""roles":{"#,
                 r#""prev":{"driving":false,"reach":{"latest":{"max_age":null}},"reads":{"own_ports":["mean"]}},"#,
@@ -394,6 +390,31 @@ mod tests {
             )
         );
         assert_eq!(decode_template(&canonical.value(), Json::Null).unwrap(), t);
+    }
+
+    #[test]
+    fn a_templates_freshness_is_read_and_ignored() {
+        let t = Template {
+            function: Function {
+                module: "functions".into(),
+                name: "mean".into(),
+                digest: "abc".into(),
+            },
+            window: Window::buckets(0, 60).unwrap(),
+            roles: [("temp".into(), RoleSpec::span(10, 0))].into(),
+            ports: ["mean".into()].into(),
+            annotations: Json::Null,
+        };
+        let written = template(&t);
+        assert!(written.get("freshness").is_none(), "{written}");
+        for freshness in ["synchronous", "asynchronous"] {
+            let mut stored = written.clone();
+            stored["freshness"] = json!(freshness);
+            assert_eq!(decode_template(&stored, Json::Null).unwrap(), t);
+        }
+        let mut unknown = written;
+        unknown["freshness"] = json!("eventually");
+        assert!(decode_template(&unknown, Json::Null).is_err());
     }
 
     #[test]

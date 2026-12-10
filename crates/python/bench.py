@@ -30,7 +30,7 @@ def aggregate(rows, ctx):
 '''
 
 
-def plan(digest, *, template, source, output, width, freshness):
+def plan(digest, *, template, source, output, width):
     window = (
         {"anchors": {"grid": {"origin": 0, "step": width}}, "body": "bucket"}
         if width else {"anchors": {"instant": {}}, "body": "point"}
@@ -49,7 +49,6 @@ def plan(digest, *, template, source, output, width, freshness):
                     "reads": "bound", "driving": True,
                 }},
                 "ports": ["p"],
-                "freshness": freshness,
             },
             "annotations": None,
         }],
@@ -116,7 +115,7 @@ def read_cost(engine, args, digest):
     timed("extent: all streams, unbounded", seed.extent, runs=3)
 
     active = plan(digest, template="hourly", source="s0", output="hourly",
-                  width=HOUR, freshness="synchronous")
+                  width=HOUR)
     preview = once("deploy: preview", lambda: engine.preview(active))
     assert preview["instances"][("hourly", "a")]["input_rows"] == days * 1440
 
@@ -199,10 +198,11 @@ def live(engine, end, *, writers, epoch_requests):
           f"p95 {p95(latency):7.2f} ms", flush=True)
 
 
-def refresh_lag(engine, args, digest, active):
-    refresh = plan(digest, template="live", source="refresh_input", output="refresh_output",
-                   width=None, freshness="asynchronous")
-    activated = engine.activate("add-refresh", {key: active[key] + refresh[key] for key in active})
+def derived_lag(engine, args, digest, active):
+    """Time from a write's acceptance to its derived reading being readable."""
+    derived = plan(digest, template="live", source="derived_input", output="derived_output",
+                   width=None)
+    activated = engine.activate("add-derived", {key: active[key] + derived[key] for key in active})
     engine.snapshot(after=activated, timeout=TIMEOUT)
 
     queue = SimpleQueue()
@@ -214,7 +214,7 @@ def refresh_lag(engine, args, digest, active):
         deadline = perf_counter() + TIMEOUT
         while not complete or pending:
             if perf_counter() > deadline:
-                raise TimeoutError(f"refresh did not catch up within {TIMEOUT}s")
+                raise TimeoutError(f"derived output did not catch up within {TIMEOUT}s")
             while not complete and not queue.empty():
                 item = queue.get()
                 if item is None:
@@ -222,7 +222,7 @@ def refresh_lag(engine, args, digest, active):
                 else:
                     pending.append(item)
             if pending:
-                extent = engine.snapshot().extent(["refresh_output"])
+                extent = engine.snapshot().extent(["derived_output"])
                 if extent:
                     latest = extent[0]["last"]
                     while pending and pending[0][0] <= latest:
@@ -237,7 +237,7 @@ def refresh_lag(engine, args, digest, active):
         try:
             for i in range(ticks):
                 time = args.end + i * MINUTE
-                engine.write("bench", f"refresh-{i}", batch("refresh_input", [time], [i]))
+                engine.write("bench", f"derived-{i}", batch("derived_input", [time], [i]))
                 queue.put((time, perf_counter()))
                 sleep(0.1)
         finally:
@@ -245,8 +245,8 @@ def refresh_lag(engine, args, digest, active):
         latency = measured.result()
 
     assert len(latency) == ticks
-    assert count(engine.snapshot().read(["refresh_output"])) == ticks
-    print(f"refresh lag: 1s interval, {ticks} writes at 10 Hz     "
+    assert count(engine.snapshot().read(["derived_output"])) == ticks
+    print(f"derived lag: {ticks} writes at 10 Hz                  "
           f"p50 {median(latency):7.2f} ms p95 {p95(latency):7.2f} ms", flush=True)
 
 
@@ -278,7 +278,7 @@ def main():
             live(engine, args.end, writers=8, epoch_requests=size)
 
     with open_engine() as engine:
-        refresh_lag(engine, args, digest, active)
+        derived_lag(engine, args, digest, active)
 
 
 if __name__ == "__main__":

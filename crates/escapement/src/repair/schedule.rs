@@ -35,7 +35,7 @@
 //! `Done` answer from a shared message runs alone again.
 
 use crate::exec::{Attempt, Outcome, OutputRow, Run};
-use crate::plan::{Freshness, InstanceId};
+use crate::plan::InstanceId;
 use crate::repair::instance::{self, Begun, Dirty, Pending, Shared, Started, Visited};
 use crate::repair::prefetch::{Prefetched, Wanted};
 use crate::repair::{Error, InstanceReport, Part, Result};
@@ -168,14 +168,13 @@ impl Job<'_> {
             ids.iter()
                 .zip(&touched)
                 .map(|(id, touched)| {
-                    // Decision 10: held while a synchronous instance it
-                    // reads has a record. An asynchronous one never holds
-                    // it.
-                    let held = shared.dag.sources(id).iter().any(|s| {
-                        let synchronous =
-                            shared.plan.templates[&s.template].freshness == Freshness::Synchronous;
-                        synchronous && matches!(board.after.get(s), Some(Some(_)))
-                    });
+                    // Decision 10: held while an instance it reads has a
+                    // record.
+                    let held = shared
+                        .dag
+                        .sources(id)
+                        .iter()
+                        .any(|s| matches!(board.after.get(s), Some(Some(_))));
                     (held, board.changes.restrict(touched))
                 })
                 .collect()

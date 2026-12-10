@@ -44,8 +44,7 @@ pub struct InstancePreview {
 }
 
 /// What activating `plan` on the published epoch would do. It runs no
-/// function and writes nothing. An asynchronous instance's work is counted
-/// though it is done by its refresh, not by the activating epoch.
+/// function and writes nothing.
 pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Preview> {
     let base = store.published()?;
     let active = store.plan(base)?;

@@ -54,17 +54,11 @@ fn error() -> impl Strategy<Value = RecordError> {
         set.insert(Interval::new(i64::MAX - 5, i64::MAX));
         set
     });
-    prop_oneof![
-        (message.clone(), windows).prop_map(|(message, windows)| RecordError::Failed {
-            kind: "raised".into(),
-            message,
-            windows,
-        }),
-        message.prop_map(|message| RecordError::Rejected {
-            reader: InstanceId::new("mean", "b"),
-            message,
-        }),
-    ]
+    (message, windows).prop_map(|(message, windows)| RecordError::Failed {
+        kind: "raised".into(),
+        message,
+        windows,
+    })
 }
 
 /// Epochs of record changes: (instance, a record or a clearing) each, a

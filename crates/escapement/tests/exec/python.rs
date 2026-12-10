@@ -12,9 +12,7 @@ use escapement::exec::{
     Source, Sourced, Value, WindowRef, run,
 };
 use escapement::geometry::{Time, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
@@ -261,7 +259,6 @@ fn plan(module: &str, name: &str, digest: &str, instances: &[&str]) -> Plan {
             window: Window::buckets(0, 10 * SECOND).unwrap(),
             roles: [("r0".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["p0".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );

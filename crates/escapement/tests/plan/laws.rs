@@ -3,8 +3,7 @@
 use crate::support::plan::{apply, edits, plan_and_edit, plans};
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Active, Binding, Canonical, Class, Freshness, InstanceId, Invalid, Json, Plan, RoleSpec,
-    compare,
+    Active, Binding, Canonical, Class, InstanceId, Invalid, Json, Plan, RoleSpec, compare,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,15 +67,11 @@ proptest! {
     }
 
     #[test]
-    fn digests_ignore_bindings_annotations_and_freshness(p in plans()) {
+    fn digests_ignore_bindings_and_annotations(p in plans()) {
         let mut other = p.clone();
         other.bindings.clear();
         for t in other.templates.values_mut() {
             t.annotations = Json::from("changed");
-            t.freshness = match t.freshness {
-                Freshness::Synchronous => Freshness::Asynchronous,
-                Freshness::Asynchronous => Freshness::Synchronous,
-            };
         }
         for i in other.instances.values_mut() {
             i.annotations = Json::from("changed");

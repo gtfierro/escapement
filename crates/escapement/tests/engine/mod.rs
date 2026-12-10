@@ -10,6 +10,5 @@ mod postgres;
 mod python;
 mod queries;
 mod recovery;
-mod refresh;
 mod retention;
 mod windows;

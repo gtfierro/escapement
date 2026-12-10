@@ -15,7 +15,7 @@
 //! slice has run for.
 
 use crate::geometry::{Interval, Time, UNBOUNDED_START};
-use crate::plan::{Active, Class, Comparison, Freshness, InstanceId, Plan, Reads};
+use crate::plan::{Active, Class, Comparison, InstanceId, Plan, Reads};
 use crate::repair::instance::{Shared, SliceOutcome, Visited, Work};
 use crate::repair::{Built, InstanceReport, Part, Report, Result, Status, building};
 use crate::series::view;
@@ -63,14 +63,10 @@ fn has_own_ports(plan: &Plan, id: &InstanceId) -> bool {
         .any(|r| matches!(r.reads, Reads::OwnPorts(_)))
 }
 
-fn is_synchronous(plan: &Plan, id: &InstanceId) -> bool {
-    plan.templates[&id.template].freshness == Freshness::Synchronous
-}
-
-/// Counts synchronous instances in `plan` that are currently backfilling or
+/// Counts instances in `plan` that are currently backfilling or
 /// waiting to be unblocked once a backfilling ancestor finishes.
 ///
-/// Instances that failed (`RecordError::Failed` / `Rejected`) or are held by a
+/// Instances that failed (`RecordError::Failed`) or are held by a
 /// failed upstream are excluded so the driver stops once all healthy backfill
 /// work has finished.
 pub(crate) fn remaining(plan: &Active, records: &Records) -> u64 {
@@ -84,15 +80,9 @@ pub(crate) fn remaining(plan: &Active, records: &Records) -> u64 {
     let mut has_backfilling_ancestor: BTreeMap<&InstanceId, bool> = BTreeMap::new();
     let mut count = 0u64;
     for id in dag.order() {
-        if !is_synchronous(plan, id) {
-            continue;
-        }
         let mut failed_up = false;
         let mut backfill_up = false;
         for src in dag.sources(id) {
-            if !is_synchronous(plan, src) {
-                continue;
-            }
             if *has_failed_ancestor.get(src).unwrap_or(&false) {
                 failed_up = true;
             }
@@ -103,7 +93,7 @@ pub(crate) fn remaining(plan: &Active, records: &Records) -> u64 {
         let rec = records.get(id);
         let self_failed = matches!(
             rec.and_then(|r| r.error.as_ref()),
-            Some(RecordError::Failed { .. } | RecordError::Rejected { .. })
+            Some(RecordError::Failed { .. })
         );
         let self_backfilling = rec.is_some_and(|r| r.frontier.is_some());
         let self_held = rec.is_some_and(Record::only_behind);
@@ -137,7 +127,7 @@ pub(crate) fn should_defer(
     }
     let mut candidates: Vec<&InstanceId> = Vec::new();
     for id in plan.instances.keys() {
-        if !is_synchronous(plan, id) || has_own_ports(plan, id) {
+        if has_own_ports(plan, id) {
             continue;
         }
         let whole_work = matches!(
@@ -208,9 +198,6 @@ pub(crate) fn step(shared: &Shared, base_changes: Changes) -> Result<Built> {
     // synchronous instances whose synchronous upstreams have no records.
     let mut ready: Vec<InstanceId> = Vec::new();
     for id in shared.dag.order() {
-        if !is_synchronous(plan, id) {
-            continue;
-        }
         let Some(rec) = records.get(id) else {
             continue;
         };
@@ -223,7 +210,7 @@ pub(crate) fn step(shared: &Shared, base_changes: Changes) -> Result<Built> {
             .dag
             .sources(id)
             .iter()
-            .any(|src| is_synchronous(plan, src) && records.contains_key(src));
+            .any(|src| records.contains_key(src));
         if blocked {
             continue;
         }

@@ -20,9 +20,7 @@ pub use pg::*;
 
 use crate::support::contract::Fixture;
 use escapement::geometry::{Interval, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use escapement::series::{Store, StreamId, StreamInfo, StreamKind, Version};
 use escapement::store::{DuckStore, Options};
 
@@ -52,7 +50,6 @@ pub fn small_plan() -> Plan {
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["mean".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );

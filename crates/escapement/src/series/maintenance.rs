@@ -39,17 +39,15 @@ pub struct Record {
     /// behind.
     pub frontier: Option<Time>,
     /// Why it is behind, if its own work failed. `None` for an instance
-    /// being backfilled, held by an upstream instance, or refreshed as of
-    /// an earlier epoch.
+    /// being backfilled or held by an upstream instance.
     pub error: Option<RecordError>,
 }
 
 impl Record {
     /// Whether the instance is only behind: its own work neither failed
-    /// nor is under way, so it is held by an upstream instance or was
-    /// refreshed as of an earlier epoch. False for a failed, rejected or
-    /// backfilling instance, which layout 8 told apart from this by an
-    /// error.
+    /// nor is under way, so it is held by an upstream instance. False for
+    /// a failed or backfilling instance, which layout 8 told apart from
+    /// this by an error.
     pub fn only_behind(&self) -> bool {
         self.error.is_none() && self.frontier.is_none()
     }
@@ -68,14 +66,6 @@ pub enum RecordError {
         /// The anchors of the windows that failed, as intervals of anchor
         /// times.
         windows: IntervalSet,
-    },
-    /// A refresh was computed, and a synchronous reader failed on it, so
-    /// none of it was published.
-    Rejected {
-        /// The reader that failed.
-        reader: InstanceId,
-        /// Its message.
-        message: String,
     },
 }
 
@@ -98,10 +88,6 @@ enum RecordErrorWire {
         kind: String,
         message: String,
         windows: Vec<[i64; 2]>,
-    },
-    Rejected {
-        reader: [String; 2],
-        message: String,
     },
 }
 
@@ -160,10 +146,6 @@ impl RecordError {
                 message: message.clone(),
                 windows: intervals_pairs(windows),
             },
-            Self::Rejected { reader, message } => RecordErrorWire::Rejected {
-                reader: [reader.template.clone(), reader.key.clone()],
-                message: message.clone(),
-            },
         };
         serde_json::to_value(wire).expect("maintenance error serializes to JSON")
     }
@@ -181,19 +163,11 @@ impl RecordError {
                 message,
                 windows: intervals_from_pairs(windows)?,
             },
-            RecordErrorWire::Rejected {
-                reader: [t, k],
-                message,
-            } => Self::Rejected {
-                reader: InstanceId::new(t, k),
-                message,
-            },
         })
     }
 
     /// The error as the canonical JSON text the `maintenance` table holds:
-    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}` or
-    /// `{"rejected":{"message":..,"reader":[template, key]}}`. Layout 8's
+    /// `{"failed":{"kind":..,"message":..,"windows":[..]}}`. Layout 8's
     /// `{"backfilling":{"cursor":..}}` is refused: a backfill is a frontier
     /// now, in a column of its own.
     pub fn to_text(&self) -> String {
@@ -271,9 +245,10 @@ mod tests {
             assert!(!building.only_behind());
         }
         let failed = Record {
-            error: Some(RecordError::Rejected {
-                reader: InstanceId::new("t", "k"),
+            error: Some(RecordError::Failed {
+                kind: "raised".into(),
                 message: String::new(),
+                windows: IntervalSet::new(),
             }),
             ..held
         };
@@ -290,14 +265,6 @@ mod tests {
         assert_eq!(
             failed.to_text(),
             r#"{"failed":{"kind":"raised","message":"boom","windows":[[0,60]]}}"#
-        );
-        let rejected = RecordError::Rejected {
-            reader: InstanceId::new("t", "k"),
-            message: "reader failed".into(),
-        };
-        assert_eq!(
-            rejected.to_text(),
-            r#"{"rejected":{"message":"reader failed","reader":["t","k"]}}"#
         );
 
         let windows: IntervalSet = [
@@ -318,10 +285,6 @@ mod tests {
                 message: String::new(),
                 windows: IntervalSet::new(),
             },
-            RecordError::Rejected {
-                reader: InstanceId::new("t\"", "k/ü"),
-                message: "reader failed".into(),
-            },
         ] {
             let text = error.to_text();
             assert_eq!(RecordError::from_text(&text).unwrap(), error, "{text}");
@@ -335,7 +298,8 @@ mod tests {
             "{}",
             r#"{"failed":{"kind":"x","message":"m"}}"#,
             r#"{"failed":{"kind":"x","message":"m","windows":[[3,3]]}}"#,
-            r#"{"rejected":{"message":"m","reader":["t"]}}"#,
+            // A rejected refresh, which layout 8's refresher recorded.
+            r#"{"rejected":{"message":"m","reader":["t","k"]}}"#,
             r#"{"failed":{"kind":"x","message":"m","windows":[]},"rejected":{}}"#,
             // Layout 8's backfill, a frontier in layout 9.
             r#"{"backfilling":{"cursor":null}}"#,

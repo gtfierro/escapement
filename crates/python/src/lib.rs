@@ -218,7 +218,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, refresh_workers, epoch_requests, max_pending, max_request_rows, batch_rows, refresh_interval, history_epochs=None, backfill_budget_rows=None, memory_limit=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, history_epochs=None, backfill_budget_rows=None, memory_limit=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -226,20 +226,16 @@ impl NativeEngine {
         python: PathBuf,
         paths: Vec<PathBuf>,
         workers: usize,
-        refresh_workers: usize,
         epoch_requests: usize,
         max_pending: u64,
         max_request_rows: usize,
         batch_rows: usize,
-        refresh_interval: f64,
         history_epochs: Option<u64>,
         backfill_budget_rows: Option<usize>,
         memory_limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        if workers == 0 || refresh_workers == 0 || batch_rows == 0 {
-            return Err(Refused::new_err(
-                "worker counts and batch_rows must be positive",
-            ));
+        if workers == 0 || batch_rows == 0 {
+            return Err(Refused::new_err("workers and batch_rows must be positive"));
         }
         if backfill_budget_rows == Some(0) {
             return Err(Refused::new_err("backfill_budget_rows must be positive"));
@@ -265,17 +261,14 @@ impl NativeEngine {
                 )
             }
         };
-        let mut epochs = engine::PythonSettings::new(python);
-        epochs.path = paths;
-        epochs.workers = workers;
-        let mut refresh = epochs.clone();
-        refresh.workers = refresh_workers;
+        let mut pool = engine::PythonSettings::new(python);
+        pool.path = paths;
+        pool.workers = workers;
         let mut settings = engine::Settings {
             epoch_requests,
             max_pending,
             max_request_rows,
             batch_rows,
-            refresh_interval: duration(refresh_interval, "refresh_interval")?,
             history_epochs,
             ..engine::Settings::default()
         };
@@ -294,7 +287,7 @@ impl NativeEngine {
             ..engine::StoreOptions::default()
         };
         let inner = py
-            .detach(|| engine::Engine::open_python(target, &store, epochs, refresh, settings))
+            .detach(|| engine::Engine::open_python(target, &store, pool, settings))
             .map_err(error)?;
         Ok(Self {
             inner: Mutex::new(Some(Arc::new(inner))),
@@ -492,13 +485,6 @@ impl NativeEngine {
         result.set_item("pending", status.pending())?;
         result.set_item("admissions", status.admissions)?;
         result.set_item("fault", status.fault)?;
-        result.set_item(
-            "refreshing",
-            status
-                .refreshing
-                .map(|(id, epoch)| ((id.template, id.key), epoch)),
-        )?;
-        result.set_item("refresh_fault", status.refresh_fault)?;
         result.set_item("prune_fault", status.prune_fault)?;
         let building = match status.building {
             Some(b) => {
@@ -622,8 +608,7 @@ impl Snapshot {
     }
 
     /// The sequence of the last request the snapshot reflects, 0 for none.
-    /// It reflects that request and every one before it, including the
-    /// requests refreshes submit.
+    /// It reflects that request and every one before it.
     #[getter]
     fn applied(&self) -> u64 {
         self.inner.applied()
@@ -735,10 +720,8 @@ impl Snapshot {
     /// - `behind`: `None` when the stream reflects the snapshot. Otherwise a
     ///   dictionary with `reflects`, the epoch its stored output reflects,
     ///   and `reason`: `"failed"` (with `kind`, `message` and the failed
-    ///   `windows`), `"rejected"` (with the `reader` that rejected it and a
-    ///   `message`), `"held"` (with `by`, the failed instances upstream), or
-    ///   `"refreshing"` for an asynchronous instance whose refresh has not
-    ///   been applied.
+    ///   `windows`), `"held"` (with `by`, the failed instances upstream), or
+    ///   `"backfilling"`.
     ///
     /// Raises `NotFound` for a name no stream has.
     #[pyo3(signature = (streams=None))]
@@ -874,7 +857,6 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
     let row = PyDict::new(py);
     row.set_item("reflects", behind.reflects)?;
     match behind.reason {
-        engine::Reason::Refreshing => row.set_item("reason", "refreshing")?,
         engine::Reason::Backfilling => row.set_item("reason", "backfilling")?,
         engine::Reason::Held { by } => {
             row.set_item("reason", "held")?;
@@ -897,11 +879,6 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
                 "windows",
                 windows.iter().map(|i| span(*i)).collect::<Vec<_>>(),
             )?;
-        }
-        engine::Reason::Error(engine::RecordError::Rejected { reader, message }) => {
-            row.set_item("reason", "rejected")?;
-            row.set_item("reader", (reader.template, reader.key))?;
-            row.set_item("message", message)?;
         }
     }
     Ok(row)

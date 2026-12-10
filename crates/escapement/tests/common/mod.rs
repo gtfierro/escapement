@@ -104,13 +104,13 @@ impl Backend {
     }
 }
 
-/// The reference executor, for both epochs and refreshes.
+/// The reference executor.
 pub fn reference() -> Executors {
     let functions: Reference = functions();
     Executors::shared(Arc::new(functions))
 }
 
-/// Settings for tests: small epochs, no wait between refreshes.
+/// Settings for tests: small epochs and a short backoff after a fault.
 pub fn settings(manual: bool) -> Settings {
     Settings {
         repair: escapement::repair::Settings {
@@ -118,7 +118,6 @@ pub fn settings(manual: bool) -> Settings {
             row_budget: 8,
             ..escapement::repair::Settings::default()
         },
-        refresh_interval: std::time::Duration::ZERO,
         fault_backoff: std::time::Duration::from_millis(50),
         manual,
         ..Settings::default()

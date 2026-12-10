@@ -28,8 +28,6 @@ pub struct Template {
     pub roles: BTreeMap<String, RoleSpec>,
     /// The names of the outputs.
     pub ports: BTreeSet<String>,
-    /// Whether epochs wait for it.
-    pub freshness: Freshness,
     /// Opaque to the engine. Not part of the definition.
     pub annotations: Json,
 }
@@ -44,16 +42,6 @@ pub struct Function {
     pub name: String,
     /// The caller's digest of the code, such as a SHA-256 in hex.
     pub digest: String,
-}
-
-/// Whether epochs wait for a template's instances.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Freshness {
-    /// Evaluated in every epoch that dirties it.
-    #[default]
-    Synchronous,
-    /// Refreshed in the background; its output lags by design.
-    Asynchronous,
 }
 
 /// A role: how a window reads it, and what it reads.

@@ -35,7 +35,7 @@ fn pools(store: Arc<dyn Store>, directory: &std::path::Path) -> Executors {
         s.workers = workers;
         s
     };
-    Executors::python(store, pool(2), pool(1)).unwrap()
+    Executors::python(store, pool(2)).unwrap()
 }
 
 #[test]
@@ -138,10 +138,8 @@ fn open_python(backend: &Backend, adjust: impl FnOnce(&mut escapement::exec::Set
     let mut epoch = escapement::exec::Settings::new(&python);
     epoch.workers = 2;
     adjust(&mut epoch);
-    let mut refresh = escapement::exec::Settings::new(&python);
-    refresh.workers = 1;
     let store = backend.store();
-    let executors = Executors::python(store.clone(), epoch, refresh).unwrap();
+    let executors = Executors::python(store.clone(), epoch).unwrap();
     Engine::open(store, executors, settings(true)).unwrap()
 }
 
@@ -359,7 +357,7 @@ def run(frame, ctx):
         if bytes {
             pool.max_output_bytes = 8 << 10;
         }
-        let executors = Executors::python(backend.store(), pool.clone(), pool).unwrap();
+        let executors = Executors::python(backend.store(), pool).unwrap();
         let mut s = settings(true);
         if !bytes {
             s.repair.limits.output_rows = 20;

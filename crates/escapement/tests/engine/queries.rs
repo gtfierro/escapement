@@ -16,7 +16,7 @@ use crate::common::{Backend, request, runner, settings, write};
 use crate::support::MemoryStore;
 use crate::support::plan::plans;
 use crate::support::repair::{
-    Flavor, Series, Step, after, prepare_with, refreshing_steps, step_writes,
+    Flavor, Series, Step, after, failing_steps, prepare_with, step_writes,
 };
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -24,7 +24,7 @@ use arrow_array::{
     UInt64Array,
 };
 use escapement::geometry::{Interval, IntervalSet, Time};
-use escapement::plan::{Freshness, Plan};
+use escapement::plan::Plan;
 use escapement::series::{
     Changes, Epoch, Op, Publication, Store, StreamId, StreamInfo, StreamKind, Value, view,
 };
@@ -37,7 +37,7 @@ use proptest::sample::Index;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const FLAVOR: Flavor = Flavor::MIXED;
+const FLAVOR: Flavor = Flavor::SIGNED;
 
 /// One row of a result: stream, time, value, and for versions the epochs.
 type Row = (String, Time, Value, Option<(Epoch, Option<Epoch>)>);
@@ -170,11 +170,6 @@ impl Run {
 
     /// Sends `step`'s requests and builds every epoch they ask for.
     fn step(&mut self, step: &Step) {
-        if let Step::Refresh(..) = step {
-            self.engine.refresh_once().unwrap();
-            self.epochs();
-            return;
-        }
         let writes = step_writes(step);
         if !writes.is_empty() {
             let id = self.id();
@@ -244,11 +239,11 @@ fn all_names(store: &dyn Store) -> Vec<String> {
     names
 }
 
-/// A random history: a plan, then steps with failures and refreshes.
+/// A random history: a plan, then steps with failures.
 fn histories() -> impl Strategy<Value = (Plan, Vec<Step>, usize)> {
     (
         plans().prop_map(|p| prepare_with(p, FLAVOR)),
-        refreshing_steps(8),
+        failing_steps(8),
         prop_oneof![Just(1usize), 2usize..6, Just(65_536)],
     )
 }
@@ -557,12 +552,7 @@ fn described(
                         id,
                         h
                     );
-                    prop_assert!(plan.templates[&h.template].freshness == Freshness::Synchronous);
                 }
-            }
-            Reason::Refreshing => {
-                prop_assert!(record.only_behind());
-                prop_assert!(plan.templates[&id.template].freshness == Freshness::Asynchronous);
             }
             Reason::Backfilling => {
                 prop_assert!(record.error.is_none() && record.frontier.is_some());

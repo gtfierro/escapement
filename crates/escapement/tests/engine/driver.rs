@@ -9,9 +9,7 @@ use crate::support::repair::stored;
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Attempt, Executor, Run};
 use escapement::geometry::Window;
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use escapement::series::{Store, Value};
 use escapement::{Engine, Error, Executors, RequestId, Row, Settings};
 use std::collections::BTreeSet;
@@ -222,7 +220,6 @@ fn single_bucket_plan() -> Plan {
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["p".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );
@@ -490,7 +487,6 @@ fn a_manual_engine_drains_on_the_closing_thread_between_epochs() {
     }
     assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
     assert!(matches!(engine.step(), Err(Error::Closed)));
-    assert!(matches!(engine.refresh_once(), Err(Error::Closed)));
     assert!(engine.shutdown(true, None).unwrap());
     let status = engine.status();
     assert_eq!((status.published, status.pending()), (3, 0));

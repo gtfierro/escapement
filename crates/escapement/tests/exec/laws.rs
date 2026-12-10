@@ -310,7 +310,7 @@ proptest! {
 fn signed_zeros_are_compared_as_storage_compares_them() {
     use escapement::geometry::Window;
     use escapement::plan::{
-        Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
+        Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
     };
     let template = Template {
         function: Function {
@@ -325,7 +325,6 @@ fn signed_zeros_are_compared_as_storage_compares_them() {
         ]
         .into(),
         ports: ["p0".to_string()].into(),
-        freshness: Freshness::Synchronous,
         annotations: Json::Null,
     };
     let id = InstanceId::new("t", "k0");

@@ -9,9 +9,7 @@ use escapement::exec::{
     Value, WindowRef, run,
 };
 use escapement::geometry::{Interval, Time, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,7 +29,6 @@ fn plan(name: &str) -> Plan {
             window: Window::buckets(0, 10).unwrap(),
             roles: [("r0".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["p0".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );
@@ -405,7 +402,6 @@ fn capped_total() -> Plan {
             ]
             .into(),
             ports: ["p0".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );

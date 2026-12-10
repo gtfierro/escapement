@@ -4,21 +4,19 @@
 //!   several writers at once, in epochs of any size, leave the source
 //!   streams as applying them one at a time in log order would, and the
 //!   derived streams as the oracle computes them from those.
-//! - **Refreshes converge.** Once writes stop, the refresher brings every
-//!   asynchronous instance up to date.
 //! - **Recovery is exact.** Closing the engine without draining, and
 //!   opening it again on the reopened store, at any point, ends where an
 //!   engine that ran straight through does.
 //! - **Pruning never answers wrongly.** Every epoch kept reads as it did
 //!   when it was published; epochs before the retention point are refused;
-//!   refreshes and records keep what they still read.
+//!   records keep what they still read.
 
 use crate::common::{
     Backend, Model, current, eventually, everything, request, runner, settings, sources_at, write,
 };
 use crate::support::plan::plans;
 use crate::support::repair::{
-    Flavor, Step, after, failing_steps, lift, prepare_with, refreshing_steps, step_writes, writes,
+    Flavor, Step, after, failing_steps, lift, prepare_with, step_writes, writes,
 };
 use escapement::plan::Plan;
 use escapement::series::{Request, Store};
@@ -28,7 +26,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-const FLAVOR: Flavor = Flavor::ASYNCHRONOUS;
+const FLAVOR: Flavor = Flavor::PLAIN;
 
 fn id(source: &str, n: usize) -> RequestId {
     RequestId::new(source, n.to_string())
@@ -61,7 +59,7 @@ fn applied_in_order(store: &dyn Store, records: &[EpochRecord]) -> Result<(), Te
 
 /// How each epoch's requests were composed, from the kind of each request
 /// by its sequence: an activation ends an epoch's requests and is the only
-/// one, and the epoch says it activated; a refresh goes alone.
+/// one, and the epoch says it activated.
 fn composed(records: &[EpochRecord], kinds: &BTreeMap<u64, &str>) -> Result<(), TestCaseError> {
     for r in records {
         let Some((first, last)) = r.requests else {
@@ -80,9 +78,6 @@ fn composed(records: &[EpochRecord], kinds: &BTreeMap<u64, &str>) -> Result<(), 
         );
         if activations == 1 {
             prop_assert_eq!(these.last(), Some(&"activate"), "epoch {}", r.epoch);
-        }
-        if these.contains(&"refresh") {
-            prop_assert_eq!(these.len(), 1, "epoch {}: {:?}", r.epoch, these);
         }
     }
     Ok(())
@@ -141,9 +136,7 @@ fn many_writers(backend: &dyn Fn() -> Backend, cases: u32) {
             let store = backend.store();
             let converged = eventually(60, || {
                 let status = engine.status();
-                status.pending() == 0
-                    && status.refreshing.is_none()
-                    && store.maintenance(status.published).unwrap().is_empty()
+                status.pending() == 0 && store.maintenance(status.published).unwrap().is_empty()
             });
             let n = engine.status().published;
             prop_assert!(converged, "{}: no convergence by epoch {n}", backend.name);
@@ -252,12 +245,8 @@ impl Run {
     }
 
     /// Sends what `step` asks for: its writes, then its plan, then its
-    /// retries. A refresh step refreshes once instead.
+    /// retries.
     fn send(&mut self, step: &Step) {
-        if let Step::Refresh(..) = step {
-            self.refresh();
-            return;
-        }
         let (plan, retry) = after(&self.plan, step, FLAVOR);
         if !step_writes(step).is_empty() {
             let id = self.next_id();
@@ -292,30 +281,14 @@ impl Run {
         }
     }
 
-    /// Lifts every failure, retries every instance, and builds and
-    /// refreshes until there is nothing left to do.
+    /// Lifts every failure, retries every instance, and builds until there
+    /// is nothing left to do.
     fn settle(&mut self) {
         let every = self.plan.instances.keys().cloned().collect();
         let lifted = lift(self.plan.clone(), &every);
         self.activate(lifted);
         self.retry(Default::default());
-        loop {
-            while self.engine().step().unwrap().is_some() {}
-            if !self.refresh() {
-                break;
-            }
-        }
-    }
-
-    /// Refreshes once: whether there was anything to refresh.
-    fn refresh(&mut self) -> bool {
-        match self.engine().refresh_once().unwrap() {
-            Some(r) => {
-                self.kinds.insert(r.sequence, "refresh");
-                true
-            }
-            None => false,
-        }
+        while self.engine().step().unwrap().is_some() {}
     }
 
     /// Everything a reader sees, and the epochs' records.
@@ -348,7 +321,7 @@ impl Run {
 fn recovers(backend: &dyn Fn() -> Backend, cases: u32) {
     let strategy = (
         plans().prop_map(|p| prepare_with(p, FLAVOR)),
-        actions(refreshing_steps(10)),
+        actions(failing_steps(10)),
     );
     runner(cases)
         .run(&strategy, |(plan, actions)| {
@@ -386,7 +359,7 @@ fn recovers(backend: &dyn Fn() -> Backend, cases: u32) {
 fn prunes(backend: &dyn Fn() -> Backend, cases: u32) {
     let strategy = (
         plans().prop_map(|p| prepare_with(p, FLAVOR)),
-        actions(prop_oneof![failing_steps(10), refreshing_steps(10)]),
+        actions(failing_steps(10)),
         prop::collection::vec(prop::option::weighted(0.4, 0u64..4), 10),
     );
     runner(cases)
@@ -409,9 +382,6 @@ fn prunes(backend: &dyn Fn() -> Backend, cases: u32) {
                 let before = published.saturating_sub(*back);
                 let point = run.engine().prune(before).unwrap();
                 prop_assert!(point <= before.max(store.retention().unwrap()));
-                if let Some((_, pinned)) = run.engine().status().refreshing {
-                    prop_assert!(point <= pinned);
-                }
                 for record in store.maintenance(published).unwrap().values() {
                     prop_assert!(point <= record.reflects, "a record's reflects");
                 }

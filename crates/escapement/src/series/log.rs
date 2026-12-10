@@ -9,14 +9,12 @@
 //! nothing. Its identity stays until it ages out of the window the caller
 //! keeps.
 
-use crate::geometry::{Interval, IntervalSet, Time};
+use crate::geometry::{Interval, Time};
 use crate::plan::{
     BindingRow, Canonical, InstanceId, InstanceRow, Json, Plan, Rows, TemplateRow, sha256_hex,
 };
-use crate::series::batch::Reading;
 use crate::series::error::{Error, Result};
-use crate::series::maintenance::{RecordError, intervals_from_pairs, intervals_pairs};
-use crate::series::types::{Epoch, StreamId, Value};
+use crate::series::types::{Epoch, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,43 +52,6 @@ pub struct Row {
     pub value: Option<Value>,
 }
 
-/// What an epoch is asked to do with an asynchronous instance's refresh.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Refresh {
-    /// Install the instance's completed refresh, with the synchronous
-    /// instances that read it, or none of it.
-    Apply {
-        /// The instance.
-        instance: InstanceId,
-        /// The epoch the refresh read.
-        pinned: Epoch,
-        /// The instance's definition digest at `pinned`.
-        definition: String,
-        /// The output times the refresh replaces.
-        region: IntervalSet,
-        /// The output rows produced for `region`.
-        rows: Vec<Reading>,
-    },
-    /// Record that its refresh, pinned at `pinned`, failed.
-    Failed {
-        /// The instance.
-        instance: InstanceId,
-        /// The epoch the refresh read.
-        pinned: Epoch,
-        /// What failed: always [`RecordError::Failed`].
-        error: RecordError,
-    },
-}
-
-impl Refresh {
-    /// The instance refreshed.
-    pub fn instance(&self) -> &InstanceId {
-        match self {
-            Self::Apply { instance, .. } | Self::Failed { instance, .. } => instance,
-        }
-    }
-}
-
 /// A request in the log.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -113,8 +74,6 @@ pub enum Request {
     },
     /// Failed instances to retry, or every one when empty.
     Retry(BTreeSet<InstanceId>),
-    /// What the refresher computed.
-    Refresh(Refresh),
 }
 
 /// A request with the identity it was sent under and its encoded payload,
@@ -135,15 +94,6 @@ impl Entry {
             Request::Write { deletes, rows } => {
                 crate::series::write_ipc::encode_with_digest(deletes, rows)?
             }
-            Request::Refresh(Refresh::Apply {
-                instance,
-                pinned,
-                definition,
-                region,
-                rows,
-            }) => crate::series::write_ipc::encode_refresh_with_digest(
-                instance, *pinned, definition, region, rows,
-            )?,
             _ => {
                 let payload = request.encode()?.into_bytes();
                 let digest = sha256_hex(&payload);
@@ -206,10 +156,6 @@ impl Request {
     pub fn decode_inbox(kind: &str, payload: &[u8]) -> Result<Self> {
         if matches!(kind, "write" | "group" | "group_acknowledged") {
             crate::series::write_ipc::decode(payload)
-        } else if kind == "refresh"
-            && let Some(rest) = payload.strip_prefix(crate::series::write_ipc::REFRESH_MAGIC)
-        {
-            crate::series::write_ipc::decode_refresh(rest)
         } else {
             Self::decode(std::str::from_utf8(payload).map_err(Error::backend)?)
         }
@@ -392,23 +338,6 @@ struct PlanWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RefreshWire {
-    Apply {
-        instance: [String; 2],
-        pinned: Epoch,
-        definition: String,
-        region: Vec<[i64; 2]>,
-        rows: Vec<(u32, Time, Json)>,
-    },
-    Failed {
-        instance: [String; 2],
-        pinned: Epoch,
-        error: Json,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 enum RequestWire {
     Write {
         deletes: Vec<(String, i64, i64)>,
@@ -420,7 +349,6 @@ enum RequestWire {
         plan: Option<PlanWire>,
     },
     Retry(Vec<[String; 2]>),
-    Refresh(RefreshWire),
 }
 
 fn to_template_wire(t: &TemplateRow) -> TemplateRowWire {
@@ -520,14 +448,13 @@ pub fn plan_from_text(text: &str) -> Result<Plan> {
 
 impl Request {
     /// The kind of request, as the log's tables name it: `write`,
-    /// `activate`, `catalog`, `retry` or `refresh`.
+    /// `activate`, `catalog` or `retry`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Write { .. } => "write",
             Self::Activate(_) => "activate",
             Self::Catalog { .. } => "catalog",
             Self::Retry(_) => "retry",
-            Self::Refresh(_) => "refresh",
         }
     }
 
@@ -552,31 +479,6 @@ impl Request {
                 plan: plan.as_ref().map(to_plan_wire),
             },
             Self::Retry(ids) => RequestWire::Retry(ids.iter().map(pair).collect()),
-            Self::Refresh(Refresh::Apply {
-                instance,
-                pinned,
-                definition,
-                region,
-                rows,
-            }) => RequestWire::Refresh(RefreshWire::Apply {
-                instance: pair(instance),
-                pinned: *pinned,
-                definition: definition.clone(),
-                region: intervals_pairs(region),
-                rows: rows
-                    .iter()
-                    .map(|r| Ok((r.stream.0, r.time, value_to_json(&Some(r.value.clone()))?)))
-                    .collect::<Result<_>>()?,
-            }),
-            Self::Refresh(Refresh::Failed {
-                instance,
-                pinned,
-                error,
-            }) => RequestWire::Refresh(RefreshWire::Failed {
-                instance: pair(instance),
-                pinned: *pinned,
-                error: error.to_json(),
-            }),
         };
         let json = serde_json::to_value(wire).expect("request serializes to JSON");
         Ok(Canonical::new(&json).as_str().to_owned())
@@ -612,40 +514,6 @@ impl Request {
                     .map(|[t, k]| InstanceId::new(t, k))
                     .collect(),
             ),
-            RequestWire::Refresh(RefreshWire::Apply {
-                instance: [t, k],
-                pinned,
-                definition,
-                region,
-                rows,
-            }) => Self::Refresh(Refresh::Apply {
-                instance: InstanceId::new(t, k),
-                pinned,
-                definition,
-                region: intervals_from_pairs(region)?,
-                rows: rows
-                    .into_iter()
-                    .map(|(s, time, v)| {
-                        let Some(value) = value_from_json(v, "refresh")? else {
-                            return Err(malformed("refresh"));
-                        };
-                        Ok(Reading {
-                            stream: StreamId(s),
-                            time,
-                            value,
-                        })
-                    })
-                    .collect::<Result<_>>()?,
-            }),
-            RequestWire::Refresh(RefreshWire::Failed {
-                instance: [t, k],
-                pinned,
-                error,
-            }) => Self::Refresh(Refresh::Failed {
-                instance: InstanceId::new(t, k),
-                pinned,
-                error: RecordError::from_json(&error)?,
-            }),
         })
     }
 
@@ -685,20 +553,5 @@ mod tests {
             Request::decode(&catalog.encode().unwrap()).unwrap(),
             catalog
         );
-
-        let failed = Request::Refresh(Refresh::Failed {
-            instance: InstanceId::new("m", "k"),
-            pinned: 7,
-            error: RecordError::Failed {
-                kind: "raised".into(),
-                message: "err".into(),
-                windows: [Interval::new(0, 10)].into_iter().collect(),
-            },
-        });
-        assert_eq!(
-            failed.encode().unwrap(),
-            r#"{"refresh":{"failed":{"error":{"failed":{"kind":"raised","message":"err","windows":[[0,10]]}},"instance":["m","k"],"pinned":7}}}"#
-        );
-        assert_eq!(Request::decode(&failed.encode().unwrap()).unwrap(), failed);
     }
 }

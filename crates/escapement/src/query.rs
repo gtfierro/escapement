@@ -10,7 +10,7 @@
 //! what a stream is, refuses one.
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use crate::plan::{Freshness, InstanceId, Plan};
+use crate::plan::{InstanceId, Plan};
 pub use crate::series::Values;
 use crate::series::batch::Reading;
 use crate::series::{
@@ -273,16 +273,14 @@ pub struct Behind {
 /// maintenance record says.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reason {
-    /// Its function failed, or a reader rejected its refresh.
+    /// Its function failed.
     Error(RecordError),
-    /// It reads a synchronous instance that is behind. `by` holds the
-    /// failed instances upstream that hold it.
+    /// It reads an instance that is behind. `by` holds the failed
+    /// instances upstream that hold it.
     Held {
         /// The failed instances, in (template, key) order.
         by: Vec<InstanceId>,
     },
-    /// It is asynchronous, and its refresh has not finished.
-    Refreshing,
     /// It is being backfilled across bounded epochs.
     Backfilling,
 }
@@ -908,9 +906,8 @@ fn behind(
     let reason = match &record.error {
         Some(error) => Reason::Error(error.clone()),
         None if record.frontier.is_some() => Reason::Backfilling,
-        None => match holders(plan, records, owners, id) {
-            by if !by.is_empty() || !asynchronous(plan, id) => Reason::Held { by },
-            _ => Reason::Refreshing,
+        None => Reason::Held {
+            by: holders(plan, records, owners, id),
         },
     };
     Some(Behind {
@@ -919,12 +916,8 @@ fn behind(
     })
 }
 
-fn asynchronous(plan: &Plan, id: &InstanceId) -> bool {
-    plan.templates[&id.template].freshness == Freshness::Asynchronous
-}
-
-/// The failed synchronous instances upstream of `id` that hold it, through
-/// synchronous instances that are behind.
+/// The failed instances upstream of `id` that hold it, through instances
+/// that are behind.
 fn holders(
     plan: &Plan,
     records: &Records,
@@ -934,7 +927,7 @@ fn holders(
     let behind_upstream = |id: &InstanceId| -> Vec<InstanceId> {
         plan.bindings_of(id)
             .filter_map(|b| owners.get(b.stream.as_str()).copied())
-            .filter(|s| !asynchronous(plan, s) && records.contains_key(*s))
+            .filter(|s| records.contains_key(*s))
             .cloned()
             .collect()
     };
@@ -945,7 +938,7 @@ fn holders(
         if !seen.insert(next.clone()) {
             continue;
         }
-        // Failed, rejected or backfilling: its own work holds the readers.
+        // Failed or backfilling: its own work holds the readers.
         if !records[&next].only_behind() {
             found.insert(next);
         } else {

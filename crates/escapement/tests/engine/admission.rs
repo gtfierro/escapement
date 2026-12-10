@@ -9,9 +9,7 @@ use crate::support::exec::MODULE;
 use crate::support::repair::stored;
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::geometry::{Interval, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use escapement::series::{Entry, Request, Store, Value};
 use escapement::{Engine, Error, Executors, Module, Receipt, RequestId, Row, Settings};
 use std::collections::BTreeSet;
@@ -386,7 +384,6 @@ fn single_bucket_plan(digest: &str) -> Plan {
             window: Window::buckets(0, 10).unwrap(),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["p".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::Null,
         },
     );

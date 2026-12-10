@@ -1,7 +1,7 @@
 //! Measures `repair` on DuckDB, with a fixture shaped like the Benicia
 //! plant: 112 source streams, a reading a minute for 90 days, and a plan of
 //! 300 instances of 10 templates, each reading 3 streams in buckets of 15
-//! minutes. One template is asynchronous. Functions run on the reference
+//! minutes. Functions run on the reference
 //! executor, so the figures are `repair`'s own costs, and the live epoch
 //! once more through the Python pool, with 4 workers.
 //!
@@ -20,12 +20,10 @@
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Executor, Pool, Run};
 use escapement::geometry::{Interval, IntervalSet, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
-use escapement::repair::{Built, Epoch, Settings, Timings, build_timed, publish, refresh};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
+use escapement::repair::{Built, Epoch, Settings, Timings, build_timed, publish};
 use escapement::series::view;
-use escapement::series::{Changes, Op, Publication, Refresh, Store, StreamId, StreamInfo};
+use escapement::series::{Changes, Op, Publication, Store, StreamId, StreamInfo};
 #[allow(dead_code)]
 mod fixture;
 use escapement::store::{DAY, DuckStore, Options};
@@ -40,8 +38,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MODULE: &str = "bench_apps";
 /// A reading that a fragile instance raises on.
 const MAGIC: f64 = -1234.5;
-/// The asynchronous template.
-const ASYNCHRONOUS: &str = "app9";
 
 /// The function's Python twin: the same operations in the same order.
 const PYTHON: &str = r#"
@@ -94,7 +90,7 @@ fn mean() -> PerWindow {
     })
 }
 
-fn template(t: usize, digest: &str) -> Template {
+fn template(digest: &str) -> Template {
     Template {
         function: Function {
             module: MODULE.into(),
@@ -104,11 +100,6 @@ fn template(t: usize, digest: &str) -> Template {
         window: Window::buckets(T0, 15 * MINUTE).expect("a window"),
         roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
         ports: ["out".to_string()].into(),
-        freshness: if format!("app{t}") == ASYNCHRONOUS {
-            Freshness::Asynchronous
-        } else {
-            Freshness::Synchronous
-        },
         annotations: Json::Null,
     }
 }
@@ -117,7 +108,7 @@ fn template(t: usize, digest: &str) -> Template {
 /// fragile.
 fn add_template(plan: &mut Plan, shape: &Shape, t: usize, digest: &str) {
     let name = format!("app{t}");
-    plan.templates.insert(name.clone(), template(t, digest));
+    plan.templates.insert(name.clone(), template(digest));
     for k in 0..30 {
         let id = InstanceId::new(&name, format!("group{k}"));
         let mut instance = Instance {
@@ -290,44 +281,6 @@ impl Bench {
     fn reference_epoch(&mut self, ops: &[Op], plan: Option<&Plan>) -> Result<Figures> {
         let (reference, settings) = (self.reference.clone(), self.settings);
         self.epoch(&reference, ops, plan, &settings)
-    }
-
-    /// Refreshes `id` at the published epoch, and applies it.
-    fn refresh(&mut self, id: &InstanceId) -> Result<(Duration, Duration)> {
-        let n = self.store.published()?;
-        let started = Instant::now();
-        let refreshed = refresh(&self.store, &self.reference, &self.settings, id, n)?;
-        let computed = started.elapsed();
-        let Some(request) = refreshed.request else {
-            return Ok((computed, Duration::ZERO));
-        };
-        let started = Instant::now();
-        let e = Epoch::refreshing(n, request.clone());
-        let (built, _) = build_timed(&self.store, &self.reference, &self.settings, e)?;
-        publish(&self.store, &built, None)?;
-        if !matches!(request, Refresh::Apply { .. }) {
-            self.note(format!("the refresh of {id} failed"));
-        }
-        Ok((computed, started.elapsed()))
-    }
-
-    /// Refreshes every instance of the asynchronous template: the time to
-    /// compute the refreshes, and to apply them.
-    fn refresh_all(&mut self) -> Result<(Duration, Duration)> {
-        let ids: Vec<InstanceId> = self
-            .plan
-            .instances
-            .keys()
-            .filter(|id| id.template == ASYNCHRONOUS)
-            .cloned()
-            .collect();
-        let (mut computed, mut applied) = (Duration::ZERO, Duration::ZERO);
-        for id in &ids {
-            let (c, a) = self.refresh(id)?;
-            computed += c;
-            applied += a;
-        }
-        Ok((computed, applied))
     }
 }
 
@@ -629,18 +582,11 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
     let plan = benicia_plan(&shape, &digest);
     let f = bench.reference_epoch(&[], Some(&plan))?;
     bench.note(format!(
-        "activating the plan, 270 synchronous instances over {} days: {}, {} windows, {} input rows",
+        "activating the plan, 300 instances over {} days: {}, {} windows, {} input rows",
         shape.days,
         show(f.time),
         f.windows,
         f.input_rows
-    ));
-    let (computed, applied) = bench.refresh_all()?;
-    bench.note(format!(
-        "the first refresh of {ASYNCHRONOUS}'s 30 instances over {} days: {} to compute, {} to apply",
-        shape.days,
-        show(computed),
-        show(applied)
     ));
 
     // Live epochs.
@@ -827,38 +773,6 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
             summary(times(&failing)),
             summary(times(&retries))
         ),
-    );
-
-    // A refresh of the asynchronous template over a day.
-    let streams: std::collections::BTreeSet<u32> = bench
-        .plan
-        .instances
-        .keys()
-        .filter(|id| id.template == ASYNCHRONOUS)
-        .flat_map(|id| {
-            bench
-                .plan
-                .bindings_of(id)
-                .map(|b| b.stream[1..].parse::<u32>().expect("s<n>"))
-        })
-        .collect();
-    let (mut computed, mut applied) = (Vec::new(), Vec::new());
-    for k in 0..=runs.min(2) {
-        let offset = if k % 2 == 0 { 0.25 } else { 0.0 };
-        let ops: Vec<Op> = streams
-            .iter()
-            .flat_map(|s| day_of(*s, mid, offset))
-            .collect();
-        bench.reference_epoch(&ops, None)?;
-        let (c, a) = bench.refresh_all()?;
-        if k > 0 {
-            computed.push(c);
-            applied.push(a);
-        }
-    }
-    bench.put(
-        "A refresh of an asynchronous template over a day, and its application",
-        format!("{} / {}", summary(computed), summary(applied)),
     );
 
     // The read plans and run sharing.

@@ -2,8 +2,7 @@
 //! build the epoch, and publishes it with the requests it applies and its
 //! record.
 //!
-//! An epoch takes up to `epoch_requests` requests. A refresh goes alone;
-//! an activation ends the epoch's requests, so that the writes after it
+//! An epoch takes up to `epoch_requests` requests. An activation ends the epoch's requests, so that the writes after it
 //! are checked against the plan it activates; retries join. A fault
 //! publishes nothing: the requests stay pending, and the driver tries
 //! again after a pause that doubles up to `fault_backoff`, or sooner when
@@ -144,12 +143,6 @@ fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
     let mut taken = Vec::new();
     for (seq, request) in pending {
         match request {
-            Request::Refresh(_) => {
-                if taken.is_empty() {
-                    taken.push((seq, request));
-                }
-                break;
-            }
             Request::Activate(_) | Request::Catalog { .. } => {
                 taken.push((seq, request));
                 break;
@@ -192,7 +185,6 @@ fn build_and_publish(shared: &Shared, prefer_backfill: bool) -> Result<Option<Pu
     let mut plan: Option<&Plan> = None;
     let mut retry: BTreeSet<InstanceId> = BTreeSet::new();
     let mut retry_failed = false;
-    let mut refresh = None;
     for (_, request) in &taken {
         match request {
             Request::Write { deletes, rows } => {
@@ -243,27 +235,20 @@ fn build_and_publish(shared: &Shared, prefer_backfill: bool) -> Result<Option<Pu
             }
             Request::Retry(instances) if instances.is_empty() => retry_failed = true,
             Request::Retry(instances) => retry.extend(instances.iter().cloned()),
-            Request::Refresh(r) => refresh = Some(r.clone()),
         }
     }
-    let epoch = match refresh {
-        Some(r) => crate::repair::Epoch::refreshing(base, r),
-        None => {
-            // A stream the epoch adds has nothing published to read.
-            let mut changes = Changes::new(base);
-            view::apply(store, &mut changes, &ops)?;
-            let mut e = crate::repair::Epoch::new(changes)
-                .adding(streams)
-                .retrying(retry);
-            if retry_failed {
-                e = e.retrying_failed();
-            }
-            if let Some(plan) = plan {
-                e = e.activating(plan);
-            }
-            e
-        }
-    };
+    // A stream the epoch adds has nothing published to read.
+    let mut changes = Changes::new(base);
+    view::apply(store, &mut changes, &ops)?;
+    let mut epoch = crate::repair::Epoch::new(changes)
+        .adding(streams)
+        .retrying(retry);
+    if retry_failed {
+        epoch = epoch.retrying_failed();
+    }
+    if let Some(plan) = plan {
+        epoch = epoch.activating(plan);
+    }
     let next_epoch = base + 1;
     let progress = Arc::new(crate::repair::Progress::default());
     let publishing = Arc::new(AtomicBool::new(false));
@@ -357,10 +342,7 @@ fn status_name(status: Status) -> &'static str {
         Status::Held => "held",
         Status::Failed => "failed",
         Status::Kept => "kept",
-        Status::Skipped => "skipped",
         Status::Backfilling => "backfilling",
-        Status::Applied => "applied",
-        Status::Rejected => "rejected",
         Status::Removed => "removed",
     }
 }

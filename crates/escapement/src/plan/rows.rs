@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct TemplateRow {
     /// The template's id.
     pub id: String,
-    /// Its function, window, roles, ports and freshness.
+    /// Its function, window, roles and ports.
     pub definition: Canonical,
     /// Its annotations.
     pub annotations: Canonical,
@@ -151,7 +151,7 @@ impl Rows {
 
 impl Template {
     /// The template row's `definition`: its function, window, roles, ports
-    /// and freshness, but not its annotations.
+    /// but not its annotations.
     pub fn definition(&self) -> Canonical {
         Canonical::new(&json::template(self))
     }

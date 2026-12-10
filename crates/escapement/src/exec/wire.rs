@@ -572,7 +572,7 @@ mod tests {
         use crate::exec::{Context, InputRow, Run, WindowRef};
         use crate::geometry::Window;
         use crate::plan::{
-            Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
+            Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
         };
         let mut plan = Plan::default();
         plan.templates.insert(
@@ -586,7 +586,6 @@ mod tests {
                 window: Window::buckets(0, 10).unwrap(),
                 roles: [("r0".to_string(), RoleSpec::span(0, 0))].into(),
                 ports: ["p0".to_string()].into(),
-                freshness: Freshness::Synchronous,
                 annotations: Json::Null,
             },
         );

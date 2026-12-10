@@ -1,6 +1,5 @@
 //! The Escapement engine: the service that takes requests from writers,
-//! publishes them in epochs, keeps asynchronous instances refreshed, and
-//! answers reads.
+//! publishes them in epochs, and answers reads.
 //!
 //! - **Admission** ([`Engine::write`], [`Engine::activate`],
 //!   [`Engine::retry`]) checks a request against everything that could make
@@ -10,14 +9,12 @@
 //! - **The epoch driver**, one thread, takes pending requests in order,
 //!   has `repair` build the epoch, and publishes it with the requests it
 //!   applies and its record, in one transaction.
-//! - **The refresher**, one thread with its own executor, refreshes the
-//!   asynchronous instance furthest behind and asks an epoch to apply it.
 //! - **Snapshots** are epoch numbers. A reader takes one and reads as of
 //!   it, so readers never wait for an epoch.
 //! - **Retention**, with `history_epochs` set, follows publication: each
 //!   time the driver publishes an epoch it prunes the history older than
-//!   the last `history_epochs` epochs, short of any epoch a snapshot, a
-//!   refresh or a stale instance still needs.
+//!   the last `history_epochs` epochs, short of any epoch a snapshot or a
+//!   stale instance still needs.
 //! - **Closing** first closes admission, so a request is either admitted
 //!   before the close (and drained by it, if it drains) or refused with
 //!   [`Error::Closed`]. It then waits, up to an optional timeout, for the
@@ -39,7 +36,6 @@ mod driver;
 mod error;
 mod leases;
 mod query;
-mod refresher;
 
 pub use crate::exec::Settings as PythonSettings;
 pub use crate::geometry::Interval;
@@ -62,7 +58,7 @@ use crate::exec::{Executor, Held, Pool, Source, Sourced};
 use crate::plan::sha256_hex;
 use crate::series::{Catalog, Request, Store};
 use leases::{Lease, Leases};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -74,7 +70,7 @@ pub const MAX_GROUP_ROWS: usize = 100_000;
 /// How the engine runs.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// How `repair` builds epochs and refreshes.
+    /// How `repair` builds epochs.
     pub repair: crate::repair::Settings,
     /// The most requests one epoch applies.
     pub epoch_requests: usize,
@@ -92,9 +88,6 @@ pub struct Settings {
     /// Identities are kept for at least this many of the most recent
     /// requests. An older identity is accepted again as a new request.
     pub identities: u64,
-    /// A refresh of an instance starts no sooner than this after the last
-    /// one of it was applied.
-    pub refresh_interval: Duration,
     /// After a fault, the driver tries the epoch again after a pause that
     /// doubles up to this.
     pub fault_backoff: Duration,
@@ -102,13 +95,11 @@ pub struct Settings {
     pub batch_rows: usize,
     /// Keep the last this many published epochs readable, and prune the
     /// history before them as each epoch publishes. Never prunes an epoch a
-    /// pinned snapshot, an open read, a refresh or a stale instance still
-    /// needs; retention catches up at the next epoch once they let go.
+    /// pinned snapshot, an open read or a stale instance still needs; retention catches up at the next epoch once they let go.
     /// `None` keeps every epoch until [`Engine::prune`] is called. At
     /// least 1.
     pub history_epochs: Option<u64>,
-    /// No threads: the caller drives epochs and refreshes with
-    /// [`Engine::step`] and [`Engine::refresh_once`].
+    /// No threads: the caller drives epochs with [`Engine::step`].
     pub manual: bool,
 }
 
@@ -124,7 +115,6 @@ impl Default for Settings {
             admission_requests: 128,
             admission_bytes: 16 << 20,
             identities: 100_000,
-            refresh_interval: Duration::from_secs(1),
             fault_backoff: Duration::from_secs(30),
             batch_rows: 65_536,
             history_epochs: None,
@@ -133,44 +123,32 @@ impl Default for Settings {
     }
 }
 
-/// What runs functions: one executor for epochs and one for the
-/// refresher, so that refreshes never take workers from epochs.
+/// What runs functions.
 #[derive(Clone)]
 pub struct Executors {
     /// Runs epochs.
     pub epochs: Arc<dyn Executor>,
-    /// Runs refreshes.
-    pub refresh: Arc<dyn Executor>,
     /// Whether the executors load the modules plans name from the store,
     /// so that an activation must bring the bytes the store lacks.
     pub loads_modules: bool,
 }
 
 impl Executors {
-    /// One executor for both, which loads no modules: the reference
-    /// executor, for tests.
+    /// An executor that loads no modules: the reference executor, for
+    /// tests.
     pub fn shared(executor: Arc<dyn Executor>) -> Self {
         Self {
-            epochs: executor.clone(),
-            refresh: executor,
+            epochs: executor,
             loads_modules: false,
         }
     }
 
-    /// Two Python pools, one for epochs and one for the refresher, that
-    /// load each module version from the bytes `store` keeps, never from
-    /// its file.
-    pub fn python(
-        store: Arc<dyn Store>,
-        mut epochs: crate::exec::Settings,
-        mut refresh: crate::exec::Settings,
-    ) -> Result<Self> {
-        let source = Sourced(Arc::new(StoreSource(store)));
-        epochs.source = Some(source.clone());
-        refresh.source = Some(source);
+    /// A Python pool that loads each module version from the bytes `store`
+    /// keeps, never from its file.
+    pub fn python(store: Arc<dyn Store>, mut epochs: crate::exec::Settings) -> Result<Self> {
+        epochs.source = Some(Sourced(Arc::new(StoreSource(store))));
         Ok(Self {
             epochs: Arc::new(Pool::new(epochs)?),
-            refresh: Arc::new(Pool::new(refresh)?),
             loads_modules: true,
         })
     }
@@ -267,10 +245,6 @@ pub struct Status {
     pub admissions: u64,
     /// Why the driver is paused, if it is: the last epoch's fault.
     pub fault: Option<String>,
-    /// The instance being refreshed, and the epoch it reads.
-    pub refreshing: Option<(InstanceId, Epoch)>,
-    /// The refresher's last fault, if its last refresh had one.
-    pub refresh_fault: Option<String>,
     /// Why the last prune `history_epochs` asked for failed, if it did. The
     /// retention point stays where it was, and the next epoch tries again.
     pub prune_fault: Option<String>,
@@ -342,8 +316,8 @@ pub(crate) struct Shared {
     pub settings: Settings,
     pub admission: admission::Admission,
     pub state: Mutex<State>,
-    /// Notified when an epoch publishes, a request is appended, a refresh
-    /// starts or ends, or the engine closes.
+    /// Notified when an epoch publishes, a request is appended, or the
+    /// engine closes.
     pub changed: Condvar,
     /// Held while an epoch is built.
     pub stepping: Mutex<()>,
@@ -357,18 +331,14 @@ pub(crate) struct State {
     /// `Some(drain)` once the engine closes. A later close without drain
     /// turns a drain into a stop; nothing turns a stop back into a drain.
     pub closing: Option<bool>,
-    /// The driver and refresher threads still running. Each takes one off
-    /// as it returns, whatever made it return.
+    /// The engine's threads still running. Each takes one off as it
+    /// returns, whatever made it return.
     pub workers: usize,
     /// The engine is closing, no thread is running, and a manual engine's
     /// drain has finished: nothing will apply another request.
     pub closed: bool,
     /// Catalog revision from the last successful publication.
     pub catalog: Option<String>,
-    /// When each instance's last refresh was applied.
-    pub refreshed: BTreeMap<InstanceId, Instant>,
-    /// Instances a refresh found nothing to do for, and the epoch it read.
-    pub idle: BTreeMap<InstanceId, Epoch>,
     /// Live progress handle for the epoch currently being built, if any.
     pub active_build: Option<ActiveBuild>,
 }
@@ -407,20 +377,16 @@ impl Shared {
     }
 
     /// Deletes the versions that ended at or before `before`, or at or
-    /// before an earlier epoch the engine still needs: one a refresh reads,
-    /// the epoch a maintenance record reflects (which also covers any queued
-    /// refresh for that instance), or an epoch a reader has leased. Returns
+    /// before an earlier epoch the engine still needs: the epoch a
+    /// maintenance record reflects, or an epoch a reader has leased. Returns
     /// the retention point once committed.
     pub(crate) fn prune(&self, before: Epoch) -> Result<Epoch> {
         let store = &*self.store;
-        // Hold state and the lease registry through the commit so neither
-        // a refresh nor a reader can pin earlier history once chosen for pruning.
+        // Hold state and the lease registry through the commit so no
+        // reader can pin earlier history once chosen for pruning.
         let mut state = self.state();
         let status = &mut state.status;
         let mut point = before.min(status.published);
-        if let Some((_, pinned)) = &status.refreshing {
-            point = point.min(*pinned);
-        }
         for record in store.maintenance(status.published)?.values() {
             point = point.min(record.reflects);
         }
@@ -500,21 +466,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Opens a DuckDB file or PostgreSQL database with two Python pools.
+    /// Opens a DuckDB file or PostgreSQL database with a Python pool.
     pub fn open_python(
         target: &str,
         options: &StoreOptions,
-        epochs: PythonSettings,
-        refresh: PythonSettings,
+        python: PythonSettings,
         settings: Settings,
     ) -> Result<Self> {
         let store = Arc::from(crate::store::open(target, options)?);
-        let executors = Executors::python(Arc::clone(&store), epochs, refresh)?;
+        let executors = Executors::python(Arc::clone(&store), python)?;
         Self::open(store, executors, settings)
     }
 
-    /// Opens the engine on `store`, and starts the driver and the
-    /// refresher unless `settings.manual`.
+    /// Opens the engine on `store`, and starts the driver unless
+    /// `settings.manual`.
     pub fn open(store: Arc<dyn Store>, executors: Executors, settings: Settings) -> Result<Self> {
         if settings.epoch_requests == 0 || settings.admission_requests == 0 {
             return Err(Error::Refused(
@@ -565,10 +530,10 @@ impl Engine {
         };
         if !engine.shared.settings.manual {
             let threads = engine.threads.get_mut().expect("new engine");
-            for (name, run) in [
-                ("escapement-epochs", driver::run as fn(&Shared)),
-                ("escapement-refresher", refresher::run as fn(&Shared)),
-            ] {
+            /// A thread's entry point.
+            type Run = fn(&Shared);
+            let runs: [(&str, Run); 1] = [("escapement-epochs", driver::run)];
+            for (name, run) in runs {
                 // Counted before it starts, so a close that follows at once
                 // waits for it.
                 engine.shared.state().workers += 1;
@@ -761,9 +726,8 @@ impl Engine {
     }
 
     /// Deletes the versions that ended at or before `before`, or at or
-    /// before an earlier epoch the engine still needs: one a refresh reads,
-    /// the epoch a maintenance record reflects, or an epoch a reader has
-    /// leased. Returns the retention point once committed. With
+    /// before an earlier epoch the engine still needs: the epoch a
+    /// maintenance record reflects, or an epoch a reader has leased. Returns the retention point once committed. With
     /// `history_epochs` set the driver does this after every epoch.
     pub fn prune(&self, before: Epoch) -> Result<Epoch> {
         self.shared.prune(before)
@@ -789,19 +753,10 @@ impl Engine {
         driver::step(&self.shared)
     }
 
-    /// Refreshes the asynchronous instance furthest behind, on the
-    /// caller's thread, and submits what the refresh asks an epoch to do:
-    /// its receipt, or `None` with nothing to refresh. For an engine opened
-    /// with `manual`.
-    pub fn refresh_once(&self) -> Result<Option<Receipt>> {
-        self.manual()?;
-        refresher::refresh_once(&self.shared)
-    }
-
     fn manual(&self) -> Result<()> {
         if !self.shared.settings.manual {
             return Err(Error::Refused(
-                "the engine's threads build epochs and refreshes: it was not opened manual".into(),
+                "the engine's threads build epochs: it was not opened manual".into(),
             ));
         }
         // A closing engine's epochs are its close's to build.
@@ -813,8 +768,7 @@ impl Engine {
 
     /// Stops the engine and lets go of it: with `drain`, once every
     /// pending request is applied, and otherwise after the epoch being
-    /// built. An in-flight refresh stops at its next run without being
-    /// queued. Requests not applied stay pending. Waits as long as stopping
+    /// built. Requests not applied stay pending. Waits as long as stopping
     /// takes, so the store is free once it returns, unless a snapshot still
     /// holds it.
     pub fn close(self, drain: bool) -> Result<()> {

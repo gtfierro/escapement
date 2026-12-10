@@ -15,9 +15,7 @@ use escapement::exec::{
     Context, Executor, InputRow, Outcome, Pool, Run, Settings, Value, WindowRef, run,
 };
 use escapement::geometry::{Time, Window};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -61,7 +59,6 @@ fn template(module: &str, name: &str, digest: &str, lookback: i64) -> Template {
         window: Window::buckets(T0, MINUTE).unwrap(),
         roles: [("x".to_string(), RoleSpec::span(lookback * MINUTE, 0))].into(),
         ports: ["p0".to_string()].into(),
-        freshness: Freshness::Synchronous,
         annotations: Json::Null,
     }
 }

@@ -3,21 +3,18 @@
 //! backend and on the memory store in step, with the backend reopened
 //! between random epochs. After each epoch both build the same epoch, the
 //! backend's `readings`, `history` and `maintenance` tables, read with SQL,
-//! hold what the memory store does, and the maintenance law holds. A
-//! refresh interrupted after any run resumes on the reopened store and
-//! stages what one that ran straight through does.
+//! hold what the memory store does, and the maintenance law holds.
 
 use crate::common::store::{Duck, all_versions};
 use crate::support::MemoryStore;
 use crate::support::contract::Fixture;
-use crate::support::plan::plans;
 use crate::support::repair::{
-    Flavor, History, Interrupting, Step, check_maintenance, epoch, functions, prepare_with,
-    prepared_plans, recompute, refreshing_steps, steps, stored, without_work, writes,
+    Flavor, History, Step, check_maintenance, failing_steps, functions, prepared_plans, recompute,
+    steps, stored, without_work,
 };
-use escapement::plan::{Freshness, InstanceId};
-use escapement::repair::{Built, Epoch, Settings, Status, refresh};
-use escapement::series::{Record, RecordError, Records, Refresh, Store, Version};
+use escapement::plan::InstanceId;
+use escapement::repair::{Built, Settings};
+use escapement::series::{Record, RecordError, Records, Store, Version};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
@@ -238,8 +235,8 @@ fn in_step(
     Ok(())
 }
 
-/// A history with no failures, and one with failures and refreshes, on
-/// fresh backends from `open`.
+/// A history with no failures, and one with failures, on fresh backends
+/// from `open`.
 fn laws(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
     let mut runner = runner(cases);
     let reopen = || prop::collection::vec(prop::bool::weighted(0.3), 8);
@@ -251,92 +248,14 @@ fn laws(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
             },
         )
         .unwrap();
-    let asynchronous = plans().prop_map(|p| prepare_with(p, Flavor::ASYNCHRONOUS));
     runner
         .run(
-            &(asynchronous, refreshing_steps(8), reopen()),
+            &(prepared_plans(), failing_steps(8), reopen()),
             |(plan, steps, reopen)| {
-                in_step(
-                    &mut *open(),
-                    plan,
-                    &steps,
-                    Flavor::ASYNCHRONOUS,
-                    &reopen,
-                    true,
-                )
+                in_step(&mut *open(), plan, &steps, Flavor::PLAIN, &reopen, true)
             },
         )
         .unwrap();
-}
-
-/// An interrupted refresh leaves no partial state, and retrying it on the
-/// reopened store computes and applies the same result as an uninterrupted run.
-fn interrupted_refreshes_retry_cleanly(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
-    let mut runner = runner(cases);
-    let asynchronous = plans()
-        .prop_map(|p| prepare_with(p, Flavor::ASYNCHRONOUS))
-        .prop_filter("an asynchronous instance", |p| {
-            p.templates
-                .values()
-                .any(|t| t.freshness == Freshness::Asynchronous)
-        });
-    let history = prop::collection::vec(writes(24).prop_map(Step::Write), 2..5);
-    let count = std::sync::atomic::AtomicUsize::new(0);
-    runner
-        .run(&(asynchronous, history), |(plan, history)| {
-            let functions = functions();
-            let settings = settings(2);
-            let memory = MemoryStore::new();
-            let (mut theirs, _, _) = History::start(
-                &memory,
-                &functions,
-                &settings,
-                plan.clone(),
-                Flavor::ASYNCHRONOUS,
-            )
-            .unwrap();
-            for step in &history {
-                theirs.step(&memory, step).unwrap();
-            }
-            let n = memory.published().unwrap();
-            for id in crate::support::repair::asynchronous_instances(theirs.plan()) {
-                if !memory.maintenance(n).unwrap().contains_key(&id) {
-                    continue;
-                }
-                let straight = refresh(&memory, &functions, &settings, &id, n).unwrap();
-                let Some(request) = straight.request else {
-                    continue;
-                };
-                if !matches!(request, Refresh::Apply { .. }) || straight.report.runs == 0 {
-                    continue;
-                }
-                let mut fixture = open();
-                let (mut ours, _, _) = History::start(
-                    fixture.store(),
-                    &functions,
-                    &settings,
-                    plan.clone(),
-                    Flavor::ASYNCHRONOUS,
-                )
-                .unwrap();
-                for step in &history {
-                    ours.step(fixture.store(), step).unwrap();
-                }
-                let interrupting = Interrupting::new(&functions, 0);
-                prop_assert!(refresh(fixture.store(), &interrupting, &settings, &id, n).is_err());
-                fixture.reopen();
-                let retried = refresh(fixture.store(), &functions, &settings, &id, n).unwrap();
-                prop_assert_eq!(retried.request.as_ref(), Some(&request));
-                let e = Epoch::refreshing(n, retried.request.unwrap());
-                let (built, _) = epoch(fixture.store(), &functions, &settings, e).unwrap();
-                prop_assert_eq!(built.report.instances[&id].status, Status::Applied);
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            Ok(())
-        })
-        .unwrap();
-    let retried = count.into_inner();
-    assert!(retried >= 3, "{retried} refreshes retried");
 }
 
 fn duck() -> Box<dyn Tables> {
@@ -346,11 +265,6 @@ fn duck() -> Box<dyn Tables> {
 #[test]
 fn duckdb_laws() {
     laws(&duck, 24);
-}
-
-#[test]
-fn duckdb_interrupted_refreshes_retry_cleanly() {
-    interrupted_refreshes_retry_cleanly(&duck, 6);
 }
 
 #[cfg(feature = "postgres")]
@@ -366,11 +280,6 @@ mod postgres {
     #[test]
     fn postgres_laws() {
         laws(&pg, 12);
-    }
-
-    #[test]
-    fn postgres_interrupted_refreshes_retry_cleanly() {
-        interrupted_refreshes_retry_cleanly(&pg, 6);
     }
 
     #[test]

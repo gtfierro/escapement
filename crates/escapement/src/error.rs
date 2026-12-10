@@ -32,7 +32,7 @@ pub enum Error {
     /// Storage refused a call or failed.
     #[error(transparent)]
     Store(#[from] crate::series::Error),
-    /// An epoch or a refresh could not be built.
+    /// An epoch could not be built.
     #[error(transparent)]
     Repair(#[from] crate::repair::Error),
     /// An executor could not be started.

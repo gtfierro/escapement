@@ -5,7 +5,7 @@ use crate::exec::{Context, Executor, FailureKind, InputRow, Outcome, OutputRow, 
 use crate::geometry::{
     Anchors, Interval, IntervalSet, Reach, Role, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
 };
-use crate::plan::{Active, Class, Comparison, Dag, Freshness, InstanceId, Plan, Reads, Template};
+use crate::plan::{Active, Class, Comparison, Dag, InstanceId, Plan, Reads, Template};
 use crate::repair::anchors;
 use crate::repair::prefetch::Wanted;
 use crate::repair::{
@@ -13,8 +13,8 @@ use crate::repair::{
 };
 use crate::series::view;
 use crate::series::{
-    Changes, Edge, End, Extent, Key, Op, Reading, Record, RecordError, Records, Store, StreamId,
-    Value, by_stream,
+    Changes, Edge, End, Extent, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
+    by_stream,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,44 +36,14 @@ pub(crate) struct Shared<'a> {
     pub retry: &'a BTreeSet<InstanceId>,
     /// Every stream's id, by name, with the streams the epoch adds.
     pub ids: &'a BTreeMap<String, StreamId>,
-    /// The plan at each cut, and at the base.
-    pub plans: &'a BTreeMap<Number, std::sync::Arc<Active>>,
     /// How the plan built differs from each of `plans`.
     pub comparisons: &'a BTreeMap<Number, Comparison>,
-    /// What the epoch does with an asynchronous instance's refresh.
-    pub applying: Option<&'a Applying>,
     /// Where the time goes.
     pub clock: &'a Clock,
     /// Optional live progress counters updated as instances finish.
     pub progress: Option<&'a Progress>,
     /// Instances deferred into chunked `Backfilling` epochs during this activation.
     pub defer_backfill: &'a BTreeSet<InstanceId>,
-}
-
-/// What an epoch does with an asynchronous instance's refresh, pinned at
-/// `pinned`, whose plan is among [`Shared::plans`].
-pub(crate) enum Applying {
-    /// Replaces the instance's output in `region` with the queued `rows`.
-    Rows {
-        id: InstanceId,
-        pinned: Number,
-        region: IntervalSet,
-        rows: Vec<Reading>,
-    },
-    /// Records the refresh's failure.
-    Failed {
-        id: InstanceId,
-        pinned: Number,
-        error: RecordError,
-    },
-}
-
-impl Applying {
-    pub fn pinned(&self) -> Number {
-        match self {
-            Self::Rows { pinned, .. } | Self::Failed { pinned, .. } => *pinned,
-        }
-    }
 }
 
 /// What one instance's turn produced.
@@ -182,10 +152,6 @@ pub(crate) fn begin<'a>(
     let record = shared.records.get(id);
     let (reflects, definition) = shared.cut(id);
     let unchanged = |status| Visited::unchanged(record.cloned(), status);
-    if template.freshness == Freshness::Asynchronous {
-        let work = Work::new(shared, id, template, changes, reflects, definition)?.reading(store);
-        return Ok(Begun::Done(work.asynchronous(record)?));
-    }
     if held {
         let record = record.cloned().unwrap_or_else(|| Record {
             definition: definition
@@ -278,7 +244,6 @@ impl<'a> Dirty<'a> {
         let w = &self.work;
         !self.whole
             && w.own.is_empty()
-            && w.stage.is_none()
             && self
                 .dirty
                 .hull()
@@ -589,19 +554,6 @@ pub(crate) struct Work<'a> {
     /// every one from its first dirty anchor. A failure that names no
     /// window is recorded over their range, whatever the runs.
     range: Interval,
-    /// When refreshing: the replacement region and output rows collected in memory.
-    stage: Option<Stage>,
-}
-
-/// The outcome of computing an asynchronous refresh: either the replacement
-/// region and output rows to install, or the failure to record.
-pub(crate) type RefreshOutcome = std::result::Result<(IntervalSet, Vec<Reading>), RecordError>;
-
-/// Output collected in memory during a background refresh.
-#[derive(Default)]
-struct Stage {
-    region: IntervalSet,
-    rows: BTreeMap<Key, Value>,
 }
 
 fn kind_name(kind: FailureKind) -> &'static str {
@@ -681,7 +633,6 @@ impl<'a> Work<'a> {
             report: InstanceReport::new(Status::Evaluated),
             retried: false,
             range: Interval::EMPTY,
-            stage: None,
         })
     }
 
@@ -759,8 +710,7 @@ impl<'a> Work<'a> {
     /// a plan activated after `since` changes it; or when what changed
     /// after `since` dirties one of its failed windows, or for an instance
     /// that reads its own output, an anchor at or before the last of them.
-    /// `since` is the base, but for a refresh's failure, which is recorded
-    /// as of the epoch it was pinned at.
+    /// `since` is the base.
     fn due(&self, failed: &IntervalSet, since: Number) -> Result<bool> {
         if self.shared.retry.contains(self.id) || self.changed_by_plan(self.id, since) {
             return Ok(true);
@@ -785,123 +735,6 @@ impl<'a> Work<'a> {
             class,
             Some(Class::Redefined | Class::Rebound | Class::New | Class::Removed)
         )
-    }
-
-    /// Whether a refresh that `reader` rejected is tried again: on request,
-    /// when the plan activated changes the instance or the reader, or when
-    /// this epoch's changes dirty the instance.
-    fn rejection_due(&self, reader: &InstanceId) -> Result<bool> {
-        let base = self.shared.base;
-        if self.shared.retry.contains(self.id)
-            || self.changed_by_plan(self.id, base)
-            || self.changed_by_plan(reader, base)
-        {
-            return Ok(true);
-        }
-        Ok(self.dirty(base)?.is_none_or(|d| !d.is_empty()))
-    }
-
-    /// An asynchronous instance's turn: it is not evaluated in epochs. It
-    /// installs its refresh if the epoch applies one. Otherwise it keeps its
-    /// record; one with an error loses it when it is due for a retry, so
-    /// that the refresher tries again; and one with none gets one, at its
-    /// cut, when the epoch dirties it.
-    fn asynchronous(self, record: Option<&Record>) -> Result<Visited> {
-        let base = self.shared.base;
-        match self.shared.applying {
-            Some(Applying::Rows {
-                id,
-                pinned,
-                region,
-                rows,
-            }) if id == self.id => return self.install(*pinned, region, rows),
-            Some(Applying::Failed { id, pinned, error }) if id == self.id => {
-                let record = record.expect("a refresh's instance is behind");
-                let due = match error {
-                    RecordError::Failed { windows, .. } => self.due(windows, *pinned)?,
-                    RecordError::Rejected { .. } => false,
-                };
-                let failed = Record {
-                    frontier: None,
-                    error: Some(error.clone()),
-                    ..record.clone()
-                };
-                return Ok(Visited::unchanged(
-                    Some(if due { record.clone() } else { failed }),
-                    Status::Failed,
-                ));
-            }
-            _ => {}
-        }
-        let plain = || Record {
-            definition: self.cut_definition(),
-            reflects: self.reflects,
-            frontier: None,
-            error: None,
-        };
-        let record = match record {
-            Some(r) => {
-                let due = match &r.error {
-                    // Switched from synchronous backfill to asynchronous: clear
-                    // the frontier so the refresher picks it up cleanly.
-                    None => r.frontier.is_some(),
-                    Some(RecordError::Failed { windows, .. }) => self.due(windows, base)?,
-                    Some(RecordError::Rejected { reader, .. }) => self.rejection_due(reader)?,
-                };
-                Some(if due { plain() } else { r.clone() })
-            }
-            None => match self.dirty(base)? {
-                Some(dirty) if dirty.is_empty() => None,
-                _ => Some(plain()),
-            },
-        };
-        Ok(Visited::unchanged(record, Status::Skipped))
-    }
-
-    /// Installs a refresh pinned at `pinned`: the output in `region` is
-    /// replaced by `rows`, and what the instance output under the
-    /// definition at its cut that no instance outputs now is retracted. The
-    /// instance reflects `pinned`, or the epoch when nothing it reads has
-    /// changed since.
-    fn install(
-        mut self,
-        pinned: Number,
-        region: &IntervalSet,
-        rows: &[Reading],
-    ) -> Result<Visited> {
-        let then = &self.shared.plans[&self.reflects];
-        let orphaned: Vec<StreamId> = self
-            .shared
-            .orphaned(self.id, then)
-            .map(|s| self.shared.id_of(s))
-            .collect::<Result<_>>()?;
-        let mut ops = self.replace(region, rows.iter().cloned());
-        ops.extend(orphaned.iter().map(|&stream| Op::Delete {
-            stream,
-            interval: Interval::ALL,
-        }));
-        self.apply(&ops)?;
-        let behind = self.dirty(pinned)?.is_none_or(|d| !d.is_empty());
-        let record = behind.then(|| Record {
-            definition: self
-                .shared
-                .plan
-                .digest(self.id)
-                .unwrap_or_default()
-                .to_owned(),
-            reflects: pinned,
-            frontier: None,
-            error: None,
-        });
-        let mut owned = self.shared.owned(self.id)?;
-        owned.extend(orphaned);
-        let changes = self.changes.restrict(&owned);
-        Ok(Visited {
-            changes: Some(changes),
-            owned,
-            record,
-            report: InstanceReport::new(Status::Applied),
-        })
     }
 
     /// For a grid, the anchors whose windows may exist: the readers of each
@@ -1736,38 +1569,6 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Computes a refresh into memory: returns the report and either the
-    /// completed `(region, rows)` replacement or the error to record.
-    pub fn refresh(mut self) -> Result<(InstanceReport, RefreshOutcome)> {
-        self.stage = Some(Stage::default());
-        let dirty = self.dirty(self.reflects)?;
-        let whole = dirty.is_none();
-        let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
-        let stopped = if dirty.is_empty() {
-            self.conclude(None)?
-        } else {
-            self.evaluate_dirty(whole, &dirty)?
-        };
-        let error = stopped.err().map(|stop| stop.error(dirty));
-        self.report.evaluated.sort_unstable();
-        match error {
-            None => {
-                let stage = self.stage.take().expect("a refresh");
-                let rows = stage
-                    .rows
-                    .into_iter()
-                    .map(|(k, v)| Reading::new(k, v))
-                    .collect();
-                Ok((self.report, Ok((stage.region, rows))))
-            }
-            Some(error) => {
-                self.report.status = Status::Failed;
-                self.report.evaluated.clear();
-                Ok((self.report, Err(error)))
-            }
-        }
-    }
-
     fn evaluate_dirty(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<()>> {
         match self.prepare(whole, dirty)? {
             Ok(prepared) => self.runs(prepared),
@@ -1812,9 +1613,6 @@ impl<'a> Work<'a> {
         // What no longer exists is retracted: everything, when computed
         // whole.
         if whole {
-            if let Some(stage) = &mut self.stage {
-                stage.region = Interval::ALL.into();
-            }
             let ops: Vec<Op> = self
                 .output_streams()
                 .chain(self.orphaned.iter().copied())
@@ -1827,9 +1625,6 @@ impl<'a> Work<'a> {
         } else {
             let existing = anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
             let gone = dirty.subtract(&existing);
-            if let Some(stage) = &mut self.stage {
-                stage.region = stage.region.union(&anchors::bodies(&self.window, &gone));
-            }
             self.retract(&gone)?;
         }
         let mut pending = dirty.clone();
@@ -1887,7 +1682,7 @@ impl<'a> Work<'a> {
     }
 
     /// Takes the step of the run of `exists[..end]`'s last windows into the
-    /// epoch: its output applied, and accumulated when refreshing. `Some` when
+    /// epoch: its output applied. `Some` when
     /// the instance stops now.
     ///
     /// After a window raises, an instance that does not read its own output
@@ -1923,12 +1718,6 @@ impl<'a> Work<'a> {
                 value: row.value,
             })
             .collect();
-        if let Some(stage) = &mut self.stage {
-            stage.region = stage.region.union(&bodies);
-            for r in &rows {
-                stage.rows.insert(r.key(), r.value.clone());
-            }
-        }
         let ops = self.replace(&bodies, rows);
         self.apply(&ops)?;
         self.report.evaluated.extend(evaluated);

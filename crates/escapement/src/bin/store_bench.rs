@@ -17,7 +17,7 @@
 
 use escapement::geometry::{Interval, Window};
 use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template, compare,
+    Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template, compare,
 };
 use escapement::series::view::{self, View};
 use escapement::series::{
@@ -171,7 +171,6 @@ fn benicia_plan(shape: &Shape) -> Plan {
                 window: Window::buckets(T0, 15 * MINUTE).expect("a window"),
                 roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
                 ports: ["out".to_string()].into(),
-                freshness: Freshness::Synchronous,
                 annotations: object(&[
                     ("app", Json::from(template.clone())),
                     ("version", Json::from(3)),

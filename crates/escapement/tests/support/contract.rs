@@ -20,9 +20,7 @@ use crate::support::memory::MemoryStore;
 use crate::support::plan::{Edit, apply as edit_plan, edits, fit, plans};
 use escapement::geometry::Window;
 use escapement::geometry::{Interval, IntervalSet, Time};
-use escapement::plan::{
-    Binding, Freshness, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template,
-};
+use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use escapement::series::Error;
 use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::view::{self, View, apply_and_publish};
@@ -31,7 +29,7 @@ use escapement::series::{
     changed_from_touched, plan_streams,
 };
 use escapement::series::{Changes, Op};
-use escapement::series::{Entry, EpochNote, Module, Refresh, Request, RequestId, Row, Sequence};
+use escapement::series::{Entry, EpochNote, Module, Request, RequestId, Row, Sequence};
 use escapement::series::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};
 use escapement::series::{Record, RecordChanges, RecordError};
 use proptest::prelude::*;
@@ -228,36 +226,6 @@ pub fn requests() -> impl Strategy<Value = Request> {
             .prop_map(|(deletes, rows)| Request::Write { deletes, rows }),
         1 => plans().prop_map(Request::Activate),
         1 => prop::collection::btree_set(instance(), 0..3).prop_map(Request::Retry),
-        1 => (
-            instance(),
-            0..9u64,
-            0..3u8,
-            prop::collection::vec(interval(), 0..3),
-            prop::collection::vec((0..4u32, -20i64..20, value()), 0..4),
-        )
-            .prop_map(|(instance, pinned, def, region, rows)| {
-                Request::Refresh(Refresh::Apply {
-                    instance,
-                    pinned,
-                    definition: format!("d{def}"),
-                    region: region.into_iter().collect(),
-                    rows: rows
-                        .into_iter()
-                        .map(|(s, time, value)| Reading {
-                            stream: StreamId(s),
-                            time,
-                            value,
-                        })
-                        .collect(),
-                })
-            }),
-        1 => (instance(), 0..9u64, record_error()).prop_map(|(instance, pinned, error)| {
-            Request::Refresh(Refresh::Failed {
-                instance,
-                pinned,
-                error,
-            })
-        }),
     ]
 }
 
@@ -330,22 +298,16 @@ fn record_error() -> impl Strategy<Value = RecordError> {
             .filter(|i| !i.is_empty())
             .collect::<IntervalSet>()
     });
-    prop_oneof![
-        (
-            prop::sample::select(vec!["raised", "limit", "crashed"]),
-            message(),
-            windows
-        )
-            .prop_map(|(kind, message, windows)| RecordError::Failed {
-                kind: kind.to_owned(),
-                message,
-                windows,
-            }),
-        (0u8..3, message()).prop_map(|(k, message)| RecordError::Rejected {
-            reader: InstanceId::new(format!("t{k}"), "ü/\"k\""),
+    (
+        prop::sample::select(vec!["raised", "limit", "crashed"]),
+        message(),
+        windows,
+    )
+        .prop_map(|(kind, message, windows)| RecordError::Failed {
+            kind: kind.to_owned(),
             message,
-        }),
-    ]
+            windows,
+        })
 }
 
 fn record_slots() -> impl Strategy<Value = Vec<RecordSlot>> {
@@ -2060,7 +2022,6 @@ fn large_plan(n: usize, v: i64, bound: &str, note: &str) -> Plan {
             window: Window::buckets(0, 10).expect("a window"),
             roles: [("x".to_string(), RoleSpec::span(0, 0))].into(),
             ports: ["mean".to_string()].into(),
-            freshness: Freshness::Synchronous,
             annotations: Json::from(note),
         },
     );
