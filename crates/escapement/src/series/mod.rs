@@ -27,7 +27,7 @@ mod types;
 pub mod view;
 mod write_ipc;
 
-pub use batch::{EdgeRow, Extent, FeedRow, Reading, Version};
+pub use batch::{EdgeRow, Extent, Reading, Version};
 pub use changes::{Change, Changes, Op};
 pub use error::{Error, Result};
 pub use history::{Dated, PlanHistory};
@@ -40,8 +40,8 @@ pub use maintenance::{
     intervals_from_text, intervals_json, intervals_text,
 };
 pub use store::{
-    CHANGED_POINTS, Edge, End, FeedKey, LatestRequest, Publication, ReadingPages, Store, by_stream,
-    changed_from_touched, check_feed, check_plan, check_plan_read, check_plan_versions,
-    check_prune, check_publish, check_read, check_versions, plan_streams,
+    CHANGED_POINTS, Edge, End, LatestRequest, Publication, ReadingPages, Store, by_stream,
+    changed_from_touched, check_plan, check_plan_read, check_plan_versions, check_prune,
+    check_publish, check_read, check_span, check_versions, plan_streams,
 };
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};

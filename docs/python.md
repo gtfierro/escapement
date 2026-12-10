@@ -77,7 +77,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
      ├── activate(id, plan, modules=...)        deploy plan + store module bytes
      ├── publish_catalog(id, bytes, plan=...)   store opaque catalog (+ optional plan)
      ├── write / write_group                    admit readings -> Receipt
-     ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / changes / catalog
+     ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / catalog
      ├── preview / status / epochs / retry / prune
      └── close(drain=True, timeout=None)        stop admission, drain, join workers
 ```
@@ -111,7 +111,7 @@ Key calls:
   activation), readable via `snapshot.catalog()` and `snapshot.catalog_revision`.
 - **`snapshot(epoch=None, *, after=None, timeout=30.0)`**: pins an epoch with
   a retention lease until dropped. Methods: `read`, `extent`, `describe`,
-  `plan`, `changed_since`, `versions`, `changes`, `plan_versions`, `catalog`,
+  `plan`, `changed_since`, `versions`, `plan_versions`, `catalog`,
   `catalog_revision`, `applied`. Each returned `Batches` stream is single-use
   and keeps the store open until released.
 - **`close(drain=True, timeout=None)`**: closes admission first so racing

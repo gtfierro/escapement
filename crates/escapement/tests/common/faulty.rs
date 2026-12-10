@@ -5,9 +5,8 @@
 use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
-    Edge, EdgeRow, Entry, Epoch, EpochRecord, Error, Extent, FeedKey, FeedRow, Module, PlanHistory,
-    Publication, Reading, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, Version,
+    Edge, EdgeRow, Entry, Epoch, EpochRecord, Error, Extent, Module, PlanHistory, Publication,
+    Reading, Records, Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -134,17 +133,6 @@ impl Store for Faulty {
         after: Option<Epoch>,
     ) -> Result<Vec<Version>> {
         self.inner.versions(through, streams, interval, after)
-    }
-    fn feed(
-        &self,
-        after: Epoch,
-        through: Epoch,
-        from: Option<FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> Result<Vec<FeedRow>> {
-        self.check("feed")?;
-        self.inner.feed(after, through, from, skip, limit)
     }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
         self.check("publish")?;

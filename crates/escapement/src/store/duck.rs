@@ -2,12 +2,12 @@
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{InstanceId, Plan};
-use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
+use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
-    Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream, PlanHistory,
+    Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, check_feed, check_plan_read, check_plan_versions,
-    check_prune, check_publish, check_read, check_records, check_through, check_versions,
+    StreamInfo, StreamKind, Value, Values, check_plan_read, check_plan_versions, check_prune,
+    check_publish, check_read, check_records, check_span, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -448,31 +448,6 @@ fn query_versions(conn: &Connection, sql: &str) -> Result<Vec<Version>> {
                 value: value_at(value, text, i)?,
                 since: since.value(i),
                 until: until.is_valid(i).then(|| until.value(i)),
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn query_feed(conn: &Connection, sql: &str) -> Result<Vec<FeedRow>> {
-    let mut statement = conn.prepare(sql).map_err(Error::backend)?;
-    let mut out = Vec::new();
-    for b in statement.query_arrow([]).map_err(Error::backend)? {
-        let epoch = b.column(0).as_primitive::<UInt64Type>();
-        let stream = b.column(1).as_primitive::<UInt32Type>();
-        let time = b.column(2).as_primitive::<Int64Type>();
-        let value = b.column(3).as_primitive::<Float64Type>();
-        let text = b.column(4).as_string::<i32>();
-        let since = b.column(5).as_primitive::<UInt64Type>();
-        let began = b.column(6).as_boolean();
-        for i in 0..b.num_rows() {
-            out.push(FeedRow {
-                epoch: epoch.value(i),
-                stream: StreamId(stream.value(i)),
-                time: time.value(i),
-                value: value_at(value, text, i)?,
-                since: since.value(i),
-                began: began.value(i),
             });
         }
     }
@@ -1384,7 +1359,7 @@ impl Store for DuckStore {
         through: Epoch,
     ) -> Result<Vec<IntervalSet>> {
         self.read(
-            |p, r| check_feed(after, through, p, r),
+            |p, r| check_span(after, through, p, r),
             |conn| {
                 if streams.is_empty() {
                     return Ok(Vec::new());
@@ -1431,27 +1406,6 @@ impl Store for DuckStore {
                  FROM ({inner}) x ORDER BY stream, event_time, since"
                 );
                 query_versions(conn, &query)
-            },
-        )
-    }
-
-    fn feed(
-        &self,
-        after: Epoch,
-        through: Epoch,
-        from: Option<FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> Result<Vec<FeedRow>> {
-        self.read(
-            |p, r| check_feed(after, through, p, r),
-            |conn| {
-                let inner = sql::feed(after, through, from, skip, limit);
-                let query = format!(
-                    "SELECT epoch::UBIGINT, stream::UINTEGER, event_time, value, text, \
-                        since::UBIGINT, began FROM ({inner}) x ORDER BY epoch, stream, event_time, began"
-                );
-                query_feed(conn, &query)
             },
         )
     }

@@ -6,10 +6,8 @@
 //! | [`Version`] | `(stream, time, since)` |
 //! | [`EdgeRow`] | `request`, then from the requested end |
 //! | [`Extent`] | `stream` |
-//! | [`FeedRow`] | [`FeedKey`] |
 
 use crate::geometry::Time;
-use crate::series::store::FeedKey;
 use crate::series::types::{Epoch, Key, StreamId, Value};
 
 /// One reading: a key and its value.
@@ -58,36 +56,6 @@ impl Version {
     /// The version's key.
     pub const fn key(&self) -> Key {
         Key::new(self.stream, self.time)
-    }
-}
-
-/// One row of the change feed: a version that began or ended in `epoch`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FeedRow {
-    /// The epoch the version began or ended in.
-    pub epoch: Epoch,
-    /// The stream.
-    pub stream: StreamId,
-    /// The event time.
-    pub time: Time,
-    /// The version's value.
-    pub value: Value,
-    /// The epoch that wrote the version: `epoch` when it began then, and
-    /// an earlier one when it ended then.
-    pub since: Epoch,
-    /// Whether the version began in `epoch`, rather than ended.
-    pub began: bool,
-}
-
-impl FeedRow {
-    /// The row's place in the feed.
-    pub const fn key(&self) -> FeedKey {
-        FeedKey {
-            epoch: self.epoch,
-            stream: self.stream,
-            time: self.time,
-            began: self.began,
-        }
     }
 }
 

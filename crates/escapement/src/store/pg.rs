@@ -3,12 +3,12 @@
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{InstanceId, Plan};
-use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
+use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
-    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Module, NewStream,
-    PlanHistory, Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, check_feed, check_plan_read, check_plan_versions,
-    check_prune, check_publish, check_read, check_records, check_through, check_versions,
+    Catalog, Changes, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
+    Publication, Records, Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo,
+    StreamKind, Value, Values, check_plan_read, check_plan_versions, check_prune, check_publish,
+    check_read, check_records, check_span, check_through, check_versions,
 };
 use crate::store::current::Current;
 use crate::store::sql;
@@ -1261,7 +1261,7 @@ impl Store for PostgresStore {
         );
         let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
         self.read(
-            |p, r| check_feed(after, through, p, r),
+            |p, r| check_span(after, through, p, r),
             |client| {
                 if streams.is_empty() {
                     return Ok(());
@@ -1313,48 +1313,6 @@ impl Store for PostgresStore {
                         value: r.value,
                         since,
                         until,
-                    });
-                    Ok(())
-                })
-            },
-        )?;
-        Ok(out)
-    }
-
-    fn feed(
-        &self,
-        after: Epoch,
-        through: Epoch,
-        from: Option<FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> Result<Vec<FeedRow>> {
-        let query = sql::feed(after, through, from, skip, limit);
-        let mut out = Vec::new();
-        let types = [
-            Type::INT8,
-            Type::INT4,
-            Type::INT8,
-            Type::FLOAT8,
-            Type::TEXT,
-            Type::INT8,
-            Type::BOOL,
-        ];
-        self.read(
-            |p, r| check_feed(after, through, p, r),
-            |client| {
-                copy_out(client, &query, &types, |row| {
-                    let epoch = row.try_get::<i64>(0).map_err(Error::backend)? as u64;
-                    let r = reading_at(row, 1)?;
-                    let since = row.try_get::<i64>(5).map_err(Error::backend)? as u64;
-                    let began = row.try_get(6).map_err(Error::backend)?;
-                    out.push(FeedRow {
-                        epoch,
-                        stream: r.stream,
-                        time: r.time,
-                        value: r.value,
-                        since,
-                        began,
                     });
                     Ok(())
                 })

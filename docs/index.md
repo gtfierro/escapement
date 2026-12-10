@@ -30,7 +30,7 @@ epoch.
 2. [Windows](windows.md): what each function call reads, owns, and reacts to.
 3. [Execution](execution.md): log, epochs, dirty rule, runs, early cutoff, and parallelism.
 4. [Failures and refreshes](freshness.md): failure isolation, holds, retries, and asynchronous refreshes.
-5. [Storage](storage.md): SQL tables, queries, change feeds, and retention.
+5. [Storage](storage.md): SQL tables, queries, and retention.
 6. [Python API](python.md): runnable example, function contract, plans, and engine lifecycle.
 7. [Python API reference](api.md): every class, method, and argument.
 

@@ -624,20 +624,21 @@ mod pg {
         reads(store, shape, report, b)?;
 
         let p = store.published()?;
-        let feed = || {
+        let recent = || {
             store
                 .versions(p, None, Interval::ALL, Some(p - LIVE))
                 .map(|x| x.len())
         };
         if !timescale {
-            // Open point: a BRIN index on readings (since) for the feed.
+            // Open point: a BRIN index on readings (since) for `versions` after
+            // an epoch.
             bench.exec(
                 "CREATE INDEX readings_since ON readings USING brin (since); ANALYZE readings",
             )?;
             report.put(
                 "`versions` after an epoch, with a BRIN index on `since`",
                 b,
-                show(median(10, feed)?),
+                show(median(10, recent)?),
             );
             bench.exec("DROP INDEX readings_since")?;
         }
@@ -679,20 +680,20 @@ mod pg {
             bench.exec(
                 "CREATE INDEX history_key ON history (stream, event_time); ANALYZE history",
             )?;
-            // The feed again, now that corrections have reused space in old
-            // pages.
+            // `versions` after an epoch again, now that corrections have reused
+            // space in old pages.
             let p = store.published()?;
             let after = p - 2;
-            let feed = || {
+            let recent = || {
                 store
                     .versions(p, None, Interval::ALL, Some(after))
                     .map(|x| x.len())
             };
-            let without = median(5, feed)?;
+            let without = median(5, recent)?;
             bench.exec(
                 "CREATE INDEX readings_since ON readings USING brin (since); ANALYZE readings",
             )?;
-            let with = median(5, feed)?;
+            let with = median(5, recent)?;
             let size: i64 = bench
                 .client()?
                 .query_one("SELECT pg_relation_size('readings_since')", &[])
@@ -701,7 +702,7 @@ mod pg {
             report.note(
                 b,
                 format!(
-                    "the feed of the two correction epochs after them: {} without a BRIN index on `since`, {} with one ({} KiB)",
+                    "`versions` after the two correction epochs: {} without a BRIN index on `since`, {} with one ({} KiB)",
                     show(without),
                     show(with),
                     size / 1024

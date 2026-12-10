@@ -255,7 +255,7 @@ def test_catalog_payload_is_published_and_survives_restart(tmp_path):
         assert engine.snapshot(first).catalog() == first_payload
 
 
-def test_minute_mean_alarm_late_correction_and_feeds(tmp_path):
+def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
     digest = install(tmp_path)
     plan = graph(
         "functions", digest,
@@ -295,20 +295,6 @@ def test_minute_mean_alarm_late_correction_and_feeds(tmp_path):
         assert final.applied == corrected.sequence
         assert engine.snapshot(second.epoch).applied == late.sequence
 
-        # The change feed agrees with the versions feed, numbered per epoch.
-        changes = table(final.changes(initial.epoch))
-        versions = table(final.versions(after=initial.epoch))
-        added = [r for r in versions.to_pylist() if r["since"] > initial.epoch]
-        ended = [r for r in versions.to_pylist() if r["until"] is not None]
-        assert changes["weight"].to_pylist().count(1) == len(added)
-        assert changes["weight"].to_pylist().count(-1) == len(ended)
-        epochs = changes["epoch"].to_pylist()
-        assert epochs == sorted(epochs) and set(epochs) == {second.epoch, final.epoch}
-        assert changes["ordinal"].to_pylist() == [
-            epochs[:i].count(epoch) for i, epoch in enumerate(epochs)
-        ]
-        resumed = table(final.changes(second.epoch - 1, skip=2, limit=2))
-        assert resumed.to_pylist() == changes.slice(2, 2).to_pylist()
         assert final.describe(["mean"]) == [
             {"stream": "mean", "kind": "derived", "instance": ("mean", "a"), "behind": None},
         ]

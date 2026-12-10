@@ -8,6 +8,10 @@ release notes.
 
 ## Unreleased
 
+- Remove the change feed: `Snapshot::changes` and `changes_schema` in Rust,
+  `Snapshot.changes` in Python, and `Store::feed`, `FeedKey` and `FeedRow` in
+  the storage interface. `Snapshot.versions(after=...)` stays. **Breaking.**
+
 ## 0.4.5
 
 - Read and write `docs/api.md` as UTF-8 in `scripts/python_api.py` so the API

@@ -100,33 +100,9 @@ caller's dataframe library, reusable calculations in a template.
 | `plan()` | Active plan JSON as of the snapshot |
 | `changed_since(epoch, streams)` | Event-time intervals differing between `epoch` and this snapshot |
 | `versions(streams, start, end, after)` | Visible versions (`since`, `until`); with `after`, only versions that began or ended after `after` |
-| `changes(after, skip, limit)` | Signed change feed in `(epoch, ordinal)` order |
 | `plan_versions(after)` | Plan table rows with `since` and `until` |
 | `catalog()` / `catalog_revision` | Opaque application catalog bytes and SHA-256 digest at this epoch |
 | `applied` | Sequence of the last request reflected by this snapshot |
-
-## The change feed
-
-Two feeds let downstream consumers replicate or stream changes incrementally:
-
-- **`versions(after=E)`**: every version that began or ended after `E`. Apply
-  the rows and advance cursor `E` in one transaction for idempotent replication.
-- **`changes(after=E, skip=0, limit=None)`**: the same changes as signed rows
-  (`weight = -1` for ended, `+1` for began) ordered by `(epoch, ordinal)` and
-  paged directly from storage. Resume after ordinal `k` of epoch `e` with
-  `changes(e - 1, skip=k + 1)`.
-
-For epoch 3 of the tank example:
-
-```text
-versions(after=2):                      changes(after=2):
-  stream       time      val  since until   epoch ord weight stream       time      val
-  probe_1      09:00:50  33.0   3    NULL     3    0    +1   probe_1      09:00:50  33.0
-  tank_a.mean  09:00     21.0   2      3      3    1    -1   tank_a.mean  09:00     21.0
-  tank_a.mean  09:00     25.0   3    NULL     3    2    +1   tank_a.mean  09:00     25.0
-```
-
-(`tank_a.alarm` does not appear because it did not change.)
 
 ## Retention
 

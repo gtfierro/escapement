@@ -167,8 +167,8 @@ type R<T> = escapement::series::Result<T>;
 use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
-    Edge, EdgeRow, Entry, EpochRecord, Extent, FeedKey, FeedRow, Module, Publication, Reading,
-    ReadingPages, Request, RequestId, Sequence, StreamId, StreamInfo, Values, Version,
+    Edge, EdgeRow, Entry, EpochRecord, Extent, Module, Publication, Reading, ReadingPages, Request,
+    RequestId, Sequence, StreamId, StreamInfo, Values, Version,
 };
 
 impl Store for Compressed {
@@ -228,16 +228,6 @@ impl Store for Compressed {
         after: Option<Epoch>,
     ) -> R<Vec<Version>> {
         self.0.pg().versions(through, streams, interval, after)
-    }
-    fn feed(
-        &self,
-        after: Epoch,
-        through: Epoch,
-        from: Option<FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> R<Vec<FeedRow>> {
-        self.0.pg().feed(after, through, from, skip, limit)
     }
     fn publish(&self, epoch: Epoch, publication: &Publication) -> R<()> {
         self.0.pg().publish(epoch, publication)?;

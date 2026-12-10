@@ -7,9 +7,6 @@
 //!   `plan_versions(after)` into a second store, at random points, leaves
 //!   it reading as the first did at every epoch, with the same versions and
 //!   plan rows.
-//! - **The change feed folds to the snapshot.** `changes(after)` numbers
-//!   each epoch's changes from 0, agrees with `versions(after)`, carries
-//!   the epoch's data to the snapshot's, and resumes by skipping.
 //! - **A snapshot knows the last request it reflects.**
 //! - **Snapshots do not move.** Snapshots and reads begun at each epoch,
 //!   and finished after later ones, all see their epoch.
@@ -23,8 +20,8 @@ use crate::support::repair::{
 };
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    Array, DictionaryArray, Float64Array, Int8Array, RecordBatch, StringArray,
-    TimestampNanosecondArray, UInt64Array,
+    Array, DictionaryArray, Float64Array, RecordBatch, StringArray, TimestampNanosecondArray,
+    UInt64Array,
 };
 use escapement::geometry::{Interval, IntervalSet, Time};
 use escapement::plan::{Freshness, Plan};
@@ -33,7 +30,7 @@ use escapement::series::{
 };
 use escapement::{
     Batches, Description, Engine, Range, Read, Reason, RequestId, Sequence, Snapshot, Values,
-    changes_schema, readings_schema, versions_schema,
+    readings_schema, versions_schema,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -110,52 +107,6 @@ fn decode(batch: &RecordBatch) -> Vec<Row> {
             (name, time.value(i), value, epochs)
         })
         .collect()
-}
-
-/// One change: stream, time, value, since, epoch, ordinal, weight.
-type ChangeRow = (String, Time, Value, Epoch, Epoch, u64, i8);
-
-/// The rows of `changes` batches, checking each batch's schema and size.
-fn changes(batches: Batches, batch_rows: usize) -> Result<Vec<ChangeRow>, TestCaseError> {
-    prop_assert_eq!(batches.schema(), changes_schema());
-    let batches: Vec<RecordBatch> = batches.collect::<Result<_, _>>().map_err(fail)?;
-    let mut out = Vec::new();
-    for (k, batch) in batches.iter().enumerate() {
-        prop_assert_eq!(batch.schema(), changes_schema());
-        prop_assert!(batch.num_rows() > 0 && batch.num_rows() <= batch_rows);
-        if k + 1 < batches.len() {
-            prop_assert_eq!(
-                batch.num_rows(),
-                batch_rows,
-                "a short batch before the last"
-            );
-        }
-        let u64s = |i: usize| {
-            batch
-                .column(i)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap()
-        };
-        let (since, epoch, ordinal) = (u64s(4), u64s(5), u64s(6));
-        let weight = batch
-            .column(7)
-            .as_any()
-            .downcast_ref::<Int8Array>()
-            .unwrap();
-        for (i, (name, time, value, _)) in decode(batch).into_iter().enumerate() {
-            out.push((
-                name,
-                time,
-                value,
-                since.value(i),
-                epoch.value(i),
-                ordinal.value(i),
-                weight.value(i),
-            ));
-        }
-    }
-    Ok(out)
 }
 
 fn fail(e: impl std::fmt::Display) -> TestCaseError {
@@ -327,9 +278,6 @@ struct Query {
     /// The kind of value `read` keeps, or every reading.
     values: Option<Values>,
     since: Index,
-    /// How many of the first epoch's changes to skip, and the most rows.
-    skip: u64,
-    changes: Option<u64>,
 }
 
 fn queries() -> impl Strategy<Value = Vec<Query>> {
@@ -345,31 +293,17 @@ fn queries() -> impl Strategy<Value = Vec<Query>> {
             prop::option::weighted(0.5, prop_oneof![Just(Values::Number), Just(Values::Text)]),
         ),
         any::<Index>(),
-        (0u64..4, prop::option::weighted(0.5, 0u64..8)),
     )
         .prop_map(
-            |(
+            |(epoch, streams, start, end, limit, (newest_first, values), since)| Query {
                 epoch,
                 streams,
                 start,
                 end,
                 limit,
-                (newest_first, values),
+                newest_first,
+                values,
                 since,
-                (skip, changes),
-            )| {
-                Query {
-                    epoch,
-                    streams,
-                    start,
-                    end,
-                    limit,
-                    newest_first,
-                    values,
-                    since,
-                    skip,
-                    changes,
-                }
             },
         );
     prop::collection::vec(query, 1..10)
@@ -384,9 +318,6 @@ struct Answer {
     describe: Vec<Description>,
     plan: Plan,
     versions: Vec<Row>,
-    /// The whole feed since the epoch, and the same feed resumed.
-    changes: Vec<ChangeRow>,
-    resumed: Vec<ChangeRow>,
     applied: Sequence,
 }
 
@@ -441,14 +372,6 @@ fn ask(run: &Run, q: &Query) -> Result<Answer, TestCaseError> {
                 .map_err(fail)?,
             run.batch_rows,
             true,
-        )?,
-        changes: changes(
-            snapshot.changes(since, 0, None).map_err(fail)?,
-            run.batch_rows,
-        )?,
-        resumed: changes(
-            snapshot.changes(since, q.skip, q.changes).map_err(fail)?,
-            run.batch_rows,
         )?,
         applied: snapshot.applied(),
     })
@@ -572,19 +495,13 @@ fn check(run: &Run, q: &Query, answer: &Answer) -> Result<(), TestCaseError> {
     }
 
     prop_assert_eq!(&answer.plan, &published.plan);
-    fed(run, published, since, q, answer)?;
+    applied(run, published, answer)?;
     described(run, published, &named, &answer.describe)
 }
 
-/// The change feed from `since` against the versions and the data of both
-/// epochs, and the last request applied.
-fn fed(
-    run: &Run,
-    published: &Published,
-    since: Epoch,
-    q: &Query,
-    answer: &Answer,
-) -> Result<(), TestCaseError> {
+/// The last request applied, as the snapshot and a snapshot taken again at
+/// its epoch report it.
+fn applied(run: &Run, published: &Published, answer: &Answer) -> Result<(), TestCaseError> {
     let epoch = published.epoch;
     prop_assert_eq!(
         answer.applied,
@@ -594,101 +511,6 @@ fn fed(
     );
     let again = run.engine.snapshot_at(epoch).map_err(fail)?;
     prop_assert_eq!(again.applied(), published.applied);
-
-    // Each epoch's changes are numbered from 0, in epochs after `since`.
-    let mut next: Option<(Epoch, u64)> = None;
-    for (_, _, _, s, e, ordinal, weight) in &answer.changes {
-        prop_assert!(since < *e && *e <= epoch, "a change in epoch {}", e);
-        let well_formed = if *weight == 1 {
-            s == e
-        } else {
-            *weight == -1 && s < e
-        };
-        prop_assert!(
-            well_formed,
-            "a change of weight {} to a version since {}",
-            weight,
-            s
-        );
-        let expected = match next {
-            Some((last, n)) if last == *e => n,
-            Some((last, _)) => {
-                prop_assert!(last < *e, "epochs out of order");
-                0
-            }
-            None => 0,
-        };
-        prop_assert_eq!(*ordinal, expected, "ordinal in epoch {}", e);
-        next = Some((*e, ordinal + 1));
-    }
-
-    // The same changes as the versions feed, as a multiset.
-    let snapshot = &published.snapshot;
-    let versions = rows(
-        snapshot
-            .versions(None, Range::ALL, Some(since))
-            .map_err(fail)?,
-        run.batch_rows,
-        true,
-    )?;
-    let mut expected: Vec<(String, Time, Epoch, Epoch, i8)> = Vec::new();
-    for (name, t, _, epochs) in &versions {
-        let (s, u) = epochs.unwrap();
-        if s > since {
-            expected.push((name.clone(), *t, s, s, 1));
-        }
-        if let Some(u) = u {
-            expected.push((name.clone(), *t, s, u, -1));
-        }
-    }
-    let mut got: Vec<(String, Time, Epoch, Epoch, i8)> = answer
-        .changes
-        .iter()
-        .map(|(n, t, _, s, e, _, w)| (n.clone(), *t, *s, *e, *w))
-        .collect();
-    expected.sort();
-    got.sort();
-    prop_assert_eq!(got, expected, "changes after {} at {}", since, epoch);
-
-    // Folded epoch by epoch onto the data then, they give the data now.
-    let then = &run
-        .published
-        .iter()
-        .find(|p| p.epoch == since)
-        .unwrap()
-        .data;
-    let mut folded = then.clone();
-    for (name, t, value, _, _, _, weight) in &answer.changes {
-        let series = folded.entry(name.clone()).or_default();
-        if *weight == 1 {
-            prop_assert!(
-                series.insert(*t, value.clone()).is_none(),
-                "an add over a value"
-            );
-        } else {
-            let removed = series.remove(t);
-            prop_assert_eq!(removed.as_ref(), Some(value), "a removal of another value");
-        }
-    }
-    folded.retain(|_, s| !s.is_empty());
-    let mut now = published.data.clone();
-    now.retain(|_, s| !s.is_empty());
-    prop_assert_eq!(folded, now, "the feed from {} to {}", since, epoch);
-
-    // Resuming skips the first epoch's first changes, and stops at the limit.
-    let mut resumed: Vec<ChangeRow> = answer
-        .changes
-        .iter()
-        .filter(|c| c.4 != since + 1 || c.5 >= q.skip)
-        .cloned()
-        .collect();
-    resumed.truncate(q.changes.map_or(usize::MAX, |n| n as usize));
-    prop_assert_eq!(
-        &answer.resumed,
-        &resumed,
-        "resumed with {:?}",
-        (q.skip, q.changes)
-    );
     Ok(())
 }
 

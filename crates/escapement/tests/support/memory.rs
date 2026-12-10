@@ -2,13 +2,13 @@
 
 use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::{InstanceId, Plan, compare};
-use escapement::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
+use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::{
-    Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, FeedKey, Key, Module, PlanHistory,
+    Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, Key, Module, PlanHistory,
     Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, Value, Values, changed_from_touched, check_append, check_feed,
-    check_plan, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
-    check_records, check_through, check_versions, epoch_of,
+    StreamId, StreamInfo, Value, Values, changed_from_touched, check_append, check_plan,
+    check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
+    check_span, check_through, check_versions, epoch_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -249,7 +249,7 @@ impl Store for MemoryStore {
         through: Epoch,
     ) -> Result<Vec<IntervalSet>> {
         let inner = self.read();
-        check_feed(after, through, inner.published, inner.retention)?;
+        check_span(after, through, inner.published, inner.retention)?;
         let touched = |e: Epoch| after < e && e <= through;
         Ok(streams
             .iter()
@@ -306,45 +306,6 @@ impl Store for MemoryStore {
             }
         }
         Ok(rows)
-    }
-
-    fn feed(
-        &self,
-        after: Epoch,
-        through: Epoch,
-        from: Option<FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> Result<Vec<FeedRow>> {
-        let inner = self.read();
-        check_feed(after, through, inner.published, inner.retention)?;
-        let within = |e: Epoch| after < e && e <= through;
-        let mut rows = Vec::new();
-        for (key, held) in &inner.versions {
-            for h in held {
-                let row = |epoch, began| FeedRow {
-                    epoch,
-                    stream: key.stream,
-                    time: key.time,
-                    value: h.value.clone(),
-                    since: h.since,
-                    began,
-                };
-                if within(h.since) {
-                    rows.push(row(h.since, true));
-                }
-                if let Some(until) = h.until.filter(|&u| within(u)) {
-                    rows.push(row(until, false));
-                }
-            }
-        }
-        rows.sort_by_key(FeedRow::key);
-        Ok(rows
-            .into_iter()
-            .filter(|r| from.is_none_or(|f| r.key() > f))
-            .skip(usize::try_from(skip).unwrap_or(usize::MAX))
-            .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .collect())
     }
 
     fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {

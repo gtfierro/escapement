@@ -54,8 +54,8 @@ pub use crate::store::Options as StoreOptions;
 pub use arrow_schema as schema;
 pub use error::{Error, Result};
 pub use query::{
-    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, Values, changes_schema,
-    readings_schema, versions_schema,
+    Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, Values, readings_schema,
+    versions_schema,
 };
 
 use crate::exec::{Executor, Held, Pool, Source, Sourced};

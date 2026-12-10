@@ -2,7 +2,7 @@
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::Plan;
-use crate::series::batch::{EdgeRow, Extent, FeedRow, Reading, Version};
+use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::changes::Changes;
 use crate::series::error::{Error, Result};
 use crate::series::history::PlanHistory;
@@ -83,22 +83,6 @@ impl LatestRequest {
             end: End::Newest,
         }
     }
-}
-
-/// A row's place in the change feed, [`Store::feed`]. The feed is ordered
-/// by these fields in turn: by epoch, then stream, then time, and a version
-/// ending before one beginning. Within an epoch a key has at most one of
-/// each, so a key names one row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FeedKey {
-    /// The epoch the version began or ended in.
-    pub epoch: Epoch,
-    /// The stream.
-    pub stream: StreamId,
-    /// The event time.
-    pub time: Time,
-    /// Whether the version began then, rather than ended.
-    pub began: bool,
 }
 
 /// What one epoch publishes.
@@ -266,20 +250,6 @@ pub trait Store: Send + Sync {
         after: Option<Epoch>,
     ) -> Result<Vec<Version>>;
 
-    /// The change feed of the epochs `(after, through]`: a row for each
-    /// version that began in them and one for each that ended in them, so
-    /// that a version that did both has two. Ordered by [`FeedKey`]. With
-    /// `from`, only the rows after it; then `skip` rows are passed over,
-    /// and at most `limit` returned. Refuses what [`check_feed`] refuses.
-    fn feed(
-        &self,
-        after: Epoch,
-        through: Epoch,
-        from: Option<FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> Result<Vec<FeedRow>>;
-
     /// Publishes `epoch`, which must be the published epoch plus one, in one
     /// transaction: adds the publication's streams, ends the published
     /// versions its changes list, begins their new ones, activates its
@@ -302,7 +272,7 @@ pub trait Store: Send + Sync {
     /// Every row the plan tables have held that the snapshot at `through`
     /// can see, with its epochs; a row that ends after `through` has no
     /// `until`. With `after`, only the rows that began or ended in
-    /// `(after, through]`: the plan's change feed. Each table sorted.
+    /// `(after, through]`. Each table sorted.
     fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory>;
 
     /// Deletes the versions that ended at or before `before`, and makes it
@@ -390,7 +360,7 @@ pub fn check_read(epoch: Epoch, published: Epoch, retention: Epoch) -> Result<()
 /// Refuses a question about the epochs `(after, through]` that the store
 /// cannot answer: `through` not published or before the retention point, or
 /// `after` after `through` or before the retention point.
-pub fn check_feed(after: Epoch, through: Epoch, published: Epoch, retention: Epoch) -> Result<()> {
+pub fn check_span(after: Epoch, through: Epoch, published: Epoch, retention: Epoch) -> Result<()> {
     check_read(through, published, retention)?;
     if after > through {
         return Err(Error::Invalid(format!(
@@ -406,7 +376,7 @@ pub fn check_feed(after: Epoch, through: Epoch, published: Epoch, retention: Epo
     Ok(())
 }
 
-/// [`Store::versions`]' check: [`check_feed`] with `after`, otherwise
+/// [`Store::versions`]' check: [`check_span`] with `after`, otherwise
 /// [`check_read`].
 pub fn check_versions(
     through: Epoch,
@@ -415,7 +385,7 @@ pub fn check_versions(
     retention: Epoch,
 ) -> Result<()> {
     match after {
-        Some(a) => check_feed(a, through, published, retention),
+        Some(a) => check_span(a, through, published, retention),
         None => check_read(through, published, retention),
     }
 }

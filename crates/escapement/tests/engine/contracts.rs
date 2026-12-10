@@ -542,7 +542,7 @@ fn arrow_queries_match_reading_queries() {
 }
 
 #[test]
-fn feed_reads_accept_any_limit() {
+fn epoch_and_version_reads_accept_any_limit() {
     let engine = manual();
     write(&engine, "write", vec![put("a", 1, 1.0)]);
     engine.step().unwrap();

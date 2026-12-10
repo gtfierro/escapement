@@ -431,18 +431,6 @@ impl Store for Counting<'_> {
             self.inner.versions(through, streams, interval, after)
         })
     }
-    fn feed(
-        &self,
-        after: u64,
-        through: u64,
-        from: Option<escapement::series::FeedKey>,
-        skip: u64,
-        limit: u64,
-    ) -> R<Vec<escapement::series::FeedRow>> {
-        self.count("feed", || {
-            self.inner.feed(after, through, from, skip, limit)
-        })
-    }
     fn publish(&self, epoch: u64, publication: &Publication) -> R<()> {
         self.count("publish", || self.inner.publish(epoch, publication))
     }

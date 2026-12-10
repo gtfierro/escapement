@@ -45,9 +45,7 @@ with Engine.open("plant.duckdb", workers=4) as engine:
   kind before `limit`. Unknown stream names read as empty; only `describe`
   raises `NotFound`.
 - Other snapshot reads: `extent`, `describe`, `plan`, `changed_since`,
-  `versions`, `changes(after, skip=0, limit=None)` (signed `+1`/`-1` change
-  feed resumable via `changes(e - 1, skip=k + 1)`), `plan_versions`,
-  `catalog()`, `catalog_revision`, and `applied`.
+  `versions`, `plan_versions`, `catalog()`, `catalog_revision`, and `applied`.
 - Engine management: `preview`, `retry`, `status`, `epochs`, `epochs_of`,
   `prune`, `history_epochs=N` (automatic pruning on `Engine.open`), and
   `close(drain=True, timeout=None)`.

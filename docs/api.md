@@ -422,30 +422,6 @@ or ended after that epoch: applied to a copy that holds every version
 through `after`, they bring it to the snapshot. `streams=None` reads
 every stream; a name no stream has gives no rows.
 
-### `Snapshot.changes`
-
-```python
-Snapshot.changes(after, *, skip=0, limit=None)
-```
-
-The change feed from epoch `after` through the snapshot.
-
-Returns `Batches` with the columns of `read`, then `since`, the epoch
-that wrote the version, `epoch`, the epoch the change was published
-in, `ordinal`, its place among that epoch's changes from 0, and
-`weight`: 1 for a version that began, -1 for one that ended. Rows are
-ordered by `epoch` and `ordinal`. Within an epoch they run by stream,
-in the order the streams were created, then by time, with a key's
-old value before its new one.
-
-`skip` passes over that many of epoch `after + 1`'s changes, so
-`changes(e - 1, skip=k + 1)` resumes after change `k` of epoch `e`.
-`limit` returns at most that many rows. The stream reads storage a
-page at a time, so taking only the first rows reads only those.
-
-Raises `Refused` when `after` is after the snapshot or before the
-retention point.
-
 ### `Snapshot.plan_versions`
 
 ```python

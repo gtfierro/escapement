@@ -450,7 +450,7 @@ fn history_pages_resume_from_any_epoch_after_restart() {
 }
 
 #[test]
-fn paged_feed_matches_full_feed_after_reopen() {
+fn versions_of_each_epoch_rebuild_the_history_after_reopen() {
     let mut backend = Backend::duckdb();
     let engine = Engine::open(
         backend.store(),

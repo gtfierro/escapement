@@ -832,36 +832,6 @@ impl Snapshot {
             .map_err(error)
     }
 
-    /// The change feed from epoch `after` through the snapshot.
-    ///
-    /// Returns `Batches` with the columns of `read`, then `since`, the epoch
-    /// that wrote the version, `epoch`, the epoch the change was published
-    /// in, `ordinal`, its place among that epoch's changes from 0, and
-    /// `weight`: 1 for a version that began, -1 for one that ended. Rows are
-    /// ordered by `epoch` and `ordinal`. Within an epoch they run by stream,
-    /// in the order the streams were created, then by time, with a key's
-    /// old value before its new one.
-    ///
-    /// `skip` passes over that many of epoch `after + 1`'s changes, so
-    /// `changes(e - 1, skip=k + 1)` resumes after change `k` of epoch `e`.
-    /// `limit` returns at most that many rows. The stream reads storage a
-    /// page at a time, so taking only the first rows reads only those.
-    ///
-    /// Raises `Refused` when `after` is after the snapshot or before the
-    /// retention point.
-    #[pyo3(signature = (after, *, skip=0, limit=None))]
-    fn changes(
-        &self,
-        py: Python<'_>,
-        after: u64,
-        skip: u64,
-        limit: Option<u64>,
-    ) -> PyResult<arrow::Batches> {
-        py.detach(|| self.inner.changes(after, skip, limit))
-            .map(arrow::Batches::new)
-            .map_err(error)
-    }
-
     /// The rows the plan tables have held that the snapshot can see.
     ///
     /// Returns a dictionary of `templates`, `instances` and `bindings`, each

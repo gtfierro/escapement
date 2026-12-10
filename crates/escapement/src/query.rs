@@ -14,11 +14,10 @@ use crate::plan::{Freshness, InstanceId, Plan};
 pub use crate::series::Values;
 use crate::series::batch::Reading;
 use crate::series::{
-    Edge, End, Epoch, FeedKey, PlanHistory, RecordError, Records, Store, StreamId, StreamKind,
-    Value,
+    Edge, End, Epoch, PlanHistory, RecordError, Records, Store, StreamId, StreamKind, Value,
 };
 use crate::{Error, Lease, Leases, Result, Snapshot};
-use arrow_array::builder::{Float64Builder, Int8Builder, StringBuilder, UInt64Builder};
+use arrow_array::builder::{Float64Builder, StringBuilder, UInt64Builder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
     ArrayRef, DictionaryArray, Int32Array, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -80,8 +79,8 @@ pub struct Read<'a> {
 
 /// Record batches, read as they are taken. Each holds at most the engine's
 /// `batch_rows` rows; together they hold the rows ordered by stream name
-/// and then time, or for [`Snapshot::changes`] in feed order. The `stream`
-/// column's dictionary is the same in every batch: the names read.
+/// and then time. The `stream` column's dictionary is the same in every
+/// batch: the names read.
 pub struct Batches {
     schema: SchemaRef,
     pages: Pages,
@@ -111,13 +110,6 @@ enum Extra {
     None,
     /// A version's `since` and `until`.
     Version(Epoch, Option<Epoch>),
-    /// A change in the feed.
-    Change {
-        since: Epoch,
-        epoch: Epoch,
-        ordinal: u64,
-        weight: i8,
-    },
 }
 
 impl Batches {
@@ -167,31 +159,6 @@ impl Batches {
                 }
                 columns.push(Arc::new(since.finish()));
                 columns.push(Arc::new(until.finish()));
-            }
-            Some(Extra::Change { .. }) => {
-                let mut since = UInt64Builder::with_capacity(n);
-                let mut epoch = UInt64Builder::with_capacity(n);
-                let mut ordinal = UInt64Builder::with_capacity(n);
-                let mut weight = Int8Builder::with_capacity(n);
-                for r in &rows {
-                    let Extra::Change {
-                        since: s,
-                        epoch: e,
-                        ordinal: o,
-                        weight: w,
-                    } = r.extra
-                    else {
-                        unreachable!("a batch of changes")
-                    };
-                    since.append_value(s);
-                    epoch.append_value(e);
-                    ordinal.append_value(o);
-                    weight.append_value(w);
-                }
-                columns.push(Arc::new(since.finish()));
-                columns.push(Arc::new(epoch.finish()));
-                columns.push(Arc::new(ordinal.finish()));
-                columns.push(Arc::new(weight.finish()));
             }
         }
         RecordBatch::try_new(self.schema.clone(), columns)
@@ -243,24 +210,6 @@ pub fn versions_schema() -> SchemaRef {
             let mut fields = reading_fields().to_vec();
             fields.push(Field::new("since", DataType::UInt64, false));
             fields.push(Field::new("until", DataType::UInt64, true));
-            Arc::new(Schema::new(fields))
-        })
-        .clone()
-}
-
-/// The schema of [`Snapshot::changes`]' batches: a read's, then the
-/// version's `since`, and the change's `epoch`, its `ordinal` within the
-/// epoch, and its `weight`: 1 for a version that began, -1 for one that
-/// ended.
-pub fn changes_schema() -> SchemaRef {
-    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
-    SCHEMA
-        .get_or_init(|| {
-            let mut fields = reading_fields().to_vec();
-            fields.push(Field::new("since", DataType::UInt64, false));
-            fields.push(Field::new("epoch", DataType::UInt64, false));
-            fields.push(Field::new("ordinal", DataType::UInt64, false));
-            fields.push(Field::new("weight", DataType::Int8, false));
             Arc::new(Schema::new(fields))
         })
         .clone()
@@ -472,9 +421,9 @@ impl Snapshot {
 
     /// Every version of each stream in the range the snapshot can see, a
     /// version that ends after it with no `until`; with `after`, only those
-    /// that began or ended after that epoch: the change feed. Ordered by
-    /// stream name, time and `since`. Every stream with none named; a name
-    /// no stream has has no versions.
+    /// that began or ended after that epoch. Ordered by stream name, time
+    /// and `since`. Every stream with none named; a name no stream has has
+    /// no versions.
     pub fn versions(
         &self,
         streams: Option<&[&str]>,
@@ -505,48 +454,6 @@ impl Snapshot {
                 .collect())
         });
         Ok(self.batches(versions_schema(), &streams, Box::new(pages), lease))
-    }
-
-    /// The change feed from epoch `after` through the snapshot: a row for
-    /// each version that began in those epochs, with weight 1, and for
-    /// each that ended in them, with weight -1. Each row has an ordinal,
-    /// its place among its epoch's changes from 0, and the rows are ordered
-    /// by epoch and ordinal: within an epoch by stream, in the order the
-    /// streams were added, then time, and an ending before a beginning.
-    ///
-    /// `skip` passes over that many of the first epoch's changes, to resume
-    /// after the change numbered `skip - 1` in epoch `after + 1`; `limit`
-    /// returns at most that many rows. Rows are read from storage a page
-    /// at a time as the batches are taken, over windows of epochs that
-    /// widen while they hold few changes.
-    pub fn changes(&self, after: Epoch, skip: u64, limit: Option<u64>) -> Result<Batches> {
-        let lease = Leases::acquire(&self.leases, &*self.store, Some(after))?;
-        crate::series::check_feed(
-            after,
-            self.epoch,
-            self.store.published()?,
-            self.store.retention()?,
-        )?;
-        let streams = self.all()?;
-        let index: BTreeMap<StreamId, i32> = streams
-            .iter()
-            .enumerate()
-            .map(|(k, (_, id))| (*id, k as i32))
-            .collect();
-        let feed = Feed {
-            store: self.store.clone(),
-            through: self.epoch,
-            after,
-            width: 1,
-            from: None,
-            skip,
-            left: limit.unwrap_or(u64::MAX),
-            page: self.batch_rows.max(1) as u64,
-            taken: 0,
-            next: (after.saturating_add(1), skip),
-            index,
-        };
-        Ok(self.batches(changes_schema(), &streams, Box::new(feed), lease))
     }
 
     /// The plan's rows the snapshot can see, with their epochs; with
@@ -898,119 +805,6 @@ fn paged_range_group(
             )),
         }
     }))
-}
-
-/// The pages of [`Snapshot::changes`]: the epochs `(after, through]` in
-/// windows, each read in pages of at most `page` rows.
-struct Feed {
-    store: Arc<dyn Store>,
-    through: Epoch,
-    /// The windows read so far end here.
-    after: Epoch,
-    /// The epochs in the next window.
-    width: u64,
-    /// The last row read of the window being read.
-    from: Option<FeedKey>,
-    /// Rows the first read passes over.
-    skip: u64,
-    /// Rows still to return.
-    left: u64,
-    page: u64,
-    /// Rows read so far from the window being read.
-    taken: u64,
-    /// The epoch of the last row read, and the ordinal of the next row in it.
-    next: (Epoch, u64),
-    /// Each stream's index in the dictionary.
-    index: BTreeMap<StreamId, i32>,
-}
-
-/// A window of epochs widens by this when it holds few changes, and
-/// narrows by it when it holds more than a page.
-const FEED_GROWTH: u64 = 4;
-
-impl Feed {
-    fn read(&mut self) -> Result<Vec<Row>> {
-        // The first window is the first epoch alone, which `skip` is in.
-        let to = self.after.saturating_add(self.width).min(self.through);
-        let want = self.page.min(self.left);
-        let found = self.store.feed(
-            self.after,
-            to,
-            self.from,
-            std::mem::take(&mut self.skip),
-            want,
-        )?;
-        let n = found.len() as u64;
-        // The rows are ordered, so the first and last bound them.
-        let inside = found
-            .first()
-            .is_none_or(|r| r.epoch > self.after && self.from.is_none_or(|f| r.key() > f))
-            && found.last().is_none_or(|r| r.epoch <= to);
-        if !inside || n > want {
-            return Err(Error::Fault(
-                "the store's feed returned rows outside the page asked for".into(),
-            ));
-        }
-        self.left -= n.min(self.left);
-        self.taken += n;
-        if n == want {
-            // There may be more in this window.
-            self.from = found.last().map(|r| r.key()).or(self.from);
-        } else {
-            self.after = to;
-            self.from = None;
-            self.width = if self.taken < self.page / FEED_GROWTH {
-                self.width.saturating_mul(FEED_GROWTH)
-            } else if self.taken > self.page {
-                (self.width / FEED_GROWTH).max(1)
-            } else {
-                self.width
-            };
-            self.taken = 0;
-        }
-        found
-            .into_iter()
-            .map(|r| {
-                if r.epoch != self.next.0 {
-                    self.next = (r.epoch, 0);
-                }
-                let ordinal = self.next.1;
-                self.next.1 += 1;
-                let stream = *self.index.get(&r.stream).ok_or_else(|| {
-                    Error::Fault(format!(
-                        "the feed names stream {}, which is unknown",
-                        r.stream
-                    ))
-                })?;
-                Ok(Row {
-                    stream,
-                    time: r.time,
-                    value: r.value,
-                    extra: Extra::Change {
-                        since: r.since,
-                        epoch: r.epoch,
-                        ordinal,
-                        weight: if r.began { 1 } else { -1 },
-                    },
-                })
-            })
-            .collect()
-    }
-}
-
-impl Iterator for Feed {
-    type Item = Result<Vec<Row>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.left == 0 || self.after >= self.through {
-            return None;
-        }
-        let rows = self.read();
-        if rows.is_err() {
-            self.left = 0;
-        }
-        Some(rows)
-    }
 }
 
 /// One stream's first or last readings matching `values`, read a page at a
