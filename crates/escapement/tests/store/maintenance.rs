@@ -63,11 +63,11 @@ fn error() -> impl Strategy<Value = RecordError> {
 
 /// Epochs of record changes: (instance, a record or a clearing) each, a
 /// record as (definition, reflects, frontier, error).
-type Epochs = Vec<Vec<(usize, Option<(u8, u64, Option<i64>, Option<RecordError>)>)>>;
+type Epochs = Vec<Vec<(usize, Option<(u8, u64, i64, Option<RecordError>)>)>>;
 
 /// A frontier, the ends of time among them.
-fn frontier() -> impl Strategy<Value = Option<i64>> {
-    prop::option::weighted(0.4, prop_oneof![Just(i64::MIN), Just(i64::MAX), -50i64..50])
+fn frontier() -> impl Strategy<Value = i64> {
+    prop_oneof![Just(i64::MIN), Just(i64::MAX), -50i64..50]
 }
 
 fn epochs() -> impl Strategy<Value = Epochs> {
@@ -109,7 +109,7 @@ fn row(
         Record {
             definition,
             reflects: reflects as u64,
-            frontier,
+            frontier: frontier.unwrap_or(i64::MIN),
             error: error.map(|e| RecordError::from_text(&e).expect("stored error")),
         },
         since as u64,

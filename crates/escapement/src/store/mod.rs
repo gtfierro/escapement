@@ -402,8 +402,8 @@ fn dated<T>(row: T, since: i64, until: Option<i64>, through: crate::series::Epoc
     }
 }
 
-/// A stored record: its definition, the epoch it reflects, its frontier,
-/// and its error's JSON text, if any.
+/// A stored record: its definition, the epoch it reflects, its frontier
+/// (`NULL` for nothing built), and its error's JSON text, if any.
 fn record_row(
     definition: String,
     reflects: i64,
@@ -413,7 +413,7 @@ fn record_row(
     Ok(Record {
         definition,
         reflects: epoch_of(reflects)?,
-        frontier,
+        frontier: frontier.unwrap_or(crate::geometry::UNBOUNDED_START),
         error: error.map(RecordError::from_text).transpose()?,
     })
 }
@@ -534,4 +534,10 @@ fn check_append_identities(entries: &[Entry], held: &[Option<(Sequence, String)>
 fn forgotten(accepted: i64, applied: i64, keep: u64) -> i64 {
     let keep = i64::try_from(keep).unwrap_or(i64::MAX);
     applied.min(accepted.saturating_sub(keep))
+}
+
+/// How a record's frontier is stored: `NULL` for `UNBOUNDED_START`, the
+/// frontier of a record with nothing built, as the column's comment says.
+pub(crate) fn frontier_column(frontier: crate::geometry::Time) -> Option<i64> {
+    (frontier != crate::geometry::UNBOUNDED_START).then_some(frontier)
 }

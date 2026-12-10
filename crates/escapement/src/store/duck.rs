@@ -47,7 +47,7 @@ CREATE TABLE bindings (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
                        valid_to BIGINT, context VARCHAR NOT NULL, since BIGINT NOT NULL,
                        until BIGINT);
 -- Maintenance records, each row with the epoch that set it and the one that
--- ended it. `frontier` is NULL for a record with no built part, and `error`
+-- ended it. `frontier` is NULL for a record with nothing built, and `error`
 -- for an instance whose own work has not failed.
 CREATE TABLE maintenance (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
                           definition VARCHAR NOT NULL, reflects BIGINT NOT NULL,
@@ -1306,7 +1306,7 @@ fn write_records(
             id.key,
             record.definition,
             bigint(record.reflects)?,
-            record.frontier,
+            super::frontier_column(record.frontier),
             record.error.as_ref().map(|e| e.to_text()),
             e,
             none

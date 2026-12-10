@@ -3,18 +3,27 @@
 //!
 //! The design is "Freshness and failure" in
 //! `docs/plans/data-processing-model.md`, and section 1 of
-//! `docs/evaluator-design.md` for the frontier. A record states that an
-//! instance's stored output is its function applied to the inputs as of
-//! `reflects`, under `definition`; with a frontier, that holds from the
-//! frontier on, and the output before it is current. No record means the
-//! output is current. Records are versioned by epoch like the plan: an
-//! epoch that changes one ends the old row and adds a new one, and the
-//! records as of any published epoch can be read.
+//! `docs/evaluator-design.md` for the frontier. A record splits an
+//! instance's stored output at its frontier, an anchor:
 //!
-//! Layout 9 stores the frontier in its own column, `NULL` for none, and
-//! the error JSON holds only a failure or a rejection. Today's engine sets
-//! a frontier only on an instance it is backfilling, and never with an
-//! error: a record has a frontier, an error, or neither.
+//! ```text
+//!   event time ─────────────────────────┬─────────────────────────────►
+//!   built: current at the cursor G       │ stale: as of `reflects` or later
+//!                                     frontier
+//! ```
+//!
+//! Every window anchored before the frontier holds the current definition
+//! applied to its inputs as of the cursor `G`. Every window at or after it
+//! holds, when `definition` is the current definition, that definition's
+//! output on inputs as of `reflects` or later; under another definition
+//! nothing is claimed. No record means the whole output is current at `G`.
+//! Records are versioned by epoch like the plan: an epoch that changes one
+//! ends the old row and adds a new one, and the records as of any published
+//! epoch can be read.
+//!
+//! Layout 9 stores the frontier in its own column, `NULL` for
+//! `UNBOUNDED_START` (nothing built), and the error JSON holds only a
+//! failure.
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{Canonical, InstanceId, Json, Plan};
@@ -26,31 +35,20 @@ use std::collections::BTreeMap;
 /// How far an instance's stored output is behind.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
-    /// The definition digest (`Plan::digest`) the output was computed
-    /// under.
+    /// The definition digest (`Plan::digest`) the output after the
+    /// frontier was computed under; `""` for an instance that had no
+    /// output before.
     pub definition: String,
-    /// The epoch whose inputs the output reflects. Always before the epoch
-    /// that sets the record.
+    /// The cursor the output after the frontier reflects: it was computed
+    /// on inputs as of this epoch or later. Always before the epoch that
+    /// sets the record.
     pub reflects: Epoch,
-    /// The first anchor not yet built, for an instance being backfilled
-    /// across bounded epochs: every window anchored before it has been
-    /// evaluated and written. `Some(UNBOUNDED_START)` before the first
-    /// slice. `None` for a record with no built part, whose whole output is
-    /// behind.
-    pub frontier: Option<Time>,
-    /// Why it is behind, if its own work failed. `None` for an instance
-    /// being backfilled or held by an upstream instance.
+    /// The first anchor not built: every window anchored before it is
+    /// current at the cursor. `UNBOUNDED_START` when nothing is built.
+    pub frontier: Time,
+    /// Why the frontier does not move, if its own work failed. `None` for
+    /// an instance held by an input that is behind, or being built.
     pub error: Option<RecordError>,
-}
-
-impl Record {
-    /// Whether the instance is only behind: its own work neither failed
-    /// nor is under way, so it is held by an upstream instance. False for
-    /// a failed or backfilling instance, which layout 8 told apart from
-    /// this by an error.
-    pub fn only_behind(&self) -> bool {
-        self.error.is_none() && self.frontier.is_none()
-    }
 }
 
 /// Why an instance's own work failed.
@@ -227,33 +225,6 @@ pub fn altering(before: &Records, changes: &RecordChanges) -> RecordChanges {
 mod tests {
     use super::*;
     use crate::geometry::{UNBOUNDED_END, UNBOUNDED_START};
-
-    #[test]
-    fn only_a_record_with_neither_frontier_nor_error_is_only_behind() {
-        let held = Record {
-            definition: "d".into(),
-            reflects: 3,
-            frontier: None,
-            error: None,
-        };
-        assert!(held.only_behind());
-        for frontier in [UNBOUNDED_START, 0] {
-            let building = Record {
-                frontier: Some(frontier),
-                ..held.clone()
-            };
-            assert!(!building.only_behind());
-        }
-        let failed = Record {
-            error: Some(RecordError::Failed {
-                kind: "raised".into(),
-                message: String::new(),
-                windows: IntervalSet::new(),
-            }),
-            ..held
-        };
-        assert!(!failed.only_behind());
-    }
 
     #[test]
     fn errors_round_trip_and_match_golden_json() {

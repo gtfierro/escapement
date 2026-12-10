@@ -81,7 +81,7 @@ fn record(
         Record {
             definition,
             reflects: reflects as u64,
-            frontier,
+            frontier: frontier.unwrap_or(i64::MIN),
             error: error.map(|e| RecordError::from_text(&e).expect("a stored error")),
         },
     )

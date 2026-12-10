@@ -540,22 +540,31 @@ fn described(
             continue;
         };
         prop_assert_eq!(behind.reflects, record.reflects);
+        prop_assert_eq!(behind.frontier, record.frontier);
+        // Whether an instance has an input with a record.
+        let held = |id: &escapement::plan::InstanceId| {
+            plan.bindings_of(id).any(|b| {
+                owners
+                    .get(b.stream.as_str())
+                    .is_some_and(|s| records.contains_key(*s))
+            })
+        };
         match &behind.reason {
             Reason::Error(e) => prop_assert_eq!(Some(e), record.error.as_ref()),
             Reason::Held { by } => {
-                prop_assert!(record.only_behind());
+                prop_assert!(record.error.is_none() && held(id));
                 prop_assert!(!by.is_empty(), "{} held by nothing", id);
                 for h in by {
                     prop_assert!(
-                        !records[h].only_behind(),
-                        "{} held by {}, which is only behind",
+                        records[h].error.is_some() || !held(h),
+                        "{} held by {}, which is only held",
                         id,
                         h
                     );
                 }
             }
             Reason::Backfilling => {
-                prop_assert!(record.error.is_none() && record.frontier.is_some());
+                prop_assert!(record.error.is_none() && !held(id));
             }
         }
     }

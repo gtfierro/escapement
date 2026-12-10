@@ -155,7 +155,7 @@ pub(crate) fn begin<'a>(
             definition: definition
                 .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default().to_owned()),
             reflects,
-            frontier: None,
+            frontier: UNBOUNDED_START,
             error: None,
         });
         return Ok(Begun::Done(Visited {
@@ -1249,14 +1249,14 @@ impl<'a> Work<'a> {
                 let error = stop.error(dirty);
                 let record = match self.shared.records.get(self.id).cloned() {
                     Some(r) => Record {
-                        frontier: None,
+                        frontier: UNBOUNDED_START,
                         error: Some(error),
                         ..r
                     },
                     None => Record {
                         definition: self.cut_definition(),
                         reflects: self.reflects,
-                        frontier: None,
+                        frontier: UNBOUNDED_START,
                         error: Some(error),
                     },
                 };

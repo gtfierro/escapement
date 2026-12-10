@@ -263,7 +263,10 @@ pub struct Description {
 /// How far a derived stream's instance is behind, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Behind {
-    /// The epoch its stored output reflects.
+    /// The first anchor not built: windows anchored before it are current.
+    /// `UNBOUNDED_START` when nothing is.
+    pub frontier: Time,
+    /// The epoch the output from the frontier on reflects, or a later one.
     pub reflects: Epoch,
     /// Why.
     pub reason: Reason,
@@ -275,13 +278,13 @@ pub struct Behind {
 pub enum Reason {
     /// Its function failed.
     Error(RecordError),
-    /// It reads an instance that is behind. `by` holds the failed
-    /// instances upstream that hold it.
+    /// It reads an instance that is behind. `by` holds the failed or
+    /// building instances upstream that hold it.
     Held {
-        /// The failed instances, in (template, key) order.
+        /// The failed or building instances, in (template, key) order.
         by: Vec<InstanceId>,
     },
-    /// It is being backfilled across bounded epochs.
+    /// Its own windows are being built, and no input holds it.
     Backfilling,
 }
 
@@ -903,46 +906,58 @@ fn behind(
     id: &InstanceId,
 ) -> Option<Behind> {
     let record = records.get(id)?;
+    let upstream = behind_upstream(plan, records, owners, id);
     let reason = match &record.error {
         Some(error) => Reason::Error(error.clone()),
-        None if record.frontier.is_some() => Reason::Backfilling,
+        None if upstream.is_empty() => Reason::Backfilling,
         None => Reason::Held {
-            by: holders(plan, records, owners, id),
+            by: holders(plan, records, owners, upstream),
         },
     };
     Some(Behind {
+        frontier: record.frontier,
         reflects: record.reflects,
         reason,
     })
 }
 
-/// The failed instances upstream of `id` that hold it, through instances
-/// that are behind.
-fn holders(
+/// The instances `id` reads that have a record.
+fn behind_upstream(
     plan: &Plan,
     records: &Records,
     owners: &BTreeMap<&str, &InstanceId>,
     id: &InstanceId,
 ) -> Vec<InstanceId> {
-    let behind_upstream = |id: &InstanceId| -> Vec<InstanceId> {
-        plan.bindings_of(id)
-            .filter_map(|b| owners.get(b.stream.as_str()).copied())
-            .filter(|s| records.contains_key(*s))
-            .cloned()
-            .collect()
-    };
+    plan.bindings_of(id)
+        .filter_map(|b| owners.get(b.stream.as_str()).copied())
+        .filter(|s| records.contains_key(*s))
+        .cloned()
+        .collect()
+}
+
+/// The failed or building instances upstream that hold an instance whose
+/// inputs with a record are `upstream`, through instances that are only
+/// held.
+fn holders(
+    plan: &Plan,
+    records: &Records,
+    owners: &BTreeMap<&str, &InstanceId>,
+    upstream: Vec<InstanceId>,
+) -> Vec<InstanceId> {
     let mut found = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    let mut stack = behind_upstream(id);
+    let mut stack = upstream;
     while let Some(next) = stack.pop() {
         if !seen.insert(next.clone()) {
             continue;
         }
-        // Failed or backfilling: its own work holds the readers.
-        if !records[&next].only_behind() {
+        // Failed, or behind with no input that is: its own work holds the
+        // readers. Otherwise it is only held, and what holds it holds them.
+        let above = behind_upstream(plan, records, owners, &next);
+        if records[&next].error.is_some() || above.is_empty() {
             found.insert(next);
         } else {
-            stack.extend(behind_upstream(&next));
+            stack.extend(above);
         }
     }
     found.into_iter().collect()

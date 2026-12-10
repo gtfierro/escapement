@@ -64,6 +64,7 @@ fn held(snapshot: &Snapshot, stream: &str, reflects: u64, by: &[&str]) {
     assert_eq!(
         behind(snapshot, stream),
         Some(Behind {
+            frontier: i64::MIN,
             reflects,
             reason: Reason::Held {
                 by: by.iter().copied().map(instance).collect()

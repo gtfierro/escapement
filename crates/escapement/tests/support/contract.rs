@@ -281,7 +281,7 @@ struct Step {
 #[derive(Clone, Debug)]
 struct RecordSlot {
     instance: usize,
-    record: Option<(u8, u64, Option<i64>, Option<RecordError>)>,
+    record: Option<(u8, u64, i64, Option<RecordError>)>,
 }
 
 fn message() -> impl Strategy<Value = String> {
@@ -318,10 +318,11 @@ fn record_slots() -> impl Strategy<Value = Vec<RecordSlot>> {
             (
                 0u8..3,
                 any::<u64>(),
-                prop::option::weighted(
-                    0.3,
-                    prop_oneof![Just(i64::MIN), Just(i64::MAX), -1000i64..1000],
-                ),
+                prop_oneof![
+                    7 => Just(i64::MIN),
+                    1 => Just(i64::MAX),
+                    2 => -1000i64..1000,
+                ],
                 prop::option::weighted(0.6, record_error()),
             ),
         ),
@@ -1386,7 +1387,7 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                     Some(Record {
                         definition: "d".into(),
                         reflects: p,
-                        frontier: Some(i64::MIN),
+                        frontier: i64::MIN,
                         error: None,
                     }),
                 );
@@ -1944,7 +1945,7 @@ pub fn records_are_checked(fresh: &Fresh) {
                 Some(Record {
                     definition: "d".into(),
                     reflects,
-                    frontier: None,
+                    frontier: i64::MIN,
                     error: None,
                 })
             };
@@ -2072,7 +2073,7 @@ pub fn large_activations_end_every_row(fresh: &Fresh) {
                 let record = (i < keep).then(|| Record {
                     definition: definition.into(),
                     reflects: 1,
-                    frontier: (i % 3 == 0).then_some(i as i64),
+                    frontier: if i % 3 == 0 { i as i64 } else { i64::MIN },
                     error: None,
                 });
                 (id.clone(), record)

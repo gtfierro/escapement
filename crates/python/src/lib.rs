@@ -711,10 +711,11 @@ impl Snapshot {
     /// - `instance`: the `(template, key)` that outputs a derived stream at
     ///   the snapshot, or `None`;
     /// - `behind`: `None` when the stream reflects the snapshot. Otherwise a
-    ///   dictionary with `reflects`, the epoch its stored output reflects,
-    ///   and `reason`: `"failed"` (with `kind`, `message` and the failed
-    ///   `windows`), `"held"` (with `by`, the failed instances upstream), or
-    ///   `"backfilling"`.
+    ///   dictionary with `frontier`, the first anchor not built (`None` when
+    ///   nothing is), `reflects`, the epoch the output from the frontier on
+    ///   reflects, and `reason`: `"failed"` (with `kind`, `message` and the
+    ///   failed `windows`), `"held"` (with `by`, the failed or building
+    ///   instances upstream), or `"backfilling"`.
     ///
     /// Raises `NotFound` for a name no stream has.
     #[pyo3(signature = (streams=None))]
@@ -848,6 +849,10 @@ fn span(interval: engine::Interval) -> Span {
 
 fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_, PyDict>> {
     let row = PyDict::new(py);
+    row.set_item(
+        "frontier",
+        (behind.frontier != i64::MIN).then_some(behind.frontier),
+    )?;
     row.set_item("reflects", behind.reflects)?;
     match behind.reason {
         engine::Reason::Backfilling => row.set_item("reason", "backfilling")?,

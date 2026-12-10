@@ -169,7 +169,7 @@ fn tables(timescale: bool, options: &Options) -> String {
                                 valid_from BIGINT, valid_to BIGINT, context TEXT NOT NULL,
                                 since BIGINT NOT NULL, until BIGINT);
          -- Maintenance records, versioned like the plan. `frontier` is NULL
-         -- for a record with no built part, and `error` for an instance
+         -- for a record with nothing built, and `error` for an instance
          -- whose own work has not failed.
          CREATE TABLE maintenance (template TEXT COLLATE \"C\" NOT NULL,
                                    instance TEXT COLLATE \"C\" NOT NULL,
@@ -1017,7 +1017,10 @@ fn write_records(
             return Err(plan_moved("maintenance"));
         }
     }
-    let set: Vec<(&InstanceId, &Record, i64, Option<String>)> = changes
+    /// A record to add: its instance, the record, and its `reflects`,
+    /// `frontier` and `error` columns.
+    type Added<'r> = (&'r InstanceId, &'r Record, i64, Option<i64>, Option<String>);
+    let set: Vec<Added> = changes
         .iter()
         .filter_map(|(id, change)| Some((id, change.as_ref()?)))
         .map(|(id, r)| {
@@ -1025,6 +1028,7 @@ fn write_records(
                 id,
                 r,
                 bigint(r.reflects)?,
+                super::frontier_column(r.frontier),
                 r.error.as_ref().map(|e| e.to_text()),
             ))
         })
@@ -1040,13 +1044,13 @@ fn write_records(
             Type::INT8,
             Type::TEXT,
         ],
-        set.iter().map(|(id, r, reflects, error)| {
+        set.iter().map(|(id, r, reflects, frontier, error)| {
             vec![
                 &id.template as &(dyn ToSql + Sync),
                 &id.key,
                 &r.definition,
                 reflects,
-                &r.frontier,
+                frontier,
                 error,
             ]
         }),

@@ -380,10 +380,11 @@ Returns a list of dictionaries in name order, for every stream when
 - `instance`: the `(template, key)` that outputs a derived stream at
   the snapshot, or `None`;
 - `behind`: `None` when the stream reflects the snapshot. Otherwise a
-  dictionary with `reflects`, the epoch its stored output reflects,
-  and `reason`: `"failed"` (with `kind`, `message` and the failed
-  `windows`), `"held"` (with `by`, the failed instances upstream), or
-  `"backfilling"`.
+  dictionary with `frontier`, the first anchor not built (`None` when
+  nothing is), `reflects`, the epoch the output from the frontier on
+  reflects, and `reason`: `"failed"` (with `kind`, `message` and the
+  failed `windows`), `"held"` (with `by`, the failed or building
+  instances upstream), or `"backfilling"`.
 
 Raises `NotFound` for a name no stream has.
 
