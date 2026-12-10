@@ -154,14 +154,19 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
         };
         let engine = open(Arc::new(store), settings(true));
         assert_eq!(write(&engine, "correct", vec![put("src", 3, 20.)]), receipt);
+        // The seed's source epoch and its pass came first. The exit came in
+        // the correction's source epoch; its pass is the step's either way.
+        assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 50.)]);
         if phase == "before" {
-            assert_eq!(engine.snapshot().epoch(), 1);
-            assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 50.)]);
+            assert_eq!(engine.snapshot().epoch(), 2);
             assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [None]);
-            assert_eq!(engine.step().unwrap(), Some(2));
+        } else {
+            assert_eq!(engine.snapshot().epoch(), 3);
+            assert_eq!(engine.snapshot().evaluated().unwrap(), 1);
         }
+        assert_eq!(engine.step().unwrap(), Some(4));
         assert!(engine.step().unwrap().is_none());
-        assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(2)]);
+        assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(3)]);
         assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 40.)]);
     }
 }

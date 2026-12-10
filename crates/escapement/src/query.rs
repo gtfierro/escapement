@@ -340,9 +340,13 @@ impl Snapshot {
 
     /// What each stream is, in name order: every stream with none named.
     /// A name no stream has is refused with [`Error::NotFound`]: it has no
-    /// kind to report.
+    /// kind to report. A derived stream the snapshot's plan does not output
+    /// is described, with no instance: it reads as empty ([`readable`]).
     pub fn describe(&self, streams: Option<&[&str]>) -> Result<Vec<Description>> {
         let all = self.store.streams()?;
+        // Shared with the store, not copied: a copy of Eichler's plan cost
+        // 90 ms in every call.
+        let plan = self.store.active(self.epoch)?;
         let by_name: BTreeMap<&str, (StreamId, StreamKind)> = all
             .iter()
             .map(|s| (s.name.as_str(), (s.id, s.kind)))
@@ -368,9 +372,6 @@ impl Snapshot {
                 .map(|(&name, &(_, kind))| (name.to_owned(), kind))
                 .collect(),
         };
-        // Shared with the store, not copied: a copy of Eichler's plan cost
-        // 90 ms in every call.
-        let plan = self.store.active(self.epoch)?;
         let records = self.store.maintenance(self.epoch)?;
         let owners: BTreeMap<&str, &InstanceId> =
             plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
@@ -472,16 +473,33 @@ impl Snapshot {
         Ok(())
     }
 
-    /// The named streams the store has, each once, in name order, with
-    /// their ids. A name no stream has is left out.
+    /// The named streams readable at the snapshot, each once, in name
+    /// order, with their ids. A name no stream has, or a derived stream the
+    /// snapshot's plan does not output, is left out ([`readable`]).
     fn known(&self, names: &[&str]) -> Result<Vec<(String, StreamId)>> {
         let names: BTreeSet<&str> = names.iter().copied().collect();
         let names: Vec<&str> = names.into_iter().collect();
-        let ids = self.store.stream_ids(&names)?;
+        let found = self.store.stream_kinds(&names)?;
+        // The plan is read only for a derived stream; the store keeps the
+        // current one.
+        let plan = match found
+            .iter()
+            .any(|f| matches!(f, Some((_, StreamKind::Derived))))
+        {
+            true => Some(self.store.active(self.epoch)?),
+            false => None,
+        };
         Ok(names
             .into_iter()
-            .zip(ids)
-            .filter_map(|(n, id)| Some((n.to_owned(), id?)))
+            .zip(found)
+            .filter_map(|(n, found)| {
+                let (id, kind) = found?;
+                let readable = match &plan {
+                    Some(plan) => readable(plan, n, kind),
+                    None => kind == StreamKind::Source,
+                };
+                readable.then(|| (n.to_owned(), id))
+            })
             .collect())
     }
 
@@ -493,12 +511,14 @@ impl Snapshot {
         }
     }
 
-    /// Every stream, in name order, with its id.
+    /// Every stream readable at the snapshot, in name order, with its id.
     fn all(&self) -> Result<Vec<(String, StreamId)>> {
+        let plan = self.store.active(self.epoch)?;
         let mut all: Vec<(String, StreamId)> = self
             .store
             .streams()?
             .into_iter()
+            .filter(|s| readable(&plan, &s.name, s.kind))
             .map(|s| (s.name, s.id))
             .collect();
         all.sort();
@@ -961,4 +981,17 @@ fn holders(
         }
     }
     found.into_iter().collect()
+}
+
+/// Whether a stream of `kind` named `name` can be read at an epoch whose
+/// plan is `plan`: a source stream always, and a derived stream only while
+/// the plan has an instance that outputs it (section 6 of
+/// `docs/evaluator-design.md`). A removed instance's output is not
+/// retracted; it stops being readable at the epoch that removed it, and is
+/// readable again, with its old readings, if a later plan outputs it.
+fn readable(plan: &crate::plan::Active, name: &str, kind: StreamKind) -> bool {
+    match kind {
+        StreamKind::Source => true,
+        StreamKind::Derived => plan.dag().is_ok_and(|d| d.owner(name).is_some()),
+    }
 }

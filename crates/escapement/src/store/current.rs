@@ -18,7 +18,7 @@
 //! streams carry a generation for the same purpose.
 
 use crate::plan::{Active, Plan};
-use crate::series::{Epoch, Publication, Result, StreamId, StreamInfo};
+use crate::series::{Epoch, Publication, Result, StreamId, StreamInfo, StreamKind};
 use crate::store::lock;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -42,12 +42,15 @@ struct Streams {
 
 struct CachedStreams {
     list: Vec<StreamInfo>,
-    by_name: HashMap<String, StreamId>,
+    by_name: HashMap<String, (StreamId, StreamKind)>,
 }
 
 impl CachedStreams {
     fn new(list: Vec<StreamInfo>) -> Self {
-        let by_name = list.iter().map(|s| (s.name.clone(), s.id)).collect();
+        let by_name = list
+            .iter()
+            .map(|s| (s.name.clone(), (s.id, s.kind)))
+            .collect();
         Self { list, by_name }
     }
 }
@@ -101,6 +104,24 @@ impl Current {
         names: &[&str],
         load: impl FnOnce() -> Result<Vec<StreamInfo>>,
     ) -> Result<Vec<Option<StreamId>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_streams(load, |cached| {
+            names
+                .iter()
+                .map(|name| cached.by_name.get(*name).map(|(id, _)| *id))
+                .collect()
+        })
+    }
+
+    /// The id and kind of each name in `names`, as [`Current::stream_ids`]
+    /// answers ids.
+    pub(crate) fn stream_kinds(
+        &self,
+        names: &[&str],
+        load: impl FnOnce() -> Result<Vec<StreamInfo>>,
+    ) -> Result<Vec<Option<(StreamId, StreamKind)>>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }

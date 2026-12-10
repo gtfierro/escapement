@@ -15,7 +15,7 @@ use escapement::exec::reference::Reference;
 use escapement::exec::{Attempt, Executor, Held, Pool, Source, Sourced};
 use escapement::geometry::Window;
 use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
-use escapement::repair::{Built, Epoch, Settings, Status};
+use escapement::repair::{Epoch, Evaluated, Settings, Status};
 use escapement::series::{RecordError, Store, Value};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
@@ -88,7 +88,7 @@ fn settings() -> Settings {
 /// `built` as both executors build it: without the work counts, which
 /// differ by executor only in a crash's retry, and without messages, which
 /// the twins word apart.
-fn comparable(built: Built) -> Built {
+fn comparable(built: Evaluated) -> Evaluated {
     let mut built = without_work(built);
     for record in built.records.values_mut().flatten() {
         if let Some(RecordError::Failed { message, .. }) = &mut record.error {
@@ -122,7 +122,7 @@ impl<'a> Twins<'a> {
 
     /// One epoch of `writes`, activating `plan`, on both: what the pool
     /// built, once it is checked to be what the reference built.
-    fn epoch(&self, writes: &[Write], plan: Option<&Plan>) -> Built {
+    fn epoch(&self, writes: &[Write], plan: Option<&Plan>) -> Evaluated {
         let one = |store: &MemoryStore, executor: &dyn Executor| {
             let mut e = Epoch::new(changes(store, writes));
             if let Some(plan) = plan {
@@ -236,7 +236,8 @@ fn a_crash_is_retried_once() {
         matches!(&record.error, Some(RecordError::Failed { kind, .. }) if kind == "crashed"),
         "{record:?}"
     );
-    assert!(twins.ours.maintenance(2).unwrap().contains_key(&id));
+    let n = twins.ours.published().unwrap();
+    assert!(twins.ours.maintenance(n).unwrap().contains_key(&id));
 }
 
 /// A run that takes too long is retried once, and recorded as a timeout.
@@ -308,7 +309,7 @@ fn through(
     workers: usize,
     plan: &Plan,
 ) -> (
-    Built,
+    Evaluated,
     escapement::series::Records,
     Vec<crate::support::repair::Series>,
     usize,
@@ -354,7 +355,11 @@ fn through(
 
 /// What `key`'s report and record say: its status, runs, and the kind of
 /// its failure.
-fn said(built: &Built, records: &escapement::series::Records, key: &str) -> (Status, u64, String) {
+fn said(
+    built: &Evaluated,
+    records: &escapement::series::Records,
+    key: &str,
+) -> (Status, u64, String) {
     let id = InstanceId::new("t", key);
     let report = &built.report.instances[&id];
     let kind = match records.get(&id).and_then(|r| r.error.as_ref()) {

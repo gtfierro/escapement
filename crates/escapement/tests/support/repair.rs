@@ -13,7 +13,7 @@ use escapement::exec::{
 };
 use escapement::geometry::{Anchors, Interval, Time};
 use escapement::plan::{InstanceId, Json, Plan, Reads};
-use escapement::repair::Settings;
+use escapement::repair::{Evaluated, Pass, Settings};
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{Changes, Epoch, Op, Store, StreamId, StreamInfo, StreamKind, Value};
 use proptest::prelude::*;
@@ -200,7 +200,7 @@ pub fn lift(plan: Plan, instances: &BTreeSet<InstanceId>) -> Plan {
 
 /// `built` without the work it took, which how runs are divided changes:
 /// runs and rows.
-pub fn without_work(mut built: escapement::repair::Built) -> escapement::repair::Built {
+pub fn without_work(mut built: Evaluated) -> Evaluated {
     for r in built.report.instances.values_mut() {
         r.runs = 0;
         r.input_rows = 0;
@@ -313,13 +313,18 @@ pub fn stored(store: &dyn Store, epoch: Epoch, name: &str) -> Series {
 
 /// Instance `id` of `plan` computed from nothing, with `input` giving each
 /// bound stream's readings. Its output by stream name, or the first
-/// failure.
-pub fn evaluate(
+/// failure. With `until`, a failure on windows the function names is not
+/// an error: the output is that of the windows before the first of them,
+/// with that window. Only the windows anchored before `before` are
+/// evaluated.
+pub fn evaluate_until(
     executor: &dyn Executor,
     plan: &Plan,
     id: &InstanceId,
     input: &dyn Fn(&str) -> Series,
-) -> Result<BTreeMap<String, Series>, String> {
+    until: bool,
+    before: Time,
+) -> Result<(BTreeMap<String, Series>, Option<Time>), String> {
     let instance = &plan.instances[id];
     let mut out: BTreeMap<String, Series> = instance
         .outputs
@@ -363,27 +368,61 @@ pub fn evaluate(
     }
     let windows: Vec<WindowRef> = anchors
         .into_iter()
+        .filter(|t| *t < before)
         .map(|t| WindowRef::new(&id.key, t))
         .collect();
     let (windows, rows) = context
         .existing(&windows, rows)
         .map_err(|e| e.to_string())?;
     if windows.is_empty() {
-        return Ok(out);
+        return Ok((out, None));
     }
-    let result = escapement::exec::run(executor, &Run::new(&context, windows, &rows, &[]))
+    let result = escapement::exec::run(executor, &Run::new(&context, windows.clone(), &rows, &[]))
         .map_err(|e| e.to_string())?;
-    match &result.instances[&id.key] {
-        Outcome::Done { .. } => {}
+    let mut failed_at = None;
+    let result = match &result.instances[&id.key] {
+        Outcome::Done { .. } => result,
+        Outcome::Failed {
+            failure,
+            windows: named,
+        } if until
+            && matches!(failure.kind, FailureKind::Raised | FailureKind::Invalid)
+            && !named.is_empty() =>
+        {
+            let first = *named.iter().min().expect("a failed window");
+            failed_at = Some(first);
+            let before: Vec<WindowRef> = windows.into_iter().filter(|w| w.anchor < first).collect();
+            let (before, rows) = context.existing(&before, rows).map_err(|e| e.to_string())?;
+            if before.is_empty() {
+                return Ok((out, failed_at));
+            }
+            let again = escapement::exec::run(executor, &Run::new(&context, before, &rows, &[]))
+                .map_err(|e| e.to_string())?;
+            if let Outcome::Failed { failure, .. } = &again.instances[&id.key] {
+                return Err(format!("{id}: {failure:?}"));
+            }
+            again
+        }
         Outcome::Failed { failure, .. } => return Err(format!("{id}: {failure:?}")),
-    }
+    };
     for row in result.rows() {
         let stream = &instance.outputs[&row.port];
         out.get_mut(stream)
             .expect("an output")
             .insert(row.time, row.value.clone());
     }
-    Ok(out)
+    Ok((out, failed_at))
+}
+
+/// Instance `id` of `plan` computed from `input`; a function's failure is
+/// an error.
+pub fn evaluate(
+    executor: &dyn Executor,
+    plan: &Plan,
+    id: &InstanceId,
+    input: &dyn Fn(&str) -> Series,
+) -> Result<BTreeMap<String, Series>, String> {
+    evaluate_until(executor, plan, id, input, false, Time::MAX).map(|(out, _)| out)
 }
 
 /// Every derived stream of `plan` computed from nothing, from the source
@@ -407,8 +446,51 @@ pub fn recompute(
     Ok(derived)
 }
 
-/// Instance `id` of `plan` computed from its inputs as stored at `epoch`:
-/// what a record with that `reflects` claims its output is.
+/// Instance `id` of `plan` computed from the cursor's view of its inputs:
+/// source streams as stored at the cursor `sources`, and derived streams
+/// as stored at `derived`, an epoch from the one that committed the cursor
+/// up to the next pass. That is what an instance with no record holds at
+/// `derived`.
+pub fn recompute_at(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    plan: &Plan,
+    id: &InstanceId,
+    sources: Epoch,
+    derived: Epoch,
+) -> Result<BTreeMap<String, Series>, String> {
+    recompute_until(store, executor, plan, id, sources, derived, Time::MAX).and_then(
+        |(out, failed)| match failed {
+            None => Ok(out),
+            Some(t) => Err(format!("{id} fails at {t}")),
+        },
+    )
+}
+
+/// [`recompute_at`] over the windows anchored before `before`, up to the
+/// first that fails on its own: the output of the windows before it, and
+/// that window.
+pub fn recompute_until(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    plan: &Plan,
+    id: &InstanceId,
+    sources: Epoch,
+    derived: Epoch,
+    before: Time,
+) -> Result<(BTreeMap<String, Series>, Option<Time>), String> {
+    if !plan.instances.contains_key(id) {
+        return Ok((BTreeMap::new(), None));
+    }
+    let outputs: BTreeSet<&str> = plan.outputs().map(|(s, _, _)| s).collect();
+    let input = |stream: &str| match outputs.contains(stream) {
+        true => stored(store, derived, stream),
+        false => stored(store, sources, stream),
+    };
+    evaluate_until(executor, plan, id, &input, true, before)
+}
+
+/// Instance `id` of `plan` computed from its inputs as stored at `epoch`.
 pub fn recompute_instance(
     store: &dyn Store,
     executor: &dyn Executor,
@@ -530,17 +612,39 @@ pub fn every_source(time: Time) -> Vec<Write> {
         .collect()
 }
 
-/// Builds and publishes one epoch. The epoch published and what was built.
+/// Publishes `e` as a source epoch, then runs and commits the live pass
+/// over it, as the engine's driver and evaluator do. The pass's epoch, and
+/// what the pass did.
 pub fn epoch(
     store: &dyn Store,
     executor: &dyn Executor,
     settings: &Settings,
     e: escapement::repair::Epoch,
-) -> Result<(escapement::repair::Built, Epoch), escapement::repair::Error> {
-    let plan = e.activate.cloned();
-    let built = escapement::repair::build(store, executor, settings, e)?;
-    let n = escapement::repair::publish(store, &built, plan.as_ref())?;
-    Ok((built, n))
+) -> Result<(Evaluated, Epoch), escapement::repair::Error> {
+    escapement::repair::publish_sources(store, &e)?;
+    let pass = Pass::next(store)?.expect("a source epoch after the cursor");
+    let mut evaluated = escapement::repair::live(store, executor, settings, &pass)?;
+    let n = escapement::repair::commit(store, &mut evaluated)?;
+    Ok((evaluated, n))
+}
+
+/// The cursor `G` as of `epoch`.
+pub fn cursor(store: &dyn Store, epoch: Epoch) -> Epoch {
+    match epoch {
+        0 => 0,
+        _ => store.epochs(epoch - 1, 1).expect("epochs")[0].evaluated,
+    }
+}
+
+/// The epoch that committed cursor `g`: the first whose cursor it is, or
+/// `g` itself for a cursor no pass committed.
+pub fn committed(store: &dyn Store, g: Epoch) -> Epoch {
+    store
+        .epochs(g, usize::MAX)
+        .expect("epochs")
+        .iter()
+        .find(|r| r.evaluated == g)
+        .map_or(g, |r| r.epoch)
 }
 
 /// A history being run, one step at a time, so that a test can reopen the
@@ -561,7 +665,7 @@ impl<'a> History<'a> {
         settings: &'a Settings,
         plan: Plan,
         flavor: Flavor,
-    ) -> Result<(Self, escapement::repair::Built, Epoch), escapement::repair::Error> {
+    ) -> Result<(Self, Evaluated, Epoch), escapement::repair::Error> {
         sources(store);
         let first = escapement::repair::Epoch::new(changes(store, &[])).activating(&plan);
         let (built, n) = epoch(store, executor, settings, first)?;
@@ -584,7 +688,7 @@ impl<'a> History<'a> {
         &mut self,
         store: &dyn Store,
         step: &Step,
-    ) -> Result<(escapement::repair::Built, Epoch), escapement::repair::Error> {
+    ) -> Result<(Evaluated, Epoch), escapement::repair::Error> {
         let (executor, settings) = (self.executor, self.settings);
         let (next, retry) = after(&self.plan, step, self.flavor);
         let mut e =
@@ -609,7 +713,7 @@ pub fn run_history<E: From<escapement::repair::Error>>(
     plan: Plan,
     steps: &[Step],
     flavor: Flavor,
-    mut check: impl FnMut(&Plan, Epoch, &escapement::repair::Built) -> Result<(), E>,
+    mut check: impl FnMut(&Plan, Epoch, &Evaluated) -> Result<(), E>,
 ) -> Result<(), E> {
     let (mut history, built, n) =
         History::start(store, executor, settings, plan, flavor).map_err(E::from)?;
@@ -636,44 +740,122 @@ pub fn output_of(
         .collect()
 }
 
-/// The maintenance law at `epoch`, and the hold rule: each instance with a
-/// record has stored output equal to [`recompute_instance`] at its
-/// `reflects` under the plan active then, whose definition it names; each
-/// without one equals it at the epoch. A record with no error belongs to an
-/// instance that an instance with a record holds, and no instance without a
-/// record reads one with a record.
+/// The maintenance law at `epoch`, which has the cursor `G`, and the hold
+/// rule, under the plan at `G`:
+///
+/// - an instance with no record holds [`recompute_at`] the cursor: sources
+///   at `G`, derived streams as stored at `epoch`;
+/// - an instance with a record holds that at every time before the body of
+///   its frontier (the built side); from there on (the stale side), when
+///   its definition is the current one, each reading or its absence is the
+///   recomputation's at some cursor from its `reflects` to `G`;
+/// - a record names the definition of the plan at its `reflects`, or none;
+/// - a record with no error belongs to an instance that an instance with a
+///   record holds, and no instance without a record reads one with a
+///   record.
 pub fn check_maintenance(
     store: &dyn Store,
     executor: &dyn Executor,
     epoch: Epoch,
 ) -> Result<(), String> {
-    let plan = store.plan(epoch).map_err(|e| e.to_string())?;
+    let g = cursor(store, epoch);
+    let plan = store.plan(g).map_err(|e| e.to_string())?;
     let dag = plan.validate().map_err(|e| e.to_string())?;
     let records = store.maintenance(epoch).map_err(|e| e.to_string())?;
+    // The cursors before `G`, each with the epoch that committed it.
+    let cursors: Vec<(Epoch, Epoch)> = {
+        let mut seen: BTreeMap<Epoch, Epoch> = BTreeMap::new();
+        for r in store.epochs(0, usize::MAX).map_err(|e| e.to_string())? {
+            if r.epoch <= epoch {
+                seen.entry(r.evaluated).or_insert(r.epoch);
+            }
+        }
+        seen.into_iter().collect()
+    };
     for id in plan.instances.keys() {
-        let (then, reflects) = match records.get(id) {
+        let record = records.get(id);
+        let cut = match record {
+            None => Time::MAX,
             Some(r) => {
                 let then = store.plan(r.reflects).map_err(|e| e.to_string())?;
                 let definition = then.digest(id).unwrap_or_default();
-                if definition != r.definition {
+                // `""` names no definition: the stale side mixes two.
+                if definition != r.definition && !r.definition.is_empty() {
                     return Err(format!(
                         "{id}: the record names definition {:?}, and the plan at {} has {definition:?}",
                         r.definition, r.reflects
                     ));
                 }
-                (then, r.reflects)
+                match r.frontier {
+                    Time::MIN => Time::MIN,
+                    f => plan.templates[&id.template].window.body(f).start,
+                }
             }
-            None => (plan.clone(), epoch),
         };
-        let expected = recompute_instance(store, executor, &then, id, reflects)?;
-        for (stream, series) in &expected {
-            let got = stored(store, epoch, stream);
-            if &got != series {
+        let built =
+            |s: &Series| -> Series { s.range(..cut).map(|(t, v)| (*t, v.clone())).collect() };
+        let outputs: Vec<String> = plan.instances[id].outputs.values().cloned().collect();
+        if cut > Time::MIN {
+            let frontier = record.map_or(Time::MAX, |r| r.frontier);
+            let (expected, failed) =
+                recompute_until(store, executor, &plan, id, g, epoch, frontier)
+                    .map_err(|e| format!("at epoch {epoch}, cursor {g}, record {record:?}: {e}"))?;
+            if let Some(t) = failed.filter(|t| *t < cut) {
                 return Err(format!(
-                    "{id} at epoch {epoch}, reflecting {reflects}: {stream} is {got:?}, and should be {series:?}"
+                    "{id} at epoch {epoch}: its function fails at {t}, before {cut}, where it is built"
                 ));
             }
+            for (stream, series) in &expected {
+                let got = stored(store, epoch, stream);
+                if built(&got) != built(series) {
+                    return Err(format!(
+                        "{id} at epoch {epoch}, cursor {g}, built before {cut}: {stream} is {got:?}, and should be {series:?}"
+                    ));
+                }
+            }
         }
+        let Some(r) = record else {
+            // Checked whole above.
+            continue;
+        };
+        if Some(r.definition.as_str()) == plan.digest(id).as_deref() && cut < Time::MAX {
+            // Each cursor's output, and the first window it fails at, after
+            // which it says nothing.
+            let mut candidates = Vec::new();
+            for &(c, at) in cursors.iter().filter(|(c, _)| *c >= r.reflects && *c <= g) {
+                let at = if c == g { epoch } else { at };
+                let all = recompute_until(store, executor, &plan, id, c, at, Time::MAX);
+                if let Ok((out, failed)) = all {
+                    candidates.push((out, failed.unwrap_or(Time::MAX)));
+                }
+            }
+            for stream in &outputs {
+                let got = stored(store, epoch, stream);
+                let times: BTreeSet<Time> = got
+                    .range(cut..)
+                    .map(|(t, _)| *t)
+                    .chain(
+                        candidates
+                            .iter()
+                            .flat_map(|(c, _)| c[stream].range(cut..).map(|(t, _)| *t)),
+                    )
+                    .collect();
+                for t in times {
+                    let says = |(c, failed): &(BTreeMap<String, Series>, Time)| {
+                        t >= *failed || c[stream].get(&t) == got.get(&t)
+                    };
+                    if !candidates.iter().any(says) {
+                        return Err(format!(
+                            "{id} at epoch {epoch}: {stream} at {t} is {:?}, which no cursor from {} to {g} gives",
+                            got.get(&t),
+                            r.reflects
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for id in plan.instances.keys() {
         let held_by = dag
             .sources(id)
             .iter()

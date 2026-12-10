@@ -204,7 +204,8 @@ def test_prune_respects_snapshot_and_reader_leases(tmp_path):
             assert reader.read_next_batch()["number"].to_pylist() == [1.0]
             assert engine.prune(head) == initial
             assert reader.read_next_batch()["number"].to_pylist() == [2.0]
-        assert engine.prune(head) == head
+        # Pruning stops at the cursor, whose changes the next pass reads.
+        assert engine.prune(head) == engine.status()["evaluated"]
         with pytest.raises(Refused, match="retention"):
             engine.snapshot(initial)
 
@@ -229,7 +230,8 @@ def test_backup_copies_one_epoch_and_the_copy_resumes(tmp_path):
         # The request identities came along: a retry returns the old receipt.
         assert restored.write("probe", "correct", rows(("a", 10, 3.0))) == corrected
         resumed = restored.write("probe", "after", rows(("a", 40, 5.0)))
-        assert restored.snapshot(after=resumed).epoch == published + 1
+        # The write's source epoch, then the pass over it.
+        assert restored.snapshot(after=resumed).epoch == published + 2
 
 
 def test_grouped_write_has_one_receipt_and_survives_reopen(tmp_path):
@@ -321,10 +323,39 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         assert final.describe(["mean"]) == [
             {"stream": "mean", "kind": "derived", "instance": ("mean", "a"), "behind": None},
         ]
-        assert engine.epochs_of([seed, activated, late, corrected]) == [
-            base.epoch, initial.epoch, second.epoch, final.epoch,
+        # Each request's source epoch comes before the pass that reflects it.
+        receipts = [seed, activated, late, corrected]
+        assert engine.epochs_of(receipts) == [
+            engine.snapshot(after=r, derived=False).epoch for r in receipts
         ]
-        assert [r["epoch"] for r in engine.epochs(second.epoch, 1)] == [final.epoch]
+        assert [s.epoch - 1 for s in (base, initial, second, final)] == engine.epochs_of(receipts)
+        assert [r["epoch"] for r in engine.epochs(second.epoch, 2)] == [final.epoch - 1, final.epoch]
+
+
+def test_snapshot_after_waits_for_the_cursor_unless_derived_is_false(tmp_path):
+    digest = install(tmp_path)
+    plan = graph("functions", digest, ("mean", "mean", MINUTE, ["probe1"]))
+    with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
+        engine.write("probe", "initial", rows(("probe1", 10 * SECOND, 20)))
+        initial = engine.snapshot(after=engine.activate("deploy", json.dumps(plan)))
+        assert value(initial, "mean") == 20
+        late = engine.write("probe", "late", rows(("probe1", 50 * SECOND, 24)))
+        # The source epoch that applied the write: its derived streams may
+        # lag it, and its cursor is before it.
+        applied = engine.snapshot(after=late, derived=False)
+        assert applied.epoch == engine.epochs_of([late])[0]
+        assert applied.evaluated < applied.epoch
+        assert table(applied.read(["probe1"]))["number"].to_pylist() == [20, 24]
+        # The pass's epoch, whose cursor has reached it.
+        evaluated = engine.snapshot(after=late)
+        assert evaluated.epoch > applied.epoch
+        assert evaluated.evaluated >= applied.epoch
+        assert value(evaluated, "mean") == 22
+        assert engine.status()["evaluated"] >= applied.epoch
+        assert engine.status()["evaluator_fault"] is None
+        records = engine.epochs(applied.epoch - 1, 64)
+        assert records[0]["evaluated"] == applied.evaluated
+        assert any(r["evaluated"] >= applied.epoch for r in records[1:])
 
 
 def test_time_bounds_and_arrow_validation(tmp_path):
@@ -362,7 +393,7 @@ def test_time_bounds_and_arrow_validation(tmp_path):
         assert table(final.read(["a"]))["number"].to_pylist() == [11.0]
         old_epoch = snapshot.epoch
         del snapshot
-        assert engine.prune(final.epoch) == final.epoch
+        assert engine.prune(final.epoch) == final.evaluated
         with pytest.raises(Refused, match="retention"):
             engine.snapshot(old_epoch)
 
@@ -530,10 +561,12 @@ def test_close_without_draining_wakes_a_waiter_and_keeps_the_request(tmp_path):
         release.touch()
         engine.close(drain=False)
     with Engine.open(path, module_paths=[tmp_path], epoch_requests=1) as engine:
+        # The close gave up the pass over the first write; the pass that
+        # computes it again may take in the pending write too.
         prior = engine.snapshot(after=first)
-        assert table(prior.read(["out"]))["number"].to_pylist() == [1.0]
+        assert table(prior.read(["out"]))["number"].to_pylist()[0] == 1.0
         later = engine.snapshot(after=pending)
-        assert later.epoch > prior.epoch
+        assert later.epoch >= prior.epoch
         assert table(later.read(["out"]))["number"].to_pylist() == [1.0, 2.0]
 
 
@@ -613,18 +646,22 @@ def test_history_epochs_prune_as_epochs_publish_and_spare_pins(tmp_path):
         Engine.open(tmp_path / "refused.duckdb", history_epochs=0)
     with Engine.open(tmp_path / "history.duckdb", history_epochs=1) as engine:
         def publish(n):
+            """The epoch of the pass over write `n`, and the cursor there."""
             receipt = engine.write("probe", f"w{n}", rows(("a", 10, float(n))))
-            return engine.snapshot(after=receipt).epoch
+            snapshot = engine.snapshot(after=receipt)
+            return snapshot.epoch, snapshot.evaluated
 
-        first = publish(1)
-        eventually(lambda: engine.status()["retention"] == first)
+        # Retention follows the cursor, one epoch behind the pass.
+        first, cursor = publish(1)
+        eventually(lambda: engine.status()["retention"] == cursor)
         pinned = engine.snapshot()
+        assert pinned.epoch == first
         for n in (2, 3):
             publish(n)
         assert engine.status()["retention"] == first
         assert value(pinned, "a") == 1.0
         del pinned
-        latest = publish(4)
+        _, latest = publish(4)
         eventually(lambda: engine.status()["retention"] == latest)
         status = engine.status()
         assert status["prune_fault"] is None
@@ -645,7 +682,10 @@ def test_close_reports_its_timeout_and_a_later_close_waits_again(tmp_path):
         # Still stopping: requests are refused, but the engine reports.
         with pytest.raises(Closed):
             engine.write("probe", "late", rows(("src", 3, 3.0)))
-        assert engine.status()["pending"] == 2
+        # The writes are published; the pass over the first is held.
+        eventually(lambda: engine.status()["pending"] == 0)
+        status = engine.status()
+        assert status["evaluated"] < status["published"]
         with pytest.raises(Refused, match="timeout"):
             engine.close(timeout=-1)
         release.touch()

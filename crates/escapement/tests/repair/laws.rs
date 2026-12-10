@@ -1,4 +1,6 @@
-//! The laws of an epoch, on the memory store with the reference executor.
+//! The laws of a live pass, on the memory store with the reference
+//! executor. Each step of a history publishes a source epoch and the pass
+//! over it, and the laws are checked at the pass's epoch.
 
 use crate::support::MemoryStore;
 use crate::support::plan::plans;
@@ -9,7 +11,7 @@ use crate::support::repair::{
 };
 use escapement::geometry::IntervalSet;
 use escapement::plan::{Class, Plan, compare};
-use escapement::repair::{Built, Epoch, Settings, Status, preview};
+use escapement::repair::{Epoch, Evaluated, Settings, Status, preview};
 use escapement::series::Store;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -63,14 +65,13 @@ fn outputs(store: &dyn Store, plan: &Plan, epoch: u64) -> BTreeMap<String, Serie
         .collect()
 }
 
-/// Every derived stream of the store with readings at `epoch`.
+/// Every derived stream readable at `epoch`, one the plan then outputs,
+/// with readings there. A removed instance's stream keeps its readings in
+/// the store and is not readable.
 fn derived(store: &dyn Store, epoch: u64) -> BTreeMap<String, Series> {
-    store
-        .streams()
-        .unwrap()
-        .into_iter()
-        .filter(|s| s.kind == escapement::series::StreamKind::Derived)
-        .map(|s| (s.name.clone(), stored(store, epoch, &s.name)))
+    let plan = store.plan(epoch).unwrap();
+    plan.outputs()
+        .map(|(s, _, _)| (s.to_owned(), stored(store, epoch, s)))
         .filter(|(_, r)| !r.is_empty())
         .collect()
 }
@@ -81,7 +82,7 @@ fn sound(
     store: &dyn Store,
     plan: &Plan,
     n: u64,
-    built: &Built,
+    built: &Evaluated,
     expected: &BTreeMap<String, Series>,
 ) -> Result<(), TestCaseError> {
     for (id, instance) in &plan.instances {

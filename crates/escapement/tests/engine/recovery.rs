@@ -34,7 +34,11 @@ fn failed_prune_preserves_snapshots_and_allows_a_retry() {
     assert_eq!(engine.prune(head).unwrap(), first_epoch);
     drop(first);
 
-    assert_eq!(engine.prune(head).unwrap(), head);
+    // Pruning stops at the cursor: the next pass reads what changed
+    // since it.
+    let evaluated = engine.status().evaluated;
+    assert!(evaluated > first_epoch && evaluated < head);
+    assert_eq!(engine.prune(head).unwrap(), evaluated);
     assert!(engine.snapshot_at(first_epoch).is_err());
 }
 
@@ -63,7 +67,9 @@ fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
     engine.close(true).unwrap();
     backend.reopen();
     let engine = backend.engine(settings(true));
-    let pinned = engine.snapshot_at(2).unwrap();
+    // Each step's source epoch is followed by its pass: "changes" is
+    // epoch 3, and "later" epoch 5, with its pass at 6.
+    let pinned = engine.snapshot_at(3).unwrap();
     let latest = engine.snapshot();
     let bounds = |snap: &Snapshot| {
         snap.changed_since(1, Some(&["a"])).unwrap()["a"]
@@ -83,9 +89,9 @@ fn changed_ranges_include_deletions_and_respect_the_pinned_epoch() {
             Interval::new(100, 101)
         ]
     );
-    assert!(pinned.changed_since(2, Some(&["a"])).unwrap().is_empty());
-    assert!(pinned.changed_since(3, Some(&["a"])).is_err());
-    assert!(engine.snapshot_at(4).is_err());
+    assert!(pinned.changed_since(3, Some(&["a"])).unwrap().is_empty());
+    assert!(pinned.changed_since(4, Some(&["a"])).is_err());
+    assert!(engine.snapshot_at(7).is_err());
 }
 
 #[test]
@@ -106,23 +112,27 @@ fn replay_preserves_version_intervals_and_derives_the_original_feed() {
     engine.step().unwrap();
     assert_eq!(numbers_of(&pinned, "a"), vec![(1, 10.0)]);
     drop(pinned);
-    let expected = [(10.0, 1, Some(3)), (20.0, 3, Some(4)), (30.0, 5, None)]
+    // Each step's source epoch is followed by its pass.
+    let expected = [(10.0, 1, Some(5)), (20.0, 5, Some(7)), (30.0, 9, None)]
         .map(|(x, s, u)| ("a".into(), 1, Value::Number(x), s, u));
     assert_eq!(versions(&engine.snapshot(), None, None), expected);
     engine.close(false).unwrap();
     backend.reopen();
     let engine = backend.engine(settings(true));
     assert_eq!(versions(&engine.snapshot(), None, None), expected);
-    for (epoch, value) in [None, Some(10.0), Some(10.0), Some(20.0), None, Some(30.0)]
-        .into_iter()
-        .enumerate()
+    let (ten, twenty, thirty) = (Some(10.0), Some(20.0), Some(30.0));
+    for (epoch, value) in [
+        None, ten, ten, ten, ten, twenty, twenty, None, None, thirty, thirty,
+    ]
+    .into_iter()
+    .enumerate()
     {
         assert_eq!(
             numbers_of(&engine.snapshot_at(epoch as u64).unwrap(), "a"),
             value.map(|x| (1, x)).into_iter().collect::<Vec<_>>()
         );
     }
-    assert_eq!(versions(&engine.snapshot(), None, Some(3)), expected[1..]);
+    assert_eq!(versions(&engine.snapshot(), None, Some(5)), expected[1..]);
 }
 
 struct RecoveryOnly;
@@ -212,8 +222,9 @@ fn unified_log_replays_source_commands_and_derived_versions_without_execution() 
     assert_eq!(engine.epochs(0, 10).unwrap(), epochs);
     engine.close(false).unwrap();
     let engine = open(&backend);
-    assert_eq!(engine.step().unwrap(), Some(4));
-    assert_eq!(engine.epochs_of(&[pending]).unwrap(), [Some(4)]);
+    // Three source epochs, each with its pass, came before.
+    assert_eq!(engine.step().unwrap(), Some(8));
+    assert_eq!(engine.epochs_of(&[pending]).unwrap(), [Some(7)]);
     assert_eq!(
         series(&engine.snapshot(), "src"),
         [(4, Value::text("offline")), (5, Value::Number(precise))]
@@ -278,24 +289,32 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
             write(&engine, "correct", vec![put("src", 3, 20.0)]),
             receipt
         );
+        // The initial source epoch and its pass came first. The exit came
+        // in the correction's source epoch; its pass is the step's either
+        // way.
         if phase == "before" {
-            assert_eq!(engine.snapshot().epoch(), 1);
+            assert_eq!(engine.snapshot().epoch(), 2);
             assert_eq!(versions(&engine.snapshot(), None, None), original);
             assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [None]);
-            assert_eq!(engine.step().unwrap(), Some(2));
+        } else {
+            assert_eq!(engine.snapshot().epoch(), 3);
+            assert_eq!(engine.snapshot().evaluated().unwrap(), 1);
+            assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 50.0)]);
         }
+        assert_eq!(engine.step().unwrap(), Some(4));
         assert_eq!(engine.step().unwrap(), None);
-        assert_eq!(engine.snapshot().epoch(), 2);
+        assert_eq!(engine.snapshot().epoch(), 4);
         assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 40.0)]);
         assert_eq!(engine.status().applied, receipt.sequence);
-        assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(2)]);
-        let history = engine.epochs(1, 10).unwrap();
-        assert_eq!(history.len(), 1);
+        assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(3)]);
+        let history = engine.epochs(2, 10).unwrap();
+        assert_eq!(history.len(), 2);
         assert_eq!(
             history[0].requests,
             Some((receipt.sequence, receipt.sequence))
         );
-        assert!(history[0].note.is_some());
+        assert_eq!((history[1].requests, history[1].evaluated), (None, 3));
+        assert!(history.iter().all(|h| h.note.is_some()));
     }
 }
 
@@ -433,10 +452,11 @@ fn history_pages_resume_from_any_epoch_after_restart() {
         }
     }
     let full = engine.epochs(0, 1000).unwrap();
-    assert_eq!(full.len(), 40);
+    // Forty source epochs, each with its pass.
+    assert_eq!(full.len(), 80);
     assert_eq!(full.iter().filter(|r| r.activated).count(), 2);
     assert!(full.iter().all(|r| r.note.is_some()));
-    for from in [0, 1, 19, 21, 25, 39, 40] {
+    for from in [0, 1, 19, 21, 25, 39, 40, 51, 79, 80] {
         let mut cursor = from;
         let mut paged = Vec::new();
         for _ in 0..=full.len() {

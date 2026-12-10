@@ -81,12 +81,13 @@ fn a_backup_keeps_the_epoch_it_started_at_while_another_publishes() {
     let epoch = duck
         .backup_with(&copy_path, &mut || {
             write(&engine, "during", vec![put("src", 2, 99.0)]);
-            assert_eq!(engine.step().unwrap(), Some(started + 1));
+            // A source epoch and the pass over it.
+            assert_eq!(engine.step().unwrap(), Some(started + 2));
             Ok(())
         })
         .unwrap();
     assert_eq!(epoch, started);
-    assert_eq!(engine.status().published, started + 1);
+    assert_eq!(engine.status().published, started + 2);
     assert!(!wal(&copy_path).exists(), "the copy needs no WAL");
 
     let copy = Arc::new(DuckStore::open(&copy_path, &Options::default()).unwrap());
@@ -103,7 +104,8 @@ fn a_backup_keeps_the_epoch_it_started_at_while_another_publishes() {
     let resumed =
         Engine::open(copy.clone(), executors(&Raising::default()), settings(true)).unwrap();
     assert_eq!(resumed.status().published, epoch);
-    assert_eq!(resumed.step().unwrap(), Some(epoch + 1));
+    // The pending request's source epoch, and the pass over it.
+    assert_eq!(resumed.step().unwrap(), Some(epoch + 2));
     let src = everything(&*copy, epoch + 1)["src"].clone();
     assert_eq!(
         src.into_iter().collect::<Vec<_>>(),

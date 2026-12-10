@@ -145,6 +145,18 @@ impl Changes {
         }
     }
 
+    /// The changes to `streams` within `interval` alone, on the same base.
+    pub fn restrict_within(&self, streams: &BTreeSet<StreamId>, interval: Interval) -> Changes {
+        let mut keys = BTreeMap::new();
+        for &stream in streams {
+            keys.extend(self.range(stream, interval).map(|(k, c)| (*k, c.clone())));
+        }
+        Changes {
+            base: self.base,
+            keys,
+        }
+    }
+
     /// Replaces the changes to `streams` with those `other` makes to them.
     /// Refuses `other` on another base, or with changes to other streams.
     pub fn replace(&mut self, streams: &BTreeSet<StreamId>, other: &Changes) -> Result<()> {

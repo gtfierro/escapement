@@ -76,22 +76,31 @@ fn correction_input_change_deletion_and_restart() {
     assert_eq!(engine.snapshot().plan().unwrap(), change_plan());
 }
 
-/// Today's engine evaluates inside every epoch it publishes, so the cursor
-/// `G` is the published epoch after each one, and each epoch's record holds
-/// its own epoch: writes, an activation, a deletion, and a restart.
+/// A source epoch keeps the cursor `G` it found, and the pass after it
+/// moves `G` to it, so after each step `G` is the last source epoch:
+/// writes, an activation, a deletion, and a restart.
 fn evaluated_follows_publication(mut backend: Backend) {
     let s = settings(true);
     let check = |backend: &Backend| {
         let store = backend.store();
-        assert_eq!(
-            store.evaluated().unwrap(),
-            store.published().unwrap(),
-            "{}",
-            backend.name
-        );
+        let (mut cursor, mut source) = (0, 0);
         for record in store.epochs(0, usize::MAX).unwrap() {
-            assert_eq!(record.evaluated, record.epoch, "{}", backend.name);
+            let pass = record
+                .note
+                .as_ref()
+                .is_some_and(|n| n.report.get("pass").is_some());
+            if pass {
+                cursor = source;
+            } else {
+                source = record.epoch;
+            }
+            assert_eq!(
+                record.evaluated, cursor,
+                "{} at {}",
+                backend.name, record.epoch
+            );
         }
+        assert_eq!(store.evaluated().unwrap(), source, "{}", backend.name);
     };
     let engine = open(&backend, s.clone());
     seed(&engine);
@@ -110,7 +119,8 @@ fn evaluated_follows_publication(mut backend: Backend) {
     write(&engine, "after", vec![put("src", 16, 1.0)]);
     engine.step().unwrap();
     check(&backend);
-    assert_eq!(backend.store().published().unwrap(), 5);
+    // Five source epochs, each with its pass.
+    assert_eq!(backend.store().published().unwrap(), 10);
 }
 
 #[test]
@@ -209,7 +219,9 @@ impl Executor for Gated {
     }
 }
 
-fn gated(keys: &[&str]) -> (Executors, mpsc::Receiver<String>, Vec<mpsc::Sender<()>>) {
+/// Executors whose first run of each instance key in `keys` waits for its
+/// sender: what entered each run, by key, and the senders.
+pub(super) fn gated(keys: &[&str]) -> (Executors, mpsc::Receiver<String>, Vec<mpsc::Sender<()>>) {
     let (entered, waiting) = mpsc::channel();
     let mut resumes = BTreeMap::new();
     let mut release = Vec::new();
@@ -274,10 +286,11 @@ fn independent_groups_publish_once_across_executor_batches() {
         (0..31).map(|t| put("src", 10 * t + 1, t as f64)).collect(),
     );
     activate(&engine, "plan", sums());
-    assert_eq!(engine.step().unwrap(), Some(1));
+    // The source epoch, then one pass over it.
+    assert_eq!(engine.step().unwrap(), Some(2));
     let epochs = engine.epochs(0, 10).unwrap();
-    assert_eq!(epochs.len(), 1);
-    let report = epochs[0].note.as_ref().unwrap().report.as_object().unwrap()["instances"]
+    assert_eq!(epochs.len(), 2);
+    let report = epochs[1].note.as_ref().unwrap().report.as_object().unwrap()["instances"]
         .as_object()
         .unwrap();
     let actual = report[&InstanceId::new("t", "a").to_string()]
@@ -298,14 +311,16 @@ fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
     let second = thread::scope(|scope| {
         let worker = scope.spawn(|| engine.step().unwrap());
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)).unwrap(), "a");
-        assert_eq!(engine.snapshot().epoch(), 0);
+        // The source epoch is published; the pass over it is not.
+        assert_eq!(engine.snapshot().epoch(), 1);
+        assert!(numbers_of(&engine.snapshot(), "out").is_empty());
         let receipt = write(&engine, "next", vec![put("src", 1, 40.0)]);
         assert!(matches!(
             engine.snapshot_after(initial, Duration::ZERO),
             Err(Error::Timeout)
         ));
         release[0].send(()).unwrap();
-        assert_eq!(worker.join().unwrap(), Some(1));
+        assert_eq!(worker.join().unwrap(), Some(2));
         receipt
     });
     assert_eq!(pinned.epoch(), 0);
@@ -334,7 +349,8 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     let hook = inner.clone();
     let faulty = Faulty::with_publisher(inner, move |epoch, publication| {
         hook.publish_with(epoch, publication, &mut || {
-            if epoch == 2 {
+            // The correction's source epoch, after the seed's and its pass.
+            if epoch == 3 {
                 Err(escapement::series::Error::backend("injected commit fault"))
             } else {
                 Ok(())
@@ -349,7 +365,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     assert!(engine.step().is_err());
     assert_eq!(engine.snapshot().epoch(), before.epoch());
     assert_eq!(versions(&engine.snapshot(), None, None), feed);
-    assert_eq!(engine.epochs(0, 10).unwrap().len(), 1);
+    assert_eq!(engine.epochs(0, 10).unwrap().len(), 2);
     drop(before);
     engine.close(false).unwrap();
     let engine = Engine::open(store(), executors(&Raising::default()), settings(true)).unwrap();
@@ -372,13 +388,14 @@ fn no_op_epochs_keep_revisions_stable_across_restart() {
     let mut backend = Backend::duckdb();
     let engine = open(&backend, settings(true));
     seed(&engine);
+    let seeded = engine.status().published;
     let before = versions(&engine.snapshot(), None, None);
     write(&engine, "up", vec![put("src", 1, 99.0)]);
     write(&engine, "down", vec![put("src", 1, 20.0)]);
     engine.step().unwrap();
     activate(&engine, "same-plan", sums());
     engine.step().unwrap();
-    assert!(versions(&engine.snapshot(), None, Some(1)).is_empty());
+    assert!(versions(&engine.snapshot(), None, Some(seeded)).is_empty());
     assert_eq!(versions(&engine.snapshot(), None, None), before);
     engine.close(false).unwrap();
     backend.reopen();
@@ -450,11 +467,12 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
         .collect();
     assert_eq!(
         history,
+        // Written by the passes, each after its source epoch.
         [
-            (50., 1, Some(2)),
-            (40., 2, Some(3)),
-            (20., 3, Some(4)),
-            (60., 4, None)
+            (50., 2, Some(4)),
+            (40., 4, Some(6)),
+            (20., 6, Some(8)),
+            (60., 8, None)
         ]
     );
 }
@@ -470,7 +488,8 @@ fn a_request_sequence_maps_to_the_epoch_that_published_it() {
     engine.step().unwrap();
     let pending = write(&engine, "pending", vec![put("a", 4, 4.0)]);
     let receipts = [Receipt { sequence: 0 }, first, second, third, pending];
-    let expected = [None, Some(1), Some(2), Some(2), None];
+    // Each step's source epoch is followed by its pass.
+    let expected = [None, Some(1), Some(3), Some(3), None];
     assert_eq!(engine.epochs_of(&receipts).unwrap(), expected);
     engine.close(false).unwrap();
     backend.reopen();

@@ -1,28 +1,47 @@
-//! Epochs for the Escapement engine.
+//! Source epochs, and the evaluator's live passes over them.
 //!
-//! [`build`] turns one epoch's source changes, and a plan to activate,
-//! into the whole epoch: every derived reading that changes and every
-//! maintenance record. It works out which windows are dirty, reads their
-//! rows through [`crate::series::view`], hands runs to an executor,
-//! compares what comes back with what is stored, and keeps the records that
-//! say how far behind each instance is. It does not publish: [`publish`]
-//! does, with what `build` returned.
+//! Two kinds of epoch publish, one at a time:
+//!
+//! ```text
+//!   driver     requests ─► sources / publish_sources ─► source epoch
+//!                          (readings, streams, a plan, retries; G stays)
+//!   evaluator  Pass::next ─► live ─► commit ─► pass epoch
+//!              (G, H, P)     (overlay)  (derived changes, records, G = H)
+//! ```
+//!
+//! A source epoch changes source readings, adds streams or activates a
+//! plan, and evaluates nothing ([`sources`], [`publish_sources`]). The
+//! evaluator then brings every instance from the cursor `G` to a later
+//! source epoch `H` in a live pass ([`live`]): it works out which windows
+//! are dirty, reads their rows through [`crate::series::view`] and
+//! [`pass::PassStore`], hands runs to an executor, compares what comes back
+//! with what is stored, and keeps the records that say how far behind each
+//! instance is. [`commit`] publishes what the pass changed as an epoch of
+//! its own that moves `G` to `H` (section 3 of `docs/evaluator-design.md`).
+//!
+//! A pass visits only the instances a change reaches: those bound to a
+//! source stream that changed after `G`, those with a record, those a plan
+//! activated after `G` adds, redefines or rebinds, those a retry names,
+//! and the readers of an instance whose turn changed its output or its
+//! record. Every other instance is current at `H` already.
 
 mod anchors;
 mod instance;
+mod pass;
 mod prefetch;
 mod preview;
 mod schedule;
 
+pub use pass::{Comparisons, Pass};
 pub use preview::{InstancePreview, Preview, preview};
 
 use crate::exec::Executor;
 use crate::geometry::Time;
-use crate::plan::{Active, Class, Comparison, InstanceId, Plan, Rows as PlanRows};
-use crate::series::view::{self, View};
+use crate::plan::{Class, Comparison, InstanceId, Json, Object, Plan, Rows as PlanRows};
+use crate::series::view::View;
 use crate::series::{
-    Changes, NewStream, Op, Publication, RecordChanges, RecordError, Store, StreamId, StreamKind,
-    plan_streams,
+    Changes, EpochNote, NewStream, Publication, RecordChanges, RecordError, Store, StreamId,
+    StreamKind, plan_streams,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,8 +50,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub type Number = crate::series::Epoch;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Atomic counters updated while an epoch is being built, so callers can
-/// observe progress without blocking the driver.
+/// Atomic counters updated while a pass runs, so callers can observe
+/// progress without blocking the evaluator.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
     instances_total: AtomicU64,
@@ -63,8 +82,8 @@ impl Progress {
     }
 }
 
-/// Limits on one instance's work in one epoch. Exceeding one fails the
-/// instance, with nothing of its work published.
+/// Limits on one instance's work in one pass. Exceeding one fails the
+/// instance, with nothing of that pass's work published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Windows sent to the function.
@@ -86,10 +105,10 @@ impl Default for Limits {
     }
 }
 
-/// How epochs are built.
+/// How passes are run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// Per instance per epoch.
+    /// Per instance per pass.
     pub limits: Limits,
     /// Input rows per run, at most, unless one window reads more.
     pub row_budget: usize,
@@ -99,12 +118,12 @@ pub struct Settings {
     /// cover. The dirty instances of one template at one depth of the DAG
     /// read storage together, one query for many, in parts of at most this
     /// much; an instance that alone reads more reads by itself. `0` reads
-    /// every instance by itself. Sharing changes how many queries an epoch
-    /// issues, never what it builds.
+    /// every instance by itself. Sharing changes how many queries a pass
+    /// issues, never what it computes.
     pub read_span: u64,
 }
 
-/// The default [`Settings::read_span`]: 1,024 stream-hours. A live epoch
+/// The default [`Settings::read_span`]: 1,024 stream-hours. A live pass
 /// dirties a window or two of each instance it touches, so this holds
 /// hundreds of instances' reads; a new instance or a long late write reads
 /// alone, as every instance once did.
@@ -123,7 +142,8 @@ impl Default for Settings {
     }
 }
 
-/// One epoch to build.
+/// One source epoch to publish: what the driver applies from its
+/// requests. It evaluates nothing; the evaluator's next pass does.
 #[derive(Clone, Debug)]
 pub struct Epoch<'a> {
     /// Source streams the epoch adds, which `changes` may write.
@@ -137,7 +157,6 @@ pub struct Epoch<'a> {
     /// Also retry every instance whose record has an error.
     pub retry_failed: bool,
 }
-
 impl<'a> Epoch<'a> {
     /// An epoch of source changes alone.
     pub fn new(changes: Changes) -> Self {
@@ -181,24 +200,29 @@ impl<'a> Epoch<'a> {
     }
 }
 
-/// What one instance did in an epoch.
+/// What one instance did in a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
-    /// Dirty, and brought to the epoch: evaluated, or only retracted.
+    /// Dirty, and brought to the read point: evaluated, or only retracted.
     Evaluated,
-    /// Not dirty: its output was already the epoch's.
+    /// Not dirty: its output was already the read point's.
     Current,
     /// An instance it reads has a record, so it waits.
     Held,
-    /// Evaluated, and failed: its output is kept, with a record.
+    /// Evaluated, and failed. A failure that names its windows keeps the
+    /// windows before the run that failed, and the record's frontier is
+    /// that run's first anchor; any other failure keeps nothing, and the
+    /// frontier is its first dirty anchor.
     Failed,
-    /// Failed earlier, and not due for a retry: its record is kept.
+    /// Failed earlier, and not due for a retry: its record is kept, and
+    /// only its windows before the frontier are brought to the read point.
     Kept,
-    /// Removed by the plan activated: its output is retracted.
+    /// Removed by a plan activated after the cursor. Its output stays
+    /// stored and stops being readable (section 6 of the design).
     Removed,
 }
 
-/// What one instance did in an epoch, and how much work it took.
+/// What one instance did in a pass, and how much work it took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceReport {
     /// What happened.
@@ -227,28 +251,73 @@ impl InstanceReport {
     }
 }
 
-/// What an epoch did, by instance. Step 6 stores it as the epoch record.
+/// What a pass did, by instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Every instance of the plan before or after the epoch.
+    /// Every instance the pass visited, and every instance a plan activated
+    /// after the cursor removed. An instance not here was current.
     pub instances: BTreeMap<InstanceId, InstanceReport>,
 }
 
-/// What an epoch publishes, and what it did.
+/// What a live pass computed, for [`commit`] to publish.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Built {
-    /// Streams the activated plan adds.
-    pub streams: Vec<NewStream>,
-    /// The source changes and every derived change.
+pub struct Evaluated {
+    /// The pass.
+    pub pass: Pass,
+    /// Every derived change, on top of the read point until [`commit`]
+    /// moves them onto the epoch it publishes after.
     pub changes: Changes,
-    /// The records the epoch sets and clears.
+    /// The records the pass sets and clears.
     pub records: RecordChanges,
+    /// The instances whose output or record the pass changed.
+    pub changed: BTreeSet<InstanceId>,
     /// What each instance did.
     pub report: Report,
 }
 
-/// Why an epoch cannot be built. A function's failure is never one: it
-/// becomes a record.
+impl Evaluated {
+    /// The pass epoch's note: `"pass": "live"`, the cursor before it
+    /// (`after`), the read point (`through`), and what each instance whose
+    /// output or record changed did. The note's `pass` key is what tells a
+    /// pass epoch from a source epoch ([`Pass::next`]).
+    pub fn note(&self) -> Json {
+        let instances: Object = self
+            .changed
+            .iter()
+            .filter_map(|id| Some((id, self.report.instances.get(id)?)))
+            .map(|(id, r)| {
+                let mut o = Object::new();
+                o.insert("status".into(), Json::from(status_name(r.status)));
+                o.insert("evaluated".into(), Json::from(r.evaluated.len() as u64));
+                o.insert("runs".into(), Json::from(r.runs));
+                o.insert("input_rows".into(), Json::from(r.input_rows));
+                o.insert("output_rows".into(), Json::from(r.output_rows));
+                (id.to_string(), Json::Object(o))
+            })
+            .collect();
+        let mut o = Object::new();
+        o.insert(pass::PASS_KEY.into(), Json::from("live"));
+        o.insert("after".into(), Json::from(self.pass.after));
+        o.insert("through".into(), Json::from(self.pass.through));
+        o.insert("instances".into(), Json::Object(instances));
+        Json::Object(o)
+    }
+}
+
+/// A status's name in an epoch note.
+pub fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Evaluated => "evaluated",
+        Status::Current => "current",
+        Status::Held => "held",
+        Status::Failed => "failed",
+        Status::Kept => "kept",
+        Status::Removed => "removed",
+    }
+}
+
+/// Why a pass or a source epoch cannot be made. A function's failure is
+/// never one: it becomes a record.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Storage refused or failed.
@@ -257,7 +326,7 @@ pub enum Error {
     /// The executor could not attempt a run.
     #[error("execution: {0}")]
     Exec(#[from] crate::exec::Error),
-    /// The epoch asked for something that cannot be done.
+    /// The epoch or the pass asked for something that cannot be done.
     #[error("invalid: {0}")]
     Invalid(String),
 }
@@ -265,8 +334,8 @@ pub enum Error {
 /// What this module returns.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Where an epoch's time went, summed over its threads, so the parts can
-/// add up to more than the epoch took.
+/// Where a pass's time went, summed over its threads, so the parts can
+/// add up to more than the pass took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timings {
     /// Working out dirty windows: changes, existence, own-ports carry.
@@ -317,55 +386,14 @@ impl Clock {
     }
 }
 
-/// Builds the next epoch from `epoch`'s source changes, on top of the
-/// published epoch, activating its plan if it has one.
-pub fn build(
-    store: &dyn Store,
-    executor: &dyn Executor,
-    settings: &Settings,
-    epoch: Epoch,
-) -> Result<Built> {
-    build_on(store, executor, settings, epoch, &Clock::default(), None)
-}
-
-/// [`build`], updating `progress` as instances complete.
-pub(crate) fn build_with_progress(
-    store: &dyn Store,
-    executor: &dyn Executor,
-    settings: &Settings,
-    epoch: Epoch,
-    progress: &Progress,
-) -> Result<Built> {
-    build_on(
-        store,
-        executor,
-        settings,
-        epoch,
-        &Clock::default(),
-        Some(progress),
-    )
-}
-
-/// [`build`], with where its time went.
-pub fn build_timed(
-    store: &dyn Store,
-    executor: &dyn Executor,
-    settings: &Settings,
-    epoch: Epoch,
-) -> Result<(Built, Timings)> {
-    let clock = Clock::default();
-    let built = build_on(store, executor, settings, epoch, &clock, None)?;
-    Ok((built, clock.timings()))
-}
-
-fn build_on(
-    store: &dyn Store,
-    executor: &dyn Executor,
-    settings: &Settings,
-    epoch: Epoch,
-    clock: &Clock,
-    progress: Option<&Progress>,
-) -> Result<Built> {
+/// The streams `epoch` adds once published: its own source streams,
+/// checked, then the derived streams the plan it activates needs. Refuses
+/// an epoch that is not on top of the published epoch, adds a stream that
+/// exists or a derived one, or writes a stream that is not a source.
+///
+/// Reads the streams, never the plan: a write epoch costs the same however
+/// large the plan is.
+pub fn sources(store: &dyn Store, epoch: &Epoch) -> Result<Vec<NewStream>> {
     let base = store.published()?;
     if epoch.changes.base() != base {
         return Err(Error::Invalid(format!(
@@ -373,27 +401,6 @@ fn build_on(
             epoch.changes.base()
         )));
     }
-    // Shared with the store and every epoch built on the same plan, never
-    // copied: at 30,079 instances a copy and its freeing cost more than
-    // the rest of an epoch that changes one reading.
-    let base_plan = store.active(base)?;
-    let records = store.maintenance(base)?;
-    let mut retry = epoch.retry.clone();
-    if epoch.retry_failed {
-        retry.extend(
-            records
-                .iter()
-                .filter(|(_, r)| matches!(r.error, Some(RecordError::Failed { .. })))
-                .map(|(id, _)| id.clone()),
-        );
-    }
-    // A plan activated now is held for this epoch alone: the store keeps
-    // its own once the activation is published.
-    let activating = epoch.activate.map(|p| Arc::new(Active::new(p.clone())));
-    let plan: &Active = activating.as_deref().unwrap_or(&base_plan);
-    let dag = plan
-        .dag()
-        .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     let known = store.streams()?;
     for s in &epoch.streams {
         if s.kind != StreamKind::Source {
@@ -428,76 +435,201 @@ fn build_on(
             )));
         }
     }
-    let ids: BTreeMap<String, StreamId> = known
-        .iter()
-        .chain(&streams)
-        .map(|s| (s.name.clone(), s.id))
-        .collect();
+    Ok(streams)
+}
 
-    let mut changes = epoch.changes;
-    let mut report = Report::default();
-    let mut record_changes = RecordChanges::new();
-    // Decision 2: a removed instance's output is retracted, and its record
-    // cleared.
-    let mut retract = Vec::new();
-    for (id, instance) in &base_plan.instances {
-        if plan.instances.contains_key(id) {
-            continue;
-        }
-        for stream in instance.outputs.values() {
-            if let Some(&stream) = ids.get(stream) {
-                retract.push(Op::Delete {
-                    stream,
-                    interval: crate::geometry::Interval::ALL,
-                });
-            }
-        }
-        if records.contains_key(id) {
-            record_changes.insert(id.clone(), None);
-        }
-        report
-            .instances
-            .insert(id.clone(), InstanceReport::new(Status::Removed));
+/// What a source epoch notes for the evaluator: the instances it retries
+/// (`retry`, as `[template, key]` pairs) and whether it retries every
+/// failed one (`retry_failed`). The next pass reads them ([`Pass::next`]).
+pub fn source_note(epoch: &Epoch) -> Object {
+    let mut o = Object::new();
+    if !epoch.retry.is_empty() {
+        let ids = epoch
+            .retry
+            .iter()
+            .map(|id| Json::from(vec![id.template.clone(), id.key.clone()]))
+            .collect();
+        o.insert("retry".into(), Json::Array(ids));
     }
-    view::apply(store, &mut changes, &retract)?;
+    if epoch.retry_failed {
+        o.insert("retry_failed".into(), Json::from(true));
+    }
+    o
+}
 
-    // The plans at the cuts, and how the plan built differs from each.
-    let mut plans: BTreeMap<Number, Arc<Active>> = BTreeMap::new();
-    for reflects in records
-        .values()
-        .map(|r| r.reflects)
-        .chain(std::iter::once(base))
-    {
-        if let std::collections::btree_map::Entry::Vacant(e) = plans.entry(reflects) {
-            e.insert(if reflects == base {
-                Arc::clone(&base_plan)
-            } else {
-                store.active(reflects)?
-            });
-        }
+/// Publishes `epoch` as the next epoch, with its [`sources`] and its
+/// [`source_note`], and returns it. It applies no request: the driver adds
+/// those to its own publication. The cursor stays where it is.
+pub fn publish_sources(store: &dyn Store, epoch: &Epoch) -> Result<Number> {
+    let streams = sources(store, epoch)?;
+    let note = EpochNote {
+        committed: crate::now(),
+        report: Json::Object(source_note(epoch)),
+    };
+    let mut publication = Publication::new(&streams, &epoch.changes).noting(&note);
+    if let Some(plan) = epoch.activate {
+        publication = publication.activating(plan);
     }
-    let comparisons: BTreeMap<Number, Comparison> = plans
-        .iter()
-        .map(|(&e, p)| {
-            // Skip canonical JSON + SHA-256 self-comparison when no plan is
-            // activated and the cut is the base plan itself.
-            let c = if e == base && epoch.activate.is_none() {
-                unchanged_comparison(plan)
-            } else {
-                crate::plan::compare_active(p, plan)
-            };
-            (e, c)
-        })
-        .collect();
-    let outputs = plan.outputs().map(|(s, _, _)| s).collect();
-    let shared = instance::Shared {
+    let n = epoch.changes.base() + 1;
+    store.publish(n, &publication)?;
+    Ok(n)
+}
+
+/// Runs the live pass `pass` on `store`, reading through a fresh
+/// [`Comparisons`]. Publishes nothing: [`commit`] does.
+pub fn live(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    pass: &Pass,
+) -> Result<Evaluated> {
+    let mut comparisons = Comparisons::default();
+    live_on(
         store,
         executor,
         settings,
-        base,
+        pass,
+        &mut comparisons,
+        &Clock::default(),
+        None,
+    )
+}
+
+/// [`live`], with where its time went.
+pub fn live_timed(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    pass: &Pass,
+) -> Result<(Evaluated, Timings)> {
+    let clock = Clock::default();
+    let mut comparisons = Comparisons::default();
+    let evaluated = live_on(
+        store,
+        executor,
+        settings,
+        pass,
+        &mut comparisons,
+        &clock,
+        None,
+    )?;
+    Ok((evaluated, clock.timings()))
+}
+
+/// [`live`], keeping plan comparisons in `cache` from one pass to the next
+/// and updating `progress` as instances finish.
+///
+/// The pass reads the plan at the cursor `G` and at the read point `H`,
+/// the records at the published epoch `P`, which only passes and
+/// activations change, and one [`Store::changed_since`] summary of what
+/// changed after `G`. It visits the candidates of the module overview in
+/// dependency order (`schedule::run`), every one reading through a
+/// [`pass::PassStore`].
+pub(crate) fn live_on(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    pass: &Pass,
+    cache: &mut Comparisons,
+    clock: &Clock,
+    progress: Option<&Progress>,
+) -> Result<Evaluated> {
+    let (cursor, through) = (pass.after, pass.through);
+    // Shared with the store and every pass on the same plan, never copied:
+    // at 30,079 instances a copy and its freeing cost more than the rest of
+    // a pass that changes one reading.
+    let plan = store.active(through)?;
+    let base_plan = store.active(cursor)?;
+    let dag = plan
+        .dag()
+        .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
+    // An activation ends the records of the instances it removes, so the
+    // records at `P` belong to instances the plan at `H` has, unless one
+    // was removed and added again after `H`: such a record waits for the
+    // next pass.
+    let mut records = store.maintenance(pass.derived)?;
+    records.retain(|id, _| plan.instances.contains_key(id));
+    let known = store.streams()?;
+    let ids: BTreeMap<String, StreamId> = known.iter().map(|s| (s.name.clone(), s.id)).collect();
+    // Derived streams change only in passes; their changes after `G` reach
+    // readers through the overlay of the pass that made them.
+    let kinds: BTreeMap<StreamId, StreamKind> = known.iter().map(|s| (s.id, s.kind)).collect();
+    let changed: BTreeMap<StreamId, crate::geometry::IntervalSet> = store
+        .changed_since(cursor, through)?
+        .into_iter()
+        .filter(|(s, _)| kinds.get(s) == Some(&StreamKind::Source))
+        .map(|(s, (_, times))| (s, times))
+        .collect();
+
+    // How the plan at `H` differs from the plan at each cut.
+    let mut comparisons: BTreeMap<Number, Arc<Comparison>> = BTreeMap::new();
+    for reflects in records
+        .values()
+        .map(|r| r.reflects)
+        .chain(std::iter::once(cursor))
+    {
+        if let std::collections::btree_map::Entry::Vacant(e) = comparisons.entry(reflects) {
+            let then = match reflects == cursor {
+                true => Arc::clone(&base_plan),
+                false => store.active(reflects)?,
+            };
+            e.insert(cache.get(&then, &plan));
+        }
+    }
+    cache.sweep();
+
+    let mut retry: BTreeSet<InstanceId> = pass
+        .retry
+        .iter()
+        .filter(|id| plan.instances.contains_key(*id))
+        .cloned()
+        .collect();
+    if pass.retry_failed {
+        retry.extend(
+            records
+                .iter()
+                .filter(|(_, r)| matches!(r.error, Some(RecordError::Failed { .. })))
+                .map(|(id, _)| id.clone()),
+        );
+    }
+
+    // The candidates known before any turn: bound to a changed source
+    // stream, with a record, changed by a plan, or retried. Readers of an
+    // instance whose turn changes something join as the pass goes.
+    let names: BTreeMap<StreamId, &str> = known.iter().map(|s| (s.id, s.name.as_str())).collect();
+    let mut candidates: BTreeSet<InstanceId> = BTreeSet::new();
+    for stream in changed.keys() {
+        if let Some(name) = names.get(stream) {
+            candidates.extend(plan.bound(name).iter().map(|b| b.instance.clone()));
+        }
+    }
+    candidates.extend(records.keys().cloned());
+    candidates.extend(
+        comparisons[&cursor]
+            .instances
+            .iter()
+            .filter(|(id, class)| **class != Class::Unchanged && plan.instances.contains_key(*id))
+            .map(|(id, _)| id.clone()),
+    );
+    candidates.extend(retry.iter().cloned());
+
+    let mut report = Report::default();
+    for id in base_plan.instances.keys() {
+        if !plan.instances.contains_key(id) {
+            report
+                .instances
+                .insert(id.clone(), InstanceReport::new(Status::Removed));
+        }
+    }
+    let reads = pass::PassStore::new(store, pass, &known, changed);
+    let shared = instance::Shared {
+        store: &reads,
+        executor,
+        settings,
+        base: through,
+        cursor,
         base_plan: &base_plan,
-        plan,
-        outputs: &outputs,
+        plan: &plan,
         dag,
         records: &records,
         retry: &retry,
@@ -506,43 +638,105 @@ fn build_on(
         clock,
         progress,
     };
-    let board = schedule::run(&shared, changes)?;
+    let board = schedule::run(&shared, Changes::new(through), candidates)?;
     report.instances.extend(board.report);
-    for (id, change) in board.records {
-        record_changes.insert(id, change);
-    }
-    Ok(Built {
-        streams,
+    Ok(Evaluated {
+        pass: pass.clone(),
         changes: board.changes,
-        records: record_changes,
+        records: board.records,
+        changed: board.changed,
         report,
     })
 }
 
-/// Publishes `built` as the next epoch, activating `plan`, which must be
-/// the plan it was built with, if it was built activating one. Returns the
-/// epoch published.
-pub fn publish(store: &dyn Store, built: &Built, plan: Option<&Plan>) -> Result<Number> {
-    let epoch = built.changes.base() + 1;
-    store.publish(epoch, &publication(built, plan))?;
-    Ok(epoch)
+/// Publishes `evaluated` as the next epoch, and returns it: its derived
+/// changes and records, the cursor moved to the pass's read point, and its
+/// [`Evaluated::note`]. The caller holds the driver's `stepping` lock, so
+/// that no other epoch publishes between the steps below.
+///
+/// 1. A plan activated after the read point may have removed instances the
+///    pass visited: their changes and record changes are dropped, since
+///    their streams stop being readable and the store refuses a record for
+///    an instance the plan lacks. Every other result stands: it is the
+///    definition at the read point applied to its inputs there, which is
+///    what the cursor claims.
+/// 2. The changes move from the read point onto the published epoch.
+///    Nothing but the evaluator writes a derived stream, so every value
+///    they replace is still the one they read.
+///
+/// Refuses a pass whose cursor is no longer the store's: another pass has
+/// committed since it began. `evaluated` is left as published.
+pub fn commit(store: &dyn Store, evaluated: &mut Evaluated) -> Result<Number> {
+    commit_noting(store, evaluated, Object::new())
 }
 
-/// What [`publish`] publishes, for a caller that adds to it: the requests
-/// the epoch applies, and its record.
-///
-/// The epoch moves the cursor `G` to itself: an epoch evaluates every
-/// instance on top of its own source changes, so the derived values it
-/// publishes reflect its sources. The evaluator of step 3 moves `G` in its
-/// own passes instead.
-pub fn publication<'a>(built: &'a Built, plan: Option<&'a Plan>) -> Publication<'a> {
-    let publication = Publication::new(&built.streams, &built.changes)
-        .recording(&built.records)
-        .evaluating(built.changes.base() + 1);
-    match plan {
-        Some(plan) => publication.activating(plan),
-        None => publication,
+/// [`commit`], with `extra` added to the epoch's note: the engine carries
+/// the catalog revision of the epoch before into it, as every epoch's note
+/// names the catalog in effect.
+pub fn commit_noting(
+    store: &dyn Store,
+    evaluated: &mut Evaluated,
+    extra: Object,
+) -> Result<Number> {
+    let published = store.published()?;
+    let pass = &evaluated.pass;
+    let cursor = store.evaluated()?;
+    if cursor != pass.after {
+        return Err(Error::Invalid(format!(
+            "the pass began at cursor {}, and the cursor is now {cursor}",
+            pass.after
+        )));
     }
+    let read = store.active(pass.through)?;
+    let now = store.active(published)?;
+    if !Arc::ptr_eq(&read, &now) {
+        let removed: Vec<&InstanceId> = read
+            .instances
+            .keys()
+            .filter(|id| !now.instances.contains_key(*id))
+            .collect();
+        if !removed.is_empty() {
+            let ids: BTreeMap<String, StreamId> = store
+                .streams()?
+                .into_iter()
+                .map(|s| (s.name, s.id))
+                .collect();
+            let dropped: BTreeSet<StreamId> = removed
+                .iter()
+                .flat_map(|id| read.instances[*id].outputs.values())
+                .filter_map(|s| ids.get(s).copied())
+                .collect();
+            let kept = evaluated
+                .changes
+                .streams()
+                .difference(&dropped)
+                .copied()
+                .collect();
+            evaluated.changes = evaluated.changes.restrict(&kept);
+            evaluated
+                .records
+                .retain(|id, _| now.instances.contains_key(id));
+            evaluated
+                .changed
+                .retain(|id| now.instances.contains_key(id));
+        }
+    }
+    evaluated.changes.rebase(published)?;
+    let mut report = evaluated.note();
+    if let Json::Object(o) = &mut report {
+        o.extend(extra);
+    }
+    let note = EpochNote {
+        committed: crate::now(),
+        report,
+    };
+    let through = evaluated.pass.through;
+    let publication = Publication::new(&[], &evaluated.changes)
+        .recording(&evaluated.records)
+        .evaluating(through)
+        .noting(&note);
+    store.publish(published + 1, &publication)?;
+    Ok(published + 1)
 }
 
 /// The view of the epoch being built that `changes` give.

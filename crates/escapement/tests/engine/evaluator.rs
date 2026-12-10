@@ -1,0 +1,301 @@
+//! The evaluator and the cursor `G`: the driver's epochs carry sources
+//! only, a live pass commits an epoch of its own, a reader waits for the
+//! cursor, and an activation that lands while a pass runs drops only what
+//! the pass computed for the instances it removed.
+
+use super::epochs::gated;
+use crate::common::faulty::Faulty;
+use crate::common::fixture::{Builder, Raising, activate, executors, numbers_of, put, sums, write};
+use crate::common::{Backend, settings};
+use escapement::series::Epoch;
+use escapement::store::{DuckStore, Options};
+use escapement::{Engine, Error};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A manual engine on `backend` with the fixture's functions.
+fn open(backend: &Backend) -> Engine {
+    Engine::open(
+        backend.store(),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap()
+}
+
+/// `sums()` with a second instance, `t/b`, summing `src` into `b`.
+fn two() -> escapement::plan::Plan {
+    Builder(sums())
+        .instance("t", "b", &[("p", "b")], &[("x", "src")])
+        .build()
+}
+
+/// The instance ids a pass epoch's note lists.
+fn noted(engine: &Engine, epoch: Epoch) -> Vec<String> {
+    let record = engine.epochs(epoch - 1, 1).unwrap().pop().unwrap();
+    let report = record.note.unwrap().report;
+    assert_eq!(report["pass"].as_str(), Some("live"), "{report}");
+    report["instances"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The driver's epoch for a write reads no plan: it publishes the sources,
+/// and the pass after it is what reads the plan.
+#[test]
+fn a_write_epoch_reads_no_plan() {
+    let backend = Backend::memory();
+    let inner = backend.store();
+    // The calls each publication found, counted from the write on.
+    let seen: Arc<Mutex<Vec<(Epoch, usize)>>> = Arc::default();
+    let me: Arc<OnceLock<Weak<Faulty>>> = Arc::default();
+    let faulty = Faulty::with_publisher(inner.clone(), {
+        let (seen, me) = (seen.clone(), me.clone());
+        move |epoch, publication| {
+            let faulty = me.get().unwrap().upgrade().unwrap();
+            let reads = faulty.calls("plan") + faulty.calls("active");
+            seen.lock().unwrap().push((epoch, reads));
+            inner.publish(epoch, publication)
+        }
+    });
+    me.set(Arc::downgrade(&faulty)).unwrap();
+    let engine = Engine::open(
+        faulty.clone(),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
+    activate(&engine, "plan", sums());
+    assert_eq!(engine.step().unwrap(), Some(2));
+    faulty.recount();
+    seen.lock().unwrap().clear();
+    write(&engine, "w", vec![put("src", 1, 20.0)]);
+    assert_eq!(engine.step().unwrap(), Some(4));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    // None before the source epoch published; the pass read the plan.
+    assert_eq!(seen[0], (3, 0));
+    assert!(seen[1].0 == 4 && seen[1].1 > 0, "{seen:?}");
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 20.0)]);
+}
+
+/// `snapshot_after` waits for the cursor to reach the request's source
+/// epoch; `snapshot_applied` gives that source epoch at once, its derived
+/// streams not yet reflecting it.
+#[test]
+fn snapshot_after_waits_for_the_cursor() {
+    let (executors, entered, release) = gated(&["a"]);
+    let engine = Engine::open(Backend::memory().store(), executors, settings(false)).unwrap();
+    activate(&engine, "plan", sums());
+    let receipt = write(&engine, "w", vec![put("src", 1, 20.0)]);
+    assert_eq!(entered.recv_timeout(WAIT).unwrap(), "a");
+    let applied = engine.snapshot_applied(receipt, WAIT).unwrap();
+    let source = engine.epochs_of(&[receipt]).unwrap()[0].unwrap();
+    assert_eq!(applied.epoch(), source);
+    assert_eq!(numbers_of(&applied, "src"), [(1, 20.0)]);
+    assert!(numbers_of(&applied, "out").is_empty());
+    assert!(applied.evaluated().unwrap() < source);
+    assert!(matches!(
+        engine.snapshot_after(receipt, Duration::from_millis(50)),
+        Err(Error::Timeout)
+    ));
+    release[0].send(()).unwrap();
+    let after = engine.snapshot_after(receipt, WAIT).unwrap();
+    assert!(after.epoch() > source);
+    assert!(after.evaluated().unwrap() >= source);
+    assert_eq!(numbers_of(&after, "out"), [(0, 20.0)]);
+    engine.close(true).unwrap();
+}
+
+/// A pass reads at `H`; an activation published before its commit removes
+/// `t/b`. The commit drops what the pass computed for `t/b` and keeps the
+/// rest, and the next pass reports `t/b` removed.
+#[test]
+fn an_activation_during_a_pass_drops_only_removed_instances() {
+    let (executors, entered, release) = gated(&["a"]);
+    let backend = Backend::memory();
+    let store = backend.store();
+    let engine = Engine::open(store.clone(), executors, settings(false)).unwrap();
+    activate(&engine, "plan", two());
+    let first = write(&engine, "w", vec![put("src", 1, 20.0)]);
+    // The pass over the write waits in `t/a`; `t/b` may have run.
+    assert_eq!(entered.recv_timeout(WAIT).unwrap(), "a");
+    let source = engine.snapshot_applied(first, WAIT).unwrap().epoch();
+    let removal = activate(&engine, "remove", sums());
+    let removed_at = engine.snapshot_applied(removal, WAIT).unwrap().epoch();
+    release[0].send(()).unwrap();
+    let after = engine.snapshot_after(removal, WAIT).unwrap();
+
+    // The pass over the write committed first, through its source epoch.
+    let records = engine.epochs(removed_at, 10).unwrap();
+    let pass = records
+        .iter()
+        .find(|r| r.evaluated == source)
+        .expect("the pass over the write");
+    assert_eq!(noted(&engine, pass.epoch), ["t/a"]);
+    let b = store.stream_ids(&["b"]).unwrap()[0].unwrap();
+    let out = store.stream_ids(&["out"]).unwrap()[0].unwrap();
+    let written = store.changed_since(pass.epoch - 1, pass.epoch).unwrap();
+    assert!(written.contains_key(&out) && !written.contains_key(&b));
+    assert!(crate::support::repair::stored(&*store, pass.epoch, "b").is_empty());
+    // The activation's own pass reports `t/b` removed.
+    assert!(after.epoch() > pass.epoch);
+    assert_eq!(numbers_of(&after, "out"), [(0, 20.0)]);
+    assert!(numbers_of(&after, "b").is_empty());
+    assert!(store.maintenance(after.epoch()).unwrap().is_empty());
+    engine.close(true).unwrap();
+}
+
+/// A removed instance's output is not retracted: from the activation that
+/// removes it, the plan does not output it and it reads as empty, while
+/// an earlier snapshot still reads it. A plan that outputs it again makes
+/// it readable again.
+#[test]
+fn a_removed_instances_stream_reads_empty_from_its_removal() {
+    let backend = Backend::memory();
+    let engine = open(&backend);
+    write(&engine, "w", vec![put("src", 1, 20.0)]);
+    activate(&engine, "plan", two());
+    engine.step().unwrap();
+    let before = engine.snapshot();
+    assert_eq!(numbers_of(&before, "b"), [(0, 20.0)]);
+    let removal = activate(&engine, "remove", sums());
+    engine.step().unwrap();
+    let removed = engine.snapshot_applied(removal, WAIT).unwrap();
+    for snapshot in [&removed, &engine.snapshot()] {
+        assert!(numbers_of(snapshot, "b").is_empty());
+        let described = snapshot.describe(Some(&["b"])).unwrap().pop().unwrap();
+        assert_eq!((described.instance, described.behind), (None, None));
+        assert!(
+            snapshot
+                .extent(Some(&["b"]), escapement::Range::ALL)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(numbers_of(&before, "b"), [(0, 20.0)]);
+    // The readings stay stored.
+    let store = backend.store();
+    let latest = store.published().unwrap();
+    assert_eq!(
+        crate::support::repair::stored(&*store, latest, "b").len(),
+        1
+    );
+    activate(&engine, "again", two());
+    engine.step().unwrap();
+    assert_eq!(numbers_of(&engine.snapshot(), "b"), [(0, 20.0)]);
+}
+
+const PATH: &str = "ESCAPEMENT_ENGINE_EVALUATOR_PATH";
+
+fn open_duck(path: &Path) -> Arc<DuckStore> {
+    Arc::new(DuckStore::open(path, &Options::default()).unwrap())
+}
+
+/// The child of `a_crash_between_read_and_commit_computes_the_same_pass`:
+/// publishes the source epoch, then exits while the pass after it commits,
+/// before the commit lands.
+#[test]
+fn crash_pass_worker() {
+    let Some(path) = std::env::var_os(PATH) else {
+        return;
+    };
+    let store = open_duck(Path::new(&path));
+    let hook = store.clone();
+    let faulty = Faulty::with_publisher(store, move |epoch, publication| {
+        hook.publish_with(epoch, publication, &mut || {
+            if epoch == 2 {
+                std::process::exit(73);
+            }
+            Ok(())
+        })
+    });
+    let engine = Engine::open(faulty, executors(&Raising::default()), settings(true)).unwrap();
+    engine.step().unwrap();
+    panic!("expected exit during the pass's commit");
+}
+
+/// A process that exits after a pass has read and evaluated, before its
+/// commit, loses only the pass: the source epoch stays published, and the
+/// next pass from the same cursor computes and commits what a run straight
+/// through commits.
+#[test]
+fn a_crash_between_read_and_commit_computes_the_same_pass() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.duckdb");
+    // One source epoch: an activation ends the epoch it is in.
+    let history = |engine: &Engine| {
+        write(
+            engine,
+            "w",
+            vec![
+                put("src", 1, 20.0),
+                put("src", 3, 30.0),
+                put("src", 12, 7.0),
+            ],
+        );
+        activate(engine, "plan", two());
+    };
+    let engine = Engine::open(
+        open_duck(&path),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
+    history(&engine);
+    engine.close(false).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "engine::evaluator::crash_pass_worker",
+            "--nocapture",
+        ])
+        .env(PATH, &path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(73),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+
+    let engine = Engine::open(
+        open_duck(&path),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
+    let status = engine.status();
+    assert_eq!(
+        (status.published, status.evaluated, status.pending()),
+        (1, 0, 0)
+    );
+    assert!(numbers_of(&engine.snapshot(), "out").is_empty());
+    assert_eq!(engine.step().unwrap(), Some(2));
+
+    let straight = open(&Backend::memory());
+    history(&straight);
+    assert_eq!(straight.step().unwrap(), Some(2));
+    for stream in ["out", "b"] {
+        assert_eq!(
+            numbers_of(&engine.snapshot(), stream),
+            numbers_of(&straight.snapshot(), stream)
+        );
+    }
+    let report = |engine: &Engine| {
+        let mut record = engine.epochs(1, 1).unwrap().pop().unwrap();
+        record.note.as_mut().unwrap().committed = 0;
+        record
+    };
+    assert_eq!(report(&engine), report(&straight));
+    assert_eq!(report(&engine).evaluated, 1);
+}

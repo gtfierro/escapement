@@ -1381,6 +1381,10 @@ impl Store for DuckStore {
         self.current.stream_ids(names, || self.load_streams())
     }
 
+    fn stream_kinds(&self, names: &[&str]) -> Result<Vec<Option<(StreamId, StreamKind)>>> {
+        self.current.stream_kinds(names, || self.load_streams())
+    }
+
     fn range(
         &self,
         epoch: Epoch,

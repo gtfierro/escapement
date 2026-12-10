@@ -8,7 +8,7 @@ use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Failure, FailureKind};
 use escapement::geometry::{Interval, Time, Window};
 use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
-use escapement::repair::{Built, Epoch, Limits, Settings, Status};
+use escapement::repair::{Epoch, Evaluated, Limits, Settings, Status};
 use escapement::series::{RecordError, Store, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -136,14 +136,14 @@ impl Case {
         case
     }
 
-    fn write(&self, writes: &[Write]) -> Built {
+    fn write(&self, writes: &[Write]) -> Evaluated {
         let e = Epoch::new(changes(&self.store, writes));
         epoch(&self.store, &self.functions, &self.settings, e)
             .unwrap()
             .0
     }
 
-    fn activate(&mut self, plan: Plan, writes: &[Write]) -> Built {
+    fn activate(&mut self, plan: Plan, writes: &[Write]) -> Evaluated {
         self.plan = plan;
         let e = Epoch::new(changes(&self.store, writes)).activating(&self.plan);
         epoch(&self.store, &self.functions, &self.settings, e)
@@ -151,7 +151,7 @@ impl Case {
             .0
     }
 
-    fn retry(&self, ids: &[&InstanceId]) -> Built {
+    fn retry(&self, ids: &[&InstanceId]) -> Evaluated {
         let e = Epoch::new(changes(&self.store, &[])).retrying(ids.iter().map(|i| (*i).clone()));
         epoch(&self.store, &self.functions, &self.settings, e)
             .unwrap()
@@ -172,12 +172,24 @@ impl Case {
     }
 }
 
-fn evaluated(built: &Built, id: &InstanceId) -> Vec<Time> {
-    built.report.instances[id].evaluated.clone()
+/// The anchors `id` evaluated in the pass: none for an instance the pass
+/// did not visit.
+fn evaluated(built: &Evaluated, id: &InstanceId) -> Vec<Time> {
+    built
+        .report
+        .instances
+        .get(id)
+        .map(|r| r.evaluated.clone())
+        .unwrap_or_default()
 }
 
-fn status(built: &Built, id: &InstanceId) -> Status {
-    built.report.instances[id].status
+/// What `id` did in the pass: `Current` for an instance it did not visit.
+fn status(built: &Evaluated, id: &InstanceId) -> Status {
+    built
+        .report
+        .instances
+        .get(id)
+        .map_or(Status::Current, |r| r.status)
 }
 
 fn with(plan: &Plan, id: &InstanceId, name: &str, value: Option<Json>) -> Plan {
@@ -330,6 +342,96 @@ fn an_own_ports_instance_is_retried_on_a_change_before_its_failure() {
     case.agrees();
 }
 
+/// 1.0 when a number the window reads is above 30, else 0.0, on `p` at the
+/// body's start.
+fn high() -> PerWindow {
+    Arc::new(|call| {
+        let above = call
+            .rows
+            .iter()
+            .filter_map(|r| r.value.as_number())
+            .any(|x| x > 30.0);
+        let x = if above { 1.0 } else { 0.0 };
+        Ok([(
+            "p".to_string(),
+            vec![(call.body.start, escapement::exec::Value::Number(x))],
+        )]
+        .into())
+    })
+}
+
+/// The tank example (docs/evaluator-design.md, section 3). A late probe
+/// reading is a source epoch that holds only that reading and leaves the
+/// cursor where it was; one pass after it evaluates the tank mean's window
+/// and the alarm's, commits the new mean, writes nothing for the alarm,
+/// whose output did not change, and moves the cursor to the source epoch.
+#[test]
+fn the_tank_example_takes_one_pass() {
+    let (mut plan, mean, alarm) = chain();
+    plan.templates.get_mut("alarm").unwrap().function.name = "high".into();
+    let functions = functions().per_window(MODULE, "high", high());
+    let case = Case::with(
+        plan,
+        &[Write::Put(0, 2, Value::Number(21.0))],
+        functions,
+        Settings::default(),
+    );
+    // Epoch 1 adds the source streams and epoch 2 activates the plan,
+    // both source epochs; the pass over them is epoch 3. (The design's
+    // picture starts at G = 2 with the late reading in epoch 3, which
+    // leaves out the epoch of the pass that moved G to 2.)
+    let store = &case.store;
+    assert_eq!(
+        (store.published().unwrap(), store.evaluated().unwrap()),
+        (3, 2)
+    );
+    assert_eq!(case.output(&mean), [(0, Value::Number(21.0))].into());
+    assert_eq!(case.output(&alarm), [(0, Value::Number(0.0))].into());
+
+    let pass = case.write(&[Write::Put(0, 8, Value::Number(29.0))]);
+    // Epoch 4 holds only the late reading, and the cursor it found.
+    let changed = store.changed_since(3, 4).unwrap();
+    let probe = store.stream_ids(&["src:0"]).unwrap()[0].unwrap();
+    assert_eq!(changed.keys().collect::<Vec<_>>(), [&probe]);
+    assert_eq!(changed[&probe].1, Interval::point(8).into());
+    assert_eq!(store.epochs(3, 1).unwrap()[0].evaluated, 2);
+    assert_eq!(
+        stored(store, 4, &out(&mean)),
+        [(0, Value::Number(21.0))].into()
+    );
+    // Epoch 5 is the pass, from G = 2 through H = 4.
+    assert_eq!(
+        (store.published().unwrap(), store.evaluated().unwrap()),
+        (5, 4)
+    );
+    assert_eq!((pass.pass.after, pass.pass.through), (2, 4));
+    assert_eq!(case.output(&mean), [(0, Value::Number(25.0))].into());
+    let report = &pass.report.instances;
+    assert_eq!(report.keys().collect::<Vec<_>>(), [&alarm, &mean]);
+    assert_eq!(
+        (report[&mean].status, report[&mean].evaluated.clone()),
+        (Status::Evaluated, vec![0])
+    );
+    assert_eq!(
+        (report[&alarm].status, report[&alarm].evaluated.clone()),
+        (Status::Evaluated, vec![0])
+    );
+    // The alarm wrote nothing.
+    assert_eq!(pass.changed, [mean.clone()].into());
+    assert_eq!(
+        store
+            .changed_since(4, 5)
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        store.stream_ids(&[&out(&mean)]).unwrap()[0]
+            .as_ref()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    case.agrees();
+}
+
 /// A crash is retried once in the same epoch, for that instance alone.
 #[test]
 fn a_crash_is_retried_once() {
@@ -418,23 +520,30 @@ fn limits_fail_only_their_instance() {
     }
 }
 
-/// A removed instance's output is gone at the activation, readable as of
-/// the epoch before, and its record cleared.
+/// A removed instance is reported removed by the pass after its
+/// activation. The activation itself ends its record; its output is not
+/// retracted, and stays stored for the read rule to hide
+/// (`a_removed_instances_stream_reads_empty_from_its_removal`).
 #[test]
-fn a_removed_instance_is_retracted() {
+fn a_removed_instance_keeps_its_output_and_loses_its_record() {
     let (plan, avg, alarm) = chain();
     let mut case = Case::new(plan.clone(), &every_five(&[0]));
     let failing = with(&plan, &avg, "raise_in", Some(Json::from(vec![0, 100])));
     case.activate(failing.clone(), &[Write::Put(0, 15, Value::Number(3.0))]);
+    let n = case.store.published().unwrap();
+    assert!(case.store.maintenance(n).unwrap().contains_key(&alarm));
+    let kept = stored(&case.store, n, &out(&alarm));
+    assert!(!kept.is_empty());
     let mut without = failing.clone();
     without.instances.remove(&alarm);
     without.bindings.retain(|b| b.instance != alarm);
     let built = case.activate(without, &[]);
     assert_eq!(status(&built, &alarm), Status::Removed);
-    assert_eq!(built.records.get(&alarm), Some(&None));
+    assert_eq!(built.records.get(&alarm), None);
     let n = case.store.published().unwrap();
-    assert!(stored(&case.store, n, &out(&alarm)).is_empty());
-    assert!(!stored(&case.store, n - 1, &out(&alarm)).is_empty());
+    // Ended by the activation, the epoch before the pass.
+    assert!(!case.store.maintenance(n - 1).unwrap().contains_key(&alarm));
+    assert_eq!(stored(&case.store, n, &out(&alarm)), kept);
 }
 
 /// `avg/a`, `avg/b` and `avg/c` read `src:0`, `src:1` and `src:2`, and
@@ -511,10 +620,10 @@ fn an_epoch_adds_the_source_streams_it_writes() {
     let e = Epoch::new(changes)
         .adding(vec![fresh.clone()])
         .activating(&plan);
-    let (built, _) = epoch(&store, &functions, &settings, e).unwrap();
+    let (built, n) = epoch(&store, &functions, &settings, e).unwrap();
     assert_eq!(evaluated(&built, &avg), [0]);
     assert_eq!(
-        stored(&store, 1, &out(&avg)),
+        stored(&store, n, &out(&avg)),
         [(0, Value::Number(2.0))].into()
     );
     assert_eq!(store.streams().unwrap()[0], fresh);
@@ -525,8 +634,8 @@ fn an_epoch_adds_the_source_streams_it_writes() {
         ..fresh.clone()
     };
     for streams in [vec![derived], vec![fresh]] {
-        let e = Epoch::new(Changes::new(1)).adding(streams);
-        assert!(escapement::repair::build(&store, &functions, &settings, e).is_err());
+        let e = Epoch::new(Changes::new(n)).adding(streams);
+        assert!(escapement::repair::sources(&store, &e).is_err());
     }
 }
 

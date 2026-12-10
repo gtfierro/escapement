@@ -305,7 +305,8 @@ fn malformed_python_results_never_publish_source_or_frontier() {
         let engine = open_python(&Backend::memory(), |_| {});
         let receipt = write_rows(&engine, "receipt", vec![put("src", 1, 20.)]);
         deploy(&engine, plan, module);
-        assert_eq!(engine.step().unwrap(), Some(1));
+        // The source epoch, then the pass that fails.
+        assert_eq!(engine.step().unwrap(), Some(2));
         assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(1)]);
         assert_eq!(failure(&engine).0, "invalid", "{i}: {returned}");
         assert_eq!(numbers_of(&engine.snapshot(), "src"), [(1, 20.)]);
@@ -330,14 +331,15 @@ fn worker_timeout_and_changed_artifact_block_epoch_without_losing_receipt() {
     deploy(&engine, plan.clone(), module);
     std::fs::write(path, SUM).unwrap();
     let receipt = write_rows(&engine, "after-deploy", vec![put("src", 2, 30.)]);
-    assert_eq!(engine.step().unwrap(), Some(1));
-    assert_eq!(failure(&engine).0, "timed_out");
+    // Each step's source epoch, then the pass over it.
     assert_eq!(engine.step().unwrap(), Some(2));
+    assert_eq!(failure(&engine).0, "timed_out");
+    assert_eq!(engine.step().unwrap(), Some(4));
     assert_eq!(
         write_rows(&engine, "after-deploy", vec![put("src", 2, 30.)]),
         receipt
     );
-    assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(2)]);
+    assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(3)]);
     assert!(numbers_of(&engine.snapshot(), "out").is_empty());
     assert_eq!(engine.snapshot().plan().unwrap(), plan);
 }

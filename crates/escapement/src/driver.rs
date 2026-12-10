@@ -1,9 +1,11 @@
-//! The epoch driver: takes pending requests in log order, has `repair`
-//! build the epoch, and publishes it with the requests it applies and its
-//! record.
+//! The epoch driver: takes pending requests in log order and publishes
+//! their source epoch, with the requests it applies and its note. It
+//! evaluates nothing and reads no plan for a write: the evaluator's next
+//! pass brings the derived streams to the epoch (`crate::evaluator`).
 //!
-//! An epoch takes up to `epoch_requests` requests. An activation ends the epoch's requests, so that the writes after it
-//! are checked against the plan it activates; retries join. A fault
+//! An epoch takes up to `epoch_requests` requests. An activation ends the
+//! epoch's requests, so that the writes after it are checked against the
+//! plan it activates; retries join, as names in the epoch's note. A fault
 //! publishes nothing: the requests stay pending, and the driver tries
 //! again after a pause that doubles up to `fault_backoff`, or sooner when
 //! a request is accepted.
@@ -12,29 +14,29 @@
 //! keeps that many epochs, on this thread before the next epoch begins.
 
 use crate::geometry::Interval;
-use crate::plan::{InstanceId, Json, Object, Plan};
-use crate::repair::{Built, Status};
+use crate::plan::{InstanceId, Json, Plan};
 use crate::series::{
-    Changes, Epoch, EpochNote, NewStream, Op, Request, Sequence, StreamId, StreamInfo, StreamKind,
-    view,
+    Changes, Epoch, EpochNote, NewStream, Op, Publication, Request, Sequence, StreamId, StreamInfo,
+    StreamKind, view,
 };
-use crate::{ActiveBuild, Error, Result, Shared, State, now};
+use crate::{Error, Result, Shared, State, now};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Clears `state.active_build` if an epoch step exits early via error or panic.
-struct ClearBuild<'a>(&'a Shared);
+/// Tells the evaluator the driver has stopped, however its thread ends, so
+/// that a drain's evaluator stops once it has caught up.
+struct Stopped<'a>(&'a Shared);
 
-impl Drop for ClearBuild<'_> {
+impl Drop for Stopped<'_> {
     fn drop(&mut self) {
-        self.0.state().active_build = None;
+        self.0.state().driving = false;
+        self.0.changed.notify_all();
     }
 }
 
 /// The driver's thread.
 pub(crate) fn run(shared: &Shared) {
+    let _stopped = Stopped(shared);
     let mut pause = Duration::ZERO;
     // After a fault: when to try again, and what was accepted then.
     let mut fault: Option<(Instant, u64)> = None;
@@ -70,28 +72,28 @@ pub(crate) fn run(shared: &Shared) {
     }
 }
 
-/// Builds and publishes one epoch: the epoch, or `None` with nothing
+/// Publishes one source epoch: the epoch, or `None` with nothing
 /// pending. A fault is recorded in the state, and returned.
 pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
-    // Callers of a manual engine may step at once: one epoch at a time.
+    // One epoch publishes at a time: the evaluator commits under the same
+    // lock, and callers of a manual engine may step at once.
     let _one = shared.stepping.lock().unwrap_or_else(|e| e.into_inner());
-    let _clear = ClearBuild(shared);
-    let result = build_and_publish(shared);
+    let result = publish(shared);
     let mut state = shared.state();
-    state.active_build = None;
-    let status = &mut state.status;
     match &result {
         Ok(Some((epoch, through, catalog, backfilling))) => {
-            status.published = *epoch;
-            status.applied = *through;
-            status.fault = None;
+            state.status.published = *epoch;
+            state.status.applied = *through;
+            state.status.fault = None;
+            // The evaluator wakes for it.
+            state.last_source = *epoch;
             if let Some(backfilling) = backfilling {
-                status.backfilling = backfilling.clone();
+                state.status.backfilling = backfilling.clone();
             }
             state.catalog.clone_from(catalog);
         }
-        Ok(None) => status.fault = None,
-        Err(e) => status.fault = Some(e.to_string()),
+        Ok(None) => state.status.fault = None,
+        Err(e) => state.status.fault = Some(e.to_string()),
     }
     drop(state);
     // Retention follows publication before waking waiters so a caller
@@ -124,7 +126,7 @@ fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
 /// What an epoch's publication leaves for the status: the epoch, the last
 /// request it applied, the catalog revision, and how many instances have a
 /// record with no error (`None` inside when there are none, and `None`
-/// outside when the epoch left the records alone).
+/// outside when the epoch activated no plan, which alone can end records).
 type Published = (
     Epoch,
     Sequence,
@@ -132,7 +134,7 @@ type Published = (
     Option<Option<crate::Backfilling>>,
 );
 
-fn build_and_publish(shared: &Shared) -> Result<Option<Published>> {
+fn publish(shared: &Shared) -> Result<Option<Published>> {
     let store = &*shared.store;
     // Only `step` changes them, one at a time.
     let (base, applied, mut catalog) = {
@@ -220,73 +222,29 @@ fn build_and_publish(shared: &Shared) -> Result<Option<Published>> {
         epoch = epoch.activating(plan);
     }
     let next_epoch = base + 1;
-    let progress = Arc::new(crate::repair::Progress::default());
-    let publishing = Arc::new(AtomicBool::new(false));
-    shared.state().active_build = Some(ActiveBuild {
-        epoch: next_epoch,
-        publishing: Arc::clone(&publishing),
-        progress: Arc::clone(&progress),
-    });
-    let built = crate::repair::build_with_progress(
-        store,
-        &*shared.executors.epochs,
-        &shared.settings.repair,
-        epoch,
-        &progress,
-    )?;
+    let streams = crate::repair::sources(store, &epoch)?;
+    let mut report = crate::repair::source_note(&epoch);
+    report.insert("keys".into(), Json::from(epoch.changes.len() as u64));
+    if let Some(catalog) = &catalog {
+        report.insert("catalog_revision".into(), Json::from(catalog.as_str()));
+    }
     let note = EpochNote {
         committed: now(),
-        report: report(&built, catalog.as_deref()),
+        report: Json::Object(report),
     };
-    let publication = crate::repair::publication(&built, plan)
+    let mut publication = Publication::new(&streams, &epoch.changes)
         .through(through)
         .noting(&note);
-    publishing.store(true, Ordering::Release);
+    if let Some(plan) = plan {
+        publication = publication.activating(plan);
+    }
     store
         .publish(next_epoch, &publication)
         .map_err(Error::from)?;
-    // Only an epoch that sets or clears a record, or activates a plan that
-    // may remove one, changes the count.
-    let backfilling = if !built.records.is_empty() || plan.is_some() {
-        Some(crate::backfilling(&store.maintenance(next_epoch)?))
-    } else {
-        None
+    // An activation ends the records of the instances it removes.
+    let backfilling = match plan {
+        Some(_) => Some(crate::backfilling(&store.maintenance(next_epoch)?)),
+        None => None,
     };
     Ok(Some((next_epoch, through, catalog, backfilling)))
-}
-
-fn status_name(status: Status) -> &'static str {
-    match status {
-        Status::Evaluated => "evaluated",
-        Status::Current => "current",
-        Status::Held => "held",
-        Status::Failed => "failed",
-        Status::Kept => "kept",
-        Status::Removed => "removed",
-    }
-}
-
-/// What each instance that was not current did, for the epoch's record.
-fn report(built: &Built, catalog: Option<&str>) -> Json {
-    let instances: Object = built
-        .report
-        .instances
-        .iter()
-        .filter(|(_, r)| r.status != Status::Current)
-        .map(|(id, r)| {
-            let mut o = Object::new();
-            o.insert("status".into(), Json::from(status_name(r.status)));
-            o.insert("evaluated".into(), Json::from(r.evaluated.len() as u64));
-            o.insert("runs".into(), Json::from(r.runs));
-            o.insert("input_rows".into(), Json::from(r.input_rows));
-            o.insert("output_rows".into(), Json::from(r.output_rows));
-            (id.to_string(), Json::Object(o))
-        })
-        .collect();
-    let mut o = Object::new();
-    o.insert("instances".into(), Json::Object(instances));
-    if let Some(catalog) = catalog {
-        o.insert("catalog_revision".into(), Json::from(catalog));
-    }
-    Json::Object(o)
 }

@@ -45,7 +45,8 @@ fn background_replays_pending_requests_and_drains_bounded_epochs() {
 
     let engine = open(&backend, false);
     let pinned = engine.snapshot_after(initial, WAIT).unwrap();
-    assert_eq!(pinned.epoch(), 2);
+    let applying = engine.epochs_of(&[initial]).unwrap()[0].unwrap();
+    assert!(pinned.evaluated().unwrap() >= applying);
     assert_eq!(numbers_of(&pinned, "out"), vec![(0, 20.0)]);
     write(&engine, "correct", vec![put("src", 1, 25.0)]);
     let last = write(&engine, "late", vec![put("src", 2, 40.0)]);
@@ -57,7 +58,8 @@ fn background_replays_pending_requests_and_drains_bounded_epochs() {
     let engine = open(&backend, false);
     assert_eq!(engine.status().pending(), 0);
     assert_eq!(engine.status().applied, last.sequence);
-    assert_eq!(engine.snapshot().epoch(), 4);
+    let applying = engine.epochs_of(&[last]).unwrap()[0].unwrap();
+    assert_eq!(engine.snapshot().evaluated().unwrap(), applying);
     assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 65.0)]);
     engine.close(true).unwrap();
 }
@@ -99,32 +101,46 @@ fn timing_reports_are_bounded_monotonic_and_independent_of_counters() {
     settings.epoch_requests = 1;
     let engine = Engine::open(backend.store(), executors(&Raising::default()), settings).unwrap();
     activate(&engine, "plan", sums());
+    engine.step().unwrap();
     write(
         &engine,
         "initial",
         vec![put("src", 1, 20.0), put("src", 2, 30.0)],
     );
+    engine.step().unwrap();
     write(&engine, "correct", vec![put("src", 1, 25.0)]);
+    engine.step().unwrap();
     engine.close(true).unwrap();
 
+    // Each write's source epoch, then the pass over it.
     let engine = backend.engine(crate::common::settings(true));
-    let records = engine.epochs(1, 2).unwrap();
-    assert_eq!(records.iter().map(|r| r.epoch).collect::<Vec<_>>(), [2, 3]);
-    assert_eq!(records[0].requests, Some((2, 2)));
-    assert_eq!(records[1].requests, Some((3, 3)));
+    let records = engine.epochs(2, 4).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| (r.epoch, r.requests, r.evaluated))
+            .collect::<Vec<_>>(),
+        [
+            (3, Some((2, 2)), 1),
+            (4, None, 3),
+            (5, Some((3, 3)), 3),
+            (6, None, 5)
+        ]
+    );
     let notes: Vec<_> = records.iter().map(|r| r.note.as_ref().unwrap()).collect();
-    assert!(notes[0].committed > 0 && notes[1].committed >= notes[0].committed);
-    for note in notes {
-        let instances = note.report.as_object().unwrap()["instances"]
-            .as_object()
-            .unwrap();
+    assert!(notes[0].committed > 0);
+    assert!(notes.windows(2).all(|n| n[1].committed >= n[0].committed));
+    for note in [notes[1], notes[3]] {
+        let report = note.report.as_object().unwrap();
+        assert_eq!(report["pass"].as_str(), Some("live"));
+        let instances = report["instances"].as_object().unwrap();
         let id = InstanceId::new("t", "a").to_string();
         let report = instances[&id].as_object().unwrap();
         assert_eq!(report["evaluated"].as_u64(), Some(1));
         assert_eq!(report["input_rows"].as_u64(), Some(2));
     }
     assert_eq!(engine.epochs(0, 1).unwrap()[0].epoch, 1);
-    assert_eq!(engine.epochs(1, 2).unwrap(), records);
+    assert_eq!(engine.epochs(2, 4).unwrap(), records);
     assert_eq!(engine.status().applied, 3);
     assert_eq!(engine.status().pending(), 0);
 }
@@ -294,8 +310,10 @@ impl Executor for Broken {
     }
 }
 
+/// An executor's fault stops the evaluator, not the writes: requests are
+/// applied, and a snapshot after one waits until a pass can be built.
 #[test]
-fn a_fault_keeps_requests_pending_until_an_epoch_can_be_built() {
+fn an_executor_fault_holds_the_cursor_and_not_the_writes() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let failing = Arc::new(AtomicBool::new(true));
     let raising = Arc::new(AtomicBool::new(false));
@@ -316,18 +334,20 @@ fn a_fault_keeps_requests_pending_until_an_epoch_can_be_built() {
         .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
         .unwrap();
     assert!(
-        eventually(10, || engine.status().fault.is_some()),
+        eventually(10, || engine.status().evaluator_fault.is_some()),
         "a fault"
     );
+    assert!(eventually(10, || engine.status().pending() == 0));
     let status = engine.status();
-    assert!(status.pending() >= 1, "{status:?}");
+    assert_eq!(status.fault, None);
+    assert!(status.evaluated < status.published, "{status:?}");
     assert!(matches!(
         engine.snapshot_after(w, Duration::from_millis(20)),
         Err(Error::Timeout)
     ));
     failing.store(false, Ordering::Relaxed);
     let snapshot = engine.snapshot_after(w, WAIT).unwrap();
-    assert_eq!(engine.status().fault, None);
+    assert_eq!(engine.status().evaluator_fault, None);
     assert_eq!(
         stored(&*store, snapshot.epoch(), "out"),
         [(0, Value::Number(2.0))].into()
@@ -409,7 +429,8 @@ fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
         ),
         Err(Error::Closed)
     ));
-    assert_eq!(engine.status().pending(), 2);
+    // The writes published; the pass over the first is held.
+    assert_eq!(engine.status().evaluated, 1);
     assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
     gate.open();
     assert!(engine.shutdown(true, None).unwrap());
@@ -419,17 +440,21 @@ fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
     assert!(engine.shutdown(true, Some(Duration::ZERO)).unwrap());
 }
 
+/// A close without drain gives up a drain, and the pass being built: it
+/// commits nothing, and the next pass from the same cursor computes it.
 #[test]
-fn a_close_without_drain_gives_up_a_drain_after_the_epoch_being_built() {
+fn a_close_without_drain_gives_up_a_drain_and_the_pass_being_built() {
     let backend = Backend::memory();
     let (gate, engine) = held(&backend);
+    let before = engine.status().evaluated;
     assert!(!engine.shutdown(true, SHORT).unwrap());
     assert!(!engine.shutdown(false, SHORT).unwrap());
     gate.open();
     assert!(engine.shutdown(false, None).unwrap());
     let status = engine.status();
-    assert_eq!((status.published, status.pending()), (2, 1));
-    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 20.0)]);
+    assert_eq!(status.evaluated, before);
+    assert_eq!(status.applied + status.pending(), 3);
+    assert!(numbers_of(&engine.snapshot(), "out").is_empty());
 }
 
 #[test]
@@ -488,8 +513,10 @@ fn a_manual_engine_drains_on_the_closing_thread_between_epochs() {
     assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
     assert!(matches!(engine.step(), Err(Error::Closed)));
     assert!(engine.shutdown(true, None).unwrap());
+    // Three source epochs, then one pass over them.
     let status = engine.status();
-    assert_eq!((status.published, status.pending()), (3, 0));
+    assert_eq!((status.published, status.pending()), (4, 0));
+    assert_eq!(status.evaluated, 3);
 }
 
 #[test]
@@ -528,7 +555,7 @@ fn closing_without_draining_keeps_requests_pending() {
 }
 
 #[test]
-fn draining_tries_a_paused_epoch_again() {
+fn draining_tries_a_paused_pass_again() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let failing = Arc::new(AtomicBool::new(true));
     let broken = Broken {
@@ -545,11 +572,13 @@ fn draining_tries_a_paused_epoch_again() {
         .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
         .unwrap();
     assert!(
-        eventually(10, || engine.status().fault.is_some()),
+        eventually(10, || engine.status().evaluator_fault.is_some()),
         "a fault"
     );
     // Paused for an hour; a drain tries at once.
     failing.store(false, Ordering::Relaxed);
     engine.close(true).unwrap();
     assert_eq!(store.applied().unwrap(), store.accepted().unwrap());
+    let n = store.published().unwrap();
+    assert_eq!(stored(&*store, n, "out"), [(0, Value::Number(2.0))].into());
 }

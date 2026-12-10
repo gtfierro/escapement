@@ -1,0 +1,472 @@
+//! What a live pass reads: sources at its read point `H`, derived streams
+//! at the published epoch `P`, and what changed after the cursor `G`.
+//!
+//! A pass brings every instance from the cursor `G` to a later source epoch
+//! `H` (section 3 of `docs/evaluator-design.md`). The instance code reads
+//! the epoch it builds through [`View::building`] at one epoch, the base of
+//! its changes, and knows nothing of two read points. [`PassStore`] sits
+//! underneath and splits every read at `H` by the kind of each stream:
+//!
+//! ```text
+//!   instance code ── range / edges / extent at H ──► PassStore
+//!                                                     │ sources: inner at H
+//!                                                     │ derived: inner at P
+//!                                                     ▼
+//!                                                   the store
+//! ```
+//!
+//! Derived streams change only in the evaluator's own commits, so `P`
+//! holds the latest derived values however many source epochs publish
+//! while the pass runs.
+//!
+//! [`PassStore::changed`] answers the dirty rule. From the cursor `G`, the
+//! cut of an instance with no record, source streams come from the one
+//! [`Store::changed_since`] query the pass makes, and derived streams
+//! changed in nothing: every derived change after `G` was made by the pass
+//! that committed `G`, whose readers saw it in that pass through its
+//! overlay. From any other cut, a record's `reflects`, the store answers,
+//! sources up to `H` and derived streams up to `P`.
+//!
+//! [`View::building`]: crate::series::view::View::building
+
+use crate::geometry::{Interval, IntervalSet};
+use crate::plan::{Active, Comparison, InstanceId, Plan};
+use crate::series::{
+    Catalog, Edge, EdgeRow, Entry, Epoch, EpochRecord, Extent, Module, PlanHistory, Publication,
+    Reading, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
+    StreamInfo, StreamKind, Values, Version,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// What a live pass covers: the source epochs after the cursor `G`
+/// (`after`) through the read point `H` (`through`), with derived streams
+/// read at the published epoch `P` (`derived`), and the retries the
+/// driver noted in those epochs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pass {
+    /// The cursor `G` before the pass.
+    pub after: Epoch,
+    /// The read point `H`: the source epoch the pass brings every instance
+    /// to, and the cursor once it commits.
+    pub through: Epoch,
+    /// The published epoch `P` the derived streams are read at, at or after
+    /// `through`.
+    pub derived: Epoch,
+    /// Instances retried on request in `(after, through]`.
+    pub retry: BTreeSet<InstanceId>,
+    /// Whether a retry of every failed instance was requested then.
+    pub retry_failed: bool,
+}
+
+/// The note key that marks an epoch as a pass's commit.
+pub(crate) const PASS_KEY: &str = "pass";
+
+impl Pass {
+    /// The next live pass on `store`: from its cursor to the latest source
+    /// epoch published, reading derived streams at the published epoch;
+    /// `None` when no source epoch was published after the cursor.
+    ///
+    /// A source epoch is any epoch but a pass's commit, which its note
+    /// marks. The retries are those the epochs' notes name.
+    pub fn next(store: &dyn Store) -> Result<Option<Pass>> {
+        let after = store.evaluated()?;
+        let derived = store.published()?;
+        let mut pass = Pass {
+            after,
+            through: after,
+            derived,
+            retry: BTreeSet::new(),
+            retry_failed: false,
+        };
+        if derived <= after {
+            return Ok(None);
+        }
+        for record in store.epochs(after, usize::MAX)? {
+            if record.epoch > derived {
+                break;
+            }
+            let report = record.note.as_ref().map(|n| &n.report);
+            if report.and_then(|r| r.get(PASS_KEY)).is_some() {
+                continue;
+            }
+            pass.through = record.epoch;
+            if let Some(report) = report {
+                if let Some(ids) = report.get("retry").and_then(|r| r.as_array()) {
+                    for id in ids {
+                        let pair = id.as_array().map(Vec::as_slice);
+                        if let Some([t, k]) = pair
+                            && let (Some(t), Some(k)) = (t.as_str(), k.as_str())
+                        {
+                            pass.retry.insert(InstanceId::new(t, k));
+                        }
+                    }
+                }
+                if report.get("retry_failed").and_then(|r| r.as_bool()) == Some(true) {
+                    pass.retry_failed = true;
+                }
+            }
+        }
+        Ok((pass.through > after).then_some(pass))
+    }
+}
+
+/// Plan comparisons, kept from one pass to the next.
+///
+/// A pass compares the plan at each cut, the cursor and every record's
+/// `reflects`, with the plan at its read point. A store shares the active
+/// plan behind one `Arc` until another plan is activated, so a pair of
+/// plans is known by its two pointers: the comparison is worked out once
+/// and reused by every pass that meets the same pair, and a cut whose plan
+/// is the read point's own needs no comparison at all. A pass keeps only
+/// the pairs it used.
+#[derive(Default)]
+pub struct Comparisons {
+    kept: Vec<Kept>,
+}
+
+/// A comparison of `then` with `now`, and whether the current pass used it.
+struct Kept {
+    then: Arc<Active>,
+    now: Arc<Active>,
+    comparison: Arc<Comparison>,
+    used: bool,
+}
+
+impl Comparisons {
+    /// How `then` differs from `now`.
+    pub(crate) fn get(&mut self, then: &Arc<Active>, now: &Arc<Active>) -> Arc<Comparison> {
+        if let Some(k) = self
+            .kept
+            .iter_mut()
+            .find(|k| Arc::ptr_eq(&k.then, then) && Arc::ptr_eq(&k.now, now))
+        {
+            k.used = true;
+            return Arc::clone(&k.comparison);
+        }
+        let comparison = Arc::new(if Arc::ptr_eq(then, now) {
+            super::unchanged_comparison(now)
+        } else {
+            crate::plan::compare_active(then, now)
+        });
+        self.kept.push(Kept {
+            then: Arc::clone(then),
+            now: Arc::clone(now),
+            comparison: Arc::clone(&comparison),
+            used: true,
+        });
+        comparison
+    }
+
+    /// Ends a pass: forgets every comparison it did not use, and marks the
+    /// rest unused for the next.
+    pub(crate) fn sweep(&mut self) {
+        self.kept.retain(|k| k.used);
+        for k in &mut self.kept {
+            k.used = false;
+        }
+    }
+}
+
+/// A [`Store`] that answers reads at a pass's read point `H` with sources
+/// at `H` and derived streams at `P`, and the dirty rule's
+/// [`Store::changed`] from the pass's own query.
+pub(crate) struct PassStore<'a> {
+    inner: &'a dyn Store,
+    /// The cursor `G`.
+    after: Epoch,
+    /// The read point `H`.
+    through: Epoch,
+    /// The published epoch `P`.
+    derived: Epoch,
+    /// The derived streams.
+    kinds: BTreeMap<StreamId, StreamKind>,
+    /// Each source stream that changed in `(G, H]`, with the times.
+    changed: BTreeMap<StreamId, IntervalSet>,
+}
+
+impl<'a> PassStore<'a> {
+    /// `inner` read as `pass` reads it, with `streams` every stream it may
+    /// read and `changed` the source streams that changed in the pass.
+    pub fn new(
+        inner: &'a dyn Store,
+        pass: &Pass,
+        streams: &[StreamInfo],
+        changed: BTreeMap<StreamId, IntervalSet>,
+    ) -> Self {
+        Self {
+            inner,
+            after: pass.after,
+            through: pass.through,
+            derived: pass.derived,
+            kinds: streams.iter().map(|s| (s.id, s.kind)).collect(),
+            changed,
+        }
+    }
+
+    fn derived(&self, stream: StreamId) -> bool {
+        self.kinds.get(&stream) == Some(&StreamKind::Derived)
+    }
+
+    /// The positions of `streams` that are sources, then of those that are
+    /// derived.
+    fn split<T>(&self, items: &[T], stream: impl Fn(&T) -> StreamId) -> (Vec<usize>, Vec<usize>) {
+        (0..items.len()).partition(|&i| !self.derived(stream(&items[i])))
+    }
+}
+
+impl Store for PassStore<'_> {
+    fn published(&self) -> Result<Epoch> {
+        self.inner.published()
+    }
+
+    fn retention(&self) -> Result<Epoch> {
+        self.inner.retention()
+    }
+
+    fn evaluated(&self) -> Result<Epoch> {
+        self.inner.evaluated()
+    }
+
+    fn streams(&self) -> Result<Vec<StreamInfo>> {
+        self.inner.streams()
+    }
+
+    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
+        self.inner.stream_ids(names)
+    }
+
+    /// At `H`, sources at `H` and derived streams at `P`, in
+    /// `(stream, time)` order as one read would give them.
+    fn range(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
+        if epoch != self.through {
+            return self.inner.range(epoch, requests, values);
+        }
+        let (sources, derived) = self.split(requests, |r| r.0);
+        if derived.is_empty() {
+            return self.inner.range(self.through, requests, values);
+        }
+        let pick = |at: &[usize]| at.iter().map(|&i| requests[i]).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        if !sources.is_empty() {
+            out = self.inner.range(self.through, &pick(&sources), values)?;
+        }
+        out.extend(self.inner.range(self.derived, &pick(&derived), values)?);
+        if !sources.is_empty() {
+            out.sort_by_key(|r| (r.stream, r.time));
+        }
+        Ok(out)
+    }
+
+    fn stream_range(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<Values>,
+        page_rows: usize,
+    ) -> Result<Option<ReadingPages>> {
+        self.inner
+            .stream_range(epoch, streams, interval, newest_first, values, page_rows)
+    }
+
+    /// At `H`, sources at `H` and derived streams at `P`, each row with
+    /// the position of its request in `requests`.
+    fn edges(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<Values>,
+    ) -> Result<Vec<EdgeRow>> {
+        if epoch != self.through {
+            return self.inner.edges(epoch, requests, values);
+        }
+        let (sources, derived) = self.split(requests, |e| e.stream);
+        if derived.is_empty() {
+            return self.inner.edges(self.through, requests, values);
+        }
+        let mut out = Vec::new();
+        for (at, epoch) in [(sources, self.through), (derived, self.derived)] {
+            if at.is_empty() {
+                continue;
+            }
+            let asked: Vec<Edge> = at.iter().map(|&i| requests[i]).collect();
+            for mut row in self.inner.edges(epoch, &asked, values)? {
+                row.request = at[row.request as usize] as u32;
+                out.push(row);
+            }
+        }
+        out.sort_by_key(|r| r.request);
+        Ok(out)
+    }
+
+    /// At `H`, sources at `H` and derived streams at `P`. Every stream
+    /// with none named.
+    fn extent(
+        &self,
+        epoch: Epoch,
+        streams: Option<&[StreamId]>,
+        interval: Interval,
+        values: Option<Values>,
+    ) -> Result<Vec<Extent>> {
+        if epoch != self.through {
+            return self.inner.extent(epoch, streams, interval, values);
+        }
+        let all: Vec<StreamId>;
+        let streams = match streams {
+            Some(s) => s,
+            None => {
+                all = self.kinds.keys().copied().collect();
+                &all
+            }
+        };
+        let (sources, derived) = self.split(streams, |s| *s);
+        let mut out = Vec::new();
+        for (at, epoch) in [(sources, self.through), (derived, self.derived)] {
+            if at.is_empty() {
+                continue;
+            }
+            let asked: Vec<StreamId> = at.iter().map(|&i| streams[i]).collect();
+            out.extend(self.inner.extent(epoch, Some(&asked), interval, values)?);
+        }
+        out.sort_by_key(|e| e.stream);
+        Ok(out)
+    }
+
+    /// From the cursor `G` through `H`: sources from the pass's query,
+    /// derived streams nothing. From any other epoch through `H`: the
+    /// store's, sources through `H` and derived streams through `P`.
+    fn changed(
+        &self,
+        streams: &[StreamId],
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<Vec<IntervalSet>> {
+        if through != self.through {
+            return self.inner.changed(streams, after, through);
+        }
+        if after == self.after {
+            return Ok(streams
+                .iter()
+                .map(|s| match self.derived(*s) {
+                    true => IntervalSet::new(),
+                    false => self.changed.get(s).cloned().unwrap_or_default(),
+                })
+                .collect());
+        }
+        let (sources, derived) = self.split(streams, |s| *s);
+        let mut out = vec![IntervalSet::new(); streams.len()];
+        for (at, through) in [(sources, self.through), (derived, self.derived)] {
+            if at.is_empty() {
+                continue;
+            }
+            let asked: Vec<StreamId> = at.iter().map(|&i| streams[i]).collect();
+            for (i, set) in at.iter().zip(self.inner.changed(&asked, after, through)?) {
+                out[*i] = set;
+            }
+        }
+        Ok(out)
+    }
+
+    fn changed_since(
+        &self,
+        after: Epoch,
+        through: Epoch,
+    ) -> Result<BTreeMap<StreamId, (u64, IntervalSet)>> {
+        self.inner.changed_since(after, through)
+    }
+
+    fn versions(
+        &self,
+        through: Epoch,
+        streams: Option<&[StreamId]>,
+        interval: Interval,
+        after: Option<Epoch>,
+    ) -> Result<Vec<Version>> {
+        self.inner.versions(through, streams, interval, after)
+    }
+
+    fn publish(&self, epoch: Epoch, publication: &Publication) -> Result<()> {
+        self.inner.publish(epoch, publication)
+    }
+
+    fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        self.inner.plan(epoch)
+    }
+
+    fn active(&self, epoch: Epoch) -> Result<Arc<Active>> {
+        self.inner.active(epoch)
+    }
+
+    fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory> {
+        self.inner.plan_versions(through, after)
+    }
+
+    fn prune(&self, before: Epoch) -> Result<()> {
+        self.inner.prune(before)
+    }
+
+    fn backup(&self, path: &std::path::Path) -> Result<Epoch> {
+        self.inner.backup(path)
+    }
+
+    fn maintenance(&self, epoch: Epoch) -> Result<Records> {
+        self.inner.maintenance(epoch)
+    }
+
+    fn accepted(&self) -> Result<Sequence> {
+        self.inner.accepted()
+    }
+
+    fn applied(&self) -> Result<Sequence> {
+        self.inner.applied()
+    }
+
+    fn identities(&self, ids: &[RequestId]) -> Result<Vec<Option<(Sequence, String)>>> {
+        self.inner.identities(ids)
+    }
+
+    fn append(
+        &self,
+        entries: &[Entry],
+        modules: &[Module],
+        catalogs: &[Catalog],
+        keep: u64,
+    ) -> Result<Sequence> {
+        self.inner.append(entries, modules, catalogs, keep)
+    }
+
+    fn acknowledge_group(&self, id: &RequestId, sequence: Sequence) -> Result<()> {
+        self.inner.acknowledge_group(id, sequence)
+    }
+
+    fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {
+        self.inner.pending(after, limit)
+    }
+
+    fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        self.inner.epochs(after, limit)
+    }
+
+    fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {
+        self.inner.applied_at(epoch)
+    }
+
+    fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
+        self.inner.epochs_of(sequences)
+    }
+
+    fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {
+        self.inner.module(module, digest)
+    }
+
+    fn catalog(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.catalog(digest)
+    }
+}

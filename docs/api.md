@@ -130,17 +130,24 @@ instance whose function failed.
 ### `Engine.snapshot`
 
 ```python
-Engine.snapshot(epoch=None, *, after=None, timeout=30.0)
+Engine.snapshot(epoch=None, *, after=None, derived=True, timeout=30.0)
 ```
 
-A snapshot of the latest epoch, of epoch `epoch`, or of the epoch
-that applies the request of receipt `after`.
+A snapshot of the latest epoch, of epoch `epoch`, or of the first
+epoch whose derived values reflect the request of receipt `after`.
+
+With `after`, waits up to `timeout` seconds for the evaluator to
+bring the derived values up to the epoch that applied the request,
+and returns the epoch it committed them in: every derived stream
+with no `behind` in `describe` reflects the request there. With
+`derived=False`, returns the epoch that applied the request as soon
+as it is published; its source streams hold the request, and its
+derived streams may not reflect it yet. Raises `Timeout` if the wait
+runs out.
 
 The snapshot holds a retention lease on its epoch until it is
-dropped. With `after`, waits up to `timeout` seconds for that epoch,
-raising `Timeout` if it is not published by then. An epoch not yet
-published raises `NotFound`; one before the retention point raises
-`Refused`.
+dropped. An epoch not yet published raises `NotFound`; one before
+the retention point raises `Refused`.
 
 ### `Engine.publish_catalog`
 
@@ -187,13 +194,16 @@ What the engine is doing, as a dictionary.
 - `retention`: the earliest epoch that can be read;
 - `accepted`, `applied`: the sequences of the last request accepted
   and the last one a published epoch applied;
+- `evaluated`: the cursor, the epoch whose source readings the
+  derived values reflect;
 - `pending`: requests accepted and not yet applied;
 - `admissions`: admission transactions committed since opening;
 - `fault`: why the epoch driver is paused, or `None`;
+- `evaluator_fault`: why the evaluator is paused, or `None`;
 - `prune_fault`: why the last prune `history_epochs` asked for
   failed, or `None`. Retention stays put and the next epoch retries;
-- `building`: a dictionary describing the epoch currently being built
-  (`epoch`, `phase`, `instances_total`, `instances_done`,
+- `building`: a dictionary describing the evaluator's pass in
+  progress (`epoch`, `phase`, `instances_total`, `instances_done`,
   `windows_done`, `output_rows`), or `None` when idle;
 - `backfilling`: `{"instances_remaining": N}`, the instances behind
   with no failure of their own (held by an input that is behind), or
@@ -209,8 +219,11 @@ The records of up to `limit` published epochs after epoch `after`.
 
 Each is a dictionary with `epoch`, `requests` (the first and last
 sequence it applied, or `None`), `activated` (whether it activated a
-plan), and `committed` and `report`: when it was committed, in
-nanoseconds, and what its builder recorded about it.
+plan), `evaluated` (the cursor as of the epoch), and `committed` and
+`report`: when it was committed, in nanoseconds, and what its
+publisher recorded about it. The evaluator's epochs have
+`report["pass"]`, and list in `report["instances"]` the instances
+whose output or record they changed.
 
 ### `Engine.epochs_of`
 
@@ -261,18 +274,20 @@ copy leaves nothing at `path`.
 Engine.close(*, drain=True, timeout=None)
 ```
 
-Stop the epoch driver, and return whether it
+Stop the epoch driver and the evaluator, and return whether they
 stopped within `timeout` seconds; `None` waits as long as it takes.
 
-With `drain`, first applies every pending request; otherwise stops
-after the epoch being built, and pending requests wait for the next
-open. A request submitted concurrently is either admitted before
+With `drain`, first applies every pending request and brings the
+derived values up to it; otherwise stops after the epoch being
+published, gives up the evaluator's pass in progress, and pending
+requests wait for the next open, where the pass is computed
+again. A request submitted concurrently is either admitted before
 the close, and so drained, or raises `Closed`.
 
 A close that returns `False` leaves the engine stopping: requests
 raise `Closed`, `status` reports the drain's progress, and calling
 `close` again waits on the same stop. `close(drain=False)` then
-gives up the drain after the epoch being built. Once the engine has
+gives up the drain after the epoch being published. Once the engine has
 stopped, `close` returns `True` and every other call raises
 `Closed`; snapshots taken before stay readable. A drain that stopped
 at a fault raises `Fault`.
@@ -320,6 +335,16 @@ Snapshot.epoch
 ```
 
 The epoch every read on the snapshot is as of.
+
+### `Snapshot.evaluated`
+
+```python
+Snapshot.evaluated
+```
+
+The cursor `G` at the snapshot: the epoch whose source readings its
+derived values reflect. A derived stream whose `describe` has no
+`behind` holds its function applied to the sources as of this epoch.
 
 ### `Snapshot.catalog`
 

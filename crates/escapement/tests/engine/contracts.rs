@@ -546,7 +546,8 @@ fn epoch_and_version_reads_accept_any_limit() {
     let engine = manual();
     write(&engine, "write", vec![put("a", 1, 1.0)]);
     engine.step().unwrap();
-    assert_eq!(engine.epochs(0, usize::MAX).unwrap().len(), 1);
+    // The write's source epoch, and the pass that moves the cursor past it.
+    assert_eq!(engine.epochs(0, usize::MAX).unwrap().len(), 2);
     let batches = engine
         .snapshot()
         .versions(Some(&["a"]), Range::ALL, Some(0))
@@ -639,7 +640,8 @@ fn preview_counts_the_groups_and_rows_the_activation_evaluates() {
     let preview = engine.preview(&proposed).unwrap();
     activate(&engine, "rebuild", proposed);
     engine.step().unwrap();
-    let history = engine.epochs(1, 1).unwrap();
+    // The last epoch is the pass over the step's source epoch.
+    let history = engine.epochs(engine.status().published - 1, 1).unwrap();
     let report = history[0]
         .note
         .as_ref()
@@ -676,7 +678,8 @@ fn operators_whose_inputs_did_not_change_report_no_groups() {
     engine.step().unwrap();
     write(&engine, "correct", vec![put("src", 1, 30.0)]);
     engine.step().unwrap();
-    let history = engine.epochs(1, 1).unwrap();
+    // The last epoch is the pass over the step's source epoch.
+    let history = engine.epochs(engine.status().published - 1, 1).unwrap();
     let report = history[0]
         .note
         .as_ref()

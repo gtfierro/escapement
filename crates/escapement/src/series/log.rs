@@ -204,9 +204,10 @@ pub struct EpochRecord {
     pub requests: Option<(Sequence, Sequence)>,
     /// Whether it activated a plan.
     pub activated: bool,
-    /// The cursor `G` as of the epoch: the epoch whose sources the derived
-    /// values reflect. Today's engine evaluates inside every epoch, so it
-    /// is the epoch itself for every epoch the engine publishes.
+    /// The cursor `G` as of the epoch: the source epoch whose sources the
+    /// derived values reflect. A source epoch keeps the cursor it found; a
+    /// live pass's epoch moves it to the source epoch it evaluated
+    /// through.
     pub evaluated: Epoch,
     /// What its publisher noted, if anything.
     pub note: Option<EpochNote>,

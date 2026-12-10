@@ -199,9 +199,26 @@ impl Run {
         let snapshot = self.engine.snapshot();
         let epoch = snapshot.epoch();
         let names = all_names(&*store);
+        // A derived stream the plan does not output reads as empty.
+        let plan = store.plan(epoch).unwrap();
+        let outputs: BTreeSet<&str> = plan.outputs().map(|(s, _, _)| s).collect();
+        let sources: BTreeSet<String> = store
+            .streams()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.kind == StreamKind::Source)
+            .map(|s| s.name)
+            .collect();
         let data = names
             .iter()
-            .map(|n| (n.clone(), crate::support::repair::stored(&*store, epoch, n)))
+            .map(|n| {
+                let readable = sources.contains(n) || outputs.contains(n.as_str());
+                let series = match readable {
+                    true => crate::support::repair::stored(&*store, epoch, n),
+                    false => Series::new(),
+                };
+                (n.clone(), series)
+            })
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut batches = snapshot
@@ -769,8 +786,24 @@ fn feed_integrates(backend: &dyn Fn() -> Backend, cases: u32) {
                     true
                 )?
             );
+            // The feed holds the history of the streams readable where it
+            // was pulled: a derived stream no plan outputs then is not in it
+            // (docs/evaluator-design.md, the read rule), and its readings
+            // at earlier epochs are the leader's alone.
+            let pulled: BTreeSet<String> = leader
+                .describe(None)
+                .map_err(fail)?
+                .into_iter()
+                .filter(|d| d.kind == StreamKind::Source || d.instance.is_some())
+                .map(|d| d.stream)
+                .collect();
             for p in &run.published {
-                let names: Vec<String> = p.data.keys().cloned().collect();
+                let names: Vec<String> = p
+                    .data
+                    .keys()
+                    .filter(|n| pulled.contains(*n))
+                    .cloned()
+                    .collect();
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 let read = |s: Snapshot| {
                     s.read(&Read {

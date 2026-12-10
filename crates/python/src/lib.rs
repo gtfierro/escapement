@@ -396,12 +396,13 @@ impl NativeEngine {
             .map_err(error)
     }
 
-    #[pyo3(signature = (epoch=None, *, after=None, timeout=30.0))]
+    #[pyo3(signature = (epoch=None, *, after=None, derived=true, timeout=30.0))]
     fn snapshot(
         &self,
         py: Python<'_>,
         epoch: Option<u64>,
         after: Option<Receipt>,
+        derived: bool,
         timeout: f64,
     ) -> PyResult<Snapshot> {
         let inner = self.engine()?;
@@ -411,7 +412,8 @@ impl NativeEngine {
                 "snapshot takes either epoch or after".into(),
             )),
             (Some(epoch), None) => inner.snapshot_at(epoch),
-            (None, Some(receipt)) => inner.snapshot_after(receipt.into(), timeout),
+            (None, Some(receipt)) if derived => inner.snapshot_after(receipt.into(), timeout),
+            (None, Some(receipt)) => inner.snapshot_applied(receipt.into(), timeout),
             (None, None) => Ok(inner.snapshot()),
         })
         .map(|inner| Snapshot { inner })
@@ -475,9 +477,11 @@ impl NativeEngine {
         result.set_item("retention", status.retention)?;
         result.set_item("accepted", status.accepted)?;
         result.set_item("applied", status.applied)?;
+        result.set_item("evaluated", status.evaluated)?;
         result.set_item("pending", status.pending())?;
         result.set_item("admissions", status.admissions)?;
         result.set_item("fault", status.fault)?;
+        result.set_item("evaluator_fault", status.evaluator_fault)?;
         result.set_item("prune_fault", status.prune_fault)?;
         let building = match status.building {
             Some(b) => {
@@ -520,6 +524,7 @@ impl NativeEngine {
             row.set_item("epoch", epoch.epoch)?;
             row.set_item("requests", epoch.requests)?;
             row.set_item("activated", epoch.activated)?;
+            row.set_item("evaluated", epoch.evaluated)?;
             let (committed, report) = match epoch.note {
                 Some(note) => (
                     Some(note.committed),
@@ -605,6 +610,14 @@ impl Snapshot {
     #[getter]
     fn applied(&self) -> u64 {
         self.inner.applied()
+    }
+
+    /// The cursor `G` at the snapshot: the epoch whose source readings its
+    /// derived values reflect. A derived stream whose `describe` has no
+    /// `behind` holds its function applied to the sources as of this epoch.
+    #[getter]
+    fn evaluated(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.inner.evaluated()).map_err(error)
     }
 
     /// The SHA-256 digest of the application catalog published at this epoch, if any.

@@ -194,6 +194,21 @@ pub trait Store: Send + Sync {
     /// The id of each named stream, or `None` for a name not in the store.
     fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>>;
 
+    /// The id and kind of each named stream, or `None` for a name not in
+    /// the store. By default from [`Store::streams`]; a store that keeps its
+    /// streams in memory answers from them.
+    fn stream_kinds(&self, names: &[&str]) -> Result<Vec<Option<(StreamId, StreamKind)>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all: BTreeMap<String, (StreamId, StreamKind)> = self
+            .streams()?
+            .into_iter()
+            .map(|s| (s.name, (s.id, s.kind)))
+            .collect();
+        Ok(names.iter().map(|n| all.get(*n).copied()).collect())
+    }
+
     /// The readings of each stream in its intervals matching `values`, as of
     /// `epoch`, ordered by `(stream, time)`. A reading several requests cover
     /// appears once.

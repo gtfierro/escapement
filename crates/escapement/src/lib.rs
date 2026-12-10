@@ -6,15 +6,20 @@
 //!   it fail later and appends it to the log. A [`Receipt`] means it is
 //!   durable and will be applied. Concurrent callers share admission
 //!   transactions.
-//! - **The epoch driver**, one thread, takes pending requests in order,
-//!   has `repair` build the epoch, and publishes it with the requests it
-//!   applies and its record, in one transaction.
+//! - **The epoch driver**, one thread, takes pending requests in order
+//!   and publishes their source epoch with the requests it applies, in one
+//!   transaction. It evaluates nothing.
+//! - **The evaluator**, one thread, brings the derived streams up to the
+//!   source epochs in live passes, and commits each as an epoch of its own
+//!   that moves the cursor `G` ([`Status::evaluated`]). Epochs publish one
+//!   at a time: a pass commits under the lock the driver publishes under.
 //! - **Snapshots** are epoch numbers. A reader takes one and reads as of
-//!   it, so readers never wait for an epoch.
+//!   it, so readers never wait for an epoch. [`Engine::snapshot_after`]
+//!   waits for the derived values to reflect a request.
 //! - **Retention**, with `history_epochs` set, follows publication: each
-//!   time the driver publishes an epoch it prunes the history older than
-//!   the last `history_epochs` epochs, short of any epoch a snapshot or a
-//!   stale instance still needs.
+//!   time an epoch publishes, the history older than the last
+//!   `history_epochs` epochs is pruned, short of any epoch a snapshot, a
+//!   stale instance or the cursor still needs.
 //! - **Closing** first closes admission, so a request is either admitted
 //!   before the close (and drained by it, if it drains) or refused with
 //!   [`Error::Closed`]. It then waits, up to an optional timeout, for the
@@ -34,6 +39,7 @@ pub mod store;
 mod admission;
 mod driver;
 mod error;
+mod evaluator;
 mod leases;
 mod query;
 
@@ -70,7 +76,7 @@ pub const MAX_GROUP_ROWS: usize = 100_000;
 /// How the engine runs.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// How `repair` builds epochs.
+    /// How the evaluator runs its passes.
     pub repair: crate::repair::Settings,
     /// The most requests one epoch applies.
     pub epoch_requests: usize,
@@ -88,8 +94,8 @@ pub struct Settings {
     /// Identities are kept for at least this many of the most recent
     /// requests. An older identity is accepted again as a new request.
     pub identities: u64,
-    /// After a fault, the driver tries the epoch again after a pause that
-    /// doubles up to this.
+    /// After a fault, the driver tries the epoch again, and the evaluator
+    /// its pass, after a pause that doubles up to this.
     pub fault_backoff: Duration,
     /// The most rows in one batch a read returns.
     pub batch_rows: usize,
@@ -99,7 +105,8 @@ pub struct Settings {
     /// `None` keeps every epoch until [`Engine::prune`] is called. At
     /// least 1.
     pub history_epochs: Option<u64>,
-    /// No threads: the caller drives epochs with [`Engine::step`].
+    /// No threads: the caller drives epochs and passes with
+    /// [`Engine::step`] and [`Engine::evaluate`].
     pub manual: bool,
 }
 
@@ -126,7 +133,7 @@ impl Default for Settings {
 /// What runs functions.
 #[derive(Clone)]
 pub struct Executors {
-    /// Runs epochs.
+    /// Runs the evaluator's passes.
     pub epochs: Arc<dyn Executor>,
     /// Whether the executors load the modules plans name from the store,
     /// so that an activation must bring the bytes the store lacks.
@@ -193,15 +200,16 @@ pub(crate) fn backfilling(records: &crate::series::Records) -> Option<Backfillin
     })
 }
 
-/// Progress of the epoch currently being built or published.
+/// Progress of the evaluator's pass in progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Building {
-    /// The epoch number being built (`published + 1`).
+    /// The epoch the pass will commit as, unless others publish first: the
+    /// epoch after the one published when it began.
     pub epoch: Epoch,
     /// `"building"` while evaluating instances, `"publishing"` while
-    /// committing the epoch to storage.
+    /// committing the pass to storage.
     pub phase: String,
-    /// Instances in the epoch's plan.
+    /// The instances the pass has found to visit so far.
     pub instances_total: u64,
     /// Instances finished so far.
     pub instances_done: u64,
@@ -211,7 +219,7 @@ pub struct Building {
     pub output_rows: u64,
 }
 
-/// Live atomic state for an in-flight epoch build, held in [`State`] and
+/// Live atomic state for the pass in progress, held in [`State`] and
 /// snapshotted lock-free from [`Engine::status`].
 #[derive(Debug)]
 pub(crate) struct ActiveBuild {
@@ -250,15 +258,20 @@ pub struct Status {
     pub accepted: Sequence,
     /// The last request a published epoch applied.
     pub applied: Sequence,
+    /// The cursor `G`: the source epoch the derived values reflect. Every
+    /// instance with no record is current at it.
+    pub evaluated: Epoch,
     /// The admission transactions committed since the engine opened.
     /// Concurrent callers share them.
     pub admissions: u64,
     /// Why the driver is paused, if it is: the last epoch's fault.
     pub fault: Option<String>,
+    /// Why the evaluator is paused, if it is: the last pass's fault.
+    pub evaluator_fault: Option<String>,
     /// Why the last prune `history_epochs` asked for failed, if it did. The
     /// retention point stays where it was, and the next epoch tries again.
     pub prune_fault: Option<String>,
-    /// The epoch currently being built or published, if any.
+    /// The evaluator's pass in progress, if any.
     pub building: Option<Building>,
     /// How many instances have a record with no error, when any do.
     pub backfilling: Option<Backfilling>,
@@ -295,6 +308,17 @@ impl Snapshot {
         self.applied
     }
 
+    /// The cursor `G` as of the snapshot's epoch: the source epoch its
+    /// derived values reflect. A derived stream whose instance has no
+    /// record holds its function applied to the sources as of this epoch.
+    pub fn evaluated(&self) -> Result<Epoch> {
+        if self.epoch == 0 {
+            return Ok(0);
+        }
+        let record = self.store.epochs(self.epoch - 1, 1)?.pop();
+        Ok(record.map_or(0, |r| r.evaluated))
+    }
+
     /// The plan active at the snapshot's epoch.
     pub fn plan(&self) -> Result<Plan> {
         Ok(self.store.plan(self.epoch)?)
@@ -329,8 +353,11 @@ pub(crate) struct Shared {
     /// Notified when an epoch publishes, a request is appended, or the
     /// engine closes.
     pub changed: Condvar,
-    /// Held while an epoch is built.
+    /// Held while an epoch publishes: the driver's whole step, and a pass's
+    /// commit.
     pub stepping: Mutex<()>,
+    /// Held while a pass runs; the plan comparisons passes keep.
+    pub comparisons: Mutex<crate::repair::Comparisons>,
     leases: Arc<Mutex<Leases>>,
 }
 
@@ -349,8 +376,13 @@ pub(crate) struct State {
     pub closed: bool,
     /// Catalog revision from the last successful publication.
     pub catalog: Option<String>,
-    /// Live progress handle for the epoch currently being built, if any.
+    /// Live progress handle for the pass in progress, if any.
     pub active_build: Option<ActiveBuild>,
+    /// The last source epoch the driver published: the evaluator has a
+    /// pass to run while it is after the cursor.
+    pub last_source: Epoch,
+    /// The driver's thread is running.
+    pub driving: bool,
 }
 
 impl Shared {
@@ -387,16 +419,17 @@ impl Shared {
     }
 
     /// Deletes the versions that ended at or before `before`, or at or
-    /// before an earlier epoch the engine still needs: the epoch a
-    /// maintenance record reflects, or an epoch a reader has leased. Returns
-    /// the retention point once committed.
+    /// before an earlier epoch the engine still needs: the cursor `G`, whose
+    /// changes since the next pass reads, the epoch a maintenance record
+    /// reflects, or an epoch a reader has leased. Returns the retention
+    /// point once committed.
     pub(crate) fn prune(&self, before: Epoch) -> Result<Epoch> {
         let store = &*self.store;
         // Hold state and the lease registry through the commit so no
         // reader can pin earlier history once chosen for pruning.
         let mut state = self.state();
         let status = &mut state.status;
-        let mut point = before.min(status.published);
+        let mut point = before.min(status.published).min(status.evaluated);
         for record in store.maintenance(status.published)?.values() {
             point = point.min(record.reflects);
         }
@@ -411,8 +444,9 @@ impl Shared {
     }
 
     /// Prunes to keep the last `history_epochs` published epochs, if that is
-    /// set. The driver calls it after each publication and [`Engine::open`]
-    /// once, so retention follows the epochs without a thread of its own. A
+    /// set. The driver and the evaluator call it after each publication and
+    /// [`Engine::open`] once, so retention follows the epochs without a
+    /// thread of its own. A
     /// failure is reported in [`Status::prune_fault`] and leaves retention
     /// where it was: keeping history longer is always safe, and the next
     /// epoch tries again.
@@ -488,8 +522,9 @@ impl Engine {
         Self::open(store, executors, settings)
     }
 
-    /// Opens the engine on `store`, and starts the driver unless
-    /// `settings.manual`.
+    /// Opens the engine on `store`, and starts the driver and the evaluator
+    /// unless `settings.manual`. The evaluator starts from the stored
+    /// cursor: a pass a crash interrupted is run again.
     pub fn open(store: Arc<dyn Store>, executors: Executors, settings: Settings) -> Result<Self> {
         if settings.epoch_requests == 0 || settings.admission_requests == 0 {
             return Err(Error::Refused(
@@ -502,6 +537,8 @@ impl Engine {
             ));
         }
         let published = store.published()?;
+        let evaluated = store.evaluated()?;
+        let last_source = crate::repair::Pass::next(&*store)?.map_or(evaluated, |p| p.through);
         let state = State {
             catalog: catalog_revision(&*store, published)?,
             status: Status {
@@ -509,9 +546,12 @@ impl Engine {
                 retention: store.retention()?,
                 accepted: store.accepted()?,
                 applied: store.applied()?,
+                evaluated,
                 backfilling: backfilling(&store.maintenance(published)?),
                 ..Status::default()
             },
+            last_source,
+            driving: !settings.manual,
             ..State::default()
         };
         let admission = admission::Admission::open(&*store)?;
@@ -523,6 +563,7 @@ impl Engine {
             state: Mutex::new(state),
             changed: Condvar::new(),
             stepping: Mutex::new(()),
+            comparisons: Mutex::default(),
             leases: Arc::default(),
         });
         // A store opened with less history kept than it holds is pruned at
@@ -536,7 +577,10 @@ impl Engine {
             let threads = engine.threads.get_mut().expect("new engine");
             /// A thread's entry point.
             type Run = fn(&Shared);
-            let runs: [(&str, Run); 1] = [("escapement-epochs", driver::run)];
+            let runs: [(&str, Run); 2] = [
+                ("escapement-epochs", driver::run),
+                ("escapement-evaluator", evaluator::run),
+            ];
             for (name, run) in runs {
                 // Counted before it starts, so a close that follows at once
                 // waits for it.
@@ -653,18 +697,78 @@ impl Engine {
         Ok(self.snapshot_of(epoch, applied, lease))
     }
 
-    /// The first epoch that applies `receipt`'s request, waiting up to
-    /// `timeout` for it, pinned against pruning until dropped.
+    /// The first epoch whose derived values reflect `receipt`'s request,
+    /// waiting up to `timeout` for it, pinned against pruning until
+    /// dropped: the evaluator's epoch that moved the cursor `G` to the epoch
+    /// that applied the request, or past it. Every instance with no record
+    /// reflects the request there. [`Engine::snapshot_applied`] gives the
+    /// applying epoch instead, without waiting for the evaluator.
     pub fn snapshot_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
+        let applying = self.applying(receipt, deadline)?;
+        let (state, _) = self.shared.wait_until(Some(deadline), |s| {
+            s.status.evaluated >= applying || s.closed || s.closing == Some(false)
+        });
+        if state.status.evaluated < applying {
+            if state.closed || state.closing == Some(false) {
+                return Err(Error::Closed);
+            }
+            return Err(Error::Timeout);
+        }
+        // Hold the current retention floor across the epoch lookup so pruning
+        // cannot overtake the epoch we are about to pin.
+        let hold = Leases::pin(&self.shared.leases, state.status.retention);
+        let published = state.status.published;
+        drop(state);
+        // The cursor only moves forward, so the epochs from the applying one
+        // on reach it at the pass that committed it.
+        let mut after = applying - 1;
+        let epoch = 'found: loop {
+            let records = self.shared.store.epochs(after, 64)?;
+            for r in &records {
+                if r.evaluated >= applying {
+                    break 'found r.epoch;
+                }
+            }
+            match records.last() {
+                Some(r) if r.epoch < published => after = r.epoch,
+                _ => break published,
+            }
+        };
+        let snapshot = self.snapshot_at(epoch)?;
+        drop(hold);
+        Ok(snapshot)
+    }
+
+    /// The first epoch that applies `receipt`'s request, waiting up to
+    /// `timeout` for it, pinned against pruning until dropped. Its source
+    /// streams hold the request; its derived streams may not reflect it yet.
+    pub fn snapshot_applied(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
+        let state = self.shared.state();
+        // Hold the current retention floor across the epoch lookup so pruning
+        // cannot overtake the epoch we are about to pin.
+        let hold = Leases::pin(&self.shared.leases, state.status.retention);
+        drop(state);
+        let epoch = self.applying(receipt, deadline)?;
+        let snapshot = self.snapshot_at(epoch)?;
+        drop(hold);
+        Ok(snapshot)
+    }
+
+    /// The epoch that applied `receipt`'s request, once one has, waiting
+    /// until `deadline`.
+    fn applying(&self, receipt: Receipt, deadline: Instant) -> Result<Epoch> {
         let seq = receipt.sequence;
         if seq == 0 || seq > self.shared.state().status.accepted {
             return Err(Error::NotFound(format!(
                 "request {seq} has not been accepted"
             )));
         }
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
         let (state, _) = self.shared.wait_until(Some(deadline), |s| {
             s.status.applied >= seq || s.closed || s.closing == Some(false)
         });
@@ -674,15 +778,13 @@ impl Engine {
             }
             return Err(Error::Timeout);
         }
-        // Hold the current retention floor across the epoch lookup so pruning
-        // cannot overtake the epoch we are about to pin.
+        // Hold the retention floor across the lookup, as above.
         let hold = Leases::pin(&self.shared.leases, state.status.retention);
         drop(state);
-        let epoch = self.shared.store.epochs_of(&[receipt.sequence])?[0]
-            .ok_or_else(|| Error::Fault(format!("request {} has no epoch", receipt.sequence)))?;
-        let snapshot = self.snapshot_at(epoch)?;
+        let epoch = self.shared.store.epochs_of(&[seq])?[0]
+            .ok_or_else(|| Error::Fault(format!("request {seq} has no epoch")))?;
         drop(hold);
-        Ok(snapshot)
+        Ok(epoch)
     }
 
     fn snapshot_of(&self, epoch: Epoch, applied: Sequence, lease: Arc<Lease>) -> Snapshot {
@@ -749,12 +851,37 @@ impl Engine {
         Ok(self.shared.store.backup(path)?)
     }
 
-    /// Builds and publishes one epoch from the pending requests, on the
-    /// caller's thread: the epoch published, or `None` with nothing
-    /// pending. For an engine opened with `manual`.
+    /// Publishes one source epoch from the pending requests, then runs
+    /// live passes until the cursor reaches the last source epoch, on the
+    /// caller's thread: the last epoch either published, or `None` when
+    /// nothing was pending and no pass was due. For an engine opened with
+    /// `manual`. A pass's fault is returned once the source epoch has
+    /// published.
     pub fn step(&self) -> Result<Option<Epoch>> {
         self.manual()?;
-        driver::step(&self.shared)
+        let epoch = driver::step(&self.shared)?;
+        Ok(self.catch_up()?.or(epoch))
+    }
+
+    /// Runs and commits one live pass on the caller's thread: the epoch it
+    /// published, or `None` when no source epoch follows the cursor. For an
+    /// engine opened with `manual`.
+    pub fn evaluate(&self) -> Result<Option<Epoch>> {
+        self.manual()?;
+        evaluator::pass(&self.shared)
+    }
+
+    /// Runs live passes until the cursor reaches the last source epoch:
+    /// the last epoch a pass committed, if one did.
+    fn catch_up(&self) -> Result<Option<Epoch>> {
+        let mut last = None;
+        while evaluator::due(&self.shared.state()) {
+            match evaluator::pass(&self.shared)? {
+                Some(epoch) => last = Some(epoch),
+                None => break,
+            }
+        }
+        Ok(last)
     }
 
     fn manual(&self) -> Result<()> {
@@ -771,10 +898,12 @@ impl Engine {
     }
 
     /// Stops the engine and lets go of it: with `drain`, once every
-    /// pending request is applied, and otherwise after the epoch being
-    /// built. Requests not applied stay pending. Waits as long as stopping
-    /// takes, so the store is free once it returns, unless a snapshot still
-    /// holds it.
+    /// pending request is applied and the derived values reflect it, and
+    /// otherwise after the epoch being published, giving up the
+    /// evaluator's pass in progress, which the next open computes again.
+    /// Requests not applied stay pending. Waits as long as stopping takes,
+    /// so the store is free once it returns, unless a snapshot still holds
+    /// it.
     pub fn close(self, drain: bool) -> Result<()> {
         self.shutdown(drain, None).map(drop)
     }
@@ -792,7 +921,7 @@ impl Engine {
     /// as long as it takes. A close that runs out of time leaves the
     /// threads stopping, which a later close waits on again. A later close
     /// without `drain` turns a drain into a stop after the epoch being
-    /// built. Once closed, a close returns `Ok(true)` at once. A drain that
+    /// published. Once closed, a close returns `Ok(true)` at once. A drain that
     /// stopped at a fault returns it as [`Error::Fault`].
     pub fn shutdown(&self, drain: bool, timeout: Option<Duration>) -> Result<bool> {
         let deadline = timeout
@@ -822,13 +951,18 @@ impl Engine {
                     Ok(None) | Err(_) => break,
                 }
             }
+            // Then the passes that bring the derived values up to every
+            // applied request; a fault ends them too.
+            if self.shared.state().closing == Some(true) {
+                let _ = self.catch_up();
+            }
         }
         let (mut state, stopped) = self.shared.wait_until(deadline, |s| s.workers == 0);
         if !stopped {
             return Ok(false);
         }
         state.closed = true;
-        let fault = state.status.fault.clone();
+        let fault = (state.status.fault.clone()).or(state.status.evaluator_fault.clone());
         let drained = state.closing == Some(true);
         drop(state);
         self.shared.changed.notify_all();

@@ -21,7 +21,9 @@ use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Executor, Pool, Run};
 use escapement::geometry::{Interval, IntervalSet, Window};
 use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
-use escapement::repair::{Built, Epoch, Settings, Timings, build_timed, publish};
+use escapement::repair::{
+    Epoch, Pass, Report, Settings, Timings, commit, live_timed, publish_sources,
+};
 use escapement::series::view;
 use escapement::series::{Changes, Op, Publication, Store, StreamId, StreamInfo};
 #[allow(dead_code)]
@@ -185,8 +187,8 @@ struct Figures {
 }
 
 impl Figures {
-    fn of(built: &Built, timings: Timings, time: Duration) -> Self {
-        let r = built.report.instances.values();
+    fn of(report: &Report, timings: Timings, time: Duration) -> Self {
+        let r = report.instances.values();
         Self {
             time,
             timings,
@@ -220,7 +222,8 @@ impl Bench {
         self.notes.push(note);
     }
 
-    /// Builds and publishes an epoch of `ops`, activating `plan`.
+    /// Publishes a source epoch of `ops`, activating `plan`, and the live
+    /// pass over it: what a write costs until its derived values publish.
     fn epoch(
         &mut self,
         executor: &dyn Executor,
@@ -235,12 +238,14 @@ impl Bench {
         if let Some(plan) = plan {
             e = e.activating(plan);
         }
-        let (built, timings) = build_timed(&self.store, executor, settings, e)?;
-        publish(&self.store, &built, plan)?;
+        publish_sources(&self.store, &e)?;
+        let pass = Pass::next(&self.store)?.expect("a source epoch after the cursor");
+        let (mut evaluated, timings) = live_timed(&self.store, executor, settings, &pass)?;
+        commit(&self.store, &mut evaluated)?;
         if let Some(plan) = plan {
             self.plan = plan.clone();
         }
-        Ok(Figures::of(&built, timings, started.elapsed()))
+        Ok(Figures::of(&evaluated.report, timings, started.elapsed()))
     }
 
     /// The next live epoch's writes: two new minutes of every stream, or
@@ -601,12 +606,14 @@ fn run(shape: Shape, runs: usize, budgets: &[usize], python: bool) -> Result<Ben
             inner: &reference,
             calls: Default::default(),
         };
-        let mut changes = Changes::new(counting.published()?);
-        view::apply(&counting, &mut changes, &ops)?;
-        let built = escapement::repair::build(&counting, &calls, &settings, Epoch::new(changes))?;
+        let mut changes = Changes::new(bench.store.published()?);
+        view::apply(&bench.store, &mut changes, &ops)?;
+        publish_sources(&bench.store, &Epoch::new(changes))?;
+        let pass = Pass::next(&bench.store)?.expect("a source epoch after the cursor");
+        let mut evaluated = escapement::repair::live(&counting, &calls, &settings, &pass)?;
         let store_calls = counting.summary();
-        publish(&bench.store, &built, None)?;
-        let windows: usize = built
+        commit(&bench.store, &mut evaluated)?;
+        let windows: usize = evaluated
             .report
             .instances
             .values()

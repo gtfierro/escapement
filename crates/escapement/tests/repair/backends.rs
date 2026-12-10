@@ -13,7 +13,7 @@ use crate::support::repair::{
     steps, stored, without_work,
 };
 use escapement::plan::InstanceId;
-use escapement::repair::{Built, Settings};
+use escapement::repair::{Evaluated, Settings};
 use escapement::series::{Record, RecordError, Records, Store, Version};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -188,8 +188,8 @@ fn in_step(
     let check = |fixture: &dyn Tables,
                  plan: &escapement::plan::Plan,
                  n: u64,
-                 ours: Built,
-                 theirs: Built|
+                 ours: Evaluated,
+                 theirs: Evaluated|
      -> Result<(), TestCaseError> {
         prop_assert_eq!(without_work(ours), without_work(theirs), "epoch {}", n);
         prop_assert_eq!(fixture.versions(), all_versions(&memory), "epoch {}", n);

@@ -174,7 +174,12 @@ impl Store for Faulty {
         }
     }
     fn plan(&self, epoch: Epoch) -> Result<Plan> {
+        self.check("plan")?;
         self.inner.plan(epoch)
+    }
+    fn active(&self, epoch: Epoch) -> Result<Arc<escapement::plan::Active>> {
+        self.check("active")?;
+        self.inner.active(epoch)
     }
     fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory> {
         self.inner.plan_versions(through, after)

@@ -1,11 +1,25 @@
-//! One instance brought from its cut to the epoch being built: the dirty
+//! One instance brought from its cut to a pass's read point `H`: the dirty
 //! rule, its runs, and the comparison of their results with storage.
+//!
+//! An instance's cut is where its stored output stands: the cursor `G` and
+//! the plan then for one with no record, and its record's `reflects` and
+//! `definition` otherwise. The windows that may differ between the cut and
+//! `H` are dirty; they are read, sent to the executor, and what comes back
+//! replaces the stored output in the pass's overlay.
+//!
+//! A record splits the output at its frontier (`series::maintenance`).
+//! Windows before it are current at `G` and get the live work since `G`;
+//! a failed instance that is not due for a retry gets only that, and the
+//! windows from its frontier on wait. A failure moves the frontier back:
+//! to the first anchor of the run that failed when the function named its
+//! windows, keeping the windows before it, and otherwise to the first
+//! dirty anchor, keeping nothing.
 
 use crate::exec::{Context, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, WindowRef};
 use crate::geometry::{
     Anchors, Interval, IntervalSet, Reach, Role, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
 };
-use crate::plan::{Active, Class, Comparison, Dag, InstanceId, Plan, Reads, Template};
+use crate::plan::{Active, Class, Comparison, Dag, InstanceId, Reads, Template};
 use crate::repair::anchors;
 use crate::repair::prefetch::Wanted;
 use crate::repair::{
@@ -18,26 +32,31 @@ use crate::series::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What every instance's task in an epoch shares.
+/// What every instance's task in a pass shares.
 pub(crate) struct Shared<'a> {
+    /// Where every read goes: a `PassStore`, which answers reads at `base`
+    /// with sources there and derived streams at the published epoch.
     pub store: &'a dyn Store,
     pub executor: &'a dyn Executor,
     pub settings: &'a Settings,
-    /// The published epoch the epoch is built on.
+    /// The read point `H`: the epoch the pass reads at and its overlay is
+    /// on top of.
     pub base: Number,
+    /// The cursor `G`: the cut of every instance with no record.
+    pub cursor: Number,
+    /// The plan at the cursor.
     pub base_plan: &'a Active,
-    /// The plan of the epoch being built.
+    /// The plan at the read point.
     pub plan: &'a Active,
-    /// Every stream the plan outputs.
-    pub outputs: &'a BTreeSet<&'a str>,
     pub dag: &'a Dag,
-    /// The records at the base.
+    /// The records, as the last pass and activations left them.
     pub records: &'a Records,
     pub retry: &'a BTreeSet<InstanceId>,
-    /// Every stream's id, by name, with the streams the epoch adds.
+    /// Every stream's id, by name.
     pub ids: &'a BTreeMap<String, StreamId>,
-    /// How the plan built differs from each of `plans`.
-    pub comparisons: &'a BTreeMap<Number, Comparison>,
+    /// How the plan at the read point differs from the plan at each cut,
+    /// by the cut's epoch.
+    pub comparisons: &'a BTreeMap<Number, std::sync::Arc<Comparison>>,
     /// Where the time goes.
     pub clock: &'a Clock,
     /// Optional live progress counters updated as instances finish.
@@ -84,31 +103,15 @@ impl<'a> Shared<'a> {
             .expect("a validated plan builds a context")
     }
 
-    /// The streams `id` owns in the epoch.
+    /// The streams `id` owns: its outputs. A stream it output under an
+    /// earlier definition and no instance outputs now is left as it is:
+    /// no read finds it (section 6 of the design).
     pub fn owned(&self, id: &InstanceId) -> Result<BTreeSet<StreamId>> {
         let mut owned = BTreeSet::new();
         for stream in self.plan.instances[id].outputs.values() {
             owned.insert(self.id_of(stream)?);
         }
-        for stream in self.orphaned(id, self.base_plan) {
-            owned.insert(self.id_of(stream)?);
-        }
         Ok(owned)
-    }
-
-    /// The streams `id` output in `then` that no instance outputs now.
-    fn orphaned<'p>(
-        &'p self,
-        id: &InstanceId,
-        then: &'p Plan,
-    ) -> impl Iterator<Item = &'p str> + 'p {
-        let outputs = self.outputs;
-        then.instances
-            .get(id)
-            .into_iter()
-            .flat_map(|i| i.outputs.values())
-            .map(String::as_str)
-            .filter(move |s| !outputs.contains(s))
     }
 
     /// The streams `id`'s task reads or writes.
@@ -120,21 +123,35 @@ impl<'a> Shared<'a> {
         Ok(streams)
     }
 
-    /// The cut: the record's `(reflects, Some(definition))`, or `(base, None)`
-    /// so that `base_plan.digest(id)` is only computed if a record is actually
-    /// written for `id`.
+    /// The definition a record of `id` that was `old` names once its
+    /// frontier is `frontier`. Windows behind a frontier that moves back
+    /// were built under the plan at the cursor; if that is not the
+    /// definition `old` names, one definition no longer describes the
+    /// stale side, and the record names none (`""`), which claims nothing
+    /// and is evaluated whole when due.
+    fn given_up(&self, id: &InstanceId, old: &Record, frontier: Time) -> String {
+        let built = self.base_plan.digest(id).unwrap_or_default();
+        match frontier < old.frontier && old.definition != built {
+            true => String::new(),
+            false => old.definition.clone(),
+        }
+    }
+
+    /// The cut: the record's `(reflects, Some(definition))`, or
+    /// `(cursor, None)` so that `base_plan.digest(id)` is only computed if
+    /// a record is actually written for `id`.
     fn cut(&self, id: &InstanceId) -> (Number, Option<String>) {
         match self.records.get(id) {
             Some(r) => (r.reflects, Some(r.definition.clone())),
-            None => (self.base, None),
+            None => (self.cursor, None),
         }
     }
 }
 
-/// `id`'s turn in the epoch, as far as its reads: `held` when a synchronous
-/// instance it reads has a record, `changes` the epoch so far on the
-/// streams it touches. Every read the turn makes goes to `store`, which
-/// must answer as the epoch's store would.
+/// `id`'s turn in the pass, as far as its reads: `held` when an instance
+/// it reads has a record, `changes` the pass so far on the streams it
+/// touches. Every read the turn makes goes to `store`, which must answer
+/// as the pass's store would.
 ///
 /// The turn is over unless the instance has dirty windows to bring
 /// ([`Begun::Dirty`]), which the scheduler reads for together with the
@@ -151,38 +168,76 @@ pub(crate) fn begin<'a>(
     let (reflects, definition) = shared.cut(id);
     let unchanged = |status| Visited::unchanged(record.cloned(), status);
     if held {
-        let record = record.cloned().unwrap_or_else(|| Record {
-            definition: definition
-                .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default().to_owned()),
-            reflects,
-            frontier: UNBOUNDED_START,
-            error: None,
-        });
+        // Nothing is built while an input is behind: the frontier goes
+        // back to the start, and a failure stays recorded.
+        let record = match record {
+            Some(r) => Record {
+                definition: shared.given_up(id, r, UNBOUNDED_START),
+                frontier: UNBOUNDED_START,
+                ..r.clone()
+            },
+            None => Record {
+                definition: definition
+                    .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default().to_owned()),
+                reflects,
+                frontier: UNBOUNDED_START,
+                error: None,
+            },
+        };
         return Ok(Begun::Done(Visited {
             record: Some(record),
             ..unchanged(Status::Held)
         }));
     }
-    // The common case, decided without building the instance's work: no
-    // record, a definition and bindings the epoch leaves alone, and no
-    // change so far on any stream it touches. The dirty rule would read
-    // nothing and find no window, so the instance is current.
-    if record.is_none()
-        && changes.is_empty()
-        && shared.comparisons[&shared.base].instances.get(id) == Some(&Class::Unchanged)
-    {
-        return Ok(Begun::Done(Visited::unchanged(None, Status::Current)));
-    }
-    let work = Work::new(shared, id, template, changes, reflects, definition)?.reading(store);
+    // No shortcut for an instance with no record: its source changes are
+    // in the store at the read point, not in `changes`, and the dirty rule
+    // finds them in memory (`PassStore::changed`) without a query.
+    let mut work = Work::new(shared, id, template, changes, reflects, definition)?.reading(store);
     if let Some(Record {
         error: Some(RecordError::Failed { windows, .. }),
+        frontier,
         ..
     }) = record
-        && !work.due(windows, shared.base)?
+        && !work.due(windows, shared.cursor)?
     {
-        return Ok(Begun::Done(unchanged(Status::Kept)));
+        // Not due: the windows before the frontier are current at the
+        // cursor and get the live work since it; the rest wait. Not being
+        // due means the plan left the instance alone since the cursor, so
+        // the dirty rule from there is never the whole instance. An
+        // instance that reads its own output has nothing built (below).
+        let before: IntervalSet = Interval::new(UNBOUNDED_START, *frontier).into();
+        let dirty = match work.dirty(shared.cursor)? {
+            Some(d) => d.intersect(&before),
+            None => before,
+        };
+        if dirty.is_empty() || !work.own.is_empty() {
+            return Ok(Begun::Done(unchanged(Status::Kept)));
+        }
+        work.limit = Some(*frontier);
+        work.report.status = Status::Kept;
+        return Ok(Begun::Dirty(Dirty {
+            work,
+            whole: false,
+            dirty,
+        }));
     }
-    let dirty = work.dirty(work.reflects)?;
+    // The stale side from the record's cut, whole unless the record names
+    // the current definition; the built side, before the frontier, from
+    // the cursor, under the plan then.
+    let mut dirty = match record {
+        Some(r) if Some(r.definition.as_str()) != shared.plan.digest(id) => None,
+        _ => work.dirty(work.reflects)?,
+    };
+    if let Some(r) = record
+        && r.frontier > UNBOUNDED_START
+    {
+        let before: IntervalSet = Interval::new(UNBOUNDED_START, r.frontier).into();
+        let built = match work.dirty(shared.cursor)? {
+            Some(d) => d.intersect(&before),
+            None => before,
+        };
+        dirty = dirty.map(|d| d.union(&built));
+    }
     let whole = dirty.is_none();
     let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
     if dirty.is_empty() {
@@ -289,7 +344,7 @@ impl<'a> Dirty<'a> {
         })
     }
 
-    /// Brings the instance from its cut to the epoch being built, or, when
+    /// Brings the instance from its cut to the read point, or, when
     /// its dirty windows fit in one run, as far as that run, for the
     /// scheduler to send in one message with others of its group.
     pub fn start(self) -> Result<Started<'a>> {
@@ -306,13 +361,15 @@ impl<'a> Dirty<'a> {
             let stopped = work.conclude(None)?;
             return Ok(Started::Done(work.finish(stopped, dirty)?));
         };
-        let (end, input) = work.take(&prepared.exists, start, &prepared.rows);
+        let (end, input) = work.take(&prepared.exists, start, &prepared.rows, usize::MAX);
+        work.first = prepared.exists[start];
         let windows = work.windows(&prepared.exists[start..end], &prepared.pending);
         if next(&prepared.exists, &prepared.pending, end).is_none() {
             let stored = work.stored(&windows)?;
             return Ok(Started::Run(Pending {
                 work,
                 prepared,
+                start,
                 end,
                 windows,
                 input,
@@ -329,7 +386,8 @@ impl<'a> Dirty<'a> {
         } = prepared;
         let step = work.evaluate(windows, &input)?;
         let mut raised = None;
-        let stopped = match work.absorb(&exists, end, step, &mut raised, &mut pending)? {
+        let run = (&exists[..], &rows, start, end);
+        let stopped = match work.absorb(run, step, &mut raised, &mut pending)? {
             Some(stop) => Err(stop),
             None => work.runs_from(&exists, &rows, end, &mut pending, raised)?,
         };
@@ -351,7 +409,8 @@ pub(crate) enum Started<'a> {
 pub(crate) struct Pending<'a> {
     work: Work<'a>,
     prepared: Prepared,
-    /// Where in `prepared.exists` the run's windows end.
+    /// Where in `prepared.exists` the run's windows start and end.
+    start: usize,
     end: usize,
     windows: Vec<WindowRef>,
     input: Vec<InputRow>,
@@ -397,6 +456,7 @@ impl<'a> Pending<'a> {
         let Self {
             mut work,
             prepared,
+            start,
             end,
             windows,
             input,
@@ -416,7 +476,8 @@ impl<'a> Pending<'a> {
             mut pending,
         } = prepared;
         let mut raised = None;
-        let stopped = match work.absorb(&exists, end, step, &mut raised, &mut pending)? {
+        let run = (&exists[..], &rows, start, end);
+        let stopped = match work.absorb(run, step, &mut raised, &mut pending)? {
             Some(stop) => Err(stop),
             None => work.runs_from(&exists, &rows, end, &mut pending, raised)?,
         };
@@ -479,6 +540,9 @@ pub(crate) struct Stop {
     windows: IntervalSet,
     /// Whether the function named the windows it failed on.
     named: bool,
+    /// For a function's failure, the first anchor of the run that failed:
+    /// the windows before it were evaluated and kept.
+    at: Option<Time>,
 }
 
 impl Stop {
@@ -498,7 +562,7 @@ impl Stop {
 
 pub(crate) struct Work<'a> {
     shared: &'a Shared<'a>,
-    /// Where it reads: the epoch's store, or a [`Prefetched`] over it that
+    /// Where it reads: the pass's store, or a [`Prefetched`] over it that
     /// holds what a group of instances read together.
     store: &'a dyn Store,
     id: &'a InstanceId,
@@ -506,8 +570,12 @@ pub(crate) struct Work<'a> {
     window: Window,
     bound: Vec<Bound>,
     outputs: BTreeMap<String, StreamId>,
-    orphaned: Vec<StreamId>,
     own: Vec<Own>,
+    /// For a failed instance not due for a retry, its frontier: nothing at
+    /// or after it is evaluated, retracted or carried to.
+    limit: Option<Time>,
+    /// The first anchor of the run being evaluated.
+    first: Time,
     changes: Changes,
     reflects: Number,
     /// The cut's definition digest when already known (from an existing
@@ -566,10 +634,6 @@ impl<'a> Work<'a> {
             .iter()
             .map(|(p, s)| Ok((p.clone(), shared.id_of(s)?)))
             .collect::<Result<_>>()?;
-        let orphaned = shared
-            .orphaned(id, shared.base_plan)
-            .map(|s| shared.id_of(s))
-            .collect::<Result<_>>()?;
         let mut own = Vec::new();
         for spec in template.roles.values() {
             if let Reads::OwnPorts(ports) = &spec.reads {
@@ -591,8 +655,9 @@ impl<'a> Work<'a> {
             window: template.window,
             bound,
             outputs,
-            orphaned,
             own,
+            limit: None,
+            first: UNBOUNDED_START,
             changes,
             reflects,
             definition,
@@ -1090,8 +1155,14 @@ impl<'a> Work<'a> {
 
     /// The windows from `exists[start]` that fit in one run, and the rows
     /// they read: windows are added until the rows would pass the budget,
-    /// and a run has at least one.
-    fn take(&self, exists: &[Time], start: usize, rows: &Rows) -> (usize, Vec<InputRow>) {
+    /// or `until` is reached, and a run has at least one.
+    fn take(
+        &self,
+        exists: &[Time],
+        start: usize,
+        rows: &Rows,
+        until: usize,
+    ) -> (usize, Vec<InputRow>) {
         let clock = self.shared.clock;
         clock.time(Part::Reads, || {
             let budget = self.shared.settings.row_budget;
@@ -1103,7 +1174,7 @@ impl<'a> Work<'a> {
             let mut latest: BTreeSet<(usize, Time)> = BTreeSet::new();
             let mut count = 0usize;
             let mut end = start;
-            while end < exists.len() {
+            while end < exists.len().min(until) {
                 let t = exists[end];
                 let mut new = 0usize;
                 let mut add_covers = Vec::new();
@@ -1213,6 +1284,7 @@ impl<'a> Work<'a> {
                     message: failure.message.clone(),
                     windows,
                     named: per_window,
+                    at: Some(self.first),
                 })))
             }
             None => Err(Error::Invalid(format!(
@@ -1228,44 +1300,88 @@ impl<'a> Work<'a> {
             message: format!("{} exceeds the {name} limit of {limit}", self.id),
             windows: IntervalSet::new(),
             named: false,
+            at: None,
         }
     }
 
     /// The instance's turn, from how its work stopped, if it did.
+    ///
+    /// A failure sets the frontier (section 7 of the design). One the
+    /// function named windows for keeps what the pass did before the body
+    /// of the run's first anchor, which becomes the frontier: the windows
+    /// evaluated before that run, and what was retracted there. From the
+    /// frontier on the stored output stays as it was. Any other failure
+    /// keeps nothing, and the frontier is the first dirty anchor. A failed
+    /// instance's live work below its frontier can only move the frontier
+    /// back, and adds its windows to those already failed.
     fn finish(mut self, stopped: Stopped<()>, dirty: IntervalSet) -> Result<Visited> {
+        let old = self.shared.records.get(self.id);
         match stopped {
             Ok(()) => {
                 let owned = self.shared.owned(self.id)?;
                 let changes = self.changes.restrict(&owned);
                 self.report.evaluated.sort_unstable();
+                // Live work below a frontier leaves the record as it was.
+                let record = self.limit.and(old.cloned());
                 Ok(Visited {
                     changes: Some(changes),
                     owned,
-                    record: None,
+                    record,
                     report: self.report,
                 })
             }
             Err(stop) => {
+                // An instance that reads its own output keeps nothing and
+                // has nothing built: its carry compares each window with
+                // the stored one before it, which a frontier would leave
+                // at two cursors. Building it in slices is step 3d's.
+                let own = !self.own.is_empty();
+                let named = stop.named && stop.at.is_some() && !own;
+                let frontier = match (named, stop.at) {
+                    _ if own => UNBOUNDED_START,
+                    (true, Some(at)) => at,
+                    _ => dirty.hull().map_or(UNBOUNDED_START, |h| h.start),
+                };
                 let error = stop.error(dirty);
-                let record = match self.shared.records.get(self.id).cloned() {
-                    Some(r) => Record {
-                        frontier: UNBOUNDED_START,
+                let record = match (old, self.limit) {
+                    (Some(r), Some(limit)) => {
+                        let frontier = frontier.min(limit).min(r.frontier);
+                        Record {
+                            definition: self.shared.given_up(self.id, r, frontier),
+                            frontier,
+                            error: Some(union(r.error.as_ref(), error)),
+                            ..r.clone()
+                        }
+                    }
+                    (Some(r), None) => Record {
+                        definition: self.shared.given_up(self.id, r, frontier),
+                        frontier,
                         error: Some(error),
-                        ..r
+                        ..r.clone()
                     },
-                    None => Record {
+                    (None, _) => Record {
                         definition: self.cut_definition(),
                         reflects: self.reflects,
-                        frontier: UNBOUNDED_START,
+                        frontier,
                         error: Some(error),
                     },
                 };
                 let mut report = self.report;
                 report.status = Status::Failed;
-                report.evaluated.clear();
+                if !named {
+                    report.evaluated.clear();
+                    return Ok(Visited {
+                        record: Some(record),
+                        report,
+                        ..Visited::unchanged(None, Status::Failed)
+                    });
+                }
+                report.evaluated.sort_unstable();
+                let owned = self.shared.owned(self.id)?;
+                let built = Interval::new(UNBOUNDED_START, self.window.body(record.frontier).start);
                 Ok(Visited {
-                    changes: None,
-                    owned: BTreeSet::new(),
+                    changes: Some(self.changes.restrict_within(&owned, built)),
+                    owned,
                     record: Some(record),
                     report,
                 })
@@ -1279,11 +1395,15 @@ impl<'a> Work<'a> {
     fn prepare(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<Prepared>> {
         let own = !self.own.is_empty();
         // An instance that reads its own output sends every window from its
-        // first dirty one, so that its runs carry changes forward.
-        let scope = match (own, dirty.hull()) {
+        // first dirty one, so that its runs carry changes forward; never at
+        // or past a limit.
+        let mut scope = match (own, dirty.hull()) {
             (true, Some(hull)) => Interval::new(hull.start, UNBOUNDED_END).into(),
             _ => dirty.clone(),
         };
+        if let Some(limit) = self.limit {
+            scope = scope.intersect(&Interval::new(UNBOUNDED_START, limit).into());
+        }
         let candidates = self.candidates(&scope)?;
         let rows = self.read(&candidates)?;
         let exists = self.existing(&candidates, &rows)?;
@@ -1312,7 +1432,6 @@ impl<'a> Work<'a> {
         if whole {
             let ops: Vec<Op> = self
                 .output_streams()
-                .chain(self.orphaned.iter().copied())
                 .map(|stream| Op::Delete {
                     stream,
                     interval: Interval::ALL,
@@ -1327,6 +1446,9 @@ impl<'a> Work<'a> {
         let mut pending = dirty.clone();
         if own && !whole {
             pending = pending.union(&self.carry(UNBOUNDED_START)?);
+        }
+        if let Some(limit) = self.limit {
+            pending = pending.intersect(&Interval::new(UNBOUNDED_START, limit).into());
         }
         Ok(Ok(Prepared {
             exists,
@@ -1357,10 +1479,13 @@ impl<'a> Work<'a> {
         mut raised: Option<Stop>,
     ) -> Result<Stopped<()>> {
         while let Some(start) = next(exists, pending, i) {
-            let (end, input) = self.take(exists, start, rows);
+            let (end, input) = self.take(exists, start, rows, usize::MAX);
+            self.first = exists[start];
             let windows = self.windows(&exists[start..end], pending);
             let step = self.evaluate(windows, &input)?;
-            if let Some(stop) = self.absorb(exists, end, step, &mut raised, pending)? {
+            if let Some(stop) =
+                self.absorb((exists, rows, start, end), step, &mut raised, pending)?
+            {
                 return Ok(Err(stop));
             }
             i = end;
@@ -1368,26 +1493,38 @@ impl<'a> Work<'a> {
         self.conclude(raised)
     }
 
-    /// Takes the step of the run of `exists[..end]`'s last windows into the
-    /// epoch: its output applied. `Some` when
-    /// the instance stops now.
+    /// Takes the step of the run of `exists[start..end]` into the pass: its
+    /// output applied. `Some` when the instance stops now. `run` is
+    /// `(exists, rows, start, end)`.
     ///
     /// After a window raises, an instance that does not read its own output
     /// goes on through its runs, discarding their output, so that the
     /// record names every window that raises however the runs fall.
+    ///
+    /// The first run that fails on windows it names is made again over its
+    /// windows before the first failed one, by themselves, and their output
+    /// kept: what a failure keeps is then every window before it, whatever
+    /// the runs. The failure's frontier is that first failed window, or the
+    /// run's first if the shorter run fails too.
     fn absorb(
         &mut self,
-        exists: &[Time],
-        end: usize,
+        run: (&[Time], &Rows, usize, usize),
         step: Step,
         raised: &mut Option<Stop>,
         pending: &mut IntervalSet,
     ) -> Result<Option<Stop>> {
+        let (exists, _, _, end) = run;
         let own = !self.own.is_empty();
         let (evaluated, output) = match (step, &mut *raised) {
             (Ok(_), Some(_)) => return Ok(None),
             (Ok(done), None) => done,
-            (Err(stop), raised) if stop.named && !own => {
+            (Err(mut stop), raised) if stop.named => {
+                if raised.is_none() && !own {
+                    stop.at = Some(self.before_failure(run, &stop, pending)?);
+                }
+                if own {
+                    return Ok(Some(stop));
+                }
                 match raised {
                     Some(first) => first.windows = first.windows.union(&stop.windows),
                     None => *raised = Some(stop),
@@ -1396,6 +1533,20 @@ impl<'a> Work<'a> {
             }
             (Err(stop), _) => return Ok(Some(stop)),
         };
+        self.keep(exists, end, evaluated, output, pending)?;
+        Ok(None)
+    }
+
+    /// Applies one run's output, ending at `exists[end - 1]`: its anchors'
+    /// bodies replaced with `output`.
+    fn keep(
+        &mut self,
+        exists: &[Time],
+        end: usize,
+        evaluated: Vec<Time>,
+        output: Vec<OutputRow>,
+        pending: &mut IntervalSet,
+    ) -> Result<()> {
         let bodies: IntervalSet = evaluated.iter().map(|&t| self.window.body(t)).collect();
         let rows: Vec<Reading> = output
             .into_iter()
@@ -1408,11 +1559,41 @@ impl<'a> Work<'a> {
         let ops = self.replace(&bodies, rows);
         self.apply(&ops)?;
         self.report.evaluated.extend(evaluated);
-        if own {
+        if !self.own.is_empty() {
             let last = exists[end - 1];
             *pending = pending.union(&self.carry(last)?);
+            if let Some(limit) = self.limit {
+                *pending = pending.intersect(&Interval::new(UNBOUNDED_START, limit).into());
+            }
         }
-        Ok(None)
+        Ok(())
+    }
+
+    /// For the first run that failed on windows it named, `run`, the
+    /// frontier: its windows before the first failed one are made again by
+    /// themselves and kept, and the frontier is that window; if they fail
+    /// too, nothing of the run is kept and the frontier is its first window.
+    fn before_failure(
+        &mut self,
+        run: (&[Time], &Rows, usize, usize),
+        stop: &Stop,
+        pending: &mut IntervalSet,
+    ) -> Result<Time> {
+        let (exists, rows, start, end) = run;
+        let failed = stop.windows.hull().map_or(exists[start], |h| h.start);
+        let k = start + exists[start..end].partition_point(|&t| t < failed);
+        if k == start {
+            return Ok(exists[start]);
+        }
+        let (_, input) = self.take(exists, start, rows, k);
+        let windows = self.windows(&exists[start..k], pending);
+        match self.evaluate(windows, &input)? {
+            Ok((evaluated, output)) => {
+                self.keep(exists, k, evaluated, output, pending)?;
+                Ok(failed)
+            }
+            Err(_) => Ok(exists[start]),
+        }
     }
 
     /// After the last run: the first raise and the output limit.
@@ -1443,4 +1624,23 @@ struct Prepared {
 /// The first of `exists` at or after `i` in `pending`.
 fn next(exists: &[Time], pending: &IntervalSet, i: usize) -> Option<usize> {
     (i..exists.len()).find(|&j| pending.contains(exists[j]))
+}
+
+/// `new`, with the windows of `old`, a failure already recorded, added to
+/// its own.
+fn union(old: Option<&RecordError>, new: RecordError) -> RecordError {
+    let RecordError::Failed {
+        kind,
+        message,
+        windows,
+    } = new;
+    let windows = match old {
+        Some(RecordError::Failed { windows: w, .. }) => windows.union(w),
+        None => windows,
+    };
+    RecordError::Failed {
+        kind,
+        message,
+        windows,
+    }
 }

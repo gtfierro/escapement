@@ -206,14 +206,19 @@ fn a_join_waits_for_every_failed_ancestor_before_recovery() {
     );
     engine.step().unwrap();
     let broken = engine.snapshot();
-    held(&broken, "child", good.epoch(), &["left"]);
-    held(&broken, "join", good.epoch(), &["left", "right"]);
+    held(&broken, "child", good.evaluated().unwrap(), &["left"]);
+    held(
+        &broken,
+        "join",
+        good.evaluated().unwrap(),
+        &["left", "right"],
+    );
     raising.set("left", false);
     write(&engine, "left-fixed", vec![put("a", 1, 35.0)]);
     engine.step().unwrap();
     let half = engine.snapshot();
     assert!(behind(&half, "child").is_none());
-    held(&half, "join", good.epoch(), &["right"]);
+    held(&half, "join", good.evaluated().unwrap(), &["right"]);
     assert_eq!(numbers_of(&half, "join"), vec![(0, 44.0)]);
     raising.set("right", false);
     write(&engine, "right-fixed", vec![put("b", 1, 50.0)]);
@@ -221,7 +226,12 @@ fn a_join_waits_for_every_failed_ancestor_before_recovery() {
     let recovered = engine.snapshot();
     assert!(behind(&recovered, "join").is_none());
     assert_eq!(numbers_of(&recovered, "join"), vec![(0, 85.0)]);
-    held(&broken, "join", good.epoch(), &["left", "right"]);
+    held(
+        &broken,
+        "join",
+        good.evaluated().unwrap(),
+        &["left", "right"],
+    );
 }
 
 #[test]
@@ -240,10 +250,13 @@ fn failures_preserve_outputs_and_provenance_while_independent_branches_advance()
     let stale = engine.snapshot();
     for stream in ["left", "child", "join"] {
         assert_eq!(numbers_of(&stale, stream), numbers_of(&good, stream));
-        assert_eq!(behind(&stale, stream).unwrap().reflects, good.epoch());
+        assert_eq!(
+            behind(&stale, stream).unwrap().reflects,
+            good.evaluated().unwrap()
+        );
     }
     assert_eq!(numbers_of(&stale, "right"), vec![(0, 50.0)]);
-    held(&stale, "join", good.epoch(), &["left"]);
+    held(&stale, "join", good.evaluated().unwrap(), &["left"]);
     assert_eq!(
         numbers_of(&engine.snapshot_at(good.epoch()).unwrap(), "a"),
         vec![(1, 20.0)]

@@ -1,14 +1,19 @@
-//! Instances visited in DAG order, those that are ready at once in
-//! parallel, on a rayon pool of the epoch's own (decision 5).
+//! A pass's candidates visited in DAG order, those that are ready at once
+//! in parallel, on a rayon pool of the pass's own (decision 5).
 //!
 //! Instances are visited in groups: the instances of one template at one
 //! depth of the DAG, its longest path from an instance that reads no
 //! other. No instance of a group reads another, since that would put them
 //! at different depths. A group is ready when every group it reads from has
-//! had its turn. Each instance reads the epoch so far on the streams it
+//! had its turn. Each instance reads the pass so far on the streams it
 //! touches, which holds the changes of every instance it reads from, and
 //! writes only the streams it owns, so merging them in any order gives the
-//! same epoch.
+//! same pass.
+//!
+//! Only candidates take a turn. A pass starts with those it knows of
+//! (`repair::live_on`), and an instance whose turn changes its output or
+//! its record makes its readers candidates as it merges, before their
+//! groups are ready. A group with no candidate is passed over.
 //!
 //! A group's turn has four steps:
 //!
@@ -42,19 +47,23 @@ use crate::repair::{Error, InstanceReport, Part, Result};
 use crate::series::{Changes, Record, RecordChanges};
 use rayon::prelude::*;
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the tasks have done.
 pub(crate) struct Board {
-    /// The epoch so far.
+    /// The pass so far.
     pub changes: Changes,
     /// Each finished instance's record once its turn was over.
     pub after: BTreeMap<InstanceId, Option<Record>>,
     /// The records that change.
     pub records: RecordChanges,
+    /// The instances whose turn changed their output or their record.
+    pub changed: BTreeSet<InstanceId>,
     pub report: BTreeMap<InstanceId, InstanceReport>,
+    /// The instances that take a turn: grows as turns change things.
+    candidates: BTreeSet<InstanceId>,
     error: Option<Error>,
 }
 
@@ -91,10 +100,15 @@ fn pool(threads: usize) -> Result<Arc<ThreadPool>> {
     Ok(pool)
 }
 
-/// Visits every instance of the plan, on top of `changes`.
-pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
+/// Visits `candidates`, and the readers of every instance whose turn
+/// changes something, on top of `changes`.
+pub(crate) fn run(
+    shared: &Shared,
+    changes: Changes,
+    candidates: BTreeSet<InstanceId>,
+) -> Result<Board> {
     if let Some(progress) = shared.progress {
-        progress.set_instances_total(shared.dag.order().len() as u64);
+        progress.set_instances_total(candidates.len() as u64);
     }
     // Kept with the plan: worked out once, not in every epoch.
     let groups = shared
@@ -111,7 +125,9 @@ pub(crate) fn run(shared: &Shared, changes: Changes) -> Result<Board> {
             changes,
             after: BTreeMap::new(),
             records: RecordChanges::new(),
+            changed: BTreeSet::new(),
             report: BTreeMap::new(),
+            candidates,
             error: None,
         }),
         groups: &groups.groups,
@@ -145,8 +161,20 @@ fn spawn<'s>(scope: &Scope<'s>, job: &'s Job<'s>, group: usize) {
 
 impl Job<'_> {
     fn visit(&self, group: usize) {
-        let ids = &self.groups[group];
-        if let Err(e) = self.visit_group(ids) {
+        // Every group this one reads from has merged, so its candidates
+        // are all known.
+        let ids: Vec<InstanceId> = {
+            let board = self.board.lock().expect("the board's lock");
+            self.groups[group]
+                .iter()
+                .filter(|id| board.candidates.contains(*id))
+                .cloned()
+                .collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(e) = self.visit_group(&ids) {
             let mut board = self.board.lock().expect("the board's lock");
             board.error.get_or_insert(e);
         }
@@ -169,7 +197,7 @@ impl Job<'_> {
                 .zip(&touched)
                 .map(|(id, touched)| {
                     // Decision 10: held while an instance it reads has a
-                    // record.
+                    // record. Only candidates can have one.
                     let held = shared
                         .dag
                         .sources(id)
@@ -385,15 +413,25 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Takes instance `id`'s turn into the epoch.
+    /// Takes instance `id`'s turn into the pass. A turn that changes its
+    /// output or its record makes its readers candidates.
     fn merge(&self, board: &mut Board, id: &InstanceId, visited: Visited) -> Result<()> {
+        let mut changed = false;
         if let Some(changes) = &visited.changes {
+            changed = !changes.is_empty();
             (self.shared.clock).time(Part::Comparison, || {
                 board.changes.replace(&visited.owned, changes)
             })?;
         }
         if self.shared.records.get(id) != visited.record.as_ref() {
+            changed = true;
             board.records.insert(id.clone(), visited.record.clone());
+        }
+        if changed {
+            board.changed.insert(id.clone());
+            board
+                .candidates
+                .extend(self.shared.dag.readers(id).iter().cloned());
         }
         if let Some(progress) = self.shared.progress {
             progress.instance_done(
