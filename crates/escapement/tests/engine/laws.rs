@@ -12,7 +12,7 @@
 //!   records keep what they still read.
 
 use crate::common::{
-    Backend, Model, current, eventually, everything, request, runner, settings, sources_at, write,
+    Backend, Model, current, everything, request, runner, settings, sources_at, write,
 };
 use crate::support::plan::plans;
 use crate::support::repair::{
@@ -129,16 +129,15 @@ fn many_writers(backend: &dyn Fn() -> Backend, cases: u32) {
             let mut sent: Vec<(Receipt, usize)> = sent.into_iter().flatten().collect();
             sent.sort();
             let last = sent.last().map_or(activated, |(r, _)| *r);
-            engine
-                .snapshot_after(last, Duration::from_secs(60))
-                .unwrap();
-
+            // Every request is applied once the last is, and every build
+            // they started is over at the snapshot.
+            let n = engine
+                .snapshot_built(last, Duration::from_secs(60))
+                .unwrap()
+                .epoch();
             let store = backend.store();
-            let converged = eventually(60, || {
-                let status = engine.status();
-                status.pending() == 0 && store.maintenance(status.published).unwrap().is_empty()
-            });
-            let n = engine.status().published;
+            prop_assert_eq!(engine.status().pending(), 0);
+            let converged = store.maintenance(n).unwrap().is_empty();
             prop_assert!(converged, "{}: no convergence by epoch {n}", backend.name);
 
             let mut model = Model::default();

@@ -70,8 +70,12 @@ class Engine:
 
     Writers submit requests (`write`, `activate`, `retry`) and get a
     `Receipt` once the request is durable. A background driver applies
-    pending requests in order, a batch to an epoch, and publishes each epoch
-    whole. Readers take a `Snapshot` and never wait for an epoch.
+    pending requests in order, a batch to a source epoch, and publishes each
+    epoch whole. A background evaluator then brings the derived streams up
+    to the source epochs in passes, each published as an epoch of its own:
+    live passes move the cursor `evaluated`, and build passes build, beside
+    them, what is too large for a live pass. Readers take a `Snapshot` and
+    never wait for an epoch.
 
     Use `Engine.open`, ideally as a context manager: leaving the block closes
     the engine, applying the pending requests unless the block raised.
@@ -98,17 +102,21 @@ class Engine:
         memory_limit=None,
         pass_rows=500_000,
     ):
-        """Open the store at `target` and start the epoch driver.
+        """Open the store at `target` and start the epoch driver and the
+        evaluator.
 
         - `target`: a DuckDB file path, created if needed, or a `postgres://`
           URL.
         - `python`: the interpreter that runs functions; the caller's by
           default.
-        - `workers`: the Python worker processes that run functions.
+        - `workers`: the Python worker processes that run functions, for
+          live and build passes alike.
         - `schema`: the PostgreSQL schema to use, the default one if `None`.
         - `module_paths`: where `activate` looks for function modules;
           `sys.path` by default.
-        - `epoch_requests`: the most requests one epoch applies.
+        - `epoch_requests`: the most requests one epoch applies. An epoch
+          also takes writes only while their rows come to at most an eighth
+          of `pass_rows`; a larger write is an epoch of its own.
         - `max_pending`: the most requests waiting at once. A full inbox
           raises `Capacity`.
         - `max_request_rows`: the most rows and range deletes in one write.
@@ -124,9 +132,12 @@ class Engine:
           `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
           leaves DuckDB at its default (80% of host RAM).
         - `pass_rows`: about how many rows one evaluation pass reads and
-          holds. A write whose evaluation would read more is evaluated in
-          the background, in build passes of this size, while later writes
-          go on being evaluated promptly.
+          holds, inputs, stored outputs and differences together. A live
+          pass reads source epochs while their keys come to at most an
+          eighth of it. An instance whose work does not fit what is left
+          gets a frontier and is built in the background, in build passes
+          of this size, while later writes go on being evaluated promptly.
+          Its `describe` says `"backfilling"` until it is built.
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
@@ -197,28 +208,42 @@ class Engine:
         """Admit a retry of failed instances, and return its `Receipt`.
 
         `instances` lists `(template, key)` pairs; `None` retries every
-        instance whose function failed.
+        instance whose function failed. The evaluator's next live pass lifts
+        each failure, and build passes continue from the instance's
+        frontier.
         """
         return self._inner.retry(request_id, instances, source=source)
 
-    def snapshot(self, epoch=None, *, after=None, derived=True, timeout=30.0):
+    def snapshot(self, epoch=None, *, after=None, derived=True, built=False, timeout=30.0):
         """A snapshot of the latest epoch, of epoch `epoch`, or of the first
         epoch whose derived values reflect the request of receipt `after`.
 
         With `after`, waits up to `timeout` seconds for the evaluator to
-        bring the derived values up to the epoch that applied the request,
-        and returns the epoch it committed them in: every derived stream
-        with no `behind` in `describe` reflects the request there. With
-        `derived=False`, returns the epoch that applied the request as soon
-        as it is published; its source streams hold the request, and its
-        derived streams may not reflect it yet. Raises `Timeout` if the wait
-        runs out.
+        bring the cursor `evaluated` up to the epoch that applied the
+        request, and returns the epoch it committed that in: every derived
+        stream with no `behind` in `describe` reflects the request there.
+        An instance the request sent to building (an activation's new and
+        redefined instances, a retried one, one whose work did not fit a
+        pass) and the readers held behind it are not there yet; with
+        `built=True`, the wait goes on until they are built, failed, or
+        held behind a failed instance, and returns the latest epoch then.
+        It also waits for builds that earlier requests started and that
+        are still in progress, but not for ones later requests start.
+
+        With `derived=False`, returns the epoch that applied the request as
+        soon as it is published; its source streams hold the request, and
+        its derived streams may not reflect it yet. Raises `Timeout` if the
+        wait runs out, and `Closed` if the engine closes first; `built=True`
+        raises `Closed` as soon as a close begins, since a close does not
+        wait for builds.
 
         The snapshot holds a retention lease on its epoch until it is
         dropped. An epoch not yet published raises `NotFound`; one before
         the retention point raises `Refused`.
         """
-        return self._inner.snapshot(epoch, after=after, derived=derived, timeout=timeout)
+        return self._inner.snapshot(
+            epoch, after=after, derived=derived, built=built, timeout=timeout,
+        )
 
     def publish_catalog(self, request_id, catalog, plan=None, *, source="admin", modules=()):
         """Publish durable opaque application catalog bytes, optionally beside a new plan.
@@ -266,12 +291,18 @@ class Engine:
         - `evaluator_fault`: why the evaluator is paused, or `None`;
         - `prune_fault`: why the last prune `history_epochs` asked for
           failed, or `None`. Retention stays put and the next epoch retries;
-        - `building`: a dictionary describing the evaluator's pass in
-          progress (`epoch`, `phase`, `instances_total`, `instances_done`,
-          `windows_done`, `output_rows`), or `None` when idle;
-        - `backfilling`: `{"instances_remaining": N}`, the instances behind
-          with no failure of their own (held by an input that is behind), or
-          `None` when there are none.
+        - `evaluating`: the evaluator's pass in progress, or `None` when
+          idle: a dictionary of `kind` (`"live"` or `"build"`), `after` (the
+          cursor it started from), `through` (the cursor a live pass
+          commits; a build pass's own), `epoch` (the epoch it will commit
+          as, unless others publish first), `phase` (`"evaluating"` or
+          `"publishing"`), `instances_total`, `instances_done`,
+          `windows_done`, `output_rows`, and `rows`, what it has charged to
+          `pass_rows`. While a build pass runs it is the one shown, not the
+          live passes beside it;
+        - `backfilling`: `{"instances_remaining": N}`, the instances with a
+          frontier and no failure of their own, building or held by an input
+          that is behind, or `None` when there are none.
         """
         return self._inner.status()
 
@@ -311,9 +342,9 @@ class Engine:
         The copy is one published epoch, whole: its readings, history, plan,
         records and epoch records as of that epoch, and the requests pending
         then, still pending. `Engine.open` on the copy resumes at that epoch.
-        The epoch driver keeps publishing while the copy is made, and epochs
-        published meanwhile are not in it. The call blocks until the copy is
-        written and closed.
+        The driver and the evaluator keep publishing while the copy is made,
+        and epochs published meanwhile are not in it. The call blocks until
+        the copy is written and closed.
 
         Raises `Refused` if `path` already exists, and on a PostgreSQL store,
         which is backed up with `pg_dump` on its schema instead. A failed
@@ -326,10 +357,12 @@ class Engine:
         stopped within `timeout` seconds; `None` waits as long as it takes.
 
         With `drain`, first applies every pending request and brings the
-        derived values up to it; otherwise stops after the epoch being
-        published, gives up the evaluator's pass in progress, and pending
-        requests wait for the next open, where the pass is computed
-        again. A request submitted concurrently is either admitted before
+        cursor `evaluated` up to it, so that every derived stream with no
+        `behind` reflects it; builds in progress are not waited for, and
+        resume at their stored frontiers on the next open. Otherwise stops
+        after the epoch being published, gives up the evaluator's passes in
+        progress, and pending requests wait for the next open, where the
+        passes are computed again. A request submitted concurrently is either admitted before
         the close, and so drained, or raises `Closed`.
 
         A close that returns `False` leaves the engine stopping: requests

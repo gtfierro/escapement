@@ -45,7 +45,9 @@ create_exception!(
     _native,
     Timeout,
     EscapementError,
-    "A wait for a request ended before an epoch applied it. The request is still pending."
+    "A wait for a request ran out of time before what it waits for was published: the epoch \
+     that applies it, the pass that brings the derived values to it, or the builds it started. \
+     The request is still pending or being evaluated."
 );
 create_exception!(
     _native,
@@ -58,8 +60,8 @@ create_exception!(
     _native,
     Fault,
     EscapementError,
-    "The engine or its storage failed. The epoch driver retries after a pause; \
-     `Engine.status()` reports the last fault."
+    "The engine or its storage failed. The epoch driver and the evaluator retry after a \
+     pause; `Engine.status()` reports the last fault of each."
 );
 
 fn error(error: Error) -> PyErr {
@@ -402,13 +404,14 @@ impl NativeEngine {
             .map_err(error)
     }
 
-    #[pyo3(signature = (epoch=None, *, after=None, derived=true, timeout=30.0))]
+    #[pyo3(signature = (epoch=None, *, after=None, derived=true, built=false, timeout=30.0))]
     fn snapshot(
         &self,
         py: Python<'_>,
         epoch: Option<u64>,
         after: Option<Receipt>,
         derived: bool,
+        built: bool,
         timeout: f64,
     ) -> PyResult<Snapshot> {
         let inner = self.engine()?;
@@ -417,7 +420,12 @@ impl NativeEngine {
             (Some(_), Some(_)) => Err(Error::Refused(
                 "snapshot takes either epoch or after".into(),
             )),
+            (_, None) if built => Err(Error::Refused("built waits for after".into())),
             (Some(epoch), None) => inner.snapshot_at(epoch),
+            (None, Some(_)) if built && !derived => Err(Error::Refused(
+                "built waits for derived values: derived=False contradicts it".into(),
+            )),
+            (None, Some(receipt)) if built => inner.snapshot_built(receipt.into(), timeout),
             (None, Some(receipt)) if derived => inner.snapshot_after(receipt.into(), timeout),
             (None, Some(receipt)) => inner.snapshot_applied(receipt.into(), timeout),
             (None, None) => Ok(inner.snapshot()),
@@ -489,20 +497,24 @@ impl NativeEngine {
         result.set_item("fault", status.fault)?;
         result.set_item("evaluator_fault", status.evaluator_fault)?;
         result.set_item("prune_fault", status.prune_fault)?;
-        let building = match status.building {
-            Some(b) => {
+        let evaluating = match status.evaluating {
+            Some(e) => {
                 let d = PyDict::new(py);
-                d.set_item("epoch", b.epoch)?;
-                d.set_item("phase", b.phase)?;
-                d.set_item("instances_total", b.instances_total)?;
-                d.set_item("instances_done", b.instances_done)?;
-                d.set_item("windows_done", b.windows_done)?;
-                d.set_item("output_rows", b.output_rows)?;
+                d.set_item("kind", e.kind)?;
+                d.set_item("after", e.after)?;
+                d.set_item("through", e.through)?;
+                d.set_item("epoch", e.epoch)?;
+                d.set_item("phase", e.phase)?;
+                d.set_item("instances_total", e.instances_total)?;
+                d.set_item("instances_done", e.instances_done)?;
+                d.set_item("windows_done", e.windows_done)?;
+                d.set_item("output_rows", e.output_rows)?;
+                d.set_item("rows", e.rows)?;
                 Some(d)
             }
             None => None,
         };
-        result.set_item("building", building)?;
+        result.set_item("evaluating", evaluating)?;
         let backfilling = match status.backfilling {
             Some(b) => {
                 let d = PyDict::new(py);

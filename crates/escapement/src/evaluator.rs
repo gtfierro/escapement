@@ -133,7 +133,14 @@ fn report(shared: &Shared, memory: &repair::Memory, result: &Result<Option<Commi
         Ok(None) => state.status.evaluator_fault = None,
         Err(e) => state.status.evaluator_fault = Some(e.to_string()),
     }
-    state.builds = memory.may_build();
+    // A pass that ends at all has synced the memory with the store; one
+    // that faulted may not have, and a memory that has read no record
+    // knows of none to build, which a wait for builds would take for
+    // every build finished.
+    if result.is_ok() {
+        state.builds = memory.may_build();
+        state.oldest_building = memory.oldest_building();
+    }
     drop(state);
     shared.changed.notify_all();
 }
@@ -156,7 +163,7 @@ fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Commi
     build(shared, memory, &Pass::build(store)?)
 }
 
-/// Registers a pass's progress for `Status::building`, unless a build pass
+/// Registers a pass's progress for `Status::evaluating`, unless a build pass
 /// in progress has: a live pass run while a build is paused leaves the
 /// build's. Cleared when the returned guard drops.
 fn register<'a>(
@@ -170,6 +177,9 @@ fn register<'a>(
         return None;
     }
     state.active_build = Some(ActiveBuild {
+        kind: if pass.build { "build" } else { "live" },
+        after: pass.after,
+        through: pass.through,
         epoch: pass.derived + 1,
         publishing: Arc::clone(publishing),
         progress: Arc::clone(progress),
@@ -309,11 +319,17 @@ fn commit(
     {
         // The cursor and the oldest `reflects` move together, so that a
         // prune between them never passes history a record still needs.
+        // So do the records' state a wait for builds reads
+        // (`Engine::snapshot_built`): the cursor reaching a request with
+        // the records of the pass before would end the wait before the
+        // pass that gives the request's records had been seen.
         let mut state = shared.state();
         state.status.published = epoch;
         state.status.evaluated = through;
         state.status.backfilling = crate::backfilling(memory.unfailed());
         state.oldest_reflects = memory.oldest_reflects();
+        state.oldest_building = memory.oldest_building();
+        state.builds = memory.may_build();
     }
     shared.retain();
     Ok(Some((epoch, through)))

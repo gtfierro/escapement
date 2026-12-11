@@ -490,6 +490,7 @@ impl Job<'_> {
             progress.instance_done(
                 visited.report.evaluated.len() as u64,
                 visited.report.output_rows,
+                self.shared.budget.charged(),
             );
         }
         board.after.insert(id.clone(), visited.record);

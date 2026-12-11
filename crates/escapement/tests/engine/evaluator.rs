@@ -9,9 +9,10 @@ use crate::common::fixture::{
     Builder, Raising, activate, built, executors, numbers_of, put, sums, write,
 };
 use crate::common::{Backend, settings};
+use escapement::plan::InstanceId;
 use escapement::series::Epoch;
 use escapement::store::{DuckStore, Options};
-use escapement::{Engine, Error};
+use escapement::{Engine, Error, Reason};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -196,6 +197,104 @@ fn a_removed_instances_stream_reads_empty_from_its_removal() {
     activate(&engine, "again", two());
     engine.step().unwrap();
     assert_eq!(numbers_of(&engine.snapshot(), "b"), [(0, 20.0)]);
+}
+
+/// How `describe` at `snapshot` reports each named stream: its reason, or
+/// `None` for a stream that reflects the snapshot's cursor.
+fn reasons(snapshot: &escapement::Snapshot, streams: &[&str]) -> Vec<Option<Reason>> {
+    (snapshot.describe(Some(streams)).unwrap())
+        .into_iter()
+        .map(|d| d.behind.map(|b| b.reason))
+        .collect()
+}
+
+/// `snapshot_after` returns once the cursor reaches the activation, whose
+/// pass only gives `t/a` a record; `snapshot_built` waits for the build
+/// passes after it.
+#[test]
+fn snapshot_built_waits_for_the_builds_an_activation_starts() {
+    let (executors, entered, release) = gated(&["a"]);
+    let engine = Engine::open(Backend::memory().store(), executors, settings(false)).unwrap();
+    write(
+        &engine,
+        "history",
+        vec![put("src", 1, 20.0), put("src", 12, 5.0)],
+    );
+    let plan = activate(&engine, "plan", sums());
+    let after = engine.snapshot_after(plan, WAIT).unwrap();
+    assert!(numbers_of(&after, "out").is_empty());
+    assert_eq!(reasons(&after, &["out"]), [Some(Reason::Backfilling)]);
+    // The build pass's run, held.
+    assert_eq!(entered.recv_timeout(WAIT).unwrap(), "a");
+    assert!(matches!(
+        engine.snapshot_built(plan, Duration::from_millis(50)),
+        Err(Error::Timeout)
+    ));
+    release[0].send(()).unwrap();
+    let done = engine.snapshot_built(plan, WAIT).unwrap();
+    assert_eq!(numbers_of(&done, "out"), [(0, 20.0), (10, 5.0)]);
+    assert_eq!(reasons(&done, &["out"]), [None]);
+    assert!(engine.status().backfilling.is_none());
+    engine.close(true).unwrap();
+}
+
+/// A wait for builds does not wait for a build that a later request
+/// starts: a write evaluated before an activation is built at once, while
+/// the activation's new instance is held in its build.
+#[test]
+fn snapshot_built_does_not_wait_for_a_later_requests_build() {
+    let (executors, entered, release) = gated(&["b"]);
+    let engine = Engine::open(Backend::memory().store(), executors, settings(false)).unwrap();
+    built(&engine, activate(&engine, "plan", sums()));
+    let w = write(&engine, "w", vec![put("src", 1, 20.0)]);
+    engine.snapshot_after(w, WAIT).unwrap();
+    let more = activate(&engine, "more", two());
+    while entered.recv_timeout(WAIT).unwrap() != "b" {}
+    let at = engine.snapshot_built(w, WAIT).unwrap();
+    assert_eq!(numbers_of(&at, "out"), [(0, 20.0)]);
+    assert!(numbers_of(&at, "b").is_empty());
+    assert!(matches!(
+        engine.snapshot_built(more, Duration::from_millis(50)),
+        Err(Error::Timeout)
+    ));
+    release[0].send(()).unwrap();
+    let done = engine.snapshot_built(more, WAIT).unwrap();
+    assert_eq!(numbers_of(&done, "b"), [(0, 20.0)]);
+    engine.close(true).unwrap();
+}
+
+/// A failure ends the wait for builds: the failed instance cannot build
+/// until a retry is due, and the reader held behind it cannot build past
+/// it. `describe` then says why each is behind.
+#[test]
+fn snapshot_built_ends_at_a_failure_and_what_it_holds() {
+    let raising = Raising::default();
+    raising.set("a", true);
+    let engine = Engine::open(
+        Backend::memory().store(),
+        executors(&raising),
+        settings(false),
+    )
+    .unwrap();
+    write(&engine, "history", vec![put("src", 1, 20.0)]);
+    let chain = Builder(sums())
+        .instance("t", "r", &[("p", "r")], &[("x", "out")])
+        .build();
+    let done = engine
+        .snapshot_built(activate(&engine, "plan", chain), WAIT)
+        .unwrap();
+    let described = reasons(&done, &["out", "r"]);
+    assert!(
+        matches!(described[0], Some(Reason::Error(_))),
+        "{described:?}"
+    );
+    assert_eq!(
+        described[1],
+        Some(Reason::Held {
+            by: vec![InstanceId::new("t", "a")]
+        })
+    );
+    engine.close(true).unwrap();
 }
 
 const PATH: &str = "ESCAPEMENT_ENGINE_EVALUATOR_PATH";

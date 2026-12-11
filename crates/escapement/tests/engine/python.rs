@@ -79,14 +79,11 @@ fn the_pools_run_the_bytes_the_store_keeps() {
                 crate::common::write(engine, RequestId::new("test", n.to_string()), r).unwrap(),
             );
         }
-        engine
-            .snapshot_after(last.unwrap(), Duration::from_secs(120))
-            .unwrap();
         // The activation's instances build in build passes after its own.
-        assert!(crate::common::eventually(120, || engine
-            .status()
-            .backfilling
-            .is_none()));
+        engine
+            .snapshot_built(last.unwrap(), Duration::from_secs(120))
+            .unwrap();
+        assert!(engine.status().backfilling.is_none());
     };
     let check = |model: &Model, engine: &Engine, backend: &Backend| {
         let store = backend.store();

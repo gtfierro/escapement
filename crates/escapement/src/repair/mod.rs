@@ -65,6 +65,8 @@ pub(crate) struct Progress {
     instances_done: AtomicU64,
     windows_done: AtomicU64,
     output_rows: AtomicU64,
+    /// The rows charged to the pass's budget as of the last instance done.
+    rows: AtomicU64,
     /// A build pass's runs with the executor, and whether a live pass has
     /// paused it ([`Progress::enter`]).
     places: Mutex<Places>,
@@ -121,19 +123,25 @@ impl Progress {
         self.instances_total.store(total, Ordering::Release);
     }
 
-    pub(crate) fn instance_done(&self, windows: u64, output_rows: u64) {
+    /// Counts an instance's turn as done, with the windows it evaluated,
+    /// the output rows it produced, and `charged`, the rows the pass's
+    /// budget held once it was.
+    pub(crate) fn instance_done(&self, windows: u64, output_rows: u64, charged: u64) {
         self.instances_done.fetch_add(1, Ordering::Relaxed);
         self.windows_done.fetch_add(windows, Ordering::Relaxed);
         self.output_rows.fetch_add(output_rows, Ordering::Relaxed);
+        self.rows.fetch_max(charged, Ordering::Relaxed);
     }
 
-    /// Snapshot `(instances_total, instances_done, windows_done, output_rows)`.
-    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64) {
+    /// Snapshot `(instances_total, instances_done, windows_done,
+    /// output_rows, rows)`.
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
             self.instances_total.load(Ordering::Acquire),
             self.instances_done.load(Ordering::Relaxed),
             self.windows_done.load(Ordering::Relaxed),
             self.output_rows.load(Ordering::Relaxed),
+            self.rows.load(Ordering::Relaxed),
         )
     }
 }

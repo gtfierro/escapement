@@ -58,7 +58,6 @@ def graph(module, digest, *definitions):
                     **extra,
                 },
                 "ports": ["value"],
-                "freshness": "synchronous",
             },
             "annotations": None,
         })
@@ -100,12 +99,7 @@ def built(engine, receipt, timeout=10):
     """The snapshot once `receipt`'s pass has run and the build passes after
     it have built every instance it added or redefined: an activation's
     pass only gives them records with nothing built."""
-    engine.snapshot(after=receipt, timeout=timeout)
-    deadline = time.monotonic() + timeout
-    while engine.status()["backfilling"] is not None:
-        assert time.monotonic() < deadline, engine.status()
-        time.sleep(0.005)
-    return engine.snapshot()
+    return engine.snapshot(after=receipt, built=True, timeout=timeout)
 
 
 class ArrowArray(ctypes.Structure):
@@ -517,6 +511,12 @@ def test_exceptions_and_wait_releases_the_gil(tmp_path):
             engine.snapshot(0, after=receipt)
         with pytest.raises(Refused, match="timeout"):
             engine.snapshot(after=receipt, timeout=float("inf"))
+        with pytest.raises(Refused, match="after"):
+            engine.snapshot(built=True)
+        with pytest.raises(Refused, match="derived"):
+            engine.snapshot(after=receipt, derived=False, built=True)
+        with pytest.raises(Timeout):
+            engine.snapshot(after=receipt, built=True, timeout=0)
         with pytest.raises(Refused, match="plan"):
             engine.preview({"wrong": "shape"})
 
@@ -743,30 +743,35 @@ def test_close_admits_or_refuses_each_concurrent_write(tmp_path):
         assert status["accepted"] == status["applied"] == len(receipts)
 
 
-def test_status_reports_building_progress_while_epoch_runs(tmp_path):
+def test_status_reports_the_pass_being_evaluated(tmp_path):
     plan, started, release = gated_plan(tmp_path)
     with Engine.open(tmp_path / "progress.duckdb", module_paths=[tmp_path]) as engine:
-        assert engine.status()["building"] is None
+        assert engine.status()["evaluating"] is None
         built(engine, engine.activate("deploy", plan))
         # The build pass that found nothing to build may still be closing.
-        eventually(lambda: engine.status()["building"] is None)
+        eventually(lambda: engine.status()["evaluating"] is None)
         receipt = engine.write("probe", "slow", rows(("src", 1, 7.0)))
         eventually(started.exists)
+        # The live pass over the write, held in its function: it evaluates
+        # from the cursor through the write's source epoch.
         status = engine.status()
-        building = status["building"]
-        assert building is not None
-        assert building["epoch"] == status["published"] + 1
-        assert building["phase"] in ("building", "publishing")
-        assert building["instances_total"] == 1
-        assert building["instances_done"] <= building["instances_total"]
-        assert set(building) == {
-            "epoch", "phase", "instances_total", "instances_done",
-            "windows_done", "output_rows",
+        evaluating = status["evaluating"]
+        assert evaluating is not None
+        assert evaluating["kind"] == "live"
+        assert evaluating["after"] == status["evaluated"]
+        assert evaluating["through"] == engine.epochs_of([receipt])[0] == status["published"]
+        assert evaluating["epoch"] == status["published"] + 1
+        assert evaluating["phase"] in ("evaluating", "publishing")
+        assert evaluating["instances_total"] == 1
+        assert evaluating["instances_done"] <= evaluating["instances_total"]
+        assert set(evaluating) == {
+            "kind", "after", "through", "epoch", "phase", "instances_total",
+            "instances_done", "windows_done", "output_rows", "rows",
         }
         release.touch()
         snap = engine.snapshot(after=receipt)
         assert value(snap, "out") == 7.0
-        assert engine.status()["building"] is None
+        eventually(lambda: engine.status()["evaluating"] is None)
 
 
 def test_opt_in_batch_function_through_engine(tmp_path):
@@ -801,7 +806,6 @@ clean.__escapement_batch__ = clean_batch
                 "window": {"anchors": {"grid": {"origin": 0, "step": hour}}, "body": "bucket"},
                 "roles": {"x": {"reach": {"span": {"before": 0, "after": 0}}, "reads": "bound", "driving": True}},
                 "ports": ["out"],
-                "freshness": "synchronous",
             },
             "annotations": None,
         }],

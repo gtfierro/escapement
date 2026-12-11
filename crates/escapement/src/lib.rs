@@ -202,13 +202,22 @@ pub(crate) fn backfilling(unfailed: usize) -> Option<Backfilling> {
     })
 }
 
-/// Progress of the evaluator's pass in progress.
+/// The evaluator's pass in progress, as [`Status::evaluating`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Building {
+pub struct Evaluating {
+    /// `"live"` for a pass that moves the cursor, `"build"` for one that
+    /// moves frontiers at a fixed cursor.
+    pub kind: String,
+    /// The cursor `G` the pass started from.
+    pub after: Epoch,
+    /// The read point `H`: the cursor once a live pass commits. A build
+    /// pass's is its `G`.
+    pub through: Epoch,
     /// The epoch the pass will commit as, unless others publish first: the
-    /// epoch after the one published when it began.
+    /// epoch after the one published when it began. A build pass commits
+    /// after the live passes that run beside it.
     pub epoch: Epoch,
-    /// `"building"` while evaluating instances, `"publishing"` while
+    /// `"evaluating"` while evaluating instances, `"publishing"` while
     /// committing the pass to storage.
     pub phase: String,
     /// The instances the pass has found to visit so far.
@@ -219,32 +228,43 @@ pub struct Building {
     pub windows_done: u64,
     /// Output rows produced so far.
     pub output_rows: u64,
+    /// Rows charged to the pass's budget (`repair::Settings::pass_rows`) as
+    /// of the last instance finished.
+    pub rows: u64,
 }
 
 /// Live atomic state for the pass in progress, held in [`State`] and
 /// snapshotted lock-free from [`Engine::status`].
 #[derive(Debug)]
 pub(crate) struct ActiveBuild {
+    pub kind: &'static str,
+    pub after: Epoch,
+    pub through: Epoch,
     pub epoch: Epoch,
     pub publishing: Arc<AtomicBool>,
     pub progress: Arc<crate::repair::Progress>,
 }
 
 impl ActiveBuild {
-    pub(crate) fn snapshot(&self) -> Building {
-        let (instances_total, instances_done, windows_done, output_rows) = self.progress.snapshot();
+    pub(crate) fn snapshot(&self) -> Evaluating {
+        let (instances_total, instances_done, windows_done, output_rows, rows) =
+            self.progress.snapshot();
         let phase = if self.publishing.load(Ordering::Acquire) {
             "publishing"
         } else {
-            "building"
+            "evaluating"
         };
-        Building {
+        Evaluating {
+            kind: self.kind.to_owned(),
+            after: self.after,
+            through: self.through,
             epoch: self.epoch,
             phase: phase.to_owned(),
             instances_total,
             instances_done,
             windows_done,
             output_rows,
+            rows,
         }
     }
 }
@@ -273,9 +293,11 @@ pub struct Status {
     /// Why the last prune `history_epochs` asked for failed, if it did. The
     /// retention point stays where it was, and the next epoch tries again.
     pub prune_fault: Option<String>,
-    /// The evaluator's pass in progress, if any.
-    pub building: Option<Building>,
-    /// How many instances have a record with no error, when any do.
+    /// The evaluator's pass in progress, if any. While a build pass runs,
+    /// the build pass: the live passes that run beside it are not shown.
+    pub evaluating: Option<Evaluating>,
+    /// How many instances have a record with no error, when any do: the
+    /// instances building or held.
     pub backfilling: Option<Backfilling>,
 }
 
@@ -392,6 +414,12 @@ pub(crate) struct State {
     /// A build pass may have work: some record has no error, and the last
     /// build pass found a root or a record changed since.
     pub builds: bool,
+    /// The earliest epoch a record with no error reflects, as the
+    /// evaluator last committed them: a build started by a request applied
+    /// at epoch `A` is finished once this is `A` or later, or nothing
+    /// builds ([`Engine::snapshot_built`]). Moves with the cursor and
+    /// `builds`, under one lock.
+    pub oldest_building: Option<Epoch>,
 }
 
 impl Shared {
@@ -566,6 +594,10 @@ impl Engine {
             },
             last_source,
             oldest_reflects: records.values().map(|r| r.reflects).min(),
+            oldest_building: (records.values())
+                .filter(|r| r.error.is_none())
+                .map(|r| r.reflects)
+                .min(),
             // A crash mid-build resumes at the stored frontiers: the first
             // build pass finds the roots again from the records.
             builds: records.values().any(|r| r.error.is_none()),
@@ -760,6 +792,55 @@ impl Engine {
         Ok(snapshot)
     }
 
+    /// A snapshot once the builds `receipt`'s request started are over,
+    /// waiting up to `timeout`, pinned against pruning until dropped: the
+    /// latest published epoch then.
+    ///
+    /// [`Engine::snapshot_after`] waits for the cursor `G`, which every
+    /// instance with no record reflects. An instance the request gave a
+    /// record is not there yet: one an activation added or redefined, one
+    /// a retry lifted, one whose work did not fit a pass's budget, and the
+    /// readers held behind them. This waits, after `G` reaches the
+    /// request, until every such instance is built through, failed, or
+    /// held behind a failed instance, so that `describe` at the snapshot
+    /// gives a `behind` only for failures and what they hold.
+    ///
+    /// It cannot tell one request's builds from another's: it waits for
+    /// every build in progress when `G` reached the request, those of
+    /// earlier requests included, but for none that a later request
+    /// starts. A record keeps the cursor of the pass that gave it as its
+    /// `reflects`, so the builds waited for are those of records that
+    /// reflect an epoch before the request's, and the wait ends once the
+    /// evaluator's oldest such record is gone, or no build pass can find
+    /// anything to do (every record left has failed, or is held behind
+    /// one that has). Refused with [`Error::Closed`] once a close begins,
+    /// since a drain does not wait for builds.
+    pub fn snapshot_built(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
+        let applying = self.applying(receipt, deadline)?;
+        let built = |s: &State| {
+            s.status.evaluated >= applying
+                && (!s.builds || s.oldest_building.is_none_or(|r| r >= applying))
+        };
+        let (state, done) = self.shared.wait_until(Some(deadline), |s| {
+            built(s) || s.closed || s.closing.is_some()
+        });
+        if !(done && built(&state)) {
+            if state.closed || state.closing.is_some() {
+                return Err(Error::Closed);
+            }
+            return Err(Error::Timeout);
+        }
+        // Pinned under the state's lock, so that no prune passes the epoch
+        // before the lease holds it.
+        let (published, applied) = (state.status.published, state.status.applied);
+        let lease = Leases::pin(&self.shared.leases, published);
+        drop(state);
+        Ok(self.snapshot_of(published, applied, lease))
+    }
+
     /// The first epoch that applies `receipt`'s request, waiting up to
     /// `timeout` for it, pinned against pruning until dropped. Its source
     /// streams hold the request; its derived streams may not reflect it yet.
@@ -836,7 +917,7 @@ impl Engine {
     pub fn status(&self) -> Status {
         let state = self.shared.state();
         let mut status = state.status.clone();
-        status.building = state.active_build.as_ref().map(ActiveBuild::snapshot);
+        status.evaluating = state.active_build.as_ref().map(ActiveBuild::snapshot);
         status
     }
 

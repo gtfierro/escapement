@@ -177,6 +177,9 @@ pub struct Memory {
     at: Epoch,
     /// How many records reflect each epoch.
     reflects: BTreeMap<Epoch, usize>,
+    /// How many records with no error reflect each epoch: what a wait for
+    /// builds waits on ([`Memory::oldest_building`]).
+    building: BTreeMap<Epoch, usize>,
     /// How many records have no error.
     unfailed: usize,
     /// The plan at each cut a pass used.
@@ -218,11 +221,15 @@ impl Memory {
 
     fn load(&mut self, records: Records, at: Epoch) {
         self.reflects.clear();
+        self.building.clear();
         self.unfailed = 0;
         self.stuck = false;
         for r in records.values() {
-            *self.reflects.entry(r.reflects).or_default() += 1;
-            self.unfailed += usize::from(r.error.is_none());
+            count(&mut self.reflects, r.reflects, true);
+            if r.error.is_none() {
+                count(&mut self.building, r.reflects, true);
+                self.unfailed += 1;
+            }
         }
         self.records = Some(records);
         self.at = at;
@@ -284,6 +291,20 @@ impl Memory {
         self.reflects.keys().next().copied()
     }
 
+    /// The earliest epoch a record with no error reflects, if any does: a
+    /// building or held instance.
+    ///
+    /// A record's `reflects` is the cursor of the pass that gave it, and
+    /// never moves while the record stays: so every build a source epoch
+    /// `A` started, by an activation, a retry or work the budget sent to
+    /// building, belongs to a record that reflects an epoch before `A`, and
+    /// once the oldest such record is after `A`, every one is finished,
+    /// failed or gone. Records the passes after `A` give reflect `A` or
+    /// later, so they do not count. `Engine::snapshot_built` waits on this.
+    pub fn oldest_building(&self) -> Option<Epoch> {
+        self.building.keys().next().copied()
+    }
+
     /// Takes the record changes `records` that a pass published as epoch
     /// `epoch`, after [`commit`](super::commit) dropped those of removed
     /// instances.
@@ -299,17 +320,18 @@ impl Memory {
                 self.sizes.forget(id);
             }
             if let Some(old) = kept.remove(id) {
-                if let Some(n) = self.reflects.get_mut(&old.reflects) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.reflects.remove(&old.reflects);
-                    }
+                count(&mut self.reflects, old.reflects, false);
+                if old.error.is_none() {
+                    count(&mut self.building, old.reflects, false);
+                    self.unfailed -= 1;
                 }
-                self.unfailed -= usize::from(old.error.is_none());
             }
             if let Some(new) = change {
-                *self.reflects.entry(new.reflects).or_default() += 1;
-                self.unfailed += usize::from(new.error.is_none());
+                count(&mut self.reflects, new.reflects, true);
+                if new.error.is_none() {
+                    count(&mut self.building, new.reflects, true);
+                    self.unfailed += 1;
+                }
                 kept.insert(id.clone(), new.clone());
             }
         }
@@ -367,6 +389,19 @@ impl Memory {
         }
         self.comparisons.sweep();
         Ok(out)
+    }
+}
+
+/// Adds one to `epoch`'s count in `counts`, or takes one off it and drops
+/// it at zero.
+fn count(counts: &mut BTreeMap<Epoch, usize>, epoch: Epoch, add: bool) {
+    if add {
+        *counts.entry(epoch).or_default() += 1;
+    } else if let Some(n) = counts.get_mut(&epoch) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(&epoch);
+        }
     }
 }
 
