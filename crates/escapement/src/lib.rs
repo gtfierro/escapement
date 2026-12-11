@@ -793,12 +793,14 @@ impl Engine {
             }
             return Err(Error::Timeout);
         }
-        // Hold the retention floor across the lookup, as above.
-        let hold = Leases::pin(&self.shared.leases, state.status.retention);
+        // No lease: the lookup reads the epoch records, which a prune never
+        // removes. One held here would hold retention while the live pass
+        // over the request commits, and that pass's prune would then leave
+        // retention behind until the next epoch publishes. A caller that
+        // pins the epoch found holds its own lease across the lookup.
         drop(state);
         let epoch = self.shared.store.epochs_of(&[seq])?[0]
             .ok_or_else(|| Error::Fault(format!("request {seq} has no epoch")))?;
-        drop(hold);
         Ok(epoch)
     }
 
