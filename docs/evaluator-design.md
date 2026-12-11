@@ -21,7 +21,10 @@ Three things carry the whole design. Everything below follows from them.
    a failure, an input that is behind) is a frontier somewhere.
 3. **Passes.** A live pass moves `G` and applies what changed to everything before
    every frontier. A build pass moves frontiers forward at a fixed `G`. Each commits
-   as one ordinary epoch.
+   as one ordinary epoch. Build passes run beside live passes, not between them: a
+   write pauses the build, its live pass commits, and the build then commits on top
+   of it, having dropped whatever a live pass changed under it (section 5,
+   alternation).
 
 ```text
                        sources as of G                    stale
@@ -83,6 +86,14 @@ stale side follows directly:
   inputs changed since `reflects`, which is today's dirty rule from a cut
   (`repair/instance.rs:716-757`). Every stale window was computed at or after
   `reflects`, so that set covers every window that can differ.
+
+**At every published epoch.** Both clauses, and every hold, hold at each epoch the
+evaluator publishes, live or build, with `G` that epoch's cursor. Live passes commit
+while a build pass runs (section 5, alternation), so a build pass that read sources
+at `G0` and derived streams at `P0` commits at the cursor `G1` the live passes left.
+It commits only the turns whose reads, outputs and records, and whose inputs'
+records, no live pass changed: those windows are the same at `G1` as at `G0`, so
+the built side is at `G1` and every cap still holds.
 
 ### Why there is no `cursor` field
 
@@ -226,6 +237,11 @@ driver published. The state keeps `last_source_epoch`, set by the driver.
 It must not wake on "the published epoch is past `G`", as the plan says: the
 evaluator's own commit is always past `G`, so that condition would publish empty
 evaluator epochs forever.
+
+It does not wait for a build pass in progress. A build pass runs on a thread of its
+own; for a source epoch the evaluator pauses it, runs and commits the live pass, and
+lets the build go on (section 5, alternation). Only the evaluator's thread commits,
+one epoch at a time.
 
 ### Step by step
 
@@ -393,7 +409,10 @@ One number, `pass_rows`, default 500,000. A pass charges:
 The rows of a read part are charged when the part is read, and the differences of an
 instance when its turn merges. The budget is checked before each part is read and
 before each instance starts, so a pass exceeds it by at most one read part, which
-`read_span` already bounds (`repair/mod.rs:107-113`).
+`read_span` already bounds (`repair/mod.rs:107-113`). Every read goes through the
+pass's `PassStore`, which charges what each `range` and `edges` call returns
+(`repair::Budget`); the counts and extents that size work are not charged. The
+pass's note records the total (`rows`).
 
 500,000 is the Python binding's backfill default today. Counting inputs, stored
 outputs and differences together, it lets a build pass evaluate about 170,000 cleaner
@@ -423,10 +442,12 @@ about how much each key costs. So the pass also sizes each instance by real rows
 
 - An instance whose reads fit in a shared part (`Dirty::size`,
   `repair/instance.rs:303-317`) is read with its group and charged what it read.
-- An instance that would read alone, because its reads span more than `read_span`,
-  is first counted with one `Store::extent` call over what it would read. If that is
-  more than the budget has left, it is not read: it gets a frontier at its earliest
-  dirty window.
+- An instance that would read alone, because its reads span more than `read_span`
+  or, in a live pass, more than a sixteenth of it (`schedule::COUNTED`: 64 hours by
+  default, against a write's few six-hour windows on Eichler), is first counted with
+  one `Store::extent` call over what it would read, at most one call per interval of
+  its dirty set. If that is more than the budget has left, it is not read: it gets a
+  frontier at its earliest dirty window.
 - Once the budget is spent, every instance whose turn comes later and has work gets a
   frontier at its earliest dirty window, and its readers are held behind it.
 
@@ -468,9 +489,10 @@ The pass:
    least one anchor, so every pass makes progress.
 3. Walks the DAG groups in order with the chosen roots and every instance held
    behind them. A held instance's cap is worked out after its inputs' turns; if it
-   moved forward, the instance takes a slice up to the new cap from the remaining
-   budget. Inputs always come before their readers, so a chain moves forward a slice
-   at a time instead of level by level (findings 2.2).
+   moved forward, and the budget is not spent, the instance follows to the new cap.
+   Inputs always come before their readers, so a chain moves forward a slice at a
+   time instead of level by level (findings 2.2). A reader the spent budget leaves
+   behind is a root in a later pass.
 
 This replaces `backfill::step` (`repair/backfill.rs:205-393`), its 128-candidate
 window and its one extent query.
@@ -541,15 +563,42 @@ kwh-daily B ██████████████████████�
 ### Alternation
 
 ```text
-time ────────────────────────────────────────────────────────────────►
-evaluator   [live]  [build]  [live]  [build]  [build]  [live] ...
-driver      ▲w  ▲w        ▲w     ▲w                ▲w
+time ─────────────────────────────────────────────────────────────────────►
+build thread  [build G0,P0 ··paused··        ··paused··        ] reconcile, commit
+evaluator              [live]commit G1          [live]commit G2
+driver                ▲w                       ▲w
 ```
 
 The evaluator runs a live pass whenever there is a source epoch after `G`, and
-otherwise a build pass if any root exists. After a build pass it always checks for
-live work first. So a write waits at most for the build pass in progress plus one
-live pass before its derived values publish. Each pass commits on its own.
+otherwise plans a build pass if any root exists. The build pass runs on a thread of
+its own (`Build::run`), with what it needs of the records and plans copied when it
+was planned. While it runs, the evaluator waits for it to end or for a source epoch.
+For a source epoch it pauses the build (`Progress::pause`): no further run of the
+build goes to the executor until the live pass ends, and a build run is at most
+`pass_rows / 64` input rows (`Settings::build_run_rows`), so the executor has at most
+one run of the build per worker ahead of the live pass's runs. The live pass runs
+and commits, and the build goes on. A write waits for at most a build run and one
+live pass before its derived values publish, never for the build pass. Build and
+live passes use separate rayon pools, so a paused build's waiting turns never hold a
+thread the live pass needs.
+
+The build pass then commits on top of the live passes, at the cursor they left
+(`repair::reconcile`). It read sources at its `G0` and derived streams at its `P0`.
+Before it commits, it drops the turn of every instance
+
+- whose record a live pass changed;
+- whose output changed after `P0`;
+- whose reads changed within the windows its turn claims: a derived input after
+  `P0`, a source in `(G0, G1]` (the live passes evaluated those epochs against the
+  old frontier; later ones the next live pass evaluates against the new);
+- one of whose inputs' records a live pass changed, since its cap comes from them;
+- or that reads an instance whose turn was dropped.
+
+A plan activated after `P0` drops the whole pass. What is dropped the next build
+pass makes again; the note counts it (`dropped`). This is optimistic concurrency:
+builds are usually far behind the newest readings that writes touch, so little is
+dropped. The build thread holds a lease on `G0`, so that retention never passes what
+it reads while live passes move `G`. Only the evaluator's thread commits.
 
 ### An instance that reads its own output
 
@@ -569,6 +618,10 @@ instances, all of which already exist in today's code in another form:
   rest is stale anyway. If it runs out of budget first, the frontier moves back to the
   next window it would have evaluated. That is the general rule, not a special one:
   `R` rewinds only when the work is too large, never for a small late correction.
+  `R` always reads alone, so its live turn counts what the carry would read first;
+  when that is more than the budget has left, it counts the rows by bucket
+  (`Store::counts`, `build_bucket` wide) and reads only the buckets that fit, at
+  least one.
 
 A caught-up `R` with a correction a year back is the same case with no record: the
 carry runs as far as the budget allows, and if early cutoff has not stopped it by
@@ -885,15 +938,18 @@ a frontier at the start of the delete, which is the bounded form of today's unbo
 recompute.
 
 **9. Budget semantics.** One pass-level budget over rows read at every level and
-differences held (section 4). Build passes choose roots by how much they hold up,
-then DAG order; roots get half the budget and their held readers the rest, in the
-same pass (section 5).
+differences held (section 4), checked before each read part and each turn. A live
+pass reads source epochs while their keys fit an eighth of it; an instance whose work
+does not fit what is left gets a frontier at its earliest dirty window. Build passes
+choose roots by how much they hold up, then DAG order; roots get half the budget and
+the readers that follow them the rest, in the same pass while it lasts (section 5).
 
-**10. Fairness to live work.** Live and build passes alternate, live first whenever a
-source epoch is waiting, and a build pass is bounded by the budget: about 2 s at
-Eichler. A write's derived values wait for at most the build pass in progress and one
-live pass. Builds always get every other pass, so live work cannot starve them; a live
-pass is small unless writes are large, and then the large part becomes builds.
+**10. Fairness to live work.** Live passes run beside the build pass in progress and
+pause it, so a write's derived values wait for at most one run of the build
+(`pass_rows / 64` input rows a worker) and one live pass, not the build pass. A build
+pass runs whenever no live pass does, so live work cannot starve it; what a live pass
+changes under it costs only the turns `reconcile` drops. A live pass is small unless
+writes are large, and then the large part becomes builds.
 
 **A delete that removes a window's last driving reading** is case 8.
 
@@ -903,9 +959,9 @@ pass is small unless writes are large, and then the large part becomes builds.
   it writes. Its memory is the epoch's changes, as today.
 - The live pass for the first such epoch: the changed summary lists 300 streams with
   many keys over old spans. Each cleaner's dirty windows span weeks, so its reads
-  exceed `read_span` and it is counted first; most counts exceed what the budget has
-  left, and those cleaners get frontiers at their earliest dirty window without
-  reading anything. Their readers are held. The pass commits `G` and the records.
+  exceed a sixteenth of `read_span` and it is counted first; most counts exceed
+  what the budget has left, and those cleaners get frontiers at their earliest
+  dirty window without reading anything. Their readers are held. The pass commits `G` and the records.
 - Build passes then evaluate only the windows whose inputs changed since `reflects`,
   a slice at a time, oldest first.
 - What the pass holds: at most 1,024 intervals per changed stream, plus the budget.
@@ -1020,7 +1076,10 @@ Tests:
 
 Tests: `a_bulk_import_becomes_builds_within_the_budget` (rows charged per pass never
 exceed `pass_rows` plus one part); `the_read_point_is_pulled_back`;
-`an_epoch_record_lists_only_changed_instances`.
+`an_epoch_record_lists_only_changed_instances`;
+`the_laws_hold_while_live_passes_commit_under_a_build`, a property test of the
+concurrent build: the maintenance and frontier laws at every published epoch while
+live passes commit under build passes, with small budgets.
 
 ### 3f. Python, Acquirium-facing API, and docs
 
@@ -1335,6 +1394,136 @@ progress: the engine reopened in 2.7 s with the frontiers committed before the k
 A live pass on a DuckDB store with 30,000 building records costs 24.6 ms, against
 22.3 ms with none (`a_live_pass_costs_the_same_with_30000_building_records`).
 
+## Found while building 3e
+
+What 3e does differently from sections 4 and 5, and what it found.
+
+- **The concurrent build has a property test.**
+  `the_laws_hold_while_live_passes_commit_under_a_build` plans a build pass, commits
+  live passes for random source epochs under it (inserts, corrections and deletes,
+  behind, at and ahead of frontiers, aimed at built, building, held and own-output
+  instances), with redefinitions, failures, lifts and retries among them, evaluates
+  the build before or after them, reconciles and commits it, and checks the
+  maintenance law and the frontier law at every published epoch. Plans are random,
+  or a chain, a diamond and a running total with a reader. Once failures are lifted
+  and the build ends, every stream equals the oracle at the last epoch. Budgets of 2
+  to 40 rows and read spans of up to 60 make live passes leave work to build and pull
+  their read points back. Eight runs of 3,000 cases each overlap about 10,000 build
+  passes with live passes; of about 28,000 build turns, reconcile drops about 17,800
+  one by one, in about 7,200 passes, and drops about 1,300 passes whole for a plan
+  activated under them. About 6,600 live passes a run spend their budget, and 4,000
+  have their read point pulled back.
+- **Reconcile kept a reader's turn past its cap.** Found by the property test, before
+  the budget. A build planned a reader while its input had no record; a live pass
+  then gave the input a frontier through a named failure that changed no output, and
+  left the reader's record alone. The reader's build turn had followed the input to
+  the end; nothing it read or wrote had changed, so it committed a frontier past the
+  cap the input's record now set. `reconcile` now also drops a turn when the record
+  of any input it reads changed under the build. The budget makes this more common:
+  it gives inputs frontiers without changing their output too.
+- **A build pass pins a lease on its cursor.** It read sources at `G0` and derived
+  streams at `P0`, and took no lease; retention follows the oldest `reflects` and
+  the cursor, and only the records kept it behind `G0`. The build thread now holds a
+  lease on `G0` until it commits.
+- **The budget is charged where reads are made.** `PassStore` charges every row its
+  `range` and `edges` return, so a part's reads, an instance's own reads and the
+  stored outputs it compares with are all counted, whoever makes them. `extent` and
+  `counts`, which size work, are not. Each turn's differences are charged as it
+  merges. The total is in the note (`rows`). It depends on how reads were shared,
+  so `Evaluated` compares equal whatever it charged (`Charged`).
+- **An instance counts its reads when they span more than a sixteenth of
+  `read_span`.** Section 4 counted only instances whose reads span more than
+  `read_span` (1,024 hours), so a correction of a few million readings over a month
+  of one cleaner's input went into a part, was read whole and passed the budget
+  several times over. In a live pass an instance whose reads span more than 64 hours
+  now reads alone and counts them first (`schedule::COUNTED`); a write's few
+  six-hour windows still share reads with no count, so
+  `a_live_pass_costs_the_same_with_30000_building_records` still calls `extent`
+  zero times. An instance that does not read its own output counts each interval of
+  its dirty set, up to 16 calls, so that two small corrections a year apart are not
+  counted as the year between them.
+- **A frontier moved back by the budget is at the first dirty anchor**, on a grid,
+  not at the start of the dirty set's hull, which can fall between anchors. An
+  unbuilt instance's frontier stays at the start of time: snapped, it was the grid's
+  first anchor after it, a time near `i64::MIN` that the next pass took for a
+  bounded frontier and enumerated windows from, one by one, until the allocation
+  failed. The property tests found it about once in five runs of the suite.
+- **The own-output carry reads as far as the budget allows.** 3d's stand-in, a carry
+  of `pass_rows / 2` input rows, is gone. A running total reads alone, so its live
+  turn counts its carry first, own-ports `Span` roles included; when the carry does
+  not fit, it counts the rows by bucket (`Store::counts`, `build_bucket` wide) and
+  reads the buckets that fit, at least one. If the carry would go on past them, the
+  frontier moves back to the first anchor it would have evaluated.
+- **A build pass's readers follow their inputs while the budget lasts**, unsized: a
+  reader whose turn comes with budget left follows to its new cap, whatever that
+  costs; one whose turn comes after is a root in a later pass. Section 5 sized the
+  follow from the remaining budget. Roots keep half (`build::Planner`, 3d's
+  `pass_rows / 2`, as the design has it).
+- **`build_run_rows` stays.** `pass_rows / 64` bounds how much of a paused build the
+  executor holds ahead of a live pass, not what a pass reads, so it is not part of
+  the budget; it stays tied to `pass_rows` so that a smaller budget also pauses
+  sooner.
+- **The read point is pulled back as section 4 has it.** Each source epoch's note
+  counts its keys (`source_note`, moved from the driver), and a live pass reads source
+  epochs while they come to at most `pass_rows / 8` (`Pass::next_within`), the first
+  always. A pass that ends early so commits what it has, with `G` at the last epoch
+  it read; the next pass starts there.
+- **A write behind a running total on every pass can keep it from finishing.** When
+  a carry from the write to the end does not fit the budget, every live pass moves
+  the total's frontier back and every build pass brings it to the end again.
+  `writes_during_a_build_land_on_both_sides` wrote behind the frontier after every
+  build pass with a 24-row budget and never ended; it now has a budget the carry
+  fits. Section 10's case 3 already says so: a running total whose corrections
+  arrive faster than a build's progress does not finish while they do.
+- **Held readers still re-evaluate windows they already read.** Not changed in 3e.
+  3d's suggested fix, moving `reflects` when a slice evaluates every window of its
+  range, is sound only when the slice reaches the end of time: the stale side after
+  the slice still needs everything that changed since the old `reflects`. A record
+  would need a `reflects` for each range, and the waste should be measured on Eichler
+  first (3g).
+- **Three engine tests fail now and then, as they did at 3d's head.**
+  `an_activation_during_a_pass_drops_only_removed_instances` took the first run its
+  executor saw to be `t/a`'s, but `t/b` can run first (2 in 30 at 3d's head); it now
+  waits for `t/a`'s. Not fixed: `a_close_without_drain_gives_up_a_drain_and_the_pass_being_built`
+  (7 in 30 at 3d's head, 4 in 30 at 3e's) and
+  `a_close_that_runs_out_of_time_can_be_waited_on_again` (1 in 30 and 2 in 30): the
+  live passes of the writes made while the build is held have not committed when the
+  test closes, or within ten seconds. Holding a reading before the plan, so that the
+  pass held is surely a build pass, did not change how often they fail.
+- **On Eichler the budget costs nothing measurable.** 3d's measurement, rerun on a
+  fresh layout-9 copy for 3d's head and for 3e's (redefining the 30,079 cleaners,
+  then 180 s of three writes every 2 s, 180 s more resumed, and 180 s of one write
+  every 2 s):
+
+  | | 3d: write to G, medians | 3d: output rows/s | 3e: write to G, medians | 3e: output rows/s | 3e: turns dropped |
+  |---|---|---|---|---|---|
+  | Activation, then three writes | 0.21, 0.20, 0.13 s | 41,575 | 0.21, 0.21, 0.14 s | 41,810 | 13 of 231 |
+  | Resumed | 0.26, 0.18, 0.11 s | 40,616 | 0.27, 0.18, 0.12 s | 41,488 | 2 of 230 |
+  | One write | 0.32, 0.19, 0.13 s | 59,660 | 0.33, 0.18, 0.13 s | 60,772 | 0 of 240 |
+
+  Medians are for writes to a cleaner's input, to another cleaner's and to an
+  unbound stream; writes became visible in 0.04 to 0.13 s in both. Activation
+  took 3.51 s (publication 1.11 s), against 3.35 s (1.08 s). 3d's notes do not
+  record drops. The script labels its writes "built" and "unbuilt" from
+  `describe`, whose rows come in stream order, not the order asked, so those two
+  labels are not what they say; both runs have the same mix.
+- **A correction of 2.5 million readings goes to building.** Written into a built
+  cleaner's input as 63 requests of 40,000 readings (requests are at most 4 MiB),
+  one second apart over the 29 days before its last reading. The driver admitted
+  them as six source epochs of 40,000 to 640,000 keys. One live pass a source
+  epoch, as the read point allows: the first read 80,128 rows and evaluated three
+  windows, the second read 403,243 rows and ten windows, the third counted the rest
+  and moved the cleaner's frontier back 26 days, reading nothing; the cleaner then
+  built in 26 build passes (about 86,000 of its rows each, 100 s in all) beside the
+  other cleaners. No live pass charged more than 500,000 rows. G passed the last
+  bulk epoch 5.5 s after the first request. An unbound write made then waited
+  4.9 s for G, behind six live passes of 0.1 to 1.1 s each over epochs much larger
+  than `pass_rows / 8`; the next, 4.9 s later, took 0.54 s, and the rest took 0.11
+  to 0.25 s, as before (medians 0.29 s before and 0.31 s after, for the cleaner's
+  inputs). A source epoch is the unit the read point moves by, so an admission of
+  more keys than `pass_rows / 8` makes a live pass read more than its share;
+  capping what one source epoch admits is left to 3f.
+
 ## Decisions
 
 Reviewed with the user on December 10:
@@ -1344,3 +1533,11 @@ Reviewed with the user on December 10:
 2. **No migration in the engine.** Upgrades go through Acquirium's
    `acquirium migrate`; backward compatibility with layout 8 is not a goal.
 3. **The windows before a failure publish.**
+
+Decided after 3d:
+
+4. **Build passes run beside live passes, with optimistic concurrency.** A write
+   pauses the build pass in progress, its live pass commits, and `reconcile` drops
+   what the live passes changed under the build before the build commits at the
+   cursor they left (section 5, alternation). This replaces passes run one at a
+   time, under which a write waited for the whole build pass in progress.
