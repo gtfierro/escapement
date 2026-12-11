@@ -583,6 +583,8 @@ fn described(
             Reason::Backfilling => {
                 prop_assert!(record.error.is_none() && !held(id));
             }
+            // Every epoch described follows the pass over its activation.
+            Reason::Activating => prop_assert!(false, "{} activating", id),
         }
     }
     Ok(())

@@ -741,12 +741,23 @@ impl Snapshot {
     /// - `kind`: `"source"` or `"derived"`;
     /// - `instance`: the `(template, key)` that outputs a derived stream at
     ///   the snapshot, or `None`;
-    /// - `behind`: `None` when the stream reflects the snapshot. Otherwise a
-    ///   dictionary with `frontier`, the first anchor not built (`None` when
-    ///   nothing is), `reflects`, the epoch the output from the frontier on
-    ///   reflects, and `reason`: `"failed"` (with `kind`, `message` and the
-    ///   failed `windows`), `"held"` (with `by`, the failed or building
-    ///   instances upstream), or `"backfilling"`.
+    /// - `behind`: `None` when the stream reflects the snapshot's
+    ///   `evaluated` epoch. Otherwise a dictionary with `frontier`, the first
+    ///   anchor not built (windows anchored before it are current; `None`
+    ///   when nothing is), `reflects`, the epoch the output from the
+    ///   frontier on reflects, or an earlier one, and `reason`, the first
+    ///   that applies:
+    ///   - `"activating"`: a plan activated after `evaluated` adds,
+    ///     redefines or rebinds the instance, and the evaluator has not
+    ///     reached it yet;
+    ///   - `"failed"`, with `kind`, `message` and the failed `windows`: its
+    ///     function failed, and its frontier stays at the first failure
+    ///     until a retry is due;
+    ///   - `"held"`, with `by`, the failed, building or activating
+    ///     instances upstream: it reads an instance that is behind, and is
+    ///     built only as far as that input is;
+    ///   - `"backfilling"`: its own windows from the frontier on are being
+    ///     built, in build passes.
     ///
     /// Raises `NotFound` for a name no stream has.
     #[pyo3(signature = (streams=None))]
@@ -887,6 +898,7 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
     row.set_item("reflects", behind.reflects)?;
     match behind.reason {
         engine::Reason::Backfilling => row.set_item("reason", "backfilling")?,
+        engine::Reason::Activating => row.set_item("reason", "activating")?,
         engine::Reason::Held { by } => {
             row.set_item("reason", "held")?;
             row.set_item(

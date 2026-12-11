@@ -128,8 +128,14 @@ from `modules` (tuples of name, digest, file name, package flag, and
 Python source bytes) or else found on `module_paths`, checked
 against the template's digest, and its source saved in the store, so
 workers run that source even if the file changes later. The epoch
-that applies the activation evaluates what the plan changes, and
-publishes it with the new plan.
+that applies the activation publishes the new plan and evaluates
+nothing. The evaluator's next live pass then gives each new or
+redefined instance a frontier at the start of time, and build passes
+build it from there; a rebound instance's rebound windows are
+evaluated in that pass when they fit its budget. Until the pass,
+`describe` reports the changed instances `"activating"`; until they
+are built, `"backfilling"` or `"held"`. `snapshot(after=receipt,
+built=True)` waits for that.
 
 ### `Engine.retry`
 
@@ -439,12 +445,23 @@ Returns a list of dictionaries in name order, for every stream when
 - `kind`: `"source"` or `"derived"`;
 - `instance`: the `(template, key)` that outputs a derived stream at
   the snapshot, or `None`;
-- `behind`: `None` when the stream reflects the snapshot. Otherwise a
-  dictionary with `frontier`, the first anchor not built (`None` when
-  nothing is), `reflects`, the epoch the output from the frontier on
-  reflects, and `reason`: `"failed"` (with `kind`, `message` and the
-  failed `windows`), `"held"` (with `by`, the failed or building
-  instances upstream), or `"backfilling"`.
+- `behind`: `None` when the stream reflects the snapshot's
+  `evaluated` epoch. Otherwise a dictionary with `frontier`, the first
+  anchor not built (windows anchored before it are current; `None`
+  when nothing is), `reflects`, the epoch the output from the
+  frontier on reflects, or an earlier one, and `reason`, the first
+  that applies:
+  - `"activating"`: a plan activated after `evaluated` adds,
+    redefines or rebinds the instance, and the evaluator has not
+    reached it yet;
+  - `"failed"`, with `kind`, `message` and the failed `windows`: its
+    function failed, and its frontier stays at the first failure
+    until a retry is due;
+  - `"held"`, with `by`, the failed, building or activating
+    instances upstream: it reads an instance that is behind, and is
+    built only as far as that input is;
+  - `"backfilling"`: its own windows from the frontier on are being
+    built, in build passes.
 
 Raises `NotFound` for a name no stream has.
 

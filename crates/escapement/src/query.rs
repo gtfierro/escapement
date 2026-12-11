@@ -10,7 +10,7 @@
 //! what a stream is, refuses one.
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use crate::plan::{InstanceId, Plan};
+use crate::plan::{Active, Class, InstanceId, Plan};
 pub use crate::series::Values;
 use crate::series::batch::Reading;
 use crate::series::{
@@ -278,14 +278,22 @@ pub struct Behind {
 pub enum Reason {
     /// Its function failed.
     Error(RecordError),
-    /// It reads an instance that is behind. `by` holds the failed or
-    /// building instances upstream that hold it.
+    /// It reads an instance that is behind. `by` holds the failed,
+    /// building or activating instances upstream that hold it.
     Held {
-        /// The failed or building instances, in (template, key) order.
+        /// The failed, building or activating instances, in (template,
+        /// key) order.
         by: Vec<InstanceId>,
     },
     /// Its own windows are being built, and no input holds it.
     Backfilling,
+    /// A plan activated after the cursor `G` adds it, redefines it or
+    /// rebinds it, and the evaluator has not reached that activation: its
+    /// output is still the one the plan at `G` made, or none. The next
+    /// live pass gives it a frontier, or applies small rebinds at once.
+    /// `frontier` is `UNBOUNDED_START` and `reflects` is its record's, or
+    /// the cursor.
+    Activating,
 }
 
 /// The plan's rows as the snapshot sees them, with their epochs.
@@ -375,13 +383,21 @@ impl Snapshot {
         let records = self.store.maintenance(self.epoch)?;
         let owners: BTreeMap<&str, &InstanceId> =
             plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
+        let cursor = self.evaluated()?;
+        let activating = self.activating(cursor, &plan)?;
+        let behind_of = Behinds {
+            plan: &plan,
+            records: &records,
+            reached: reached(&plan, &activating),
+            activating: &activating,
+            owners: &owners,
+            cursor,
+        };
         Ok(named
             .into_iter()
             .map(|(name, kind)| {
                 let instance = owners.get(name.as_str()).map(|i| (*i).clone());
-                let behind = instance
-                    .as_ref()
-                    .and_then(|i| behind(&plan, &records, &owners, i));
+                let behind = instance.as_ref().and_then(|i| behind_of.behind(i));
                 Description {
                     stream: name,
                     kind,
@@ -389,6 +405,38 @@ impl Snapshot {
                     behind,
                 }
             })
+            .collect())
+    }
+
+    /// The instances of `plan`, the plan at the snapshot, that a plan
+    /// activated after the cursor `cursor` adds, redefines or rebinds: the
+    /// evaluator has not reached that activation (section 2 of
+    /// `docs/evaluator-design.md`). Empty unless an epoch in
+    /// `(cursor, snapshot]` activated a plan, which costs one read of the
+    /// epoch rows; only then is the plan at the cursor loaded and compared.
+    /// A plan activated and then put back before the evaluator reached
+    /// either compares equal, and activates nothing.
+    fn activating(&self, cursor: Epoch, plan: &Active) -> Result<BTreeSet<InstanceId>> {
+        if cursor >= self.epoch {
+            return Ok(BTreeSet::new());
+        }
+        let span = usize::try_from(self.epoch - cursor).unwrap_or(usize::MAX);
+        let activated = (self.store.epochs(cursor, span)?)
+            .iter()
+            .any(|r| r.epoch <= self.epoch && r.activated);
+        if !activated {
+            return Ok(BTreeSet::new());
+        }
+        let then = self.store.active(cursor)?;
+        let comparison = crate::plan::compare_active(&then, plan);
+        Ok(comparison
+            .instances
+            .into_iter()
+            .filter(|(id, class)| {
+                matches!(class, Class::New | Class::Redefined | Class::Rebound)
+                    && plan.instances.contains_key(id)
+            })
+            .map(|(id, _)| id)
             .collect())
     }
 
@@ -918,69 +966,134 @@ impl Iterator for EdgePages {
     }
 }
 
-/// Why `id` is behind at the snapshot, if it is.
-fn behind(
-    plan: &Plan,
-    records: &Records,
-    owners: &BTreeMap<&str, &InstanceId>,
-    id: &InstanceId,
-) -> Option<Behind> {
-    let record = records.get(id)?;
-    let upstream = behind_upstream(plan, records, owners, id);
-    let reason = match &record.error {
-        Some(error) => Reason::Error(error.clone()),
-        None if upstream.is_empty() => Reason::Backfilling,
-        None => Reason::Held {
-            by: holders(plan, records, owners, upstream),
-        },
-    };
-    Some(Behind {
-        frontier: record.frontier,
-        reflects: record.reflects,
-        reason,
-    })
+/// What `describe` works out each instance's [`Behind`] from: the plan and
+/// the records at the snapshot, the instances an activation the evaluator
+/// has not reached changes, and the cursor `G`.
+struct Behinds<'a> {
+    plan: &'a Plan,
+    records: &'a Records,
+    activating: &'a BTreeSet<InstanceId>,
+    /// The instances that read an activating one, at any depth.
+    reached: BTreeSet<InstanceId>,
+    owners: &'a BTreeMap<&'a str, &'a InstanceId>,
+    cursor: Epoch,
 }
 
-/// The instances `id` reads that have a record.
-fn behind_upstream(
-    plan: &Plan,
-    records: &Records,
-    owners: &BTreeMap<&str, &InstanceId>,
-    id: &InstanceId,
-) -> Vec<InstanceId> {
-    plan.bindings_of(id)
-        .filter_map(|b| owners.get(b.stream.as_str()).copied())
-        .filter(|s| records.contains_key(*s))
-        .cloned()
-        .collect()
-}
-
-/// The failed or building instances upstream that hold an instance whose
-/// inputs with a record are `upstream`, through instances that are only
-/// held.
-fn holders(
-    plan: &Plan,
-    records: &Records,
-    owners: &BTreeMap<&str, &InstanceId>,
-    upstream: Vec<InstanceId>,
-) -> Vec<InstanceId> {
-    let mut found = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut stack = upstream;
-    while let Some(next) = stack.pop() {
-        if !seen.insert(next.clone()) {
+/// The instances of `plan` that read one of `activating`, directly or
+/// through others, and are not activating themselves. Walked from the
+/// activating instances' outputs through the plan's stream index, so it
+/// costs nothing when no activation is pending.
+fn reached(plan: &Active, activating: &BTreeSet<InstanceId>) -> BTreeSet<InstanceId> {
+    let mut reached = BTreeSet::new();
+    let mut stack: Vec<&InstanceId> = activating.iter().collect();
+    while let Some(id) = stack.pop() {
+        let Some(instance) = plan.instances.get(id) else {
             continue;
-        }
-        // Failed, or behind with no input that is: its own work holds the
-        // readers. Otherwise it is only held, and what holds it holds them.
-        let above = behind_upstream(plan, records, owners, &next);
-        if records[&next].error.is_some() || above.is_empty() {
-            found.insert(next);
-        } else {
-            stack.extend(above);
+        };
+        for stream in instance.outputs.values() {
+            for b in plan.bound(stream) {
+                if !activating.contains(&b.instance) && reached.insert(b.instance.clone()) {
+                    stack.push(&b.instance);
+                }
+            }
         }
     }
-    found.into_iter().collect()
+    reached
+}
+
+impl Behinds<'_> {
+    /// Whether `id` holds its readers: it has a record, an activation the
+    /// evaluator has not reached changes it, or it reads one that does.
+    fn is_behind(&self, id: &InstanceId) -> bool {
+        self.records.contains_key(id) || self.activating.contains(id) || self.reached.contains(id)
+    }
+
+    /// Why `id` is behind at the snapshot, if it is. In the design's order
+    /// (section 1), with `activating` first: until the evaluator reaches
+    /// the activation, the record, if any, describes the instance as the
+    /// plan before it had it.
+    fn behind(&self, id: &InstanceId) -> Option<Behind> {
+        let record = self.records.get(id);
+        if self.activating.contains(id) {
+            return Some(Behind {
+                frontier: UNBOUNDED_START,
+                reflects: record.map_or(self.cursor, |r| r.reflects),
+                reason: Reason::Activating,
+            });
+        }
+        let upstream = self.upstream(id);
+        if record.is_none() && upstream.is_empty() {
+            return None;
+        }
+        let reason = match record.and_then(|r| r.error.clone()) {
+            Some(error) => Reason::Error(error),
+            None if upstream.is_empty() => Reason::Backfilling,
+            None => Reason::Held {
+                by: self.holders(upstream),
+            },
+        };
+        Some(match record {
+            Some(r) => Behind {
+                frontier: r.frontier,
+                reflects: r.reflects,
+                reason,
+            },
+            // A reader of an activating instance has no record until the
+            // evaluator reaches the activation and holds it at its cap.
+            // Its output reflects the cursor, under its input's old
+            // output.
+            None => Behind {
+                frontier: UNBOUNDED_START,
+                reflects: self.cursor,
+                reason,
+            },
+        })
+    }
+
+    /// The instances `id` reads that hold it. For an instance with a
+    /// record, every input that is behind on its own account. One with no
+    /// record is current at the cursor, whatever its inputs' records say
+    /// (a binding may end before an input's frontier); only an activating
+    /// input holds it, since the evaluator has yet to work out its cap.
+    fn upstream(&self, id: &InstanceId) -> Vec<InstanceId> {
+        let recorded = self.records.contains_key(id);
+        self.plan
+            .bindings_of(id)
+            .filter_map(|b| self.owners.get(b.stream.as_str()).copied())
+            .filter(|s| match recorded {
+                true => self.is_behind(s),
+                false => self.activating.contains(*s) || self.reached.contains(*s),
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The failed, building or activating instances upstream that hold an
+    /// instance whose inputs that are behind are `upstream`, through
+    /// instances that are only held.
+    fn holders(&self, upstream: Vec<InstanceId>) -> Vec<InstanceId> {
+        let mut found = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = upstream;
+        while let Some(next) = stack.pop() {
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            // Failed, activating, or behind with no input that is: its own
+            // work holds the readers. Otherwise it is only held, and what
+            // holds it holds them.
+            let above = self.upstream(&next);
+            let failed = (self.records.get(&next)).is_some_and(|r| r.error.is_some());
+            if failed || self.activating.contains(&next) || above.is_empty() {
+                found.insert(next);
+            } else {
+                stack.extend(above);
+            }
+        }
+        found.into_iter().collect()
+    }
 }
 
 /// Whether a stream of `kind` named `name` can be read at an epoch whose

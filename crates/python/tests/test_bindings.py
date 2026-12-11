@@ -774,6 +774,34 @@ def test_status_reports_the_pass_being_evaluated(tmp_path):
         eventually(lambda: engine.status()["evaluating"] is None)
 
 
+def test_describe_reports_an_activation_the_evaluator_has_not_reached(tmp_path):
+    plan, started, release = gated_plan(tmp_path)
+    digest = plan["templates"][0]["definition"]["function"]["digest"]
+    with Engine.open(tmp_path / "activating.duckdb", module_paths=[tmp_path]) as engine:
+        try:
+            built(engine, engine.activate("deploy", plan))
+            # A live pass held in its function keeps the cursor behind the
+            # activation that follows.
+            engine.write("probe", "held", rows(("src", 1, 7.0)))
+            eventually(started.exists)
+            more = graph(
+                "functions", digest,
+                ("out", "gated", None, ["src"]), ("mean", "mean", None, ["src"]),
+            )
+            receipt = engine.activate("more", more)
+            applied = engine.snapshot(after=receipt, derived=False)
+            assert applied.evaluated < applied.epoch
+            [described] = applied.describe(["mean"])
+            assert described["behind"]["reason"] == "activating"
+            assert described["behind"]["frontier"] is None
+            release.touch()
+            done = engine.snapshot(after=receipt, built=True)
+            assert done.describe(["mean"])[0]["behind"] is None
+            assert value(done, "mean") == 7.0
+        finally:
+            release.touch()
+
+
 def test_opt_in_batch_function_through_engine(tmp_path):
     code = """
 import polars as pl

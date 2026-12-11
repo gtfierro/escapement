@@ -190,8 +190,14 @@ class Engine:
         Python source bytes) or else found on `module_paths`, checked
         against the template's digest, and its source saved in the store, so
         workers run that source even if the file changes later. The epoch
-        that applies the activation evaluates what the plan changes, and
-        publishes it with the new plan.
+        that applies the activation publishes the new plan and evaluates
+        nothing. The evaluator's next live pass then gives each new or
+        redefined instance a frontier at the start of time, and build passes
+        build it from there; a rebound instance's rebound windows are
+        evaluated in that pass when they fit its budget. Until the pass,
+        `describe` reports the changed instances `"activating"`; until they
+        are built, `"backfilling"` or `"held"`. `snapshot(after=receipt,
+        built=True)` waits for that.
         """
         text = _plan_text(plan)
         modules = self._activation_modules(text, modules)

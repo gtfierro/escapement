@@ -12,7 +12,7 @@ use crate::common::{Backend, settings};
 use escapement::plan::InstanceId;
 use escapement::series::Epoch;
 use escapement::store::{DuckStore, Options};
-use escapement::{Engine, Error, Reason};
+use escapement::{Behind, Engine, Error, Reason};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -294,6 +294,60 @@ fn snapshot_built_ends_at_a_failure_and_what_it_holds() {
             by: vec![InstanceId::new("t", "a")]
         })
     );
+    engine.close(true).unwrap();
+}
+
+/// Between an activation's source epoch and the pass over it, `describe`
+/// reports what the activation adds, redefines or rebinds as
+/// `activating`, and the readers of those instances as held by them. The
+/// pass then gives them records or applies the rebind.
+#[test]
+fn describe_reports_an_activation_the_evaluator_has_not_reached() {
+    let engine = Engine::open(
+        Backend::memory().store(),
+        executors(&Raising::default()),
+        settings(false),
+    )
+    .unwrap();
+    write(&engine, "history", vec![put("src", 1, 20.0)]);
+    let chain = Builder(sums())
+        .instance("t", "r", &[("p", "r")], &[("x", "out")])
+        .build();
+    built(&engine, activate(&engine, "plan", chain.clone()));
+    // `t/a` rebound, through its binding's context; `t/b` added.
+    let mut changed = chain;
+    changed.bindings = (changed.bindings.into_iter())
+        .map(|b| match b.instance.key == "a" {
+            true => b.with_context("recalibrated"),
+            false => b,
+        })
+        .collect();
+    let changed = Builder(changed)
+        .instance("t", "b", &[("p", "b")], &[("x", "src")])
+        .build();
+    let receipt = activate(&engine, "change", changed);
+    let applied = engine.snapshot_applied(receipt, WAIT).unwrap();
+    let cursor = applied.evaluated().unwrap();
+    assert!(cursor < applied.epoch());
+    let described = applied.describe(Some(&["b", "out", "r"])).unwrap();
+    let behind: Vec<_> = described.iter().map(|d| d.behind.clone()).collect();
+    let activating = Some(Behind {
+        frontier: escapement::geometry::UNBOUNDED_START,
+        reflects: cursor,
+        reason: Reason::Activating,
+    });
+    assert_eq!(behind[0], activating);
+    assert_eq!(behind[1], activating);
+    assert_eq!(
+        behind[2].as_ref().map(|b| &b.reason),
+        Some(&Reason::Held {
+            by: vec![InstanceId::new("t", "a")]
+        })
+    );
+    // Past the pass, nothing is activating.
+    let done = engine.snapshot_built(receipt, WAIT).unwrap();
+    assert_eq!(reasons(&done, &["b", "out", "r"]), [None, None, None]);
+    assert_eq!(numbers_of(&done, "b"), [(0, 20.0)]);
     engine.close(true).unwrap();
 }
 
