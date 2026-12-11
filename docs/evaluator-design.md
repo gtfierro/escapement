@@ -1129,6 +1129,26 @@ scripts and never ships. Writing it is part of 3b.
 | A chain and a diamond never publish a value from a part-built input | During the build, after every build pass, recompute a sample of built `kwh-*` windows from the cleaner outputs at that epoch with the stored module, and compare. The exhaustive form is the property test in 3d |
 | The tank example gives the pass shown | The unit test in 3c |
 
+**3g results** (full numbers and method in
+`/home/gabe/data/escapement-step3/results.md`; timing checks ran with no other
+engine on the machine):
+
+| Plan's check | Result | |
+|---|---|---|
+| One-reading epoch, 30,000 and 300,000 instances | to visible 0.10 / 0.18 s, to `G` 0.26 / 0.44 s | Fails: every epoch lists every stream (3g findings) |
+| December 7 load, 1/s and 10/s | 1/s: visible 0.12 s, `G` 0.32 s (medians), 1 to 2 epochs behind. 10/s: 0.30 s and 0.82 s, at most 15 epochs behind, the `G` median drifting from 0.76 to 0.87 s over 10 minutes | Passes; the drift is worth watching |
+| December 8 replay | activation committed 0.64 s after open returned; the five writes the next epoch, 1.7 s later; 30,079 building and 75 held in the next live pass | Passes |
+| Writes during the build | visible 0.06 s; to `G` 0.32 s (built inputs, p90 0.43 s, most 1.6 s) and 0.15 s (unbuilt); longest build pass 187 s | Passes, after the run window cap |
+| Bulk import onto 300 cleaner inputs | RSS at most 17.3 GiB; live passes charged up to 942,000 rows of 500,000 (reads at most 475,000) | Memory passes; the rows check fails on differences |
+| Crash and failure mid-build | after `kill -9`, frontiers equal the last note's and the build goes on; a raising cleaner stops at its first raising window, `failed`, and continues from there on `retry()` | Passes |
+| Chain never reads a part-built input | 633 built `kwh-*` windows over two runs recomputed from the cleaners at their epochs: 0 differ, no cap passed | Passes |
+| Tank example | unit test (3c) | Passes |
+
+The 2.5-million-reading correction: `G` passed it 5.96 s after the first request
+(3e 5.5 s, 3f 55.7 s); writes made meanwhile waited 0.48 s and 4.06 s for `G` (3e
+4.9 s, 3f 35.3 s). The replay's build ran at about 1,500 windows a second
+throughout; the `kwh-*` windows, one reading each, took its first 45 minutes.
+
 ---
 
 ## 12. Risks, and where this differs from the plan
@@ -1668,10 +1688,60 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   `build_run_rows` (244 by default, about 0.3 s of a worker), which leaves the
   cleaners' runs of 100 to 350 windows about as they were. The passes are still
   charged in rows, so a pass of `kwh-*` windows is still minutes long; it
-  costs a write nothing now, and the 2.9 million `kwh-*` windows take about
-  28 minutes of two workers however they are divided. Charging windows to the
-  pass budget, or sizing passes from measured time, is step 5's.
+  costs a write nothing now, and the 3.9 million `kwh-*` windows take about
+  40 minutes of two workers however they are divided. Rerun with the cap,
+  writes to built cleaners' inputs reached `G` in 0.32 s (median; p90 0.43 s,
+  most 1.6 s), against 1.55 s, 5.9 s and 9.8 s, and the cleaners went on at
+  41,000 to 62,000 output rows a second once the `kwh-*` windows were done.
+  The cap costs the `kwh-*` windows about a quarter more each (580 runs a pass
+  where 40 were): 1,490 windows a second over the run. A larger cap trades
+  that back against the wait. Charging windows to the pass budget, or sizing
+  runs and passes from measured time, is step 5's.
 
+- **Activating 270,000 instances took 268 s to publish.** `check_publish`
+  looked for a repeated stream by scanning the streams before each new one,
+  quadratic in the 540,000 streams the activation adds; every write waited
+  behind the epoch. It uses sets now: 10.9 s on Eichler, and 7.6 s on a
+  scratch store, against 0.8 s for 30,000.
+- **A build pass took at most 168 roots.** Three sizing rounds of 8, 32 and
+  128 roots at two workers. The 270,000 new instances, whose inputs are empty,
+  took 1,608 build passes and 26 minutes. Seven rounds now, up to `pass_rows /
+  64` roots a pass, and only roots with little to read take the later rounds:
+  35 passes and 149 s.
+- **Parallel live turns each took what was left of the budget.** A live turn
+  that counts its reads first compared its count with the rows left, and turns
+  start in parallel, so on the bulk import onto 300 cleaner inputs live passes
+  charged up to 1.2 million rows of 500,000, about one 43,200-row turn for each
+  of 16 threads. A turn now reserves what it counted (`Budget::reserve`) until
+  its reads are charged. Counting by bucket through the prefetch store also
+  charged the rows it counted, through the default `counts`; it now asks the
+  inner store. The live passes of that import still charge up to 942,000 rows:
+  reads stay under the budget (475,000), and each turn's differences, about as
+  many rows as it reads for a cleaner, are charged after it is read. Bounding
+  those would need an estimate of a turn's differences before it runs; not done.
+- **Held readers re-read little.** On the replay the 73 `kwh-*` instances that
+  built evaluated 1.03 windows for each window they built (2.96 million for 2.88
+  million): with roots deepest first they build in a few large turns (59 of 71
+  in one), so the re-reading 3d found in small turns does not show. No fix.
+- **`reconcile` drops few turns.** 3 of 229 committed turns on the replay's
+  first 35 minutes, each in a `kwh-*` pass of 70 to 100 s.
+- **The first live pass after open** read the 30,154 records and committed
+  2.7 s after `Engine.open` returned on the replay, and a first write on the
+  store with 300,079 instances reached `G` in 4.4 s, against 0.44 s for the
+  rest. Once per open; loading lazily is not worth its complexity yet.
+- **A one-reading epoch costs more with 300,000 instances.** On Eichler,
+  write to visible 0.18 s and to `G` 0.44 s with 300,079 instances, against
+  0.16 s and 0.30 s on the same store with 30,079 (0.10 s and 0.26 s on a
+  fresh copy); on a scratch store with trivial instances, 0.08 s and 0.18 s
+  at 270,000 against 0.03 s and 0.06 s at 30,000. Every source epoch lists
+  every stream (`repair::sources` clones `Store::streams`, 570,000 here, and
+  builds a map of their kinds) and checks each new stream against all of
+  them, and every pass builds a name map of every stream. Keeping the streams'
+  names and kinds in the driver's and evaluator's memory, updated by the
+  streams each epoch adds, would remove both. Not done in 3g.
+- **Four `kwh-*` instances failed on the replay**, with "transform timestamps
+  must have microsecond precision": the check script's writes used nanosecond
+  times, which the cleaners pass through. Not the engine's.
 
 ## Decisions
 
