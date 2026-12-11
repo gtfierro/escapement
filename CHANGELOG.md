@@ -38,8 +38,7 @@ release notes.
   `rows`). **Breaking.**
 - Bound each pass by `pass_rows`: a live pass reads source epochs while their
   keys come to an eighth of it, and an instance whose work does not fit gets
-  a frontier instead. A source epoch takes writes only while their keys fit
-  that eighth; a larger write is an epoch of its own.
+  a frontier instead.
 - A wait for a request no longer holds retention while it looks up the
   request's epoch, which could leave `history_epochs` pruning an epoch
   behind until the next epoch published.

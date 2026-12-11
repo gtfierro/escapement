@@ -114,9 +114,7 @@ class Engine:
         - `schema`: the PostgreSQL schema to use, the default one if `None`.
         - `module_paths`: where `activate` looks for function modules;
           `sys.path` by default.
-        - `epoch_requests`: the most requests one epoch applies. An epoch
-          also takes writes only while their rows come to at most an eighth
-          of `pass_rows`; a larger write is an epoch of its own.
+        - `epoch_requests`: the most requests one epoch applies.
         - `max_pending`: the most requests waiting at once. A full inbox
           raises `Capacity`.
         - `max_request_rows`: the most rows and range deletes in one write.

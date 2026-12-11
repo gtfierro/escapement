@@ -1537,13 +1537,12 @@ What 3e does differently from sections 4 and 5, and what it found.
 
 What 3f does differently from sections 2, 4 and 9, and what it found.
 
-- **A source epoch takes writes while their keys fit `pass_rows / 8`**
-  (`driver::compose`), the read point's unit, so a bulk import no longer makes a
-  source epoch one live pass must read over its budget. The first request is
-  always taken, so a larger write is an epoch of its own, read by one live pass
-  that still passes its budget. A range delete counts as one key, since how
-  many it removes is known only once applied; step 4's range-delete rows bound
-  it.
+- **A source epoch took writes while their keys fit `pass_rows / 8`**
+  (`driver::compose`), the read point's unit, so that a bulk import would not
+  make a source epoch one live pass must read over its budget. The first
+  request was always taken, so a larger write was an epoch of its own, and a
+  range delete counted as one key. Measured on Eichler (below), this cap was
+  reverted in 3g; see the decision at the end.
 - **On Eichler the cap makes the bulk correction slower, not faster.** 3e's
   measurement rerun at 3f's head on a fresh layout-9 copy (the cleaners'
   redefinition with 60 s of writes, then 2.5 million readings into a built
@@ -1566,6 +1565,7 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   evaluator commit after each source epoch, or a cap well above `pass_keys`
   (or none), is needed before the cap helps; which is a decision for 3g's
   measurements. The logs are in `/home/gabe/data/escapement-step3/f3/`.
+  3g reverts the cap (Decision 5).
 - **The wait for builds is `snapshot_built`**, `built=True` in Python. It waits
   until `G` reaches the request and then until no record with no error
   reflects an epoch before the request's, or no build pass can find work. A
@@ -1635,3 +1635,18 @@ Decided after 3d:
    what the live passes changed under the build before the build commits at the
    cursor they left (section 5, alternation). This replaces passes run one at a
    time, under which a write waited for the whole build pass in progress.
+
+Decided after 3f:
+
+5. **A source epoch takes writes whatever their keys.** 3f capped the keys one
+   source epoch admits at `pass_rows / 8`. On Eichler that turned the 2.5
+   million readings of 3e's bulk correction from 6 source epochs into 62, and
+   `G` passed them 55.7 s after the first request instead of 5.5 s. Requests
+   apply in order and `G` is one cursor, so every epoch is paid for in turn,
+   and each has a fixed cost however few keys it holds: about 0.5 s to publish
+   and 0.3 s for its live pass. The budget already bounds what each live pass
+   reads, by turning what does not fit into frontiers, so the cap bought
+   nothing for the time it cost. It is reverted.
+6. **A write queued behind a bulk import waits for that import's few large
+   epochs.** Accepted: no separate lanes for small requests, and no cursor
+   inside a source epoch.

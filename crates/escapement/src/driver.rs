@@ -3,11 +3,9 @@
 //! evaluates nothing and reads no plan for a write: the evaluator's next
 //! pass brings the derived streams to the epoch (`crate::evaluator`).
 //!
-//! An epoch takes up to `epoch_requests` requests, and writes while their
-//! rows come to at most an eighth of `pass_rows`, the most keys one live
-//! pass reads (`compose`). An activation ends the epoch's requests, so
-//! that the writes after it are checked against the plan it activates;
-//! retries join, as names in the epoch's note. A fault
+//! An epoch takes up to `epoch_requests` requests. An activation ends the
+//! epoch's requests, so that the writes after it are checked against the
+//! plan it activates; retries join, as names in the epoch's note. A fault
 //! publishes nothing: the requests stay pending, and the driver tries
 //! again after a pause that doubles up to `fault_backoff`, or sooner when
 //! a request is accepted.
@@ -111,31 +109,10 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     result.map(|r| r.map(|(epoch, ..)| epoch))
 }
 
-/// The requests one epoch applies, from those pending, in order: up to an
-/// activation or a catalog, which ends the epoch, and while the keys the
-/// writes name come to at most `keys`.
-///
-/// `keys` is the evaluator's read point unit (`repair::Settings::pass_keys`,
-/// an eighth of `pass_rows`). A live pass reads whole source epochs, at
-/// least one, so an epoch of more keys than that makes one live pass read
-/// more than its share, and every write after it waits behind that pass
-/// (on Eichler, 4.9 s behind epochs of 640,000 keys). The first request is
-/// always taken, so a request larger than `keys` forms an epoch of its
-/// own. A row is one key; a range delete counts as one, since how many
-/// keys it removes is known only once it is applied (step 4's range-delete
-/// rows bound it).
-fn compose(pending: Vec<(Sequence, Request)>, keys: u64) -> Vec<(Sequence, Request)> {
+/// The requests one epoch applies, from those pending, in order.
+fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
     let mut taken = Vec::new();
-    let mut named = 0u64;
     for (seq, request) in pending {
-        let written = match &request {
-            Request::Write { deletes, rows } => (deletes.len() + rows.len()) as u64,
-            _ => 0,
-        };
-        if !taken.is_empty() && named.saturating_add(written) > keys {
-            break;
-        }
-        named = named.saturating_add(written);
         match request {
             Request::Activate(_) | Request::Catalog { .. } => {
                 taken.push((seq, request));
@@ -169,10 +146,7 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
             state.catalog.clone(),
         )
     };
-    let taken = compose(
-        store.pending(applied, shared.settings.epoch_requests)?,
-        shared.settings.repair.pass_keys(),
-    );
+    let taken = compose(store.pending(applied, shared.settings.epoch_requests)?);
     let Some(&(through, _)) = taken.last() else {
         return Ok(None);
     };

@@ -70,9 +70,10 @@ A source epoch and the live pass after it. Writers append to the log; the driver
 
 The driver takes up to `epoch_requests` pending requests in order:
 
-- Writes and retries batch together while the keys they write come to at most
-  an eighth of `pass_rows`, so that one live pass can read the epoch within its
-  budget. A write larger than that on its own is an epoch of its own.
+- Writes and retries batch together, whatever their size. A bulk import
+  therefore makes a few large source epochs rather than many small ones: each
+  source epoch costs a publication and a live pass however few keys it holds,
+  and the live pass's budget, not the epoch's size, bounds what it reads.
 - A plan activation or a catalog publish ends the batch, so later writes
   validate against the new plan.
 
@@ -285,8 +286,9 @@ The budget keeps a live pass short whatever arrives:
 - **The read point is pulled back.** Each source epoch's note counts the keys
   it wrote. A live pass reads source epochs while their keys come to at most
   `pass_rows / 8`, and always at least one; the next pass starts where it
-  stopped. The driver's cap on the keys one source epoch takes keeps that one
-  epoch within the same share.
+  stopped. One source epoch can hold more keys than that, since the driver
+  does not split writes by size; its live pass then turns what does not fit
+  into frontiers, as below.
 - **Large work gets a frontier.** An instance whose reads span more than a
   sixteenth of `read_span` counts them first. If they do not fit what the
   budget has left, it is not read: its record gets a **frontier** at its
