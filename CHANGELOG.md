@@ -34,11 +34,13 @@ release notes.
   `refresh_interval` and `backfill_budget_rows` and gains `pass_rows`, the
   budget of one pass. `status()` loses `refreshing`, `refresh_fault` and
   `building`, and gains `evaluated`, `evaluator_fault` and `evaluating`, the
-  pass in progress (`kind`, `after`, `through`, `epoch`, `phase`, counts and
-  `rows`). **Breaking.**
-- Bound each pass by `pass_rows`: a live pass reads source epochs while their
-  keys come to an eighth of it, and an instance whose work does not fit gets
-  a frontier instead.
+  pass in progress (`kind`, `after`, `through`, `epoch`, `phase`, counts,
+  `rows` and `differences`). **Breaking.**
+- Bound what each pass reads by `pass_rows`: a live pass reads source epochs
+  while their keys come to an eighth of it, and an instance whose work does
+  not fit gets a frontier instead. The differences a pass writes are
+  reported (`differences` in its note and in `evaluating`), not bounded, so
+  a pass holds about twice `pass_rows` rows.
 - A wait for a request no longer holds retention while it looks up the
   request's epoch, which could leave `history_epochs` pruning an epoch
   behind until the next epoch published.

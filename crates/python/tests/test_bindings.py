@@ -767,6 +767,7 @@ def test_status_reports_the_pass_being_evaluated(tmp_path):
         assert set(evaluating) == {
             "kind", "after", "through", "epoch", "phase", "instances_total",
             "instances_done", "windows_done", "output_rows", "rows",
+            "differences",
         }
         release.touch()
         snap = engine.snapshot(after=receipt)
@@ -891,7 +892,9 @@ def test_pass_rows_option(tmp_path):
         Engine.open(tmp_path / "bad.duckdb", workers=1, pass_rows=0)
     with Engine.open(tmp_path / "rows.duckdb", workers=1, pass_rows=1_000) as engine:
         snapshot = engine.snapshot(after=engine.write("src", "w1", rows(("s0", 1, 1.0))))
-        # Each pass's note says how many rows it charged to the budget.
+        # Each pass's note says how many rows it read, which the budget
+        # bounds, and how many differences it wrote, which it does not.
         report = engine.epochs(snapshot.epoch - 1, 1)[0]["report"]
         assert report["pass"] == "live"
         assert report["rows"] == 0
+        assert report["differences"] == 0

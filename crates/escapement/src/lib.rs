@@ -225,9 +225,14 @@ pub struct Evaluating {
     pub windows_done: u64,
     /// Output rows produced so far.
     pub output_rows: u64,
-    /// Rows charged to the pass's budget (`repair::Settings::pass_rows`) as
-    /// of the last instance finished.
+    /// Rows the pass has read, as of the last instance finished: what its
+    /// budget (`repair::Settings::pass_rows`) bounds.
     pub rows: u64,
+    /// Differences the pass holds to commit, as of the last instance
+    /// finished: the rows it will write. Not charged to the budget, so a
+    /// pass may hold about as many as it reads, up to twice `pass_rows`
+    /// in all.
+    pub differences: u64,
 }
 
 /// Live atomic state for the pass in progress, held in [`State`] and
@@ -244,7 +249,7 @@ pub(crate) struct ActiveBuild {
 
 impl ActiveBuild {
     pub(crate) fn snapshot(&self) -> Evaluating {
-        let (instances_total, instances_done, windows_done, output_rows, rows) =
+        let (instances_total, instances_done, windows_done, output_rows, rows, differences) =
             self.progress.snapshot();
         let phase = if self.publishing.load(Ordering::Acquire) {
             "publishing"
@@ -262,6 +267,7 @@ impl ActiveBuild {
             windows_done,
             output_rows,
             rows,
+            differences,
         }
     }
 }

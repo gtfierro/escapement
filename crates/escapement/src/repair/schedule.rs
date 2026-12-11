@@ -38,7 +38,8 @@
 //! windows (`Dirty::postpone`). In a live pass an instance that reads
 //! alone, or whose reads span more than a sixteenth of `read_span`
 //! ([`COUNTED`]), counts what it would read first and reads alone
-//! (`Dirty::start`). Each turn's differences are charged as it merges.
+//! (`Dirty::start`). The budget bounds reads only: the differences each turn
+//! merges are counted for the pass's status and note, not charged.
 //!
 //! Grouping changes how many queries and worker messages an epoch makes,
 //! never what it builds: an instance reads the same rows whether they come
@@ -477,8 +478,6 @@ impl Job<'_> {
         let mut changed = false;
         if let Some(changes) = &visited.changes {
             changed = !changes.is_empty();
-            // The differences the pass holds until its commit.
-            self.shared.budget.charge(changes.len() as u64);
             (self.shared.clock).time(Part::Comparison, || {
                 board.changes.replace(&visited.owned, changes)
             })?;
@@ -498,6 +497,7 @@ impl Job<'_> {
                 visited.report.evaluated.len() as u64,
                 visited.report.output_rows,
                 self.shared.budget.charged(),
+                board.changes.len() as u64,
             );
         }
         board.after.insert(id.clone(), visited.record);

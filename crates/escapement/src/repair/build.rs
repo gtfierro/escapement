@@ -19,11 +19,12 @@
 //!
 //! Roots get half of `Settings::pass_rows`, `share` rows each, so that a
 //! pass holds at least as many roots as the executor runs at once. The
-//! other half is for the readers that follow them, the stored outputs the
-//! turns compare with and the differences they hold, all charged to the
-//! pass's budget as they are read (`repair::Budget`); a reader the spent
-//! budget leaves behind is a root in a later pass. The
-//! first root always gets a slice, so every pass makes progress. A slice
+//! other half is for the readers that follow them and the stored outputs
+//! the turns compare with, all charged to the pass's budget as they are
+//! read (`repair::Budget`); a reader the spent budget leaves behind is a
+//! root in a later pass. The differences the turns hold are not charged:
+//! the budget bounds reads. The first root always gets a slice, so every
+//! pass makes progress. A slice
 //! ends on a bucket boundary, or at the root's cap when its inputs hold
 //! nothing more: its windows past the last reading cannot exist.
 //!

@@ -282,9 +282,17 @@ that would put them at different depths:
 
 Every pass, live or build, has a budget of about `pass_rows` rows (500,000 by
 default). It counts every row a pass reads, inputs and the stored outputs it
-compares with, and every difference it holds until the commit. The budget is
-checked before each part of a group's reads, so a pass passes it by at most
-one part. The pass's note records what it charged (`rows`).
+compares with. The budget is checked before each part of a group's reads, so
+a pass passes it by at most one part. The pass's note records what it read
+(`rows`).
+
+The budget bounds reads only. The differences a pass holds until the commit,
+the rows it will write, are not counted against it; the note reports them
+(`differences`), and `status()["evaluating"]` shows both while the pass
+runs. Reads are what a pass's time and input follow. A cleaner writes about
+as many rows as it reads, and no function on Eichler writes more, so a pass
+holds about twice `pass_rows` rows in all; a function that wrote far more
+than it read would make a pass hold more.
 
 The budget keeps a live pass short whatever arrives:
 

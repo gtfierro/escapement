@@ -1102,8 +1102,8 @@ fn a_bulk_import_becomes_builds_within_the_budget() {
     let passes = case.settle();
     assert!(passes.len() >= 5, "{} build passes", passes.len());
     for pass in &passes {
-        // A slice of half the budget, at least one bucket, and what it
-        // compares with and holds.
+        // A slice of half the budget, at least one bucket, and the stored
+        // output it compares with.
         assert!(pass.rows.0 <= 2 * 64, "{} rows", pass.rows.0);
     }
     case.agrees();
@@ -1113,7 +1113,7 @@ fn a_bulk_import_becomes_builds_within_the_budget() {
 /// take what is left of the budget: what fits is reserved. Five
 /// corrections of 40 readings, each counted (`read_span` 160), into a
 /// budget of 100 rows: at most two are read, the rest get frontiers, and
-/// the pass charges no more than the budget and the differences it holds.
+/// the pass reads no more than the budget.
 #[test]
 fn parallel_live_turns_share_the_budget() {
     let mut plan = templates();
@@ -1148,9 +1148,42 @@ fn parallel_live_turns_share_the_budget() {
         .filter(|id| !evaluated(&built, id).is_empty())
         .count();
     assert!(read <= 2, "{read} corrections read");
-    // The differences of two turns of four windows each.
-    assert!(built.rows.0 <= 100 + 8, "{} rows", built.rows.0);
+    assert!(built.rows.0 <= 100, "{} rows", built.rows.0);
     case.settle();
+    case.agrees();
+}
+
+/// The budget bounds what a pass reads, not what it writes (section 4 of
+/// the design). A correction of 40 readings into an instance with a
+/// window per reading, counted (`read_span` 160): its turn reads the 40
+/// inputs and the 40 stored outputs it compares with, 80 rows, and holds
+/// 40 differences. With a budget of 100 it is evaluated in the live pass,
+/// and the pass holds 120 rows in all: more than `pass_rows`, under twice
+/// it. The note reports both.
+#[test]
+fn the_budget_bounds_reads_and_not_differences() {
+    let mut plan = templates();
+    let mut each = template(0, false);
+    each.window = Window::buckets(0, 1).unwrap();
+    plan.templates.insert("each".into(), each);
+    let a = add(&mut plan, "each", "a", &["src:0"], &[]);
+    let settings = Settings {
+        read_span: 160,
+        ..small(100)
+    };
+    let (mut case, _) = Case::new(plan, &ones(0, 0..200), settings);
+    case.settle();
+    let correction: Vec<Write> = (100..140)
+        .map(|t| Write::Put(0, t, Value::Number(2.0)))
+        .collect();
+    let built = case.write(&correction);
+    assert_eq!(evaluated(&built, &a).len(), 40);
+    assert_eq!(case.frontier(&a), None);
+    assert_eq!(built.rows.0, 80);
+    assert_eq!(built.changes.len(), 40);
+    let note = built.note();
+    assert_eq!(note["rows"], 80);
+    assert_eq!(note["differences"], 40);
     case.agrees();
 }
 

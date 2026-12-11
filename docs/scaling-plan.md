@@ -217,7 +217,7 @@ The evaluator repeats this whenever the driver has published a source epoch afte
    - pass those differences to the instances that read them, later in the same pass.
 5. **Commit.** All differences commit as one ordinary epoch, serialized with the driver's: rows in the change log, record changes and `G = H`, in one transaction. If a plan activation published after `H`, results are dropped only for instances it removed; the rest stand, because their readers in the same pass consumed them. If nothing differs, the epoch still commits, to store `G`.
 
-A change travels the whole graph within the pass that picks it up. The pass's budget caps everything it holds: rows read at every level and the differences waiting to commit.
+A change travels the whole graph within the pass that picks it up. The pass's budget caps the rows it reads at every level. The differences waiting to commit are reported, not capped: a cleaner writes about as many rows as it reads, and no function on Eichler writes more, so a pass holds about twice the budget (the design's Decision 8).
 
 A crash loses at most one pass. The next pass starts from the stored `G` and computes the same results.
 
@@ -490,7 +490,7 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 | A way to cancel an accepted plan | Activating the previous plan, which publishes as fast as any small epoch. No manual renumbering of the request log |
 | No request that fails the same way on every restart | Activation computes nothing, and the 28 s activation publication is fixed (step 3) |
 | Progress during a rebuild | `describe` reports each building instance's frontier |
-| A bounded memory footprint | The pass budget caps what a pass holds; Acquirium sets a DuckDB memory limit |
+| A bounded memory footprint | The pass budget caps what a pass reads, and so holds it to about twice that; Acquirium sets a DuckDB memory limit |
 
 ## Related documents
 

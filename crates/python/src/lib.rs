@@ -510,6 +510,7 @@ impl NativeEngine {
                 d.set_item("windows_done", e.windows_done)?;
                 d.set_item("output_rows", e.output_rows)?;
                 d.set_item("rows", e.rows)?;
+                d.set_item("differences", e.differences)?;
                 Some(d)
             }
             None => None,

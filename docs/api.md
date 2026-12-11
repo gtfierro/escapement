@@ -65,13 +65,16 @@ evaluator.
   `"8GB"` or `"512MiB"`. `None` checks the
   `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
   leaves DuckDB at its default (80% of host RAM).
-- `pass_rows`: about how many rows one evaluation pass reads and
-  holds, inputs, stored outputs and differences together. A live
-  pass reads source epochs while their keys come to at most an
-  eighth of it. An instance whose work does not fit what is left
-  gets a frontier and is built in the background, in build passes
-  of this size, while later writes go on being evaluated promptly.
-  Its `describe` says `"backfilling"` until it is built.
+- `pass_rows`: about how many rows one evaluation pass reads,
+  inputs and the stored outputs it compares with together. What a
+  pass writes, its differences, is reported but not counted: a
+  pass whose functions write about as many rows as they read, as a
+  cleaner does, holds about twice this many in all. A live pass
+  reads source epochs while their keys come to at most an eighth
+  of it. An instance whose work does not fit what is left gets a
+  frontier and is built in the background, in build passes of this
+  size, while later writes go on being evaluated promptly. Its
+  `describe` says `"backfilling"` until it is built.
 
 ### `Engine.write`
 
@@ -239,8 +242,9 @@ What the engine is doing, as a dictionary.
   commits; a build pass's own), `epoch` (the epoch it will commit
   as, unless others publish first), `phase` (`"evaluating"` or
   `"publishing"`), `instances_total`, `instances_done`,
-  `windows_done`, `output_rows`, and `rows`, what it has charged to
-  `pass_rows`. While a build pass runs it is the one shown, not the
+  `windows_done`, `output_rows`, `rows`, what it has read, which
+  `pass_rows` bounds, and `differences`, the rows it will write,
+  which it does not. While a build pass runs it is the one shown, not the
   live passes beside it;
 - `backfilling`: `{"instances_remaining": N}`, the instances with a
   frontier and no failure of their own, building or held by an input

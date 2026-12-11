@@ -406,24 +406,31 @@ results in the same pass. Keeping them is both simpler and correct.
 
 ### What it counts
 
-One number, `pass_rows`, default 500,000. A pass charges:
+One number, `pass_rows`, default 500,000. A pass charges every row it reads, at every
+level: inputs and the stored outputs it compares with. The differences it holds in
+the overlay until the commit, the rows it will write, are counted and reported but not
+charged (Decision 8).
 
-- every row it reads, at every level: inputs and the stored outputs it compares with;
-- every difference it holds in the overlay until the commit.
-
-The rows of a read part are charged when the part is read, and the differences of an
-instance when its turn merges. The budget is checked before each part is read and
-before each instance starts, so a pass exceeds it by at most one read part, which
-`read_span` already bounds (`repair/mod.rs:107-113`). Every read goes through the
+The rows of a read part are charged when the part is read. The budget is checked
+before each part is read and before each instance starts, so a pass exceeds it by at
+most one read part, which `read_span` already bounds (`repair/mod.rs:107-113`). Every read goes through the
 pass's `PassStore`, which charges what each `range` and `edges` call returns
 (`repair::Budget`); the counts and extents that size work are not charged. The
-pass's note records the total (`rows`).
+pass's note records what it read (`rows`) and the differences it writes
+(`differences`), and `status()["evaluating"]` shows both while it runs.
 
-500,000 is the Python binding's backfill default today. Counting inputs, stored
-outputs and differences together, it lets a build pass evaluate about 170,000 cleaner
-input rows, which is about 1.8 s of Python at two workers (findings 3.3: 21.6 µs per
-output row). That is how far live derived values can trail during a build. The number
-is a setting; the step 3 checks measure it.
+Reads bound a pass's time and the input it holds; what it writes follows from what
+it read. A cleaner writes about as many rows as it reads, and no function on Eichler
+writes more, so a pass holds about twice `pass_rows` in all: its reads, and
+differences about as many. A function that wrote far more rows than it read would
+make a pass hold more; none does today.
+
+500,000 is the Python binding's backfill default today. Counting inputs and stored
+outputs together, it lets a build pass evaluate about 250,000 cleaner input rows,
+about 2.7 s of Python at two workers (findings 3.3: 21.6 µs per output row). Live
+derived values do not wait for that: live passes run beside a build pass and pause it
+between runs (section 5, alternation). The number is a setting; the step 3 checks
+measure it.
 
 The per-instance `Limits` (`repair/mod.rs:70-91`) stay as failure limits, applied per
 instance per live pass and per build slice.
@@ -433,8 +440,8 @@ instance per live pass and per build slice.
 The driver records in each epoch's note how many keys it wrote (`Changes::len`). The
 evaluator reads the notes of `(G, P]` with one `Store::epochs` call and takes the
 latest `H` for which those keys are at most `pass_rows / 8`, and always at least one
-source epoch. A changed key costs several rows (the rest of its window, the stored
-output, the difference), so the divisor keeps `H` honest; it is tuned by the checks.
+source epoch. A changed key costs several rows read (the rest of its window and the
+stored output), so the divisor keeps `H` honest; it is tuned by the checks.
 
 Under the December 7 load (one write a second, 20 keys each) `H` is always `P`. Under
 a bulk import, each 1.28-million-key epoch (128 requests of 10,000 rows,
@@ -949,8 +956,9 @@ or a stream deleted and rewritten, is too large for a pass for every reader; eac
 a frontier at the start of the delete, which is the bounded form of today's unbounded
 recompute.
 
-**9. Budget semantics.** One pass-level budget over rows read at every level and
-differences held (section 4), checked before each read part and each turn. A live
+**9. Budget semantics.** One pass-level budget over rows read at every level (section
+4), checked before each read part and each turn; the differences a pass holds are
+reported, not charged. A live
 pass reads source epochs while their keys fit an eighth of it; an instance whose work
 does not fit what is left gets a frontier at its earliest dirty window. Build passes
 choose roots by how much they hold up, then DAG order; roots get half the budget and
@@ -1718,7 +1726,8 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   inner store. The live passes of that import still charge up to 942,000 rows:
   reads stay under the budget (475,000), and each turn's differences, about as
   many rows as it reads for a cleaner, are charged after it is read. Bounding
-  those would need an estimate of a turn's differences before it runs; not done.
+  those would need an estimate of a turn's differences before it runs; instead
+  the budget now bounds reads only (Decision 8).
 - **Held readers re-read little.** On the replay the 73 `kwh-*` instances that
   built evaluated 1.03 windows for each window they built (2.96 million for 2.88
   million): with roots deepest first they build in a few large turns (59 of 71
@@ -1784,3 +1793,18 @@ Decided after 3f:
    live pass over them. The evaluator has one commit in hand at a time and
    runs a pass between two, so the driver waits for at most one commit a
    source epoch.
+
+Decided after 3g:
+
+8. **The budget bounds reads only.** `pass_rows` limits the rows a pass reads,
+   inputs and the stored outputs it compares with. The differences it holds
+   until the commit are counted and reported, in the pass's note
+   (`differences`) and in `status()["evaluating"]`, but not charged. 3g charged
+   each turn's differences after its reads, so the live passes of a bulk import
+   onto 300 cleaner inputs read at most 475,000 rows and still charged up to
+   942,000. Reserving an estimate of the differences before a turn reads would
+   honour the limit, but would halve what a live pass reads for functions that
+   write as much as they read. Reads are what bound a pass's time and the input
+   it holds, so the limit stays on them, and a pass holds about twice
+   `pass_rows` in all. A function that writes far more rows than it reads would
+   make a pass hold more; none does on Eichler.

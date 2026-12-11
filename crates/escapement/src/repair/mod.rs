@@ -65,8 +65,12 @@ pub(crate) struct Progress {
     instances_done: AtomicU64,
     windows_done: AtomicU64,
     output_rows: AtomicU64,
-    /// The rows charged to the pass's budget as of the last instance done.
+    /// The rows the pass has read, charged to its budget, as of the last
+    /// instance done.
     rows: AtomicU64,
+    /// The differences the pass holds to commit as of the last instance
+    /// done: the rows it will write, which the budget does not bound.
+    differences: AtomicU64,
     /// A build pass's runs with the executor, and whether a live pass has
     /// paused it ([`Progress::enter`]).
     places: Mutex<Places>,
@@ -157,24 +161,32 @@ impl Progress {
     }
 
     /// Counts an instance's turn as done, with the windows it evaluated,
-    /// the output rows it produced, and `charged`, the rows the pass's
-    /// budget held once it was.
-    pub(crate) fn instance_done(&self, windows: u64, output_rows: u64, charged: u64) {
+    /// the output rows it produced, and, once it was, `charged`, the rows
+    /// the pass had read, and `differences`, the differences it held.
+    pub(crate) fn instance_done(
+        &self,
+        windows: u64,
+        output_rows: u64,
+        charged: u64,
+        differences: u64,
+    ) {
         self.instances_done.fetch_add(1, Ordering::Relaxed);
         self.windows_done.fetch_add(windows, Ordering::Relaxed);
         self.output_rows.fetch_add(output_rows, Ordering::Relaxed);
         self.rows.fetch_max(charged, Ordering::Relaxed);
+        self.differences.fetch_max(differences, Ordering::Relaxed);
     }
 
     /// Snapshot `(instances_total, instances_done, windows_done,
-    /// output_rows, rows)`.
-    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
+    /// output_rows, rows, differences)`.
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
         (
             self.instances_total.load(Ordering::Acquire),
             self.instances_done.load(Ordering::Relaxed),
             self.windows_done.load(Ordering::Relaxed),
             self.output_rows.load(Ordering::Relaxed),
             self.rows.load(Ordering::Relaxed),
+            self.differences.load(Ordering::Relaxed),
         )
     }
 }
@@ -219,9 +231,8 @@ pub struct Settings {
     /// issues, never what it computes.
     pub read_span: u64,
     /// The pass budget (section 4 of the design): about how many rows one
-    /// pass reads and holds. A pass charges every row it reads at every
-    /// level, inputs and the stored outputs it compares with, and every
-    /// difference it holds until its commit ([`Budget`]). It is checked
+    /// pass reads. A pass charges every row it reads at every level, inputs
+    /// and the stored outputs it compares with ([`Budget`]). It is checked
     /// before each read part and before each instance's turn, so a pass
     /// passes it by at most one part, which [`Settings::read_span`]
     /// bounds. In a live pass an instance that reads alone, or whose reads
@@ -233,6 +244,16 @@ pub struct Settings {
     /// not fit what is left gets a frontier at its earliest dirty window
     /// instead, and builds. A build pass gives its roots' slices half of
     /// it, and the readers that follow them the rest.
+    ///
+    /// The differences a pass holds until its commit, the rows it will
+    /// write, are reported ([`Evaluated::note`]) but not charged. Reads are
+    /// what bound a pass's time and its input memory, and charging the
+    /// differences after a turn's reads let a pass overrun the limit by a
+    /// turn's writes anyway: on Eichler, live passes of a bulk import
+    /// charged up to 942,000 rows of 500,000. Eichler's functions write at
+    /// most about as many rows as they read, a cleaner's, so a pass holds
+    /// about twice `pass_rows` in all; a function that wrote far more than
+    /// it read would make a pass hold more.
     pub pass_rows: usize,
     /// The width, in nanoseconds, of the buckets a build pass counts input
     /// rows in to size a slice, at least an anchor step: one day.
@@ -275,19 +296,20 @@ impl Settings {
 
     /// The most keys the source epochs one live pass reads may hold
     /// ([`Pass::next_within`]): an eighth of [`Settings::pass_rows`], at
-    /// least one. A changed key costs several rows, the rest of its
-    /// windows, the stored output and the difference, so the divisor keeps
-    /// the read point honest (section 4 of the design, pulling `H` back).
+    /// least one. A changed key costs several rows read, the rest of its
+    /// windows and the stored output they compare with, so the divisor
+    /// keeps the read point honest (section 4 of the design, pulling `H`
+    /// back).
     pub fn pass_keys(&self) -> u64 {
         (self.pass_rows / 8).max(1) as u64
     }
 }
 
-/// What a pass has charged to its budget ([`Settings::pass_rows`]), shared
-/// by every thread of the pass. Rows are charged as they are read, by the
-/// pass's store (`pass::PassStore`), and differences as each instance's
-/// turn merges into the pass; a turn that starts once the budget is spent
-/// does not read, and its instance gets a frontier instead.
+/// What a pass has read, charged to its budget ([`Settings::pass_rows`]),
+/// shared by every thread of the pass. Rows are charged as they are read,
+/// by the pass's store (`pass::PassStore`); the differences the pass holds
+/// are not. A turn that starts once the budget is spent does not read, and
+/// its instance gets a frontier instead.
 ///
 /// A live turn that counts its reads before making them (`Work::fit`)
 /// reserves what it counted until its reads are charged. Turns start in
@@ -540,7 +562,8 @@ pub struct Evaluated {
     /// live pass.
     pub dropped: BTreeSet<InstanceId>,
     /// The rows the pass charged to its budget ([`Settings::pass_rows`]):
-    /// those it read, at every level, and the differences it held.
+    /// those it read, at every level. The differences it holds, which the
+    /// budget does not bound, are in [`Evaluated::changes`].
     pub rows: Charged,
 }
 
@@ -561,7 +584,8 @@ impl Evaluated {
     /// The pass epoch's note: `"pass": "live"` or `"build"`, the cursor
     /// before it (`after`), the read point (`through`, the cursor itself
     /// in a build pass), what each instance whose output or record changed
-    /// did, the rows charged to its budget (`rows`), and for a build pass
+    /// did, the rows it read, charged to its budget (`rows`), the
+    /// differences it writes (`differences`), and for a build pass
     /// how many instance turns [`reconcile`] dropped (`dropped`). The
     /// note's `pass` key is what tells a pass epoch from a source epoch
     /// ([`Pass::next`]).
@@ -590,6 +614,7 @@ impl Evaluated {
         o.insert("through".into(), Json::from(self.pass.through));
         o.insert("instances".into(), Json::Object(instances));
         o.insert("rows".into(), Json::from(self.rows.0));
+        o.insert("differences".into(), Json::from(self.changes.len() as u64));
         if self.pass.build {
             o.insert("dropped".into(), Json::from(self.dropped.len() as u64));
         }

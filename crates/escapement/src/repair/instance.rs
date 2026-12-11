@@ -22,8 +22,8 @@
 //!                changed since `reflects`; frontier = end
 //! ```
 //!
-//! The budget (`repair::Budget`, section 4 of the design) is checked when
-//! a turn begins and, for an instance that reads alone, again with a count
+//! The budget (`repair::Budget`, section 4 of the design), which bounds
+//! what a pass reads, is checked when a turn begins and, for an instance that reads alone, again with a count
 //! of what it would read before it reads it ([`Work::fit`]).
 //!
 //! The cap ([`cap`]) keeps a reader behind its inputs' frontiers: no
