@@ -193,6 +193,10 @@ pub fn snapshot_after(&self, receipt: Receipt, timeout: Duration) -> Result<Snap
 
 /// Today's `snapshot_after`: the epoch that applied the request.
 pub fn snapshot_applied(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot>;
+
+/// (3f) Once G reaches the request and every build in progress then is over:
+/// built through, failed, or held behind a failure. The latest published epoch.
+pub fn snapshot_built(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot>;
 ```
 
 The wait is `wait_until` on the state, as today (`lib.rs:689-717`), with the
@@ -861,11 +865,16 @@ and `rejected_refreshes_keep_the_law` in `tests/repair/laws.rs` go.
   `backfill_budget_rows`, and gains `pass_rows=500_000`. `workers` now sizes the
   evaluator's pool, the only one.
 - `Engine.snapshot(after=receipt)` waits for `G` by default; `derived=False` gives
-  the applying epoch (decided).
+  the applying epoch (decided). `built=True` (3f) also waits for the builds in
+  progress when `G` reached the request, through `Engine::snapshot_built`; it
+  needs `after` and `derived=True`. This is the only wait for builds: callers
+  that polled `status()["backfilling"]` use it instead.
 - `Snapshot.evaluated`: `G` at the snapshot.
-- `status()` loses `refreshing` and `refresh_fault`; gains `evaluated`,
-  `evaluating` (the pass in progress: kind, `G`, `H`, instances and rows so far) and
-  `evaluator_fault`. `backfilling` keeps its name and becomes the number of instances
+- `status()` loses `refreshing`, `refresh_fault` and `building`; gains `evaluated`,
+  `evaluating` (the pass in progress: `kind` "live" or "build", `after` (`G`),
+  `through` (`H`), `epoch`, `phase` "evaluating" or "publishing",
+  `instances_total`, `instances_done`, `windows_done`, `output_rows`, and `rows`
+  charged to the budget) and `evaluator_fault`. `backfilling` keeps its name and becomes the number of instances
   with a frontier and no error, so Acquirium's readiness check keeps working.
 - `describe` reasons are `backfilling`, `held`, `failed` and `activating`, each with
   `frontier` and `reflects`. `refreshing` and `rejected` go.
@@ -1523,6 +1532,91 @@ What 3e does differently from sections 4 and 5, and what it found.
   inputs). A source epoch is the unit the read point moves by, so an admission of
   more keys than `pass_rows / 8` makes a live pass read more than its share;
   capping what one source epoch admits is left to 3f.
+
+## Found while building 3f
+
+What 3f does differently from sections 2, 4 and 9, and what it found.
+
+- **A source epoch takes writes while their keys fit `pass_rows / 8`**
+  (`driver::compose`), the read point's unit, so a bulk import no longer makes a
+  source epoch one live pass must read over its budget. The first request is
+  always taken, so a larger write is an epoch of its own, read by one live pass
+  that still passes its budget. A range delete counts as one key, since how
+  many it removes is known only once applied; step 4's range-delete rows bound
+  it.
+- **On Eichler the cap makes the bulk correction slower, not faster.** 3e's
+  measurement rerun at 3f's head on a fresh layout-9 copy (the cleaners'
+  redefinition with 60 s of writes, then 2.5 million readings into a built
+  cleaner's input as 63 requests of 40,000, with a write every 2 s): each
+  request is now a source epoch of its own (two would be 80,000 keys, over
+  `pass_rows / 8` = 62,500), and each gets a live pass of its own, charged
+  80,000 to 128,000 rows. But the driver published the 62 source epochs back
+  to back, 35.1 s in all (0.16 to 1.26 s each), and no live pass committed
+  between them: the driver takes `stepping` again as soon as it lets it go,
+  so the evaluator's commit waits until the log is empty. The 62 live passes
+  then took 0.27 to 0.57 s each, 19.6 s in all. `G` passed the last bulk epoch
+  55.7 s after the first request (3e: 5.5 s), and writes made meanwhile waited
+  35.3 s and 20.5 s for `G` (3e: 4.9 s). Medians before and after were as in
+  3e (0.29 and 0.33 s for a built cleaner's input, 0.11 to 0.12 s unbound).
+  So the 4.9 s case is not gone: it is longer. Two costs are fixed per epoch,
+  not per key, and the cap multiplies them: a source epoch's publication
+  (about 0.5 s on this store, against 0.7 s for 3e's epochs of up to 640,000
+  keys) and a live pass (about 0.3 s). And the driver starves the evaluator
+  while requests are pending. Either a handoff of `stepping` to a waiting
+  evaluator commit after each source epoch, or a cap well above `pass_keys`
+  (or none), is needed before the cap helps; which is a decision for 3g's
+  measurements. The logs are in `/home/gabe/data/escapement-step3/f3/`.
+- **The wait for builds is `snapshot_built`**, `built=True` in Python. It waits
+  until `G` reaches the request and then until no record with no error
+  reflects an epoch before the request's, or no build pass can find work. A
+  record's `reflects` is the cursor of the pass that gave it and never moves
+  while the record stays, so every build the request started, through an
+  activation, a retry or the budget, is such a record. The evaluator publishes
+  the oldest such `reflects` (`Memory::oldest_building`) with the cursor, under
+  one lock, so a waiter never sees the cursor at the request with the records
+  from before it. It waits for every build in progress when `G` reached the
+  request, earlier requests' included, and not for later requests' with one
+  exception: a reader held behind a failure that reflects an epoch before the
+  request keeps the wait going while a later request's build runs, until no
+  build pass finds work. A close ends the wait with `Closed`, since a drain
+  does not wait for builds.
+- **A write right after an activation is not built at `G` for the new
+  instances.** With no reading yet, the activation's build pass and the
+  write's live pass race: the live pass leaves the window to the record's
+  stale side, and reconcile drops the build pass's turn for the write, so
+  `snapshot(after=write)` can lack the new output until the next build pass.
+  The tanks example now waits for the activation with `built=True` before
+  writing.
+- **`describe` reports `activating`** for each instance the plan at the
+  snapshot adds, redefines or rebinds compared with the plan at its `G`, when
+  an epoch in `(G, snapshot]` activated a plan; otherwise it reads no plan.
+  The reason comes first, before a failure the instance's old record names,
+  and its readers are `held` by it. Section 2 has the comparison by digest
+  only; rebinds count too, since a rebound instance's windows change at the
+  pass.
+- **`Status::building` is `Status::evaluating`**, with `kind`, `after`,
+  `through` and `rows`; its phase is "evaluating" rather than "building".
+  While a build pass runs it is the build pass's; the live passes beside it
+  are not shown, as in 3d.
+- **The close tests' failures were the tests'.** With no reading before the
+  plan, the build pass after the activation could end the record before the
+  first write published, and that write's live pass was then the pass the
+  gate held. And "the last epoch is a pass over the one before" did not mean
+  both writes' live passes had committed: they may have one each. The tests
+  write a reading before the plan, wait for the second write's receipt, and
+  compare `G` with its epoch: 0 failures in 50 runs of each, alone and
+  together, against 7 in 30 and 2 in 30 before.
+- **A wait held retention back.** `applying` pinned the retention floor while
+  it read a request's epoch, so the prune after the live pass over the request
+  could stop at the old floor, and retention stayed an epoch behind until
+  another epoch published (`the_driver_prunes_after_each_epoch`, about once a
+  run of the whole suite under load). The lookup reads only epoch records,
+  which a prune never removes; it holds no lease now.
+- **The rayon pools are shared by every engine in a process**
+  (`schedule::pool`). One engine's pass held in a function holds pool threads
+  every other engine's passes of the same size need. Acquirium opens one
+  engine a process, so this is not changed; giving each engine's memory pools
+  of its own is a small change if that stops being true.
 
 ## Decisions
 
