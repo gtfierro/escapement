@@ -496,6 +496,47 @@ fn a_build_drops_what_a_live_pass_changed_under_it() {
     engine.close(true).unwrap();
 }
 
+/// A run of pending requests does not hold the live passes back until the
+/// log is empty: a live pass's commit that is waiting when a source epoch
+/// ends publishes before the driver's next one. Each source epoch here
+/// takes 150 ms to publish, and the live pass over it is ready to commit
+/// long before the next has published, so the epochs go two sources, then
+/// a pass after every source. The driver used to retake its lock at once,
+/// and published all eight source epochs before the first pass.
+#[test]
+fn live_passes_commit_between_the_source_epochs_of_pending_requests() {
+    let inner = Backend::memory().store();
+    let store = Faulty::with_publisher(inner.clone(), move |epoch, publication| {
+        if publication.through.is_some() {
+            thread::sleep(Duration::from_millis(150));
+        }
+        inner.publish(epoch, publication)
+    });
+    let mut s = settings(false);
+    s.epoch_requests = 1;
+    let engine = Engine::open(store, executors(&Raising::default()), s).unwrap();
+    built(&engine, activate(&engine, "plan", sums()));
+    let receipts: Vec<Receipt> = (0..8)
+        .map(|n| write(&engine, &format!("w{n}"), vec![put("src", n, 1.0)]))
+        .collect();
+    let last = engine.snapshot_after(receipts[7], WAIT).unwrap();
+    let first = engine.epochs_of(&receipts[..1]).unwrap()[0].unwrap();
+    let count = usize::try_from(last.epoch() - first + 1).unwrap();
+    let records = engine.epochs(first - 1, count).unwrap();
+    // `s` a source epoch, `p` a pass.
+    let kinds: String = records
+        .iter()
+        .map(|r| if r.requests.is_some() { 's' } else { 'p' })
+        .collect();
+    assert_eq!(kinds.matches('s').count(), 8, "{kinds}");
+    assert!(!kinds.contains("sss"), "{kinds}");
+    // All but the last two passes commit while requests are pending.
+    let between = kinds.trim_end_matches('p').matches('p').count();
+    assert!(between >= 6, "{kinds}");
+    assert_eq!(numbers_of(&last, "out"), [(0, 8.0)]);
+    engine.close(true).unwrap();
+}
+
 #[test]
 fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
     let backend = Backend::memory();

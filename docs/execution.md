@@ -55,6 +55,11 @@ Two background threads publish epochs, one at a time:
   derived differences, the instances' maintenance records, and the new `G`,
   in one transaction.
 
+The two threads take turns to publish. A pass that is ready to commit goes
+before the driver's next source epoch, so a long run of pending requests,
+such as a bulk import, does not hold every live pass back until the log is
+empty: the passes over its first epochs commit while the rest are applied.
+
 Readers see all of an epoch or none of it. In the example, readers keep
 seeing a mean of 21.0 at epoch 3, which holds the late reading, and see 25.0
 from epoch 4.

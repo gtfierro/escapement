@@ -374,9 +374,6 @@ pub(crate) struct Shared {
     /// Notified when an epoch publishes, a request is appended, or the
     /// engine closes.
     pub changed: Condvar,
-    /// Held while an epoch publishes: the driver's whole step, and a pass's
-    /// commit.
-    pub stepping: Mutex<()>,
     /// Held while a pass runs: the records, plans and comparisons passes
     /// keep from one to the next.
     pub memory: Mutex<crate::repair::Memory>,
@@ -417,11 +414,62 @@ pub(crate) struct State {
     /// builds ([`Engine::snapshot_built`]). Moves with the cursor and
     /// `builds`, under one lock.
     pub oldest_building: Option<Epoch>,
+    /// An epoch is publishing: the driver's whole step, or a pass's
+    /// commit, holds the turn ([`Shared::stepping`]).
+    pub stepping: bool,
+    /// Evaluator commits waiting for the turn. The driver does not take
+    /// the turn while one waits.
+    pub committing: usize,
+}
+
+/// The turn to publish an epoch, held until dropped
+/// ([`Shared::stepping`]).
+pub(crate) struct Stepping<'a>(&'a Shared);
+
+impl Drop for Stepping<'_> {
+    fn drop(&mut self) {
+        self.0.state().stepping = false;
+        self.0.changed.notify_all();
+    }
 }
 
 impl Shared {
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the turn to publish an epoch, waiting while another holds it:
+    /// one epoch publishes at a time. `commit` is an evaluator commit's
+    /// request, and the driver's otherwise.
+    ///
+    /// The turn is fair to the evaluator. A plain mutex was not: the driver
+    /// takes its next source epoch as soon as it lets the last one go, so
+    /// while requests were pending no pass committed, and on Eichler a bulk
+    /// import of 62 source epochs published them all, 35 s, before the
+    /// first live pass over them could commit. Here an evaluator commit
+    /// that is waiting when the turn is given back goes before the driver's
+    /// next epoch, which waits for every commit waiting when it asks. The
+    /// evaluator has one commit in hand at a time, and runs a pass between
+    /// two of them, so the driver waits for at most one commit an epoch.
+    /// A commit that starts waiting after the driver has taken the turn
+    /// goes after that one epoch.
+    ///
+    /// The flags live in the state, under its lock, so that asking and
+    /// taking are one step: no epoch can start between a commit's request
+    /// and the driver's check of it.
+    pub(crate) fn stepping(&self, commit: bool) -> Stepping<'_> {
+        let mut state = self.state();
+        if commit {
+            state.committing += 1;
+        }
+        while state.stepping || (!commit && state.committing > 0) {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if commit {
+            state.committing -= 1;
+        }
+        state.stepping = true;
+        Stepping(self)
     }
 
     /// Waits until `done` holds of the state, or `deadline` passes: the
@@ -609,7 +657,6 @@ impl Engine {
             admission,
             state: Mutex::new(state),
             changed: Condvar::new(),
-            stepping: Mutex::new(()),
             memory: Mutex::default(),
             leases: Arc::default(),
         });

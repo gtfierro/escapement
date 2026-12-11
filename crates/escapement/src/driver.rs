@@ -76,8 +76,11 @@ pub(crate) fn run(shared: &Shared) {
 /// pending. A fault is recorded in the state, and returned.
 pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     // One epoch publishes at a time: the evaluator commits under the same
-    // lock, and callers of a manual engine may step at once.
-    let _one = shared.stepping.lock().unwrap_or_else(|e| e.into_inner());
+    // turn, and callers of a manual engine may step at once. An evaluator
+    // commit waiting for the turn goes first (`Shared::stepping`), so a
+    // run of pending requests does not hold every live pass back until
+    // the log is empty.
+    let _one = shared.stepping(false);
     let result = publish(shared);
     let mut state = shared.state();
     match &result {
@@ -99,8 +102,8 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     drop(state);
     // Retention follows publication before waking waiters so a caller
     // waiting on `snapshot_after` does not pin the pre-prune retention floor
-    // across its lookup and prevent this epoch from pruning. Holding
-    // `stepping` through it keeps the next epoch from starting until the
+    // across its lookup and prevent this epoch from pruning. Holding the
+    // turn through it keeps the next epoch from starting until the
     // history the last one ended is gone.
     if matches!(result, Ok(Some(_))) {
         shared.retain();

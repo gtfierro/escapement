@@ -13,7 +13,7 @@
 //!                          Build::run on a thread of its own, while
 //!                          the evaluator runs and commits a live pass
 //!                          for each source epoch, the build paused
-//!              stepping lock: repair::commit ─► epoch C (G = H if live;
+//!              stepping turn: repair::commit ─► epoch C (G = H if live;
 //!                          a build first reconciled with the live passes)
 //!              state: published, evaluated, builds ─► retain ─► notify
 //! ```
@@ -31,9 +31,10 @@
 //! (`dropped`). A lease on the build's cursor keeps retention behind what
 //! it reads. A manual engine runs passes one after another.
 //!
-//! A pass runs without the driver's `stepping` lock, so writes keep
-//! publishing while it evaluates; only the commit takes the lock, so that
-//! one epoch publishes at a time. Nothing of a pass is visible before its
+//! A pass runs without the `stepping` turn, so writes keep publishing
+//! while it evaluates; only the commit takes the turn, so that one epoch
+//! publishes at a time. A commit waiting for the turn takes it before the
+//! driver's next source epoch (`Shared::stepping`). Nothing of a pass is visible before its
 //! commit: a crash, or a close without drain, loses at most the passes in
 //! progress, and the next pass from the same cursor computes them again.
 //!
@@ -291,8 +292,10 @@ fn commit(
     let store = &*shared.store;
     // The commit publishes between two of the driver's epochs, and the
     // prune after it runs before the next epoch begins, as the driver's
-    // does.
-    let _one = shared.stepping.lock().unwrap_or_else(|e| e.into_inner());
+    // does. It goes before the driver's next epoch if that has not begun
+    // (`Shared::stepping`): a live pass over one epoch of a bulk import
+    // commits before the import's next epoch, not after its last.
+    let _one = shared.stepping(true);
     if shared.state().closing == Some(false) {
         return Ok(None);
     }

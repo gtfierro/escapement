@@ -354,7 +354,8 @@ upstream one inside today's epoch.
 
 **7. Commit.** The evaluator publishes its own epoch, holding the driver's
 `stepping` lock (`lib.rs:348-349`) so that one epoch publishes at a time, as the
-plan's "hand all differences to the epoch driver" asks:
+plan's "hand all differences to the epoch driver" asks (since 3g a turn that a
+waiting commit takes before the driver's next epoch, Decision 7):
 
 1. Rebase the overlay from `H` onto the published epoch `C - 1`. Nothing but the
    evaluator writes a derived stream, so every `before` value is still right.
@@ -1565,7 +1566,7 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   evaluator commit after each source epoch, or a cap well above `pass_keys`
   (or none), is needed before the cap helps; which is a decision for 3g's
   measurements. The logs are in `/home/gabe/data/escapement-step3/f3/`.
-  3g reverts the cap (Decision 5).
+  3g reverts the cap (Decision 5) and makes the handoff (Decision 7).
 - **The wait for builds is `snapshot_built`**, `built=True` in Python. It waits
   until `G` reaches the request and then until no record with no error
   reflects an epoch before the request's, or no build pass can find work. A
@@ -1650,3 +1651,12 @@ Decided after 3f:
 6. **A write queued behind a bulk import waits for that import's few large
    epochs.** Accepted: no separate lanes for small requests, and no cursor
    inside a source epoch.
+7. **The driver and the evaluator take turns to publish.** A pass commit
+   that waits for `stepping` when a source epoch ends goes before the
+   driver's next one (`Shared::stepping`, a turn kept in the engine's state
+   in place of the mutex). The driver used to take the lock again as soon
+   as it let it go, so while requests were pending no pass committed, and on
+   Eichler 62 source epochs published back to back, 35 s, before the first
+   live pass over them. The evaluator has one commit in hand at a time and
+   runs a pass between two, so the driver waits for at most one commit a
+   source epoch.

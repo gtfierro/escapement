@@ -1067,8 +1067,8 @@ impl Build {
 /// the live passes that committed while it ran: what they made stale is
 /// dropped, and the pass is moved onto the cursor they left. Returns
 /// whether anything is left to commit. `records` are the records now, as
-/// the evaluator's memory has them. The caller holds the driver's
-/// `stepping` lock, so that nothing publishes between this and the commit.
+/// the evaluator's memory has them. The caller holds the engine's
+/// `stepping` turn, so that nothing publishes between this and the commit.
 ///
 /// The build read sources at its cursor `G0` and derived streams at its
 /// published epoch `P0`; the live passes moved the cursor to `G1`. An
@@ -1258,7 +1258,7 @@ fn read_since(
 
 /// Publishes `evaluated` as the next epoch, and returns it: its derived
 /// changes and records, the cursor moved to the pass's read point, and its
-/// [`Evaluated::note`]. The caller holds the driver's `stepping` lock, so
+/// [`Evaluated::note`]. The caller holds the engine's `stepping` turn, so
 /// that no other epoch publishes between the steps below.
 ///
 /// 1. A plan activated after the read point may have removed instances the
