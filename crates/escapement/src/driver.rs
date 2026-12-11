@@ -243,7 +243,11 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
         .map_err(Error::from)?;
     // An activation ends the records of the instances it removes.
     let backfilling = match plan {
-        Some(_) => Some(crate::backfilling(&store.maintenance(next_epoch)?)),
+        Some(_) => Some(crate::backfilling(
+            (store.maintenance(next_epoch)?.values())
+                .filter(|r| r.error.is_none())
+                .count(),
+        )),
         None => None,
     };
     Ok(Some((next_epoch, through, catalog, backfilling)))

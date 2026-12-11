@@ -192,11 +192,10 @@ pub struct Backfilling {
     pub instances_remaining: u64,
 }
 
-/// [`Backfilling`] for `records`: `None` when every record has an error.
-pub(crate) fn backfilling(records: &crate::series::Records) -> Option<Backfilling> {
-    let count = records.values().filter(|r| r.error.is_none()).count() as u64;
-    (count > 0).then_some(Backfilling {
-        instances_remaining: count,
+/// [`Backfilling`] for `unfailed` records with no error: `None` for none.
+pub(crate) fn backfilling(unfailed: usize) -> Option<Backfilling> {
+    (unfailed > 0).then_some(Backfilling {
+        instances_remaining: unfailed as u64,
     })
 }
 
@@ -356,8 +355,9 @@ pub(crate) struct Shared {
     /// Held while an epoch publishes: the driver's whole step, and a pass's
     /// commit.
     pub stepping: Mutex<()>,
-    /// Held while a pass runs; the plan comparisons passes keep.
-    pub comparisons: Mutex<crate::repair::Comparisons>,
+    /// Held while a pass runs: the records, plans and comparisons passes
+    /// keep from one to the next.
+    pub memory: Mutex<crate::repair::Memory>,
     leases: Arc<Mutex<Leases>>,
 }
 
@@ -383,6 +383,9 @@ pub(crate) struct State {
     pub last_source: Epoch,
     /// The driver's thread is running.
     pub driving: bool,
+    /// The earliest epoch a maintenance record reflects, as the evaluator
+    /// last committed them: retention keeps the history after it.
+    pub oldest_reflects: Option<Epoch>,
 }
 
 impl Shared {
@@ -428,10 +431,14 @@ impl Shared {
         // Hold state and the lease registry through the commit so no
         // reader can pin earlier history once chosen for pruning.
         let mut state = self.state();
+        let oldest = state.oldest_reflects;
         let status = &mut state.status;
         let mut point = before.min(status.published).min(status.evaluated);
-        for record in store.maintenance(status.published)?.values() {
-            point = point.min(record.reflects);
+        // Kept by the evaluator with the cursor, rather than read: loading
+        // 30,000 records in every epoch's prune would cost more than the
+        // epoch.
+        if let Some(oldest) = oldest {
+            point = point.min(oldest);
         }
         let leases = Leases::lock(&self.leases);
         if let Some(oldest) = leases.oldest() {
@@ -539,6 +546,7 @@ impl Engine {
         let published = store.published()?;
         let evaluated = store.evaluated()?;
         let last_source = crate::repair::Pass::next(&*store)?.map_or(evaluated, |p| p.through);
+        let records = store.maintenance(published)?;
         let state = State {
             catalog: catalog_revision(&*store, published)?,
             status: Status {
@@ -547,10 +555,11 @@ impl Engine {
                 accepted: store.accepted()?,
                 applied: store.applied()?,
                 evaluated,
-                backfilling: backfilling(&store.maintenance(published)?),
+                backfilling: backfilling(records.values().filter(|r| r.error.is_none()).count()),
                 ..Status::default()
             },
             last_source,
+            oldest_reflects: records.values().map(|r| r.reflects).min(),
             driving: !settings.manual,
             ..State::default()
         };
@@ -563,7 +572,7 @@ impl Engine {
             state: Mutex::new(state),
             changed: Condvar::new(),
             stepping: Mutex::new(()),
-            comparisons: Mutex::default(),
+            memory: Mutex::default(),
             leases: Arc::default(),
         });
         // A store opened with less history kept than it holds is pruned at

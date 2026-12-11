@@ -298,10 +298,11 @@ fn retries_follow_the_rule() {
     }
     assert_eq!(records[&alarm].error, None);
     assert_eq!(case.output(&avg), before);
-    // Unrelated: kept.
+    // Unrelated: kept, and the reader, which nothing reached, is not
+    // visited.
     let built = case.write(&[Write::Put(0, 75, Value::Number(4.0))]);
     assert_eq!(status(&built, &avg), Status::Kept);
-    assert_eq!(status(&built, &alarm), Status::Held);
+    assert!(!built.report.instances.contains_key(&alarm));
     // A change in the failed window: retried, and fails again.
     let built = case.write(&[Write::Put(0, 35, Value::Number(4.0))]);
     assert_eq!(status(&built, &avg), Status::Failed);
@@ -689,4 +690,47 @@ fn a_group_reads_together() {
     assert_eq!(outputs, outputs_alone);
     assert!(together <= 2, "{together} range calls together");
     assert!(alone >= 15, "{alone} range calls alone");
+}
+
+/// A live pass visits only the instances a change reaches, and reads no
+/// record: with forty failed instances kept by the evaluator's memory, a
+/// write to another instance's input visits that instance alone, in pass
+/// after pass, and the store's records are never read again.
+#[test]
+fn a_live_pass_visits_only_what_a_change_reaches() {
+    use crate::common::faulty::Faulty;
+    use escapement::repair::{Memory, Pass, commit, live_with, publish_sources};
+    let mut plan = Plan::default();
+    plan.templates.insert("avg".into(), template(false));
+    let a = add(&mut plan, "avg", "a", &["src:0"]);
+    for k in 0..40 {
+        let i = add(&mut plan, "avg", &format!("f{k:02}"), &["src:1"]);
+        plan = with(&plan, &i, "raise_in", Some(Json::from(vec![-1000, 1000])));
+    }
+    let store = Faulty::new(Arc::new(MemoryStore::new()));
+    sources(&*store);
+    let (functions, settings) = (functions(), Settings::default());
+    let mut memory = Memory::default();
+    let mut step = |e: Epoch| {
+        publish_sources(&*store, &e).unwrap();
+        let pass = Pass::next(&*store).unwrap().unwrap();
+        let mut evaluated = live_with(&*store, &functions, &settings, &pass, &mut memory).unwrap();
+        let n = commit(&*store, &mut evaluated).unwrap();
+        memory.committed(&evaluated.records, n);
+        evaluated
+    };
+    let e = Epoch::new(changes(&*store, &every_five(&[0, 1]))).activating(&plan);
+    let first = step(e);
+    assert_eq!(first.records.len(), 40);
+    assert_eq!(status(&first, &a), Status::Evaluated);
+    for t in [15, 25, 35] {
+        store.recount();
+        let e = Epoch::new(changes(&*store, &[Write::Put(0, t, Value::Number(3.0))]));
+        let built = step(e);
+        assert_eq!(built.report.instances.keys().collect::<Vec<_>>(), [&a]);
+        assert_eq!(evaluated(&built, &a), [t / 10 * 10]);
+        assert_eq!(store.calls("maintenance"), 0, "records read at {t}");
+    }
+    let n = store.published().unwrap();
+    assert_eq!(store.maintenance(n).unwrap().len(), 40);
 }

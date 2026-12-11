@@ -70,8 +70,8 @@ pub(crate) struct Board {
 struct Job<'a> {
     shared: &'a Shared<'a>,
     board: Mutex<Board>,
-    /// Each group's instances, in DAG order.
-    groups: &'a [Vec<InstanceId>],
+    /// Each instance's group.
+    of: &'a BTreeMap<InstanceId, usize>,
     /// The groups that read from each group.
     readers: &'a [Vec<usize>],
     /// For each group, how many of those it reads from have not had their
@@ -130,7 +130,7 @@ pub(crate) fn run(
             candidates,
             error: None,
         }),
-        groups: &groups.groups,
+        of: &groups.of,
         readers: &groups.readers,
         waiting: waiting.iter().map(|w| AtomicUsize::new(*w)).collect(),
     };
@@ -162,12 +162,14 @@ fn spawn<'s>(scope: &Scope<'s>, job: &'s Job<'s>, group: usize) {
 impl Job<'_> {
     fn visit(&self, group: usize) {
         // Every group this one reads from has merged, so its candidates
-        // are all known.
+        // are all known. Found from the candidates, not the group, so that
+        // a pass that changes one reading does not walk 30,000 cleaners.
         let ids: Vec<InstanceId> = {
             let board = self.board.lock().expect("the board's lock");
-            self.groups[group]
+            board
+                .candidates
                 .iter()
-                .filter(|id| board.candidates.contains(*id))
+                .filter(|id| self.of.get(*id) == Some(&group))
                 .cloned()
                 .collect()
         };
@@ -197,12 +199,16 @@ impl Job<'_> {
                 .zip(&touched)
                 .map(|(id, touched)| {
                     // Decision 10: held while an instance it reads has a
-                    // record. Only candidates can have one.
+                    // record: as its turn left it, or as the pass found it
+                    // when it took no turn.
                     let held = shared
                         .dag
                         .sources(id)
                         .iter()
-                        .any(|s| matches!(board.after.get(s), Some(Some(_))));
+                        .any(|s| match board.after.get(s) {
+                            Some(after) => after.is_some(),
+                            None => shared.records.contains_key(s),
+                        });
                     (held, board.changes.restrict(touched))
                 })
                 .collect()

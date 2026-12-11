@@ -20,10 +20,13 @@
 //! its own that moves `G` to `H` (section 3 of `docs/evaluator-design.md`).
 //!
 //! A pass visits only the instances a change reaches: those bound to a
-//! source stream that changed after `G`, those with a record, those a plan
-//! activated after `G` adds, redefines or rebinds, those a retry names,
-//! and the readers of an instance whose turn changed its output or its
-//! record. Every other instance is current at `H` already.
+//! source stream that changed after `G`, those a plan activated after `G`
+//! adds, redefines or rebinds, those a retry names, and the readers of an
+//! instance whose turn changed its output or its record. Every other
+//! instance is current at `H` already, or has a record that no change
+//! reached and that nothing in the pass moves. The records, the plans at
+//! their cuts and the comparisons are kept in a [`Memory`] from one pass
+//! to the next, so nothing in a pass is done per record it does not visit.
 
 mod anchors;
 mod instance;
@@ -32,7 +35,7 @@ mod prefetch;
 mod preview;
 mod schedule;
 
-pub use pass::{Comparisons, Pass};
+pub use pass::{Memory, Pass};
 pub use preview::{InstancePreview, Preview, preview};
 
 use crate::exec::Executor;
@@ -475,21 +478,42 @@ pub fn publish_sources(store: &dyn Store, epoch: &Epoch) -> Result<Number> {
     Ok(n)
 }
 
-/// Runs the live pass `pass` on `store`, reading through a fresh
-/// [`Comparisons`]. Publishes nothing: [`commit`] does.
+/// Runs the live pass `pass` on `store`, with a fresh [`Memory`], which
+/// reads the records from the store. Publishes nothing: [`commit`] does.
 pub fn live(
     store: &dyn Store,
     executor: &dyn Executor,
     settings: &Settings,
     pass: &Pass,
 ) -> Result<Evaluated> {
-    let mut comparisons = Comparisons::default();
+    let mut memory = Memory::default();
     live_on(
         store,
         executor,
         settings,
         pass,
-        &mut comparisons,
+        &mut memory,
+        &Clock::default(),
+        None,
+    )
+}
+
+/// [`live`], with the records, plans and comparisons kept in `memory`, as
+/// the evaluator runs its passes. After [`commit`], hand the pass's record
+/// changes to [`Memory::committed`].
+pub fn live_with(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    pass: &Pass,
+    memory: &mut Memory,
+) -> Result<Evaluated> {
+    live_on(
+        store,
+        executor,
+        settings,
+        pass,
+        memory,
         &Clock::default(),
         None,
     )
@@ -503,34 +527,27 @@ pub fn live_timed(
     pass: &Pass,
 ) -> Result<(Evaluated, Timings)> {
     let clock = Clock::default();
-    let mut comparisons = Comparisons::default();
-    let evaluated = live_on(
-        store,
-        executor,
-        settings,
-        pass,
-        &mut comparisons,
-        &clock,
-        None,
-    )?;
+    let mut memory = Memory::default();
+    let evaluated = live_on(store, executor, settings, pass, &mut memory, &clock, None)?;
     Ok((evaluated, clock.timings()))
 }
 
-/// [`live`], keeping plan comparisons in `cache` from one pass to the next
-/// and updating `progress` as instances finish.
+/// [`live`], keeping the records, plans and plan comparisons in `memory`
+/// from one pass to the next and updating `progress` as instances finish.
 ///
 /// The pass reads the plan at the cursor `G` and at the read point `H`,
-/// the records at the published epoch `P`, which only passes and
-/// activations change, and one [`Store::changed_since`] summary of what
-/// changed after `G`. It visits the candidates of the module overview in
-/// dependency order (`schedule::run`), every one reading through a
-/// [`pass::PassStore`].
+/// the records as `memory` holds them at the published epoch `P`, and one
+/// [`Store::changed_since`] summary of what changed after `G`. It visits
+/// the candidates of the module overview in dependency order
+/// (`schedule::run`), every one reading through a [`pass::PassStore`].
+/// Nothing in it is done per record that no change reaches: a pass that
+/// changes one reading costs the same with 30,000 records as with none.
 pub(crate) fn live_on(
     store: &dyn Store,
     executor: &dyn Executor,
     settings: &Settings,
     pass: &Pass,
-    cache: &mut Comparisons,
+    memory: &mut Memory,
     clock: &Clock,
     progress: Option<&Progress>,
 ) -> Result<Evaluated> {
@@ -539,16 +556,19 @@ pub(crate) fn live_on(
     // at 30,079 instances a copy and its freeing cost more than the rest of
     // a pass that changes one reading.
     let plan = store.active(through)?;
-    let base_plan = store.active(cursor)?;
     let dag = plan
         .dag()
         .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     // An activation ends the records of the instances it removes, so the
     // records at `P` belong to instances the plan at `H` has, unless one
     // was removed and added again after `H`: such a record waits for the
-    // next pass.
-    let mut records = store.maintenance(pass.derived)?;
-    records.retain(|id, _| plan.instances.contains_key(id));
+    // next pass, since only instances of the plan at `H` take a turn.
+    memory.sync(store, pass.derived)?;
+    // How the plan at `H` differs from the plan at each cut: kept in
+    // `memory` until the next activation.
+    let comparisons = memory.comparisons(store, cursor, &plan)?;
+    let base_plan = memory.plan(store, cursor, &plan)?;
+    let records = memory.records();
     let known = store.streams()?;
     let ids: BTreeMap<String, StreamId> = known.iter().map(|s| (s.name.clone(), s.id)).collect();
     // Derived streams change only in passes; their changes after `G` reach
@@ -561,23 +581,6 @@ pub(crate) fn live_on(
         .map(|(s, (_, times))| (s, times))
         .collect();
 
-    // How the plan at `H` differs from the plan at each cut.
-    let mut comparisons: BTreeMap<Number, Arc<Comparison>> = BTreeMap::new();
-    for reflects in records
-        .values()
-        .map(|r| r.reflects)
-        .chain(std::iter::once(cursor))
-    {
-        if let std::collections::btree_map::Entry::Vacant(e) = comparisons.entry(reflects) {
-            let then = match reflects == cursor {
-                true => Arc::clone(&base_plan),
-                false => store.active(reflects)?,
-            };
-            e.insert(cache.get(&then, &plan));
-        }
-    }
-    cache.sweep();
-
     let mut retry: BTreeSet<InstanceId> = pass
         .retry
         .iter()
@@ -588,14 +591,20 @@ pub(crate) fn live_on(
         retry.extend(
             records
                 .iter()
-                .filter(|(_, r)| matches!(r.error, Some(RecordError::Failed { .. })))
+                .filter(|(id, r)| {
+                    matches!(r.error, Some(RecordError::Failed { .. }))
+                        && plan.instances.contains_key(*id)
+                })
                 .map(|(id, _)| id.clone()),
         );
     }
 
     // The candidates known before any turn: bound to a changed source
-    // stream, with a record, changed by a plan, or retried. Readers of an
-    // instance whose turn changes something join as the pass goes.
+    // stream, changed by a plan, or retried. Readers of an instance whose
+    // turn changes its output or its record join as the pass goes. An
+    // instance with a record and none of these has nothing to do: its
+    // built side is current at `G` and nothing it reads changed, and
+    // whatever holds it has not moved.
     let names: BTreeMap<StreamId, &str> = known.iter().map(|s| (s.id, s.name.as_str())).collect();
     let mut candidates: BTreeSet<InstanceId> = BTreeSet::new();
     for stream in changed.keys() {
@@ -603,22 +612,28 @@ pub(crate) fn live_on(
             candidates.extend(plan.bound(name).iter().map(|b| b.instance.clone()));
         }
     }
-    candidates.extend(records.keys().cloned());
-    candidates.extend(
-        comparisons[&cursor]
-            .instances
-            .iter()
-            .filter(|(id, class)| **class != Class::Unchanged && plan.instances.contains_key(*id))
-            .map(|(id, _)| id.clone()),
-    );
+    let replanned = !Arc::ptr_eq(&base_plan, &plan);
+    if replanned {
+        candidates.extend(
+            comparisons[&cursor]
+                .instances
+                .iter()
+                .filter(|(id, class)| {
+                    **class != Class::Unchanged && plan.instances.contains_key(*id)
+                })
+                .map(|(id, _)| id.clone()),
+        );
+    }
     candidates.extend(retry.iter().cloned());
 
     let mut report = Report::default();
-    for id in base_plan.instances.keys() {
-        if !plan.instances.contains_key(id) {
-            report
-                .instances
-                .insert(id.clone(), InstanceReport::new(Status::Removed));
+    if replanned {
+        for id in base_plan.instances.keys() {
+            if !plan.instances.contains_key(id) {
+                report
+                    .instances
+                    .insert(id.clone(), InstanceReport::new(Status::Removed));
+            }
         }
     }
     let reads = pass::PassStore::new(store, pass, &known, changed);
@@ -631,7 +646,7 @@ pub(crate) fn live_on(
         base_plan: &base_plan,
         plan: &plan,
         dag,
-        records: &records,
+        records,
         retry: &retry,
         ids: &ids,
         comparisons: &comparisons,

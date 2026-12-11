@@ -84,18 +84,16 @@ pub(crate) fn run(shared: &Shared) {
 /// no source epoch follows the cursor, or a close without drain came
 /// while it ran. A fault is recorded in the state, and returned.
 pub(crate) fn pass(shared: &Shared) -> Result<Option<Epoch>> {
-    // One pass at a time; the comparisons are kept from one to the next.
-    let mut comparisons = shared.comparisons.lock().unwrap_or_else(|e| e.into_inner());
-    let result = run_pass(shared, &mut comparisons);
+    // One pass at a time; the records, plans and comparisons are kept
+    // from one to the next.
+    let mut memory = shared.memory.lock().unwrap_or_else(|e| e.into_inner());
+    let result = run_pass(shared, &mut memory);
     let mut state = shared.state();
     match &result {
-        Ok(Some((epoch, evaluated, backfilling))) => {
+        Ok(Some((epoch, evaluated))) => {
             state.status.published = *epoch;
             state.status.evaluated = *evaluated;
             state.status.evaluator_fault = None;
-            if let Some(backfilling) = backfilling {
-                state.status.backfilling = backfilling.clone();
-            }
         }
         Ok(None) => state.status.evaluator_fault = None,
         Err(e) => state.status.evaluator_fault = Some(e.to_string()),
@@ -105,11 +103,10 @@ pub(crate) fn pass(shared: &Shared) -> Result<Option<Epoch>> {
     result.map(|r| r.map(|(epoch, ..)| epoch))
 }
 
-/// What a pass's commit leaves for the status: the epoch, the cursor, and
-/// the count of records with no error when the pass changed a record.
-type Committed = (Epoch, Epoch, Option<Option<crate::Backfilling>>);
+/// What a pass's commit leaves for the status: the epoch, and the cursor.
+type Committed = (Epoch, Epoch);
 
-fn run_pass(shared: &Shared, comparisons: &mut repair::Comparisons) -> Result<Option<Committed>> {
+fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Committed>> {
     let store = &*shared.store;
     let Some(pass) = Pass::next(store)? else {
         return Ok(None);
@@ -127,7 +124,7 @@ fn run_pass(shared: &Shared, comparisons: &mut repair::Comparisons) -> Result<Op
         &*shared.executors.epochs,
         &shared.settings.repair,
         &pass,
-        comparisons,
+        memory,
         &repair::Clock::default(),
         Some(&progress),
     )?;
@@ -146,15 +143,16 @@ fn run_pass(shared: &Shared, comparisons: &mut repair::Comparisons) -> Result<Op
         extra.insert("catalog_revision".into(), revision.into());
     }
     let epoch = repair::commit_noting(store, &mut evaluated, extra)?;
-    let backfilling = match evaluated.records.is_empty() {
-        true => None,
-        false => Some(crate::backfilling(&store.maintenance(epoch)?)),
-    };
+    memory.committed(&evaluated.records, epoch);
     {
+        // The cursor and the oldest `reflects` move together, so that a
+        // prune between them never passes history a record still needs.
         let mut state = shared.state();
         state.status.published = epoch;
         state.status.evaluated = pass.through;
+        state.status.backfilling = crate::backfilling(memory.unfailed());
+        state.oldest_reflects = memory.oldest_reflects();
     }
     shared.retain();
-    Ok(Some((epoch, pass.through, backfilling)))
+    Ok(Some((epoch, pass.through)))
 }

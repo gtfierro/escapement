@@ -33,8 +33,8 @@ use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, Comparison, InstanceId, Plan};
 use crate::series::{
     Catalog, Edge, EdgeRow, Entry, Epoch, EpochRecord, Extent, Module, PlanHistory, Publication,
-    Reading, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Values, Version,
+    Reading, ReadingPages, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
+    StreamId, StreamInfo, StreamKind, Values, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -111,17 +111,185 @@ impl Pass {
     }
 }
 
+/// What the evaluator keeps from one pass to the next (section 3 of the
+/// design, "What a pass holds in memory"): every record, the plan at every
+/// cut, and the plan comparisons.
+///
+/// The evaluator is the only writer of records but for one thing: an
+/// activation ends the records of the instances it removes. So the records
+/// are read from the store once, and from then on follow the passes this
+/// memory commits ([`Memory::committed`]); they are read again only when
+/// an epoch the memory has not seen activated a plan or committed a pass
+/// of another memory's ([`Memory::sync`]). A pass then costs nothing per
+/// record it does not visit.
+///
+/// The plans are kept by cut epoch. A store shares only its current plan
+/// behind one `Arc`, so a record whose `reflects` is under an older plan
+/// would otherwise load that plan again, under a new pointer, in every
+/// pass, and miss the comparison kept for it. Here each cut's plan is
+/// loaded once, cuts under the same plan share one `Arc`, and so its
+/// comparison with the current plan is worked out once per activation.
+#[derive(Default)]
+pub struct Memory {
+    /// The records as of `at`; `None` until the first pass reads them.
+    records: Option<Records>,
+    /// The epoch the records are as of.
+    at: Epoch,
+    /// How many records reflect each epoch.
+    reflects: BTreeMap<Epoch, usize>,
+    /// How many records have no error.
+    unfailed: usize,
+    /// The plan at each cut a pass used.
+    plans: BTreeMap<Epoch, Arc<Active>>,
+    comparisons: Comparisons,
+}
+
+impl Memory {
+    /// Brings the records to `published`: unchanged when every epoch after
+    /// the last one seen is a source epoch that activated no plan, read
+    /// from the store otherwise.
+    pub(crate) fn sync(&mut self, store: &dyn Store, published: Epoch) -> Result<()> {
+        if self.records.is_some() && self.at < published {
+            let mut stale = false;
+            for record in store.epochs(self.at, usize::MAX)? {
+                if record.epoch > published {
+                    break;
+                }
+                let pass = (record.note.as_ref()).is_some_and(|n| n.report.get(PASS_KEY).is_some());
+                if record.activated || pass {
+                    stale = true;
+                    break;
+                }
+            }
+            if !stale {
+                self.at = published;
+            }
+        }
+        if self.records.is_none() || self.at != published {
+            self.load(store.maintenance(published)?, published);
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, records: Records, at: Epoch) {
+        self.reflects.clear();
+        self.unfailed = 0;
+        for r in records.values() {
+            *self.reflects.entry(r.reflects).or_default() += 1;
+            self.unfailed += usize::from(r.error.is_none());
+        }
+        self.records = Some(records);
+        self.at = at;
+    }
+
+    /// The records as of the last [`Memory::sync`] or commit.
+    pub fn records(&self) -> &Records {
+        static NONE: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
+        self.records
+            .as_ref()
+            .unwrap_or_else(|| NONE.get_or_init(Records::new))
+    }
+
+    /// How many records have no error: the instances held or building.
+    pub fn unfailed(&self) -> usize {
+        self.unfailed
+    }
+
+    /// The earliest epoch a record reflects, if any record does.
+    pub fn oldest_reflects(&self) -> Option<Epoch> {
+        self.reflects.keys().next().copied()
+    }
+
+    /// Takes the record changes `records` that a pass published as epoch
+    /// `epoch`, after [`commit`](super::commit) dropped those of removed
+    /// instances.
+    pub fn committed(&mut self, records: &RecordChanges, epoch: Epoch) {
+        let Some(kept) = self.records.as_mut() else {
+            return;
+        };
+        for (id, change) in records {
+            if let Some(old) = kept.remove(id) {
+                if let Some(n) = self.reflects.get_mut(&old.reflects) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.reflects.remove(&old.reflects);
+                    }
+                }
+                self.unfailed -= usize::from(old.error.is_none());
+            }
+            if let Some(new) = change {
+                *self.reflects.entry(new.reflects).or_default() += 1;
+                self.unfailed += usize::from(new.error.is_none());
+                kept.insert(id.clone(), new.clone());
+            }
+        }
+        self.at = epoch;
+    }
+
+    /// The plan at `epoch`, loaded at most once while a record or a pass
+    /// uses it. `now` is the plan at the read point: a cut under it needs
+    /// no load of its own.
+    pub(crate) fn plan(
+        &mut self,
+        store: &dyn Store,
+        epoch: Epoch,
+        now: &Arc<Active>,
+    ) -> Result<Arc<Active>> {
+        if let Some(plan) = self.plans.get(&epoch) {
+            return Ok(Arc::clone(plan));
+        }
+        let mut plan = store.active(epoch)?;
+        if !Arc::ptr_eq(&plan, now) {
+            // Another cut's plan, or the read point's, may be this one under
+            // another pointer: a store keeps only its current plan shared.
+            // Comparing plans costs far less than comparing them with the
+            // current one in every pass.
+            if **now == *plan {
+                plan = Arc::clone(now);
+            } else if let Some(same) = self.plans.values().find(|p| ***p == *plan) {
+                plan = Arc::clone(same);
+            }
+        }
+        self.plans.insert(epoch, Arc::clone(&plan));
+        Ok(plan)
+    }
+
+    /// How the plan at each cut differs from `now`, the plan at the read
+    /// point: the cursor `cursor` and every epoch a record reflects. Each
+    /// pair of plans is compared once and kept while passes use it.
+    pub(crate) fn comparisons(
+        &mut self,
+        store: &dyn Store,
+        cursor: Epoch,
+        now: &Arc<Active>,
+    ) -> Result<BTreeMap<Epoch, Arc<Comparison>>> {
+        let cuts: BTreeSet<Epoch> = self
+            .reflects
+            .keys()
+            .copied()
+            .chain(std::iter::once(cursor))
+            .collect();
+        self.plans.retain(|epoch, _| cuts.contains(epoch));
+        let mut out = BTreeMap::new();
+        for cut in cuts {
+            let then = self.plan(store, cut, now)?;
+            out.insert(cut, self.comparisons.get(&then, now));
+        }
+        self.comparisons.sweep();
+        Ok(out)
+    }
+}
+
 /// Plan comparisons, kept from one pass to the next.
 ///
 /// A pass compares the plan at each cut, the cursor and every record's
-/// `reflects`, with the plan at its read point. A store shares the active
-/// plan behind one `Arc` until another plan is activated, so a pair of
-/// plans is known by its two pointers: the comparison is worked out once
-/// and reused by every pass that meets the same pair, and a cut whose plan
-/// is the read point's own needs no comparison at all. A pass keeps only
-/// the pairs it used.
+/// `reflects`, with the plan at its read point. A pair of plans is known
+/// by its two pointers ([`Memory::plan`] shares one `Arc` per plan): the
+/// comparison is worked out once and reused by every pass that meets the
+/// same pair, and a cut whose plan is the read point's own needs no
+/// comparison at all. A pass keeps only the pairs it used.
 #[derive(Default)]
-pub struct Comparisons {
+struct Comparisons {
     kept: Vec<Kept>,
 }
 
