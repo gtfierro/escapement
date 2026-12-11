@@ -1143,11 +1143,11 @@ engine on the machine):
 
 | Plan's check | Result | |
 |---|---|---|
-| One-reading epoch, 30,000 and 300,000 instances | to visible 0.10 / 0.18 s, to `G` 0.26 / 0.44 s | Fails: every epoch lists every stream (3g findings) |
+| One-reading epoch, 30,000 and 300,000 instances | to visible 0.10 / 0.18 s, to `G` 0.26 / 0.44 s | Failed: every epoch listed every stream (3g findings). After the fix, 0.09 / 0.10 s and 0.25 / 0.27 s: passes |
 | December 7 load, 1/s and 10/s | 1/s: visible 0.12 s, `G` 0.32 s (medians), 1 to 2 epochs behind. 10/s: 0.30 s and 0.82 s, at most 15 epochs behind, the `G` median drifting from 0.76 to 0.87 s over 10 minutes | Passes; the drift is worth watching |
 | December 8 replay | activation committed 0.64 s after open returned; the five writes the next epoch, 1.7 s later; 30,079 building and 75 held in the next live pass | Passes |
 | Writes during the build | visible 0.06 s; to `G` 0.32 s (built inputs, p90 0.43 s, most 1.6 s) and 0.15 s (unbuilt); longest build pass 187 s | Passes, after the run window cap |
-| Bulk import onto 300 cleaner inputs | RSS at most 17.3 GiB; live passes charged up to 942,000 rows of 500,000 (reads at most 475,000) | Memory passes; the rows check fails on differences |
+| Bulk import onto 300 cleaner inputs | RSS at most 17.3 GiB; live passes charged up to 942,000 rows of 500,000 (reads at most 475,000) | Memory passed; the rows check failed on differences. With the budget on reads only (Decision 8), reads at most 475,000 rows and RSS at most 18.2 GiB: passes |
 | Crash and failure mid-build | after `kill -9`, frontiers equal the last note's and the build goes on; a raising cleaner stops at its first raising window, `failed`, and continues from there on `retry()` | Passes |
 | Chain never reads a part-built input | 633 built `kwh-*` windows over two runs recomputed from the cleaners at their epochs: 0 differ, no cap passed | Passes |
 | Tank example | unit test (3c) | Passes |
@@ -1747,10 +1747,33 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   builds a map of their kinds) and checks each new stream against all of
   them, and every pass builds a name map of every stream. Keeping the streams'
   names and kinds in the driver's and evaluator's memory, updated by the
-  streams each epoch adds, would remove both. Not done in 3g.
+  streams each epoch adds, would remove both. Done after 3g (below).
 - **Four `kwh-*` instances failed on the replay**, with "transform timestamps
   must have microsecond precision": the check script's writes used nanosecond
   times, which the cleaners pass through. Not the engine's.
+
+## Found while finishing step 3
+
+The two checks 3g failed, rerun on a fresh copy of the backup with the same
+scripts and no other engine on the machine (`results.md`, "Finishing step 3").
+
+- **The streams are kept in memory.** A store loads its streams once, as one
+  `series::Streams` that each publication adds its new streams to, and
+  `Store::streams` shares it. Source epochs, the driver, passes, `reconcile`,
+  admission and `describe` look up the names and ids they need instead of
+  listing every stream. A one-reading write reached visible in 0.088 s and `G`
+  in 0.252 s with 30,079 instances, and 0.102 s and 0.267 s with 300,079
+  (medians of 50; 3g 0.176 s and 0.437 s). On a scratch store with trivial
+  instances both sizes take 0.027 s and 0.049 s (3g 0.03 / 0.06 s at 30,000,
+  0.08 / 0.18 s at 270,000). The first write after an open still reaches `G`
+  in about 4.4 s at 300,079 instances, reading the records.
+- **The budget bounds reads** (Decision 8). On the bulk import onto 300
+  cleaner inputs no pass read more than `pass_rows`: live passes at most
+  475,260 rows, holding at most 467,406 differences (942,645 rows in all),
+  build passes at most 238,298 rows and 234,326 differences. RSS peaked at
+  18.2 GiB (3g 17.3 GiB, with a DuckDB limit of 32 GiB); the store held the
+  270,000 extra instances and their 540,000 streams, and opened at 9.7 GiB
+  against 9.3 GiB.
 
 ## Decisions
 
