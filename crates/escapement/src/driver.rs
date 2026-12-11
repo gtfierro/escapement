@@ -153,9 +153,15 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     let Some(&(through, _)) = taken.last() else {
         return Ok(None);
     };
+    // Names are looked up, not listed: an epoch costs what its requests
+    // name, however many streams the store holds. `created` holds the
+    // streams the epoch's own puts create.
     let known = store.streams()?;
-    let mut ids: BTreeMap<&str, StreamId> = known.iter().map(|s| (s.name.as_str(), s.id)).collect();
-    let mut next = known.iter().map(|s| s.id.0 + 1).max().unwrap_or(0);
+    let mut created: BTreeMap<&str, StreamId> = BTreeMap::new();
+    let mut next = known.next().0;
+    let id_of = |created: &BTreeMap<&str, StreamId>, name: &str| {
+        created.get(name).copied().or_else(|| known.id(name))
+    };
     let mut streams: Vec<NewStream> = Vec::new();
     let mut ops: Vec<Op> = Vec::new();
     let mut plan: Option<&Plan> = None;
@@ -166,20 +172,20 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
             Request::Write { deletes, rows } => {
                 // A delete of a stream that does not exist deletes nothing.
                 for (stream, interval) in deletes {
-                    if let Some(&stream) = ids.get(stream.as_str()) {
+                    if let Some(stream) = id_of(&created, stream) {
                         let interval = *interval;
                         ops.push(Op::Delete { stream, interval });
                     }
                 }
                 for row in rows {
-                    let id = match (ids.get(row.stream.as_str()), &row.value) {
-                        (Some(&id), _) => id,
+                    let id = match (id_of(&created, &row.stream), &row.value) {
+                        (Some(id), _) => id,
                         (None, None) => continue,
                         // A put creates its source stream.
                         (None, Some(_)) => {
                             let id = StreamId(next);
                             next += 1;
-                            ids.insert(&row.stream, id);
+                            created.insert(&row.stream, id);
                             streams.push(StreamInfo {
                                 id,
                                 name: row.stream.clone(),

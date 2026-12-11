@@ -398,7 +398,7 @@ fn the_tank_example_takes_one_pass() {
     let pass = case.write(&[Write::Put(0, 8, Value::Number(29.0))]);
     // Epoch 5 holds only the late reading, and the cursor it found.
     let changed = store.changed_since(4, 5).unwrap();
-    let probe = store.stream_ids(&["src:0"]).unwrap()[0].unwrap();
+    let probe = store.streams().unwrap().id("src:0").unwrap();
     assert_eq!(changed.keys().collect::<Vec<_>>(), [&probe]);
     assert_eq!(changed[&probe].1, Interval::point(8).into());
     assert_eq!(store.epochs(4, 1).unwrap()[0].evaluated, 2);
@@ -431,7 +431,10 @@ fn the_tank_example_takes_one_pass() {
             .unwrap()
             .keys()
             .collect::<Vec<_>>(),
-        store.stream_ids(&[&out(&mean)]).unwrap()[0]
+        store
+            .streams()
+            .unwrap()
+            .id(&out(&mean))
             .as_ref()
             .into_iter()
             .collect::<Vec<_>>()
@@ -633,7 +636,7 @@ fn an_epoch_adds_the_source_streams_it_writes() {
         stored(&store, n, &out(&avg)),
         [(0, Value::Number(2.0))].into()
     );
-    assert_eq!(store.streams().unwrap()[0], fresh);
+    assert_eq!(store.streams().unwrap().list()[0], fresh);
 
     let derived = StreamInfo {
         kind: StreamKind::Derived,

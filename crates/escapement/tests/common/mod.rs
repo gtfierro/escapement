@@ -197,6 +197,7 @@ pub fn sources_at(store: &dyn Store, epoch: Epoch) -> Model {
         store
             .streams()
             .unwrap()
+            .list()
             .into_iter()
             .filter(|s| s.kind == StreamKind::Source)
             .map(|s| (s.name.clone(), stored(store, epoch, &s.name)))
@@ -210,6 +211,7 @@ pub fn everything(store: &dyn Store, epoch: Epoch) -> BTreeMap<String, Series> {
     store
         .streams()
         .unwrap()
+        .list()
         .into_iter()
         .map(|s| (s.name.clone(), stored(store, epoch, &s.name)))
         .filter(|(_, r)| !r.is_empty())

@@ -259,8 +259,8 @@ pub fn writes(max: usize) -> impl Strategy<Value = Vec<Write>> {
 /// The ops of `writes`, on the source streams.
 pub fn ops(store: &dyn Store, writes: &[Write]) -> Vec<Op> {
     let names: Vec<String> = (0..SOURCES).map(source).collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let ids = store.stream_ids(&refs).expect("stream ids");
+    let known = store.streams().expect("streams");
+    let ids: Vec<Option<StreamId>> = names.iter().map(|n| known.id(n)).collect();
     writes
         .iter()
         .map(|w| match w {
@@ -300,7 +300,7 @@ pub fn sources(store: &dyn Store) {
 /// Every reading of stream `name` as of `epoch`; none for a stream the
 /// store lacks.
 pub fn stored(store: &dyn Store, epoch: Epoch, name: &str) -> Series {
-    let Some(id) = store.stream_ids(&[name]).expect("stream ids")[0] else {
+    let Some(id) = store.streams().expect("streams").id(name) else {
         return Series::new();
     };
     store

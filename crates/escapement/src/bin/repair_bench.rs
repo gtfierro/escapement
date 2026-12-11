@@ -25,7 +25,7 @@ use escapement::repair::{
     Epoch, Pass, Report, Settings, Timings, commit, live_timed, publish_sources,
 };
 use escapement::series::view;
-use escapement::series::{Changes, Op, Publication, Store, StreamId, StreamInfo};
+use escapement::series::{Changes, Op, Publication, Store, StreamId, Streams};
 #[allow(dead_code)]
 mod fixture;
 use escapement::store::{DAY, DuckStore, Options};
@@ -336,11 +336,8 @@ impl Store for Counting<'_> {
     fn evaluated(&self) -> R<u64> {
         self.inner.evaluated()
     }
-    fn streams(&self) -> R<Vec<StreamInfo>> {
+    fn streams(&self) -> R<Arc<Streams>> {
         self.count("streams", || self.inner.streams())
-    }
-    fn stream_ids(&self, names: &[&str]) -> R<Vec<Option<StreamId>>> {
-        self.count("stream_ids", || self.inner.stream_ids(names))
     }
     fn range(
         &self,

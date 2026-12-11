@@ -351,34 +351,34 @@ impl Snapshot {
     /// kind to report. A derived stream the snapshot's plan does not output
     /// is described, with no instance: it reads as empty ([`readable`]).
     pub fn describe(&self, streams: Option<&[&str]>) -> Result<Vec<Description>> {
-        let all = self.store.streams()?;
+        let known = self.store.streams()?;
         // Shared with the store, not copied: a copy of Eichler's plan cost
         // 90 ms in every call.
         let plan = self.store.active(self.epoch)?;
-        let by_name: BTreeMap<&str, (StreamId, StreamKind)> = all
-            .iter()
-            .map(|s| (s.name.as_str(), (s.id, s.kind)))
-            .collect();
         let named: Vec<(String, StreamKind)> = match streams {
             Some(names) => {
                 let unique: BTreeSet<&str> = names.iter().copied().collect();
-                let missing: Vec<&str> = unique
+                let found: Vec<(&str, Option<(StreamId, StreamKind)>)> =
+                    unique.into_iter().map(|n| (n, known.get(n))).collect();
+                let missing: Vec<&str> = found
                     .iter()
-                    .copied()
-                    .filter(|n| !by_name.contains_key(n))
+                    .filter(|(_, f)| f.is_none())
+                    .map(|(n, _)| *n)
                     .collect();
                 if !missing.is_empty() {
                     return Err(Error::NotFound(format!("no stream named {missing:?}")));
                 }
-                unique
+                found
                     .into_iter()
-                    .map(|n| (n.to_owned(), by_name[n].1))
+                    .filter_map(|(n, f)| Some((n.to_owned(), f?.1)))
                     .collect()
             }
-            None => by_name
-                .iter()
-                .map(|(&name, &(_, kind))| (name.to_owned(), kind))
-                .collect(),
+            None => {
+                let mut all: Vec<(String, StreamKind)> =
+                    known.list().into_iter().map(|s| (s.name, s.kind)).collect();
+                all.sort_by(|a, b| a.0.cmp(&b.0));
+                all
+            }
         };
         let records = self.store.maintenance(self.epoch)?;
         let owners: BTreeMap<&str, &InstanceId> =
@@ -527,7 +527,9 @@ impl Snapshot {
     fn known(&self, names: &[&str]) -> Result<Vec<(String, StreamId)>> {
         let names: BTreeSet<&str> = names.iter().copied().collect();
         let names: Vec<&str> = names.into_iter().collect();
-        let found = self.store.stream_kinds(&names)?;
+        let known = self.store.streams()?;
+        let found: Vec<Option<(StreamId, StreamKind)>> =
+            names.iter().map(|n| known.get(n)).collect();
         // The plan is read only for a derived stream; the store keeps the
         // current one.
         let plan = match found
@@ -565,6 +567,7 @@ impl Snapshot {
         let mut all: Vec<(String, StreamId)> = self
             .store
             .streams()?
+            .list()
             .into_iter()
             .filter(|s| readable(&plan, &s.name, s.kind))
             .map(|s| (s.name, s.id))

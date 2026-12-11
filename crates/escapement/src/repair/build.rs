@@ -180,8 +180,8 @@ pub(crate) struct Planner<'a> {
     /// The cursor `G`, the epoch reads are made at.
     pub epoch: Epoch,
     pub plan: &'a Active,
-    pub ids: &'a BTreeMap<String, StreamId>,
-    pub kinds: &'a BTreeMap<StreamId, StreamKind>,
+    /// Every stream, looked up by name.
+    pub streams: &'a crate::series::Streams,
     pub settings: &'a Settings,
     /// How many runs the executor makes at once.
     pub parallelism: usize,
@@ -248,15 +248,15 @@ impl Planner<'_> {
         self.plan
             .bindings_of(id)
             .map(|b| {
-                let stream = *self
-                    .ids
-                    .get(&b.stream)
+                let stream = self
+                    .streams
+                    .id(&b.stream)
                     .ok_or_else(|| Error::Invalid(format!("no stream {:?}", b.stream)))?;
                 Ok(Input {
                     stream,
                     role: template.roles[&b.role].role(),
                     span: b.span,
-                    derived: self.kinds.get(&stream) == Some(&StreamKind::Derived),
+                    derived: self.streams.kind(stream) == Some(StreamKind::Derived),
                 })
             })
             .collect()

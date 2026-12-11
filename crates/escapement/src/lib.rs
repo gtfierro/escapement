@@ -952,8 +952,13 @@ impl Engine {
     /// refuse is refused.
     pub fn preview(&self, plan: &Plan) -> Result<Preview> {
         let store = &*self.shared.store;
-        crate::series::plan_streams(plan, &store.streams()?, crate::series::StreamId(0))
-            .map_err(|e| Error::Refused(e.to_string()))?;
+        let known = store.streams()?;
+        crate::series::plan_streams(
+            plan,
+            |name| known.get(name).map(|(_, kind)| kind),
+            crate::series::StreamId(0),
+        )
+        .map_err(|e| Error::Refused(e.to_string()))?;
         Ok(crate::repair::preview(
             store,
             &self.shared.settings.repair.limits,

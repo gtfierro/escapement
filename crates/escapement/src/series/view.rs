@@ -293,8 +293,11 @@ pub fn apply_and_publish(store: &dyn Store, streams: &[NewStream], ops: &[Op]) -
 pub fn activate(store: &dyn Store, plan: &Plan) -> Result<Epoch> {
     let base = store.published()?;
     let known = store.streams()?;
-    let next = known.last().map_or(0, |s| s.id.0 + 1);
-    let streams = plan_streams(plan, &known, StreamId(next))?;
+    let streams = plan_streams(
+        plan,
+        |name| known.get(name).map(|(_, kind)| kind),
+        known.next(),
+    )?;
     let changes = Changes::new(base);
     store.publish(
         base + 1,

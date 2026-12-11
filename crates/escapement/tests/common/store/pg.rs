@@ -168,7 +168,7 @@ use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
     Edge, EdgeRow, Entry, EpochRecord, Extent, Module, Publication, Reading, ReadingPages, Request,
-    RequestId, Sequence, StreamId, StreamInfo, Values, Version,
+    RequestId, Sequence, StreamId, Streams, Values, Version,
 };
 
 impl Store for Compressed {
@@ -182,11 +182,8 @@ impl Store for Compressed {
     fn evaluated(&self) -> R<Epoch> {
         self.0.pg().evaluated()
     }
-    fn streams(&self) -> R<Vec<StreamInfo>> {
+    fn streams(&self) -> R<Arc<Streams>> {
         self.0.pg().streams()
-    }
-    fn stream_ids(&self, names: &[&str]) -> R<Vec<Option<StreamId>>> {
-        self.0.pg().stream_ids(names)
     }
     fn range(
         &self,

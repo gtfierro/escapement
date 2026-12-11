@@ -6,12 +6,12 @@ use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::{
     Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, Key, Module, PlanHistory,
     Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, Value, Values, altering, changed_buckets, changed_from_touched,
+    StreamId, StreamInfo, Streams, Value, Values, altering, changed_buckets, changed_from_touched,
     check_append, check_evaluated, check_plan, check_plan_read, check_plan_versions, check_prune,
     check_publish, check_read, check_records, check_span, check_through, check_versions, epoch_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug)]
 struct Held {
@@ -33,6 +33,8 @@ struct Inner {
     /// The cursor `G`.
     evaluated: Epoch,
     streams: BTreeMap<StreamId, StreamInfo>,
+    /// The same streams, as [`Store::streams`] shares them.
+    index: Arc<Streams>,
     /// Each key's versions, oldest first.
     versions: BTreeMap<Key, Vec<Held>>,
     plan: PlanHistory,
@@ -151,22 +153,8 @@ impl Store for MemoryStore {
         Ok(self.read().retention)
     }
 
-    fn streams(&self) -> Result<Vec<StreamInfo>> {
-        Ok(self.read().streams.values().cloned().collect())
-    }
-
-    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        let inner = self.read();
-        Ok(names
-            .iter()
-            .map(|name| {
-                inner
-                    .streams
-                    .values()
-                    .find(|s| s.name == *name)
-                    .map(|s| s.id)
-            })
-            .collect())
+    fn streams(&self) -> Result<Arc<Streams>> {
+        Ok(Arc::clone(&self.read().index))
     }
 
     fn range(
@@ -403,6 +391,7 @@ impl Store for MemoryStore {
         for s in streams {
             inner.streams.insert(s.id, s.clone());
         }
+        inner.index.add(streams);
         for (key, change) in changes.iter() {
             let held = inner.versions.entry(*key).or_default();
             if let Some(current) = held.iter_mut().find(|h| h.until.is_none()) {

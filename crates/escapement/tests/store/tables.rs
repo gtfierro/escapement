@@ -77,8 +77,9 @@ fn publish(store: &dyn Store, step: &Step) {
     let added = match &step.plan {
         Some(plan) => {
             let known = store.streams().unwrap();
-            let next = known.iter().map(|s| s.id.0 + 1).max().unwrap_or(0).max(100);
-            plan_streams(plan, &known, StreamId(next)).unwrap()
+            let next = known.next().0.max(100);
+            let kind = |name: &str| known.get(name).map(|(_, kind)| kind);
+            plan_streams(plan, kind, StreamId(next)).unwrap()
         }
         None => Vec::new(),
     };
@@ -144,6 +145,7 @@ fn plan_history(
     let names: BTreeMap<i64, String> = store
         .streams()
         .unwrap()
+        .list()
         .into_iter()
         .map(|s| (i64::from(s.id.0), s.name))
         .collect();

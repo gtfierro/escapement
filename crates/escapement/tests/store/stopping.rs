@@ -134,7 +134,13 @@ type PublishWith<'a> = dyn Fn(&Publication, &mut dyn FnMut() -> Result<()>) -> R
 
 /// The streams the second epoch's plan adds.
 fn plan_added(store: &dyn Store) -> Vec<NewStream> {
-    plan_streams(&small_plan(), &store.streams().unwrap(), StreamId(10)).unwrap()
+    let known = store.streams().unwrap();
+    plan_streams(
+        &small_plan(),
+        |name| known.get(name).map(|(_, kind)| kind),
+        StreamId(10),
+    )
+    .unwrap()
 }
 
 fn stop(store: &dyn Store, publish_with: &PublishWith<'_>, before: bool) {
@@ -196,7 +202,10 @@ fn check(store: &dyn Store, at: &str) {
         "stopped {at} the commit"
     );
     assert_eq!(all_versions(store), all_versions(&reference));
-    assert_eq!(store.streams().unwrap(), reference.streams().unwrap());
+    assert_eq!(
+        store.streams().unwrap().list(),
+        reference.streams().unwrap().list()
+    );
     for epoch in 0..=expected {
         assert_eq!(store.plan(epoch).unwrap(), reference.plan(epoch).unwrap());
     }

@@ -146,8 +146,8 @@ fn an_activation_during_a_pass_drops_only_removed_instances() {
         .find(|r| r.evaluated == source)
         .expect("the pass over the write");
     assert_eq!(noted(&engine, pass.epoch), ["t/a"]);
-    let b = store.stream_ids(&["b"]).unwrap()[0].unwrap();
-    let out = store.stream_ids(&["out"]).unwrap()[0].unwrap();
+    let b = store.streams().unwrap().id("b").unwrap();
+    let out = store.streams().unwrap().id("out").unwrap();
     let written = store.changed_since(pass.epoch - 1, pass.epoch).unwrap();
     assert!(written.contains_key(&out) && !written.contains_key(&b));
     assert!(crate::support::repair::stored(&*store, pass.epoch, "b").is_empty());

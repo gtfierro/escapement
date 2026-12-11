@@ -39,8 +39,8 @@ use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, Plan};
 use crate::series::{
     Catalog, Edge, EdgeRow, Entry, Epoch, EpochRecord, Extent, Module, PlanHistory, Publication,
-    Reading, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, Values, Version, by_stream,
+    Reading, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId, Streams,
+    Values, Version, by_stream,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -204,12 +204,8 @@ impl Store for Prefetched<'_> {
         self.inner.evaluated()
     }
 
-    fn streams(&self) -> Result<Vec<StreamInfo>> {
+    fn streams(&self) -> Result<Arc<Streams>> {
         self.inner.streams()
-    }
-
-    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        self.inner.stream_ids(names)
     }
 
     /// From memory when every interval asked is held, as the store would

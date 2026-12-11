@@ -72,8 +72,8 @@ pub(crate) struct Shared<'a> {
     /// The records, as the last pass and activations left them.
     pub records: &'a Records,
     pub retry: &'a BTreeSet<InstanceId>,
-    /// Every stream's id, by name.
-    pub ids: &'a BTreeMap<String, StreamId>,
+    /// Every stream, looked up by name.
+    pub streams: &'a crate::series::Streams,
     /// How the plan at the read point differs from the plan at each cut,
     /// by the cut's epoch.
     pub comparisons: &'a BTreeMap<Number, std::sync::Arc<Comparison>>,
@@ -178,9 +178,8 @@ pub(crate) fn cap(
 
 impl<'a> Shared<'a> {
     fn id_of(&self, name: &str) -> Result<StreamId> {
-        self.ids
-            .get(name)
-            .copied()
+        self.streams
+            .id(name)
             .ok_or_else(|| Error::Invalid(format!("no stream {name:?}")))
     }
 

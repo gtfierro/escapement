@@ -685,8 +685,9 @@ impl Clock {
 /// an epoch that is not on top of the published epoch, adds a stream that
 /// exists or a derived one, or writes a stream that is not a source.
 ///
-/// Reads the streams, never the plan: a write epoch costs the same however
-/// large the plan is.
+/// Reads the plan only to activate one, and looks up only the streams the
+/// epoch adds and writes: a write epoch costs the same however large the
+/// plan is and however many streams the store holds.
 pub fn sources(store: &dyn Store, epoch: &Epoch) -> Result<Vec<NewStream>> {
     let base = store.published()?;
     if epoch.changes.base() != base {
@@ -703,7 +704,7 @@ pub fn sources(store: &dyn Store, epoch: &Epoch) -> Result<Vec<NewStream>> {
                 s.name
             )));
         }
-        if known.iter().any(|k| k.id == s.id || k.name == s.name) {
+        if known.id(&s.name).is_some() || known.kind(s.id).is_some() {
             return Err(Error::Invalid(format!(
                 "an epoch adds stream {:?} or its id {}, which exists",
                 s.name, s.id
@@ -712,17 +713,30 @@ pub fn sources(store: &dyn Store, epoch: &Epoch) -> Result<Vec<NewStream>> {
     }
     let mut streams = epoch.streams.clone();
     if let Some(plan) = epoch.activate {
-        let before: Vec<NewStream> = known.iter().chain(&streams).cloned().collect();
-        let next = before.iter().map(|s| s.id.0 + 1).max().unwrap_or(0);
-        streams.extend(plan_streams(plan, &before, StreamId(next))?);
+        // The epoch's own source streams come first, and the plan's are
+        // numbered after them.
+        let own: BTreeMap<&str, StreamKind> = epoch
+            .streams
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind))
+            .collect();
+        let next = epoch
+            .streams
+            .iter()
+            .map(|s| s.id.0.saturating_add(1))
+            .fold(known.next().0, u32::max);
+        let kind = |name: &str| {
+            own.get(name)
+                .copied()
+                .or_else(|| known.get(name).map(|(_, kind)| kind))
+        };
+        streams.extend(plan_streams(plan, kind, StreamId(next))?);
     }
-    let kinds: BTreeMap<StreamId, StreamKind> = known
-        .iter()
-        .chain(&streams)
-        .map(|s| (s.id, s.kind))
-        .collect();
+    // The streams the epoch adds, which the store does not hold yet.
+    let adding: BTreeMap<StreamId, StreamKind> = streams.iter().map(|s| (s.id, s.kind)).collect();
     for stream in epoch.changes.streams() {
-        if kinds.get(&stream) != Some(&StreamKind::Source) {
+        let kind = adding.get(&stream).copied().or_else(|| known.kind(stream));
+        if kind != Some(StreamKind::Source) {
             return Err(Error::Invalid(format!(
                 "the epoch's changes write stream {}, which is not a source stream",
                 stream.0
@@ -865,15 +879,15 @@ pub(crate) fn live_on(
     // `memory` until the next activation.
     let comparisons = memory.comparisons(store, cursor, &plan)?;
     let base_plan = memory.plan(store, cursor, &plan)?;
+    // Looked up, never listed: a pass touches the streams its changes and
+    // candidates name, however many the store holds.
     let known = store.streams()?;
-    let ids: BTreeMap<String, StreamId> = known.iter().map(|s| (s.name.clone(), s.id)).collect();
     // Derived streams change only in passes; their changes after `G` reach
     // readers through the overlay of the pass that made them.
-    let kinds: BTreeMap<StreamId, StreamKind> = known.iter().map(|s| (s.id, s.kind)).collect();
     let summary: BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)> = store
         .changed_since(cursor, through)?
         .into_iter()
-        .filter(|(s, _)| kinds.get(s) == Some(&StreamKind::Source))
+        .filter(|(s, _)| known.kind(*s) == Some(StreamKind::Source))
         .collect();
     // Build passes size slices from the extents of source streams, kept
     // from one pass to the next and widened by every change.
@@ -908,11 +922,10 @@ pub(crate) fn live_on(
     // instance with a record and none of these has nothing to do: its
     // built side is current at `G` and nothing it reads changed, and
     // whatever holds it has not moved.
-    let names: BTreeMap<StreamId, &str> = known.iter().map(|s| (s.id, s.name.as_str())).collect();
     let mut candidates: BTreeSet<InstanceId> = BTreeSet::new();
     for stream in changed.keys() {
-        if let Some(name) = names.get(stream) {
-            candidates.extend(plan.bound(name).iter().map(|b| b.instance.clone()));
+        if let Some(name) = known.name(*stream) {
+            candidates.extend(plan.bound(&name).iter().map(|b| b.instance.clone()));
         }
     }
     let replanned = !Arc::ptr_eq(&base_plan, &plan);
@@ -940,7 +953,7 @@ pub(crate) fn live_on(
         }
     }
     let budget = Budget::new(settings.pass_rows as u64);
-    let reads = pass::PassStore::new(store, pass, &known, changed, &budget);
+    let reads = pass::PassStore::new(store, pass, Arc::clone(&known), changed, &budget);
     let shared = instance::Shared {
         store: &reads,
         executor,
@@ -952,7 +965,7 @@ pub(crate) fn live_on(
         dag,
         records,
         retry: &retry,
-        ids: &ids,
+        streams: &known,
         comparisons: &comparisons,
         slices: None,
         clock,
@@ -1034,7 +1047,7 @@ pub struct Build {
     base_plan: Arc<Active>,
     comparisons: BTreeMap<Number, Arc<Comparison>>,
     records: Records,
-    known: Vec<crate::series::StreamInfo>,
+    known: Arc<crate::series::Streams>,
     slices: BTreeMap<InstanceId, instance::Slice>,
 }
 
@@ -1058,12 +1071,10 @@ impl Build {
         let comparisons = memory.comparisons(store, cursor, &plan)?;
         let base_plan = memory.plan(store, cursor, &plan)?;
         let known = store.streams()?;
-        let ids: BTreeMap<String, StreamId> =
-            known.iter().map(|s| (s.name.clone(), s.id)).collect();
-        let kinds: BTreeMap<StreamId, StreamKind> = known.iter().map(|s| (s.id, s.kind)).collect();
         // Sizing reads counts and extents, no rows: nothing to charge.
         let unlimited = Budget::unlimited();
-        let reads = pass::PassStore::new(store, pass, &known, BTreeMap::new(), &unlimited);
+        let reads =
+            pass::PassStore::new(store, pass, Arc::clone(&known), BTreeMap::new(), &unlimited);
         let (records, sizes) = memory.sizing();
         let roots = build::roots(records, &plan)?;
         if roots.is_empty() {
@@ -1074,8 +1085,7 @@ impl Build {
             store: &reads,
             epoch: cursor,
             plan: &plan,
-            ids: &ids,
-            kinds: &kinds,
+            streams: &known,
             settings,
             parallelism: executor.parallelism(),
         };
@@ -1118,10 +1128,14 @@ impl Build {
             .plan
             .dag()
             .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
-        let ids: BTreeMap<String, StreamId> =
-            self.known.iter().map(|s| (s.name.clone(), s.id)).collect();
         let budget = Budget::new(settings.pass_rows as u64);
-        let reads = pass::PassStore::new(store, &self.pass, &self.known, BTreeMap::new(), &budget);
+        let reads = pass::PassStore::new(
+            store,
+            &self.pass,
+            Arc::clone(&self.known),
+            BTreeMap::new(),
+            &budget,
+        );
         let candidates: BTreeSet<InstanceId> = self.slices.keys().cloned().collect();
         let retry = BTreeSet::new();
         let shared = instance::Shared {
@@ -1135,7 +1149,7 @@ impl Build {
             dag,
             records: &self.records,
             retry: &retry,
-            ids: &ids,
+            streams: &self.known,
             comparisons: &self.comparisons,
             slices: Some(&self.slices),
             clock,
@@ -1216,23 +1230,17 @@ pub fn reconcile(
         evaluated.dropped = all;
         return Ok(false);
     }
-    let kinds: BTreeMap<StreamId, StreamKind> =
-        build.known.iter().map(|s| (s.id, s.kind)).collect();
+    let known = &*build.known;
     let mut changed = store.changed_since(pass.derived, published)?;
-    changed.retain(|s, _| kinds.get(s) == Some(&StreamKind::Derived));
+    changed.retain(|s, _| known.kind(*s) == Some(StreamKind::Derived));
     if cursor > pass.after {
         let sources = store.changed_since(pass.after, cursor)?;
         changed.extend(
             sources
                 .into_iter()
-                .filter(|(s, _)| kinds.get(s) == Some(&StreamKind::Source)),
+                .filter(|(s, _)| known.kind(*s) == Some(StreamKind::Source)),
         );
     }
-    let ids: BTreeMap<&str, StreamId> = build
-        .known
-        .iter()
-        .map(|s| (s.name.as_str(), s.id))
-        .collect();
     let touched: BTreeSet<InstanceId> = evaluated
         .changed
         .iter()
@@ -1261,9 +1269,9 @@ pub fn reconcile(
             || instance
                 .outputs
                 .values()
-                .filter_map(|s| ids.get(s.as_str()))
-                .any(|s| changed.contains_key(s))
-            || read_since(&build.plan, id, (from, to.max(from)), &ids, &changed);
+                .filter_map(|s| known.id(s))
+                .any(|s| changed.contains_key(&s))
+            || read_since(&build.plan, id, (from, to.max(from)), known, &changed);
         if stale {
             dropped.insert(id.clone());
         }
@@ -1296,7 +1304,7 @@ pub fn reconcile(
         let owned: BTreeSet<StreamId> = dropped
             .iter()
             .flat_map(|id| build.plan.instances[id].outputs.values())
-            .filter_map(|s| ids.get(s.as_str()).copied())
+            .filter_map(|s| known.id(s))
             .collect();
         let kept: BTreeSet<StreamId> = evaluated
             .changes
@@ -1328,13 +1336,13 @@ fn read_since(
     plan: &Active,
     id: &InstanceId,
     (from, to): (Time, Time),
-    ids: &BTreeMap<&str, StreamId>,
+    known: &crate::series::Streams,
     changed: &BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)>,
 ) -> bool {
     let template = &plan.templates[&id.template];
     let window = &template.window;
     plan.bindings_of(id).any(|b| {
-        let Some((_, set)) = ids.get(b.stream.as_str()).and_then(|s| changed.get(s)) else {
+        let Some((_, set)) = known.id(&b.stream).and_then(|s| changed.get(&s)) else {
             return false;
         };
         let role = template.roles[&b.role].role();
@@ -1397,15 +1405,11 @@ pub fn commit_noting(
             .filter(|id| !now.instances.contains_key(*id))
             .collect();
         if !removed.is_empty() {
-            let ids: BTreeMap<String, StreamId> = store
-                .streams()?
-                .into_iter()
-                .map(|s| (s.name, s.id))
-                .collect();
+            let known = store.streams()?;
             let dropped: BTreeSet<StreamId> = removed
                 .iter()
                 .flat_map(|id| read.instances[*id].outputs.values())
-                .filter_map(|s| ids.get(s).copied())
+                .filter_map(|s| known.id(s))
                 .collect();
             let kept = evaluated
                 .changes

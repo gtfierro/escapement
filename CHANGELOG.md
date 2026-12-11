@@ -59,6 +59,12 @@ release notes.
   rebuilding the contexts in every epoch. `Store` gains an
   `active` method that returns it, and `plan::Active` and
   `plan::compare_active` are new.
+- Keep every stream's name and kind in memory, loaded once and grown by each
+  publication, and look names and ids up there: a source epoch or a pass no
+  longer lists every stream, so its cost no longer grows with how many the
+  store holds. `Store::streams` returns the shared `series::Streams`, and
+  `Store::stream_ids` and `stream_kinds` are gone; `plan_streams` takes a
+  lookup of existing streams' kinds. **Breaking** for `Store` implementors.
 - Read the dirty instances of one template together: an epoch reads the
   inputs and stored outputs of every dirty window of a template at one depth
   of the DAG with one `Store::range` call, rather than two per instance. The

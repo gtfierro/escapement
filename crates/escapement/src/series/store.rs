@@ -10,6 +10,7 @@ use crate::series::log::{
     Catalog, Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence,
 };
 use crate::series::maintenance::{RecordChanges, Records};
+use crate::series::streams::Streams;
 use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind, Values};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -216,26 +217,10 @@ pub trait Store: Send + Sync {
     /// ([`Publication::evaluated`]).
     fn evaluated(&self) -> Result<Epoch>;
 
-    /// Every stream, ordered by id.
-    fn streams(&self) -> Result<Vec<StreamInfo>>;
-
-    /// The id of each named stream, or `None` for a name not in the store.
-    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>>;
-
-    /// The id and kind of each named stream, or `None` for a name not in
-    /// the store. By default from [`Store::streams`]; a store that keeps its
-    /// streams in memory answers from them.
-    fn stream_kinds(&self, names: &[&str]) -> Result<Vec<Option<(StreamId, StreamKind)>>> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let all: BTreeMap<String, (StreamId, StreamKind)> = self
-            .streams()?
-            .into_iter()
-            .map(|s| (s.name, (s.id, s.kind)))
-            .collect();
-        Ok(names.iter().map(|n| all.get(*n).copied()).collect())
-    }
+    /// Every stream the store holds, by name and by id: the store's own
+    /// [`Streams`], shared rather than copied, which the store's later
+    /// publications add to.
+    fn streams(&self) -> Result<Arc<Streams>>;
 
     /// The readings of each stream in its intervals matching `values`, as of
     /// `epoch`, ordered by `(stream, time)`. A reading several requests cover
@@ -720,10 +705,14 @@ pub fn check_plan(plan: &Plan, kind: impl Fn(&str) -> Option<StreamKind>) -> Res
 /// The streams `plan` needs that `known` lacks, numbered from `next`: each
 /// output as a derived stream, and each other bound stream as a source
 /// stream, in name order. Refuses a plan that [`check_plan`] would refuse
-/// with them added.
-pub fn plan_streams(plan: &Plan, known: &[StreamInfo], next: StreamId) -> Result<Vec<NewStream>> {
-    let mut kinds: BTreeMap<&str, StreamKind> =
-        known.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+/// with them added. `known` gives the kind of a stream that exists, and is
+/// asked only for the streams the plan names.
+pub fn plan_streams(
+    plan: &Plan,
+    known: impl Fn(&str) -> Option<StreamKind>,
+    next: StreamId,
+) -> Result<Vec<NewStream>> {
+    let mut kinds: BTreeMap<&str, StreamKind> = BTreeMap::new();
     let mut wanted: BTreeMap<&str, StreamKind> = BTreeMap::new();
     for (stream, _, _) in plan.outputs() {
         wanted.insert(stream, StreamKind::Derived);
@@ -734,7 +723,8 @@ pub fn plan_streams(plan: &Plan, known: &[StreamInfo], next: StreamId) -> Result
     let mut id = next.0;
     let mut new = Vec::new();
     for (name, kind) in wanted {
-        if kinds.contains_key(name) {
+        if let Some(exists) = known(name) {
+            kinds.insert(name, exists);
             continue;
         }
         kinds.insert(name, kind);

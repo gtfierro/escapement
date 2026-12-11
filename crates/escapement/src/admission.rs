@@ -11,8 +11,7 @@
 
 use crate::plan::{InstanceId, Plan, sha256_hex};
 use crate::series::{
-    Catalog, Entry, Key, Module, Request, RequestId, Store, StreamId, StreamInfo, StreamKind,
-    plan_streams,
+    Catalog, Entry, Key, Module, Request, RequestId, Store, StreamId, StreamKind, plan_streams,
 };
 use crate::{Error, Receipt, Result, Shared};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -63,6 +62,7 @@ impl Book {
         let mut book = Self {
             kinds: store
                 .streams()?
+                .list()
                 .into_iter()
                 .map(|s| (s.name, s.kind))
                 .collect(),
@@ -119,16 +119,8 @@ impl Book {
                 plan: Some(plan), ..
             } => {
                 // Ids do not matter to the check: only names and kinds.
-                let known: Vec<StreamInfo> = self
-                    .kinds
-                    .iter()
-                    .map(|(name, kind)| StreamInfo {
-                        id: StreamId(0),
-                        name: name.clone(),
-                        kind: *kind,
-                    })
-                    .collect();
-                let new = plan_streams(plan, &known, StreamId(1)).map_err(|e| e.to_string())?;
+                let known = |name: &str| self.kinds.get(name).copied();
+                let new = plan_streams(plan, known, StreamId(1)).map_err(|e| e.to_string())?;
                 let modules = if loads_modules {
                     modules_of(store, plan, given)?
                 } else {

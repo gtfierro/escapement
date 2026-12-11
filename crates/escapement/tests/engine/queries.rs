@@ -205,6 +205,7 @@ impl Run {
         let sources: BTreeSet<String> = store
             .streams()
             .unwrap()
+            .list()
             .into_iter()
             .filter(|s| s.kind == StreamKind::Source)
             .map(|s| s.name)
@@ -249,6 +250,7 @@ fn all_names(store: &dyn Store) -> Vec<String> {
     let mut names: Vec<String> = store
         .streams()
         .unwrap()
+        .list()
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -537,6 +539,7 @@ fn described(
     let kinds: BTreeMap<String, StreamKind> = store
         .streams()
         .unwrap()
+        .list()
         .into_iter()
         .map(|s| (s.name, s.kind))
         .collect();
@@ -689,6 +692,7 @@ impl Follower {
         let mut ids: BTreeMap<String, StreamId> = store
             .streams()
             .unwrap()
+            .list()
             .into_iter()
             .map(|s| (s.name, s.id))
             .collect();

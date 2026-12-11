@@ -11,6 +11,7 @@
 //! - [`Changes`]: the difference an epoch being built makes to the
 //!   published snapshot;
 //! - [`Store`]: the interface every backend implements;
+//! - [`Streams`]: the streams a store holds, kept in memory;
 //! - [`Record`]: maintenance records;
 //! - [`Request`] and [`EpochRecord`]: the log, and what it keeps about each
 //!   epoch;
@@ -23,6 +24,7 @@ mod history;
 mod log;
 mod maintenance;
 mod store;
+mod streams;
 mod types;
 pub mod view;
 mod write_ipc;
@@ -45,4 +47,5 @@ pub use store::{
     check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_span,
     check_versions, plan_streams,
 };
+pub use streams::Streams;
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};

@@ -6,7 +6,7 @@ use crate::series::batch::{EdgeRow, Extent, Reading, Version};
 use crate::series::{
     Catalog, Edge, End, Entry, Epoch, EpochRecord, Error, Module, NewStream, PlanHistory,
     Publication, ReadingPages, Records, Request, RequestId, Result, Sequence, Store, StreamId,
-    StreamInfo, StreamKind, Value, Values, altering, changed_width, check_evaluated,
+    StreamInfo, StreamKind, Streams, Value, Values, altering, changed_width, check_evaluated,
     check_plan_read, check_plan_versions, check_prune, check_publish, check_read, check_records,
     check_span, check_through, check_versions,
 };
@@ -1373,16 +1373,8 @@ impl Store for DuckStore {
         )?)
     }
 
-    fn streams(&self) -> Result<Vec<StreamInfo>> {
+    fn streams(&self) -> Result<Arc<Streams>> {
         self.current.streams(|| self.load_streams())
-    }
-
-    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        self.current.stream_ids(names, || self.load_streams())
-    }
-
-    fn stream_kinds(&self, names: &[&str]) -> Result<Vec<Option<(StreamId, StreamKind)>>> {
-        self.current.stream_kinds(names, || self.load_streams())
     }
 
     fn range(

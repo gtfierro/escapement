@@ -36,7 +36,7 @@ use crate::plan::{Active, Comparison, InstanceId, Plan};
 use crate::series::{
     Catalog, Edge, EdgeRow, Entry, Epoch, EpochRecord, Extent, Module, PlanHistory, Publication,
     Reading, ReadingPages, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, StreamKind, Values, Version,
+    StreamId, StreamKind, Streams, Values, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -475,20 +475,20 @@ pub(crate) struct PassStore<'a> {
     through: Epoch,
     /// The published epoch `P`.
     derived: Epoch,
-    /// The derived streams.
-    kinds: BTreeMap<StreamId, StreamKind>,
+    /// Every stream, to tell sources from derived streams.
+    streams: Arc<Streams>,
     /// Each source stream that changed in `(G, H]`, with the times.
     changed: BTreeMap<StreamId, IntervalSet>,
 }
 
 impl<'a> PassStore<'a> {
-    /// `inner` read as `pass` reads it, with `streams` every stream it may
-    /// read and `changed` the source streams that changed in the pass; the
+    /// `inner` read as `pass` reads it, with `streams` the store's streams
+    /// and `changed` the source streams that changed in the pass; the
     /// rows read are charged to `budget`.
     pub fn new(
         inner: &'a dyn Store,
         pass: &Pass,
-        streams: &[StreamInfo],
+        streams: Arc<Streams>,
         changed: BTreeMap<StreamId, IntervalSet>,
         budget: &'a Budget,
     ) -> Self {
@@ -498,7 +498,7 @@ impl<'a> PassStore<'a> {
             after: pass.after,
             through: pass.through,
             derived: pass.derived,
-            kinds: streams.iter().map(|s| (s.id, s.kind)).collect(),
+            streams,
             changed,
         }
     }
@@ -559,7 +559,7 @@ impl<'a> PassStore<'a> {
     }
 
     fn derived(&self, stream: StreamId) -> bool {
-        self.kinds.get(&stream) == Some(&StreamKind::Derived)
+        self.streams.kind(stream) == Some(StreamKind::Derived)
     }
 
     /// The positions of `streams` that are sources, then of those that are
@@ -582,12 +582,8 @@ impl Store for PassStore<'_> {
         self.inner.evaluated()
     }
 
-    fn streams(&self) -> Result<Vec<StreamInfo>> {
+    fn streams(&self) -> Result<Arc<Streams>> {
         self.inner.streams()
-    }
-
-    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        self.inner.stream_ids(names)
     }
 
     /// At `H`, sources at `H` and derived streams at `P`, in
@@ -645,7 +641,7 @@ impl Store for PassStore<'_> {
         let streams = match streams {
             Some(s) => s,
             None => {
-                all = self.kinds.keys().copied().collect();
+                all = self.streams.list().iter().map(|s| s.id).collect();
                 &all
             }
         };

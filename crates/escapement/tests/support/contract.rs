@@ -699,8 +699,8 @@ fn compare_all(subject: &dyn Store, reference: &dyn Store, probes: &[Probe]) -> 
         reference.retention().map_err(fail)?
     );
     prop_assert_eq!(
-        subject.streams().map_err(fail)?,
-        reference.streams().map_err(fail)?
+        subject.streams().map_err(fail)?.list(),
+        reference.streams().map_err(fail)?.list()
     );
     let mut all = probes.to_vec();
     all.push(everything());
@@ -890,15 +890,17 @@ fn streams_for(
     adding: &[NewStream],
     plan: &Plan,
 ) -> Result<Vec<NewStream>, Error> {
-    let mut known = store.streams()?;
-    known.extend(adding.iter().cloned());
-    let next = known
+    let known = store.streams()?;
+    let next = adding
         .iter()
         .map(|s| s.id.0 + 1)
-        .max()
-        .unwrap_or(0)
+        .fold(known.next().0, u32::max)
         .max(PLAN_STREAMS);
-    plan_streams(plan, &known, StreamId(next))
+    let kind = |name: &str| match adding.iter().find(|s| s.name == name) {
+        Some(s) => Some(s.kind),
+        None => known.get(name).map(|(_, kind)| kind),
+    };
+    plan_streams(plan, kind, StreamId(next))
 }
 
 /// Publishes the epoch `step` describes, the `index`th of its history:
@@ -1446,7 +1448,7 @@ pub fn publication_is_atomic(fresh: &Fresh) {
                 "a false publication returned {:?}",
                 result.map_err(|e| e.to_string())
             );
-            prop_assert_eq!(store.stream_ids(&["s7"]).map_err(fail)?, vec![None]);
+            prop_assert_eq!(store.streams().map_err(fail)?.id("s7"), None);
             compare_all(store, &reference, &probes)?;
             // The store is still usable.
             store.publish(p + 1, &publication(&good)).map_err(fail)?;

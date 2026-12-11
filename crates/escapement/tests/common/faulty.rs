@@ -6,7 +6,7 @@ use escapement::geometry::{Interval, IntervalSet};
 use escapement::plan::Plan;
 use escapement::series::{
     Edge, EdgeRow, Entry, Epoch, EpochRecord, Error, Extent, Module, PlanHistory, Publication,
-    Reading, Records, Request, RequestId, Result, Sequence, Store, StreamId, StreamInfo, Version,
+    Reading, Records, Request, RequestId, Result, Sequence, Store, StreamId, Streams, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -89,11 +89,8 @@ impl Store for Faulty {
         self.check("evaluated")?;
         self.inner.evaluated()
     }
-    fn streams(&self) -> Result<Vec<StreamInfo>> {
+    fn streams(&self) -> Result<Arc<Streams>> {
         self.inner.streams()
-    }
-    fn stream_ids(&self, names: &[&str]) -> Result<Vec<Option<StreamId>>> {
-        self.inner.stream_ids(names)
     }
     fn range(
         &self,

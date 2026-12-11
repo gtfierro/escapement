@@ -60,10 +60,10 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let known = store.streams()?;
     let ids: BTreeMap<&str, StreamId> = names
         .iter()
-        .zip(store.stream_ids(&names)?)
-        .filter_map(|(n, id)| Some((*n, id?)))
+        .filter_map(|n| Some((*n, known.id(n)?)))
         .collect();
     let counter = Counter { store, base, ids };
 
