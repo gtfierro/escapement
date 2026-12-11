@@ -371,14 +371,19 @@ pub struct Evaluated {
     pub changed: BTreeSet<InstanceId>,
     /// What each instance did.
     pub report: Report,
+    /// For a build pass, the instances whose turns [`reconcile`] dropped
+    /// because live passes changed what they read or wrote; empty for a
+    /// live pass.
+    pub dropped: BTreeSet<InstanceId>,
 }
 
 impl Evaluated {
     /// The pass epoch's note: `"pass": "live"` or `"build"`, the cursor
     /// before it (`after`), the read point (`through`, the cursor itself
-    /// in a build pass), and what each instance whose output or record
-    /// changed did. The note's `pass` key is what tells a pass epoch from a
-    /// source epoch ([`Pass::next`]).
+    /// in a build pass), what each instance whose output or record changed
+    /// did, and for a build pass how many instance turns [`reconcile`]
+    /// dropped (`dropped`). The note's `pass` key is what tells a pass
+    /// epoch from a source epoch ([`Pass::next`]).
     pub fn note(&self) -> Json {
         let instances: Object = self
             .changed
@@ -403,6 +408,9 @@ impl Evaluated {
         o.insert("after".into(), Json::from(self.pass.after));
         o.insert("through".into(), Json::from(self.pass.through));
         o.insert("instances".into(), Json::Object(instances));
+        if self.pass.build {
+            o.insert("dropped".into(), Json::from(self.dropped.len() as u64));
+        }
         Json::Object(o)
     }
 }
@@ -772,6 +780,7 @@ pub(crate) fn live_on(
         records: board.records,
         changed: board.changed,
         report,
+        dropped: BTreeSet::new(),
     })
 }
 
@@ -827,7 +836,11 @@ pub(crate) fn build_on(
 /// its roots' slices. It borrows nothing of the memory, so that the
 /// evaluator can run and commit live passes while it runs; [`reconcile`]
 /// then drops what those passes made stale before it commits.
-pub(crate) struct Build {
+///
+/// What it computes depends only on the store at its cursor and its
+/// published epoch, which no later epoch changes: running it before, after
+/// or while live passes commit gives the same [`Evaluated`].
+pub struct Build {
     pass: Pass,
     plan: Arc<Active>,
     base_plan: Arc<Active>,
@@ -841,7 +854,7 @@ impl Build {
     /// Syncs `memory` to the published epoch, finds the roots and sizes
     /// their slices (`build::Planner`). `None` when no record can build,
     /// and the memory is then marked stuck.
-    pub(crate) fn plan(
+    pub fn plan(
         store: &dyn Store,
         executor: &dyn Executor,
         settings: &Settings,
@@ -886,6 +899,18 @@ impl Build {
             known,
             slices,
         }))
+    }
+
+    /// Runs the pass ([`Build::run`]) with no progress to report. Publishes
+    /// nothing: [`reconcile`] it with any live pass committed since it was
+    /// planned, then [`commit`] it.
+    pub fn evaluate(
+        &self,
+        store: &dyn Store,
+        executor: &dyn Executor,
+        settings: &Settings,
+    ) -> Result<Evaluated> {
+        self.run(store, executor, settings, &Clock::default(), None)
     }
 
     /// Visits the chosen roots and the readers their new frontiers let move,
@@ -934,6 +959,7 @@ impl Build {
             report: Report {
                 instances: board.report,
             },
+            dropped: BTreeSet::new(),
         })
     }
 }
@@ -958,16 +984,23 @@ impl Build {
 ///   epochs against the old frontier, so not on the side the build moves
 ///   it over; source epochs after `G1` the next live pass evaluates
 ///   against the new frontier, as after any build pass;
-/// - no input it reads that the build also visited was dropped.
+/// - no input it reads that the build also visited was dropped;
+/// - the record of every instance it reads is the one the build started
+///   from. Its cap, and so how far its turn may move its frontier, comes
+///   from those records: a live pass that gave an input a frontier, by a
+///   failure or a carry, may have changed no output at all,
+///   and only the input's record says that the reader's new frontier is
+///   now past its cap.
 ///
-/// Every other instance's changes and record change are dropped; its
-/// record stays as the live passes left it, and a later build pass makes
-/// the slice again. A plan activated after `P0` drops the whole pass.
-/// Builds are usually far behind the newest readings that writes touch, so
-/// little is dropped. `false` only when something was dropped and nothing
-/// is left; a build that moved nothing commits, so that the evaluator
-/// marks the memory stuck.
-pub(crate) fn reconcile(
+/// Every other instance's changes and record change are dropped, and the
+/// instance is added to [`Evaluated::dropped`]; its record stays as the
+/// live passes left it, and a later build pass makes the slice again. A
+/// plan activated after `P0` drops the whole pass. Builds are usually far
+/// behind the newest readings that writes touch, so little is dropped.
+/// `false` only when something was dropped and nothing is left; a build
+/// that moved nothing commits, so that the evaluator marks the memory
+/// stuck.
+pub fn reconcile(
     store: &dyn Store,
     evaluated: &mut Evaluated,
     build: &Build,
@@ -981,6 +1014,13 @@ pub(crate) fn reconcile(
     }
     let now = store.active(published)?;
     if !Arc::ptr_eq(&now, &build.plan) && *now != *build.plan {
+        let all: BTreeSet<InstanceId> = evaluated
+            .changed
+            .iter()
+            .chain(evaluated.records.keys())
+            .cloned()
+            .collect();
+        evaluated.dropped = all;
         return Ok(false);
     }
     let kinds: BTreeMap<StreamId, StreamKind> =
@@ -1006,9 +1046,17 @@ pub(crate) fn reconcile(
         .chain(evaluated.records.keys())
         .cloned()
         .collect();
+    let dag = build
+        .plan
+        .dag()
+        .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     let mut dropped: BTreeSet<InstanceId> = BTreeSet::new();
     for id in &touched {
         let instance = &build.plan.instances[id];
+        let held = dag
+            .sources(id)
+            .iter()
+            .any(|input| records.get(input) != build.records.get(input));
         let from = build.records.get(id).map_or(UNBOUNDED_END, |r| r.frontier);
         let to = match evaluated.records.get(id) {
             Some(Some(r)) => r.frontier,
@@ -1016,6 +1064,7 @@ pub(crate) fn reconcile(
             None => from,
         };
         let stale = records.get(id) != build.records.get(id)
+            || held
             || instance
                 .outputs
                 .values()
@@ -1069,10 +1118,13 @@ pub(crate) fn reconcile(
             evaluated.report.instances.remove(id);
         }
     }
+    evaluated.dropped = dropped;
     // The pass now stands on the cursor the live passes left.
     evaluated.pass.after = cursor;
     evaluated.pass.through = cursor;
-    Ok(dropped.is_empty() || !evaluated.records.is_empty() || !evaluated.changed.is_empty())
+    Ok(evaluated.dropped.is_empty()
+        || !evaluated.records.is_empty()
+        || !evaluated.changed.is_empty())
 }
 
 /// Whether a stream `id` reads changed, in `changed`, within what the

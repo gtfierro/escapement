@@ -18,15 +18,17 @@
 //! ```
 //!
 //! A write does not wait for the build pass in progress (section 5 of
-//! `docs/evaluator-design.md` had it wait). While a build pass runs, the
+//! `docs/evaluator-design.md`, alternation). While a build pass runs, the
 //! evaluator's thread waits for it to end or for a source epoch. For a
 //! source epoch it pauses the build (`Progress::pause`: no further run of
 //! the build goes to the executor, each run at most
 //! `Settings::build_run_rows`), runs and commits the live pass, and lets
 //! the build go on. The build then commits on top of the live passes:
-//! `repair::reconcile` drops the turns of instances whose record, output
-//! or read inputs a live pass changed, and the next build pass makes those
-//! slices again. A manual engine runs passes one after another.
+//! `repair::reconcile` drops the turns of instances whose record, output,
+//! read inputs or inputs' records a live pass changed, and the next build
+//! pass makes those slices again; the build's note counts them
+//! (`dropped`). A lease on the build's cursor keeps retention behind what
+//! it reads. A manual engine runs passes one after another.
 //!
 //! A pass runs without the driver's `stepping` lock, so writes keep
 //! publishing while it evaluates; only the commit takes the lock, so that
@@ -199,6 +201,13 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
     let Some(build) = repair::Build::plan(store, executor, settings, pass, memory)? else {
         return Ok(None);
     };
+    // The build reads sources at its cursor and derived streams at its
+    // published epoch while live passes move the cursor and let retention
+    // follow it. Pinned, so that no prune passes what the build reads or
+    // what `reconcile` asks for after its cursor. Retention is at most the
+    // cursor, and only this thread moves the cursor, so it has not passed
+    // the pass's own since `Pass::build` read it.
+    let _pinned = crate::leases::Leases::pin(&shared.leases, pass.after);
     let progress = Arc::new(repair::Progress::default());
     let publishing = Arc::new(AtomicBool::new(false));
     let _clear = register(shared, pass, &progress, &publishing);

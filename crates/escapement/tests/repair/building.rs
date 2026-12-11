@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 /// `raise_in` windows raise, and a guard that records every window that
 /// reads a value of 1,000 or more once armed.
 #[derive(Clone, Default)]
-struct Probe {
-    raising: Arc<Mutex<BTreeSet<String>>>,
+pub(super) struct Probe {
+    pub(super) raising: Arc<Mutex<BTreeSet<String>>>,
     armed: Arc<AtomicBool>,
     violations: Arc<Mutex<Vec<String>>>,
 }
@@ -42,7 +42,7 @@ struct Probe {
 /// `raise_in: [from, to]`, a window anchored there raises while its
 /// instance is in [`Probe::raising`]. With `guard`, a window that reads a
 /// number of 1,000 or more while the probe is armed is a violation.
-fn sum(probe: &Probe) -> PerWindow {
+pub(super) fn sum(probe: &Probe) -> PerWindow {
     let probe = probe.clone();
     Arc::new(move |call| {
         let p = call.parameters;
@@ -110,7 +110,7 @@ fn template(before: i64, own: bool) -> Template {
 
 /// A plan with the templates `sum` (buckets of 10), `look` (reading back
 /// two buckets) and `total` (a running total).
-fn templates() -> Plan {
+pub(super) fn templates() -> Plan {
     let mut plan = Plan::default();
     plan.templates.insert("sum".into(), template(0, false));
     plan.templates.insert("look".into(), template(20, false));
@@ -118,13 +118,13 @@ fn templates() -> Plan {
     plan
 }
 
-fn out(id: &InstanceId) -> String {
+pub(super) fn out(id: &InstanceId) -> String {
     format!("out:{}/{}", id.template, id.key)
 }
 
 /// Adds instance `key` of `template` reading `streams` in role `x`, with
 /// `parameters`.
-fn add(
+pub(super) fn add(
     plan: &mut Plan,
     template: &str,
     key: &str,
