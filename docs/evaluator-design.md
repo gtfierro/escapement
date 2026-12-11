@@ -1197,6 +1197,144 @@ nothing to evaluate. The derived readings and versions written are identical to 
 2's: 1,408 current readings and 1 ended version, and the same value sequence for every
 key.
 
+## Found while building 3d
+
+What 3d does differently from sections 1, 5 and 7, and why.
+
+- **The evaluator keeps records and plans between passes** (`repair::Memory`). Each
+  pass syncs the records from the notes of the epochs after the last one it read,
+  loads and compares old plans once per activation, and visits only the instances a
+  change reaches: those reading a changed stream, the retried and the activated, and
+  their readers. On a DuckDB store with 30,000 building records, a live pass that
+  changes one input of one instance takes 24.6 ms, against 22.3 ms with no records
+  (`a_live_pass_costs_the_same_with_30000_building_records`); it calls neither
+  `maintenance`, `counts` nor `extent`.
+- **`Store::counts`** gives the readings per stream and bucket of event time at an
+  epoch, for sizing slices. Buckets are `Settings::build_bucket` wide (a day by
+  default, a whole number of anchor steps on a grid). The horizon starts at 8 buckets
+  and grows four times, not two, each time a slice takes all of it, up to 4,096
+  buckets, so a quiet stream needs fewer passes. A bucket over the share on its own
+  is not split by hour: the slice takes it whole.
+- **A horizon with no reading jumps to the next reading.** A `latest` role reaches
+  back without limit, so its instance counts every earlier reading against its share
+  and a slice a horizon wide: past the last reading, thousands of passes read
+  nothing. The planner then asks `extent` for the next reading and ends the slice at
+  its bucket, or at the stop when none is left. `the_frontier_law` found this.
+- **Only roots get sized slices.** Section 5's third step, a held reader taking a
+  slice up to its input's new cap within the same pass, is reduced to this: a
+  reader whose cap moves evaluates `[frontier, cap)` in its live turn of the next
+  pass, unsized. Roots are ordered as section 5 says.
+- **A slice of a record whose definition is not current retracts the stale output
+  of anchors where no window can exist** (`Work::gone`), before its first and after
+  its last reading, so that no output of the old definition is left behind a
+  frontier.
+- **An instance that reads its own output rewinds after a fixed carry.** In a live
+  turn, once its carry has sent `pass_rows / 2` input rows, the frontier moves back
+  to the next window. A fixed stand-in for 3e's budget. On a named failure it
+  records the first failed window only, as 3c did, since which others a run names
+  depends on how the windows fell into runs.
+- **A write does not wait for the build pass in progress.** As section 5 has it, a
+  write waits for the whole build pass in progress, and on Eichler a build pass took
+  5.1 s (median, 27 s at most) with `pass_rows` 500,000: write-to-`G` during the
+  build was 5 to 6 s for any write, an unbound stream's included. Ending build
+  passes early does not fix it: a build pass's fixed cost, about 0.6 s of planning
+  and reading its slices' input, is then paid on every write. Stopping at the next
+  run brought write-to-`G` to 0.9 s and build throughput from 43,000 to 25,000
+  output rows/s; runs of a 256th, to 0.65 s and 11,000 rows/s. So the build pass
+  runs on a thread of its own instead (`Build::run`, with what it reads of the
+  memory copied at planning), and the evaluator runs and commits a live pass for
+  each source epoch meanwhile, with the build paused: no run of the build goes to
+  the executor until the live pass ends, and a run is at most `pass_rows / 64`
+  input rows (7,812), so the executor has little of the build ahead of the live
+  pass. A sixty-fourth is a fixed stand-in for 3e's budget. Build and live passes
+  use separate rayon pools, so a paused build's waiting turns never hold a thread
+  the live pass needs.
+- **A build pass commits on top of the live passes** (`repair::reconcile`). The
+  build read sources at its `G0` and derived streams at its `P0`. Before it commits,
+  it drops the turn of every instance whose record a live pass changed, whose output
+  changed after `P0`, or whose reads changed within the windows its turn claims: a
+  derived input after `P0`, a source after `G0` up to the cursor the live passes
+  left (they evaluated those epochs against the old frontier; later ones the next
+  live pass evaluates against the new). Readers of a dropped instance in the same
+  pass are dropped too. The pass then commits at the current cursor. A plan
+  activated meanwhile drops the whole pass. What is dropped the next build pass
+  makes again. How much was dropped on Eichler was not counted; build throughput
+  with writes every 2 s matched the throughput without the pause (below).
+- **3c's "No value check at commit" no longer holds for build passes.** Passes no
+  longer run one at a time: a build pass's commit follows live passes it did not
+  see, so it checks what changed after its `P0` and `G0` (`reconcile`, above). A
+  live pass still commits only at its own `G`, as in 3c.
+- **`status.building` describes the build pass while live passes run beside it**;
+  a live pass registers only when no build pass is in progress. Its epoch, `P0 + 1`,
+  is then not the one the build commits as.
+- **Statuses.** `Status::Building` is an instance with a record that is not held;
+  `Held` one whose frontier is at its cap. A held reader shows its cap as its
+  frontier, not `START` as in 3c.
+- **The dirty set since `reflects` is conservative.** A record's stale side is
+  checked against what changed since `reflects`, which includes its inputs' own
+  build output. A held reader re-evaluates windows it already read when its cap
+  moves, and writes nothing new. Correct, and wasted work for 3e or 3g to remove,
+  for example by moving `reflects` when a slice evaluates every window of its range.
+- **A rebound instance's stale side keeps its old bindings' values** until a build
+  reaches the rebound spans, which are dirty since `reflects`. `the_frontier_law`
+  checks a stale side against the plan at each cursor from `reflects`, not today's.
+- **A named failure keeps the windows before it in a slice too**, with the frontier
+  at the failed window, or the old frontier if that is later. An unnamed failure in a
+  slice keeps nothing and leaves the frontier.
+- **The plan's digests deadlocked about one run in ten.** `Active::digests`
+  initialised a `OnceLock` with a parallel iterator; a rayon worker that waited on
+  the lock could steal the initialising task. The pass now computes the digests up
+  front, and inside a rayon worker they are computed serially.
+- **An engine that opens on records mid-build reads them** (`Memory::refresh`) the
+  first time no live pass is due, and resumes building at their frontiers.
+- **`Engine::step` and `catch_up` build to completion**; a drain does not wait for
+  builds. `snapshot(after=receipt)` waits for `G`, not for the builds the receipt
+  started: tests wait on `status()["backfilling"]`, and a wait for builds is 3f's.
+- **Epoch numbers grow by the build passes.** An activation's pass is followed by at
+  least one build pass, so tests that counted epochs count them too.
+- **`Faulty::maintenance` counts its calls**; before, the zero-call assertion in the
+  rules test passed whatever the evaluator did.
+- **The preview law holds for held instances only loosely.** A held instance
+  re-evaluates windows under the conservative dirty rule above, so
+  `preview_bounds_what_an_activation_evaluates` exempts unchanged and rebound
+  instances with a record from its window and row bounds.
+
+On the Eichler backup (layout-9 copy, `workers=2`, DuckDB `memory_limit` 32 GiB),
+activating the redefinition of the 30,079 cleaners:
+
+| | 3d | before |
+|---|---|---|
+| Activation wall time | 3.77 s | 13.7 s |
+| Publication | 1.18 s | 1.55 s |
+| The pass that gives every cleaner its record | 5.66 s after the activation | |
+
+All 30,079 cleaners are then `Building`. During the build, with a write every
+2 s to a built cleaner's input, an unbuilt cleaner's input and an unbound stream
+in turn (180 s each, medians):
+
+| | build pass waited for (600 s) | pause, 3 writes each 2 s | pause, 1 write each 2 s |
+|---|---|---|---|
+| Write to visible: built / unbuilt / unbound | 0.155 / 0.147 / 0.07 s | 0.121 / 0.069 / 0.053 s | 0.116 / 0.063 / 0.053 s |
+| Write to `G`: built / unbuilt / unbound | 5.16 / 6.03 / 5.34 s | 0.323 / 0.144 / 0.127 s | 0.315 / 0.143 / 0.138 s |
+| Build output rows/s | 43,167 | 40,850 | 46,896 |
+| Instances built a second | 0.86 | 1.11 | 1.03 |
+| Live pass, median | 0.32 s | 0.091 s | 0.109 s |
+
+Write-to-`G` is back at 3c's numbers (0.26 to 0.39 s), and build throughput is
+within 5% of a build that writes wait for. The maxima, 4.3 to 4.5 s, are the first
+live pass after open, which reads the 30,000 records into the memory. A build pass
+now takes about 5.8 s from one build commit to the next, pauses included, against
+5.1 s; nothing waits for it. Ending build passes early instead, at the next run of
+`pass_rows / 64` rows, gave write-to-`G` 0.9 s at 25,000 rows/s; at a 256th, 0.65 s
+at 11,000 rows/s.
+
+A `kill -9` during the build, with writes every 2 s, loses only the passes in
+progress: the engine reopened in 2.7 s with the frontiers committed before the kill
+(28,617 cleaners behind, from 30,079), and built on from them.
+
+A live pass on a DuckDB store with 30,000 building records costs 24.6 ms, against
+22.3 ms with none (`a_live_pass_costs_the_same_with_30000_building_records`).
+
 ## Decisions
 
 Reviewed with the user on December 10:
