@@ -129,8 +129,9 @@ fn an_activation_during_a_pass_drops_only_removed_instances() {
     let engine = Engine::open(store.clone(), executors, settings(false)).unwrap();
     built(&engine, activate(&engine, "plan", two()));
     let first = write(&engine, "w", vec![put("src", 1, 20.0)]);
-    // The pass over the write waits in `t/a`; `t/b` may have run.
-    assert_eq!(entered.recv_timeout(WAIT).unwrap(), "a");
+    // The pass over the write waits in `t/a`; `t/b` may have run, and
+    // entered first.
+    while entered.recv_timeout(WAIT).unwrap() != "a" {}
     let source = engine.snapshot_applied(first, WAIT).unwrap().epoch();
     let removal = activate(&engine, "remove", sums());
     let removed_at = engine.snapshot_applied(removal, WAIT).unwrap().epoch();
