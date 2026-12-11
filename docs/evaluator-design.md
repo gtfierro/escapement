@@ -581,7 +581,8 @@ its own (`Build::run`), with what it needs of the records and plans copied when 
 was planned. While it runs, the evaluator waits for it to end or for a source epoch.
 For a source epoch it pauses the build (`Progress::pause`): no further run of the
 build goes to the executor until the live pass ends, and a build run is at most
-`pass_rows / 64` input rows (`Settings::build_run_rows`), so the executor has at most
+`pass_rows / 64` input rows (`Settings::build_run_rows`) and, since 3g, a thirty-second
+of that in windows (`Settings::build_run_windows`), so the executor has at most
 one run of the build per worker ahead of the live pass's runs. The live pass runs
 and commits, and the build goes on. A write waits for at most a build run and one
 live pass before its derived values publish, never for the build pass. Build and
@@ -957,7 +958,7 @@ the readers that follow them the rest, in the same pass while it lasts (section 
 
 **10. Fairness to live work.** Live passes run beside the build pass in progress and
 pause it, so a write's derived values wait for at most one run of the build
-(`pass_rows / 64` input rows a worker) and one live pass, not the build pass. A build
+(`pass_rows / 64` input rows and `pass_rows / 2048` windows a worker) and one live pass, not the build pass. A build
 pass runs whenever no live pass does, and (since 3g) after eight live passes in a row
 that leave records to build, and its waiting runs go through between two live passes, so
 live work cannot starve it; what a live pass changes under it costs only the turns
@@ -1650,6 +1651,27 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   Roots are now ordered deepest first among those holding as many readers. A
   reader is a root only once its cap has passed its frontier, so it never waits
   on its inputs.
+- **Build runs bounded by rows alone held a worker for seconds.** On the replay,
+  once the 75 cleaners were built the `kwh-*` instances took 15 build passes of
+  50 to 210 s each, against 3 to 8 s for the cleaners' passes, and writes to a
+  built cleaner's input waited for `G` 5.6 to 9.8 s (to an unbuilt one's,
+  0.13 s). The pass notes show why: every build pass costs 1.1 to 1.7 ms of a
+  worker a window, cleaners and `kwh-*` alike, but a cleaner window reads about
+  25 rows and a `kwh-*` window one, so a pass of 500,000 rows held 250,000
+  `kwh-*` windows and a run of 7,812 rows held about 7,000, some 8 s of a
+  worker. A write to a built cleaner's input evaluates the cleaner, and its
+  live pass waited for a worker behind such a run; a write to an unbuilt one
+  evaluates nothing. Nothing stalled: the build evaluated about 1,700 windows
+  a second throughout, and its output rows a second fell only because a
+  `kwh-*` window writes one row. Build runs and the messages that pack them
+  now hold at most `build_run_windows` windows, a thirty-second of
+  `build_run_rows` (244 by default, about 0.3 s of a worker), which leaves the
+  cleaners' runs of 100 to 350 windows about as they were. The passes are still
+  charged in rows, so a pass of `kwh-*` windows is still minutes long; it
+  costs a write nothing now, and the 2.9 million `kwh-*` windows take about
+  28 minutes of two workers however they are divided. Charging windows to the
+  pass budget, or sizing passes from measured time, is step 5's.
+
 
 ## Decisions
 

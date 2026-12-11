@@ -339,8 +339,9 @@ A build pass beside live passes. Writes keep being evaluated promptly while the 
 A build pass runs on a thread of its own, beside live passes. For each source
 epoch the evaluator **pauses** the build: no further run of it goes to the
 Python workers until the live pass has committed. A build run is at most
-`pass_rows / 64` input rows, so the workers hold little of the build ahead of
-a live pass, and a write waits for at most one build run and one live pass
+`pass_rows / 64` input rows and a thirty-second of that in windows (244 by
+default; a worker's time goes mostly to windows, about a millisecond each),
+so the workers hold little of the build ahead of a live pass, and a write waits for at most one build run and one live pass
 before its derived values publish, never for a build. Build and live passes
 run on separate Rayon pools, so a paused build's waiting turns never hold a
 thread the live pass needs.

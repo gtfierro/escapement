@@ -251,10 +251,26 @@ impl Settings {
     /// how long a live pass waits behind a build. A live pass pauses the
     /// build pass beside it between runs, so the executor has at most one
     /// run of the build per worker ahead of the live pass's runs: on
-    /// Eichler, about 0.15 s of a worker. Derived from `pass_rows` so that
-    /// a smaller budget also pauses sooner.
+    /// Eichler, about 0.15 s of a worker for cleaner windows, with
+    /// [`Settings::build_run_windows`] bounding runs of windows that read
+    /// few rows. Derived from `pass_rows` so that a smaller budget also
+    /// pauses sooner.
     pub fn build_run_rows(&self) -> usize {
         (self.pass_rows / 64).clamp(1, self.row_budget.max(1))
+    }
+
+    /// The most windows a build pass sends in one run: a thirty-second of
+    /// [`Settings::build_run_rows`] (244 by default), at least one.
+    ///
+    /// A run's time goes mostly to its windows, not its rows: on Eichler a
+    /// worker spends 1.1 to 1.7 ms a window, for cleaner windows of about
+    /// 25 rows and `kwh-*` windows of one alike. Bounded by rows alone, a
+    /// run of `kwh-*` windows held 7,000 of them, about 8 s of a worker,
+    /// and a write to a built cleaner's input waited that long for `G`
+    /// behind it. 244 windows are about 0.3 s, and leave the cleaners'
+    /// runs, of 100 to 350 windows, about as they were.
+    pub fn build_run_windows(&self) -> usize {
+        (self.build_run_rows() / 32).max(1)
     }
 
     /// The most keys the source epochs one live pass reads may hold

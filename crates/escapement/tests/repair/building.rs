@@ -384,6 +384,41 @@ fn a_new_instance_builds_in_slices() {
     case.agrees();
 }
 
+/// A build run holds at most `build_run_windows` windows, however few
+/// rows they read: a live pass waits behind at most one such run per
+/// worker. Here a window reads one row, so rows alone would let a run take
+/// 64 windows; it takes two.
+#[test]
+fn a_build_run_holds_few_windows_however_few_rows() {
+    let mut plan = templates();
+    let a = add(&mut plan, "sum", "a", &["src:0"], &[]);
+    let settings = Settings {
+        pass_rows: 4096,
+        build_bucket: 10,
+        threads: 2,
+        ..Settings::default()
+    };
+    assert_eq!(
+        (settings.build_run_rows(), settings.build_run_windows()),
+        (64, 2)
+    );
+    let (mut case, _) = Case::new(plan, &ones(0, (0..200).map(|k| k * 10)), settings);
+    let passes = case.settle();
+    let mut windows = 0;
+    for built in &passes {
+        let report = &built.report.instances[&a];
+        windows += report.evaluated.len();
+        assert!(
+            report.runs as usize >= report.evaluated.len().div_ceil(2),
+            "{} windows in {} runs",
+            report.evaluated.len(),
+            report.runs
+        );
+    }
+    assert_eq!(windows, 200);
+    case.agrees();
+}
+
 /// The frontier law: after every live and build pass of a history with
 /// writes, corrections, deletes, failures and activations, in small
 /// slices, every built side equals the oracle at `G`, every stale side

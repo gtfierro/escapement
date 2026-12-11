@@ -202,6 +202,16 @@ impl<'a> Shared<'a> {
         }
     }
 
+    /// The most windows one run sends: in a build pass
+    /// [`Settings::build_run_windows`], for the same reason as
+    /// [`Shared::run_rows`]; in a live pass no more than its rows allow.
+    pub fn run_windows(&self) -> usize {
+        match self.slices {
+            Some(_) => self.settings.build_run_windows(),
+            None => usize::MAX,
+        }
+    }
+
     /// In a build pass, waits for a place with the executor for one run,
     /// and while the pass is paused for a live pass (`Progress::enter`);
     /// `None` in a live pass, whose runs go to the executor at once.
@@ -589,7 +599,8 @@ impl<'a> Dirty<'a> {
             let stopped = work.conclude(None)?;
             return Ok(Started::Done(work.finish(stopped, dirty)?));
         };
-        let (end, input) = work.take(&prepared.exists, start, &prepared.rows, usize::MAX);
+        let until = start.saturating_add(work.shared.run_windows());
+        let (end, input) = work.take(&prepared.exists, start, &prepared.rows, until);
         work.first = prepared.exists[start];
         let windows = work.windows(&prepared.exists[start..end], &prepared.pending);
         if next(&prepared.exists, &prepared.pending, end).is_none() {
@@ -1971,7 +1982,8 @@ impl<'a> Work<'a> {
             // In a build pass the run waits here for a place with the
             // executor, and while the pass is paused for a live pass.
             let entered = self.shared.enter();
-            let (end, input) = self.take(exists, start, rows, usize::MAX);
+            let until = start.saturating_add(self.shared.run_windows());
+            let (end, input) = self.take(exists, start, rows, until);
             self.first = exists[start];
             let windows = self.windows(&exists[start..end], pending);
             let step = self.evaluate(windows, &input)?;

@@ -323,28 +323,35 @@ impl Job<'_> {
     }
 
     /// Evaluates the runs of `pending`, packed in order into messages of up
-    /// to the row budget, and at least as many messages as the executor
-    /// evaluates at once when there are that many instances: each
+    /// to the row budget and, in a build pass, the run's windows
+    /// ([`Shared::run_windows`]), and at least as many messages as the
+    /// executor evaluates at once when there are that many instances: each
     /// instance's turn.
     fn send<'p>(&self, pending: Vec<Pending<'p>>) -> Result<Vec<(&'p InstanceId, Visited)>> {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
         let budget = self.shared.run_rows();
+        let most_windows = self.shared.run_windows();
         let most = pending
             .len()
             .div_ceil(self.shared.executor.parallelism().max(1));
         let mut messages: Vec<Vec<Pending>> = Vec::new();
-        let mut rows = 0usize;
+        let (mut rows, mut windows) = (0usize, 0usize);
         for p in pending {
-            let n = p.input().len();
+            let (n, w) = (p.input().len(), p.windows().len());
             match messages.last_mut() {
-                Some(m) if m.len() < most && rows + n <= budget => {
+                Some(m)
+                    if m.len() < most
+                        && rows + n <= budget
+                        && windows.saturating_add(w) <= most_windows =>
+                {
                     rows += n;
+                    windows += w;
                     m.push(p);
                 }
                 _ => {
-                    rows = n;
+                    (rows, windows) = (n, w);
                     messages.push(vec![p]);
                 }
             }
