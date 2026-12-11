@@ -137,12 +137,21 @@ impl Active {
     }
 
     /// Every instance's definition digest.
+    ///
+    /// The first call digests in parallel, unless it is made on one of
+    /// rayon's threads: there, waiting for its own parallel work, the
+    /// thread could take another job that asks for the digests and blocks
+    /// on this same initialization, which never ends. Passes ask once
+    /// before their instances' turns, so that the parallel path is the one
+    /// taken.
     pub fn digests(&self) -> &BTreeMap<InstanceId, String> {
         self.digests.get_or_init(|| {
             let ids: Vec<&InstanceId> = self.plan.instances.keys().collect();
-            ids.into_par_iter()
-                .filter_map(|id| Some((id.clone(), self.plan.digest(id)?)))
-                .collect()
+            let digest = |id: &InstanceId| Some((id.clone(), self.plan.digest(id)?));
+            match rayon::current_thread_index() {
+                Some(_) => ids.into_iter().filter_map(digest).collect(),
+                None => ids.into_par_iter().filter_map(digest).collect(),
+            }
         })
     }
 
