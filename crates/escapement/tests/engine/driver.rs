@@ -379,12 +379,20 @@ fn an_executor_fault_holds_the_cursor_and_not_the_writes() {
 
 struct Gated {
     inner: Arc<dyn Executor>,
+    key: Option<&'static str>,
+    workers: usize,
     open: Arc<(Mutex<bool>, Condvar)>,
     entered: Mutex<mpsc::Sender<()>>,
 }
 
 impl Executor for Gated {
     fn evaluate(&self, run: &Run<'_>) -> escapement::exec::Result<Attempt> {
+        if self
+            .key
+            .is_some_and(|key| !run.windows.iter().any(|window| window.instance == key))
+        {
+            return self.inner.evaluate(run);
+        }
         let _ = self.entered.lock().unwrap().send(());
         let (open, opened) = &*self.open;
         let mut open = open.lock().unwrap();
@@ -394,6 +402,10 @@ impl Executor for Gated {
         drop(open);
         self.inner.evaluate(run)
     }
+
+    fn parallelism(&self) -> usize {
+        self.workers
+    }
 }
 
 struct Gate {
@@ -402,15 +414,19 @@ struct Gate {
 }
 
 impl Gate {
-    fn new() -> (Self, Executors) {
+    fn new(key: Option<&'static str>, workers: usize) -> (Self, Executors) {
         let open = Arc::new((Mutex::new(false), Condvar::new()));
         let (send, entered) = mpsc::channel();
+        let mut executors = executors(&Raising::default());
         let gated = Gated {
-            inner: executors(&Raising::default()).epochs,
+            inner: Arc::clone(&executors.builds),
+            key,
+            workers,
             open: open.clone(),
             entered: Mutex::new(send),
         };
-        (Self { open, entered }, Executors::shared(Arc::new(gated)))
+        executors.builds = Arc::new(gated);
+        (Self { open, entered }, executors)
     }
 
     fn open(&self) {
@@ -421,6 +437,12 @@ impl Gate {
 
     fn entered(&self) {
         self.entered.recv_timeout(WAIT).unwrap();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.open();
     }
 }
 
@@ -436,7 +458,7 @@ impl Gate {
 /// publishes; that write's live pass then evaluates the window itself and
 /// is the pass the gate holds, and no later live pass can run.
 fn held(backend: &Backend) -> (Gate, Engine, Receipt) {
-    let (gate, executors) = Gate::new();
+    let (gate, executors) = Gate::new(None, 1);
     let engine = Engine::open(backend.store(), executors, settings(false)).unwrap();
     write(&engine, "seed", vec![put("src", 0, 0.0)]);
     activate(&engine, "plan", sums());
@@ -448,10 +470,11 @@ fn held(backend: &Backend) -> (Gate, Engine, Receipt) {
 
 /// An engine whose build pass is held in its first run: two hundred
 /// readings of `src`, ten to a window of `sums`, one window a run.
-fn building(backend: &Backend) -> (Gate, Engine) {
-    let (gate, executors) = Gate::new();
+fn building(backend: &Backend, workers: usize) -> (Gate, Engine) {
+    let (gate, executors) = Gate::new(None, workers);
     let mut s = settings(false);
     s.repair.pass_rows = 64;
+    s.repair.build_threads = 2 * workers;
     let engine = Engine::open(backend.store(), executors, s).unwrap();
     let history: Vec<Row> = (0..200).map(|t| put("src", t, 1.0)).collect();
     write(&engine, "history", history);
@@ -466,7 +489,7 @@ fn building(backend: &Backend) -> (Gate, Engine) {
 #[test]
 fn a_write_does_not_wait_for_the_build_pass() {
     let backend = Backend::memory();
-    let (gate, engine) = building(&backend);
+    let (gate, engine) = building(&backend, 1);
     let late = write(&engine, "late", vec![put("src", 500, 5.0)]);
     let at = engine.snapshot_after(late, WAIT).unwrap();
     // `G` covers the write, and the build has committed nothing.
@@ -487,7 +510,7 @@ fn a_write_does_not_wait_for_the_build_pass() {
 #[test]
 fn a_build_drops_what_a_live_pass_changed_under_it() {
     let backend = Backend::memory();
-    let (gate, engine) = building(&backend);
+    let (gate, engine) = building(&backend, 1);
     let correction = write(&engine, "correction", vec![put("src", 5, 2.0)]);
     engine.snapshot_after(correction, WAIT).unwrap();
     gate.open();
@@ -495,6 +518,46 @@ fn a_build_drops_what_a_live_pass_changed_under_it() {
     let mut expected: Vec<(i64, f64)> = (0..20).map(|k| (k * 10, 10.0)).collect();
     expected[0].1 = 11.0;
     assert_eq!(numbers_of(&snapshot, "out"), expected);
+    engine.close(true).unwrap();
+}
+
+/// One instance's slice can keep two workers busy before either answers.
+#[test]
+fn a_single_build_slice_sends_runs_to_both_workers() {
+    let backend = Backend::memory();
+    let (gate, engine) = building(&backend, 2);
+    gate.entered();
+    assert!(numbers_of(&engine.snapshot(), "out").is_empty());
+    gate.open();
+    assert!(eventually(10, || numbers_of(&engine.snapshot(), "out")
+        .len()
+        == 20));
+    engine.close(true).unwrap();
+}
+
+/// The first root fills its pass with one window and holds one worker.
+/// The independent second root can build and publish on the other worker.
+#[test]
+fn an_independent_build_commits_while_the_first_is_held() {
+    let (gate, executors) = Gate::new(Some("a"), 2);
+    let mut s = settings(false);
+    s.repair.pass_rows = 16;
+    s.repair.build_threads = 4;
+    let engine = Engine::open(Backend::memory().store(), executors, s).unwrap();
+    let mut rows: Vec<Row> = (0..10).map(|t| put("src", t, 1.0)).collect();
+    rows.push(put("other", 1, 3.0));
+    write(&engine, "seed", rows);
+    let plan = Builder(sums())
+        .instance("t", "b", &[("p", "b")], &[("x", "other")])
+        .build();
+    let receipt = activate(&engine, "two", plan);
+    gate.entered();
+    assert!(eventually(10, || numbers_of(&engine.snapshot(), "b") == [(0, 3.0)]));
+    assert!(numbers_of(&engine.snapshot(), "out").is_empty());
+    gate.open();
+    let at = built(&engine, receipt);
+    assert_eq!(numbers_of(&at, "out"), [(0, 10.0)]);
+    assert_eq!(numbers_of(&at, "b"), [(0, 3.0)]);
     engine.close(true).unwrap();
 }
 
@@ -554,19 +617,17 @@ impl Executor for Slow {
 
 /// A steady stream of writes does not starve a build. Each write lands in
 /// a new window of the built `t/a`, so its live pass runs a window, which
-/// takes 5 ms; writes come every millisecond, so a source epoch is always
-/// due when a live pass ends. `t/b`, added while they come, builds two
-/// hundred readings of another stream in build passes of a few windows,
-/// and finishes while the writes go on: a build pass is planned between
-/// two live passes, and its runs go to the executor between them.
+/// takes 5 ms; writes come every millisecond. The build of `t/b` spans
+/// several passes, and live passes publish between those builds.
 #[test]
 fn a_steady_stream_of_writes_does_not_starve_a_build() {
     let slow = Slow {
-        inner: executors(&Raising::default()).epochs,
+        inner: executors(&Raising::default()).live,
         delay: Duration::from_millis(5),
     };
     let mut s = settings(false);
     s.repair.pass_rows = 64;
+    s.repair.build_bucket = 10;
     let engine = Engine::open(
         Backend::memory().store(),
         Executors::shared(Arc::new(slow)),
@@ -577,7 +638,7 @@ fn a_steady_stream_of_writes_does_not_starve_a_build() {
     let history: Vec<Row> = (0..200).map(|t| put("other", t, 1.0)).collect();
     write(&engine, "history", history);
     let stop = AtomicBool::new(false);
-    let (built_at, writes) = thread::scope(|scope| {
+    let (built_at, receipt) = thread::scope(|scope| {
         let writer = scope.spawn(|| {
             let mut k = 0i64;
             while !stop.load(Ordering::Relaxed) {
@@ -586,22 +647,35 @@ fn a_steady_stream_of_writes_does_not_starve_a_build() {
                 k += 1;
                 thread::sleep(Duration::from_millis(1));
             }
-            k
         });
         let plan = Builder(sums())
             .instance("t", "b", &[("p", "b")], &[("x", "other")])
             .build();
         let receipt = activate(&engine, "two", plan);
         let built_at = engine.snapshot_built(receipt, Duration::from_secs(30));
-        let during = writer.is_finished();
         stop.store(true, Ordering::Relaxed);
-        let writes = writer.join().unwrap();
-        assert!(!during);
-        (built_at.unwrap(), writes)
+        writer.join().unwrap();
+        (built_at.unwrap(), receipt)
     });
     let expected: Vec<(i64, f64)> = (0..20).map(|k| (k * 10, 10.0)).collect();
     assert_eq!(numbers_of(&built_at, "b"), expected);
-    assert!(writes > 100, "{writes}");
+    let activation = engine.epochs_of(&[receipt]).unwrap()[0].unwrap();
+    let records = engine
+        .epochs(activation, (built_at.epoch() - activation) as usize)
+        .unwrap();
+    let mut passes = records
+        .iter()
+        .filter(|r| r.requests.is_none())
+        .map(|r| &r.note.as_ref().unwrap().report);
+    assert!(passes.by_ref().any(|r| r["pass"] == "build"));
+    let live = InstanceId::new("t", "a").to_string();
+    assert!(passes.by_ref().any(|r| {
+        r["pass"] == "live"
+            && r["instances"][&live]["evaluated"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+    }));
+    assert!(passes.any(|r| r["pass"] == "build"));
     engine.close(true).unwrap();
 }
 

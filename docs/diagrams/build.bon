@@ -1,6 +1,6 @@
 // A build pass beside live passes. The build reads sources at G = 10 and
-// derived streams at epoch 10; two writes publish while it runs, and each
-// pauses it while its live pass commits. The build then drops what those
+// derived streams at epoch 10. Two writes and their live passes publish
+// while the build uses its own workers. The build then drops what those
 // passes changed under it and commits on top of them, at G = 13.
 canvas page 1120 380
 param paper: Color = #ffffff
@@ -44,7 +44,7 @@ rectangle n_readers use:lane
 label n_readers readers
 
 rectangle pin use:work
-label pin build pass: read at epoch 10 · evaluate slices · paused while each live pass runs
+label pin build pass · read at epoch 10 · evaluate slices on the build workers
 rectangle apply_note fill:none stroke:none color:ink font-size:13 align:left line-height:19
 label apply_note reconcile: drop the\nturns live passes\nchanged under it;\ncommit at G = 13
 

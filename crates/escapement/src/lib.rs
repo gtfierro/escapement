@@ -130,32 +130,59 @@ impl Default for Settings {
     }
 }
 
-/// What runs functions.
+/// What runs functions: one executor for live passes and one for build
+/// passes.
+///
+/// Builds have workers of their own, so that a live pass never waits for a
+/// build's runs and a build can use more workers than live work needs. A
+/// live pass evaluates a write's few windows; a build evaluates every
+/// window of the instances it builds, hours of Python at Eichler
+/// (`docs/scaling-plan.md`, step 5). With one pool for both, a live pass
+/// waited behind a build run on every worker, which bounded how long a
+/// build run could be, and a build could use no more workers than live
+/// work was given.
 #[derive(Clone)]
 pub struct Executors {
-    /// Runs the evaluator's passes.
-    pub epochs: Arc<dyn Executor>,
+    /// Runs the evaluator's live passes.
+    pub live: Arc<dyn Executor>,
+    /// Runs its build passes. Its [`Executor::parallelism`] is how many
+    /// runs a build pass keeps in flight.
+    pub builds: Arc<dyn Executor>,
     /// Whether the executors load the modules plans name from the store,
     /// so that an activation must bring the bytes the store lacks.
     pub loads_modules: bool,
 }
 
 impl Executors {
-    /// An executor that loads no modules: the reference executor, for
-    /// tests.
+    /// One executor for live and build passes alike, which loads no
+    /// modules: the reference executor, for tests.
     pub fn shared(executor: Arc<dyn Executor>) -> Self {
         Self {
-            epochs: executor,
+            live: Arc::clone(&executor),
+            builds: executor,
             loads_modules: false,
         }
     }
 
-    /// A Python pool that loads each module version from the bytes `store`
-    /// keeps, never from its file.
-    pub fn python(store: Arc<dyn Store>, mut epochs: crate::exec::Settings) -> Result<Self> {
-        epochs.source = Some(Sourced(Arc::new(StoreSource(store))));
+    /// Two Python pools that load each module version from the bytes
+    /// `store` keeps, never from its file: `live` for live passes, and one
+    /// of `build_workers` workers, with `live`'s other settings, for build
+    /// passes. A pool starts its workers as runs need them, so the build
+    /// pool holds no process until a build pass runs. Refuses zero
+    /// `build_workers`.
+    pub fn python(
+        store: Arc<dyn Store>,
+        mut live: crate::exec::Settings,
+        build_workers: usize,
+    ) -> Result<Self> {
+        live.source = Some(Sourced(Arc::new(StoreSource(store))));
+        let builds = crate::exec::Settings {
+            workers: build_workers,
+            ..live.clone()
+        };
         Ok(Self {
-            epochs: Arc::new(Pool::new(epochs)?),
+            live: Arc::new(Pool::new(live)?),
+            builds: Arc::new(Pool::new(builds)?),
             loads_modules: true,
         })
     }
@@ -606,15 +633,18 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Opens a DuckDB file or PostgreSQL database with a Python pool.
+    /// Opens a DuckDB file or PostgreSQL database with two Python pools
+    /// ([`Executors::python`]): `python` for live passes, and one of
+    /// `build_workers` workers, otherwise the same, for build passes.
     pub fn open_python(
         target: &str,
         options: &StoreOptions,
         python: PythonSettings,
+        build_workers: usize,
         settings: Settings,
     ) -> Result<Self> {
         let store = Arc::from(crate::store::open(target, options)?);
-        let executors = Executors::python(Arc::clone(&store), python)?;
+        let executors = Executors::python(Arc::clone(&store), python, build_workers)?;
         Self::open(store, executors, settings)
     }
 

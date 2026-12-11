@@ -9,29 +9,38 @@
 //!              live first: Pass::next_within: G, H (the latest source
 //!                          epoch the budget's keys allow), P
 //!                          repair::live_on   (no lock: the driver goes on)
+//!                          on the live workers
 //!              otherwise, or after LIVE_STREAK live passes in a row
 //!              that left records to build (state.live_streak):
-//!                          Pass::build: G, P; repair::Build::plan, then
-//!                          Build::run on a thread of its own, while
-//!                          the evaluator runs and commits a live pass
-//!                          for each source epoch, the build paused
+//!                          builds: Pass::build: G, P; repair::Build::plan,
+//!                          then Build::run on a thread of its own, on the
+//!                          build workers; the next build pass planned
+//!                          beside it (IN_FLIGHT), while the evaluator
+//!                          runs and commits a live pass for each source
+//!                          epoch, until no record may build
 //!              stepping turn: repair::commit ─► epoch C (G = H if live;
-//!                          a build first reconciled with the live passes)
+//!                          a build first reconciled with the passes
+//!                          committed since it was planned)
 //!              state: published, evaluated, builds ─► retain ─► notify
 //! ```
 //!
-//! A write does not wait for the build pass in progress (section 5 of
-//! `docs/evaluator-design.md`, alternation). While a build pass runs, the
-//! evaluator's thread waits for it to end or for a source epoch. For a
-//! source epoch it pauses the build (`Progress::pause`: no further run of
-//! the build goes to the executor, each run at most
-//! `Settings::build_run_rows`), runs and commits the live pass, and lets
-//! the build go on. The build then commits on top of the live passes:
-//! `repair::reconcile` drops the turns of instances whose record, output,
-//! read inputs or inputs' records a live pass changed, and the next build
-//! pass makes those slices again; the build's note counts them
-//! (`dropped`). A lease on the build's cursor keeps retention behind what
-//! it reads. A manual engine runs passes one after another.
+//! A write does not wait for a build (section 5 of
+//! `docs/evaluator-design.md`, alternation). Live and build passes run on
+//! Python workers of their own (`Executors`), so while build passes run,
+//! the evaluator's thread runs and commits a live pass for each source
+//! epoch, and the builds go on beside it. A build then commits on top of
+//! the passes committed since it was planned: `repair::reconcile` drops the
+//! turns of instances whose record, output, read inputs or inputs' records
+//! a live pass changed, and a later build pass makes those slices again;
+//! the build's note counts them (`dropped`). A lease on each build's
+//! cursor keeps retention behind what it reads. A manual engine runs
+//! passes one after another.
+//!
+//! Two build passes are in flight at once: the next is planned while the
+//! one before runs, from roots whose reach meets none of its
+//! (`repair::Build::plan`), so the build workers do not wait for a pass's
+//! last runs, its commit or the next one's planning. The two are
+//! independent: each commits whenever it ends.
 //!
 //! A pass runs without the `stepping` turn, so writes keep publishing
 //! while it evaluates; only the commit takes the turn, so that one epoch
@@ -119,15 +128,12 @@ pub(crate) fn run(shared: &Shared) {
     }
 }
 
-/// Runs and commits one pass: a live pass when a source epoch follows the
-/// cursor, and otherwise a build pass when a record may build. The epoch
-/// it published, or `None` when it had nothing to do, or a close without
-/// drain came while it ran. A fault is recorded in the state, and
-/// returned.
+/// Runs a live pass or starts build passes when records can build.
+/// Returns the last epoch committed, if any, and reports faults to the
+/// state.
 pub(crate) fn pass(shared: &Shared) -> Result<Option<Epoch>> {
-    // One pass at a time; the records, plans and comparisons are kept
-    // from one to the next. A build pass's live passes run under the same
-    // lock, on this thread.
+    // Only this thread plans and commits passes. The build threads use
+    // the records, plans and comparisons saved at planning time.
     let mut memory = shared.memory.lock().unwrap_or_else(|e| e.into_inner());
     let result = run_pass(shared, &mut memory);
     report(shared, &memory, &result);
@@ -188,7 +194,7 @@ fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Commi
     // An engine that opened on records left mid-build has a memory that
     // knows none until it reads them.
     memory.refresh(store)?;
-    if memory.may_build() {
+    if memory.may_build() && shared.state().closing.is_none() {
         return build(shared, memory, &Pass::build(store)?);
     }
     match Pass::next_within(store, keys)? {
@@ -197,9 +203,10 @@ fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Commi
     }
 }
 
-/// Registers a pass's progress for `Status::evaluating`, unless a build pass
-/// in progress has: a live pass run while a build is paused leaves the
-/// build's. Cleared when the returned guard drops.
+/// Registers a pass's progress for `Status::evaluating`, unless another
+/// pass in progress has: a live pass run beside a build leaves the
+/// build's, and the second build pass in flight takes the entry when the
+/// first commits. Cleared when the returned guard drops.
 fn register<'a>(
     shared: &'a Shared,
     pass: &Pass,
@@ -228,7 +235,7 @@ fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Opt
     let _clear = register(shared, pass, &progress, &publishing);
     let evaluated = repair::live_on(
         &*shared.store,
-        &*shared.executors.epochs,
+        &*shared.executors.live,
         &shared.settings.repair,
         pass,
         memory,
@@ -238,81 +245,212 @@ fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Opt
     commit(shared, memory, evaluated, &publishing, None)
 }
 
-/// Plans, runs and commits the build pass `pass`. In a background engine
-/// the build runs on a thread of its own, and this thread runs a live pass
-/// for each source epoch published meanwhile, with the build paused.
+/// How many build passes the evaluator has in flight at once: one whose
+/// runs the build workers are taking, and the next, planned while it runs,
+/// whose runs take the places it frees as its last runs end.
+///
+/// One at a time, the build workers waited at every pass for its last
+/// runs, its commit and the next pass's planning. On Eichler that was a
+/// second or so a pass: little against a pass of the 75 `kwh-*` readers'
+/// minutes, much against a pass of cleaners, a few seconds at two
+/// workers and under one at eight. Two keep the workers busy across those
+/// gaps; a third would only hold one more pass in memory.
+const IN_FLIGHT: usize = 2;
+
+/// A build pass in flight: planned, and running on a thread of its own.
+struct Flight<'s, 'a> {
+    build: Arc<repair::Build>,
+    running: std::thread::ScopedJoinHandle<'s, repair::Result<repair::Evaluated>>,
+    done: Arc<AtomicBool>,
+    progress: Arc<repair::Progress>,
+    publishing: Arc<AtomicBool>,
+    /// Its entry in `Status::evaluating`, when it has one.
+    clear: Option<ClearBuild<'a>>,
+    /// Keeps retention behind what it reads.
+    _pinned: Arc<crate::leases::Lease>,
+}
+
+/// Plans, runs and commits build passes from `pass` on: one in a manual
+/// engine, and in a background engine, as long as records may build and
+/// nothing stops it, up to [`IN_FLIGHT`] at once, each running on a thread
+/// of its own and planned beside those in flight (`repair::Build::plan`).
+/// Meanwhile this thread runs and commits a live pass for each source
+/// epoch published, on the live workers. The last epoch committed.
+///
+/// A close or a drain plans no more build passes and lets those in flight
+/// end; a fault in a live pass does the same, and returns the fault
+/// without committing them, as does a fault of a build pass, once the
+/// other in flight has ended.
 fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Option<Committed>> {
     let store = &*shared.store;
-    let (executor, settings) = (&*shared.executors.epochs, &shared.settings.repair);
-    let Some(build) = repair::Build::plan(store, executor, settings, pass, memory)? else {
+    let (executor, settings) = (&*shared.executors.builds, &shared.settings.repair);
+    // The places build runs take with the build workers, shared by every
+    // build pass in flight.
+    let gate = repair::Gate::new(executor.parallelism());
+    let clock = repair::Clock::default();
+    let Some(build) =
+        repair::Build::plan(store, executor, settings, pass, memory, &Default::default())?
+    else {
         return Ok(None);
     };
-    // The build reads sources at its cursor and derived streams at its
-    // published epoch while live passes move the cursor and let retention
-    // follow it. Pinned, so that no prune passes what the build reads or
-    // what `reconcile` asks for after its cursor. Retention is at most the
-    // cursor, and only this thread moves the cursor, so it has not passed
-    // the pass's own since `Pass::build` read it.
-    let _pinned = crate::leases::Leases::pin(&shared.leases, pass.after);
-    let progress = Arc::new(repair::Progress::default());
-    let publishing = Arc::new(AtomicBool::new(false));
-    let _clear = register(shared, pass, &progress, &publishing);
-    let clock = repair::Clock::default();
+    if shared.state().closing.is_some() {
+        return Ok(None);
+    }
     if shared.settings.manual {
-        let evaluated = build.run(store, executor, settings, &clock, Some(&progress))?;
+        let _pinned = crate::leases::Leases::pin(&shared.leases, pass.after);
+        let progress = Arc::new(repair::Progress::default());
+        let publishing = Arc::new(AtomicBool::new(false));
+        let _clear = register(shared, pass, &progress, &publishing);
+        let evaluated = build.run(store, executor, settings, &gate, &clock, Some(&progress))?;
         return commit(shared, memory, evaluated, &publishing, Some(&build));
     }
-    let done = AtomicBool::new(false);
-    let mut fault = None;
-    let evaluated = std::thread::scope(|scope| {
-        let running = scope.spawn(|| {
-            let evaluated = build.run(store, executor, settings, &clock, Some(&progress));
-            // Set under the state's lock, so that the wait below cannot
-            // miss it between its check and its sleep.
+    let mut fault: Option<crate::Error> = None;
+    let mut last = None;
+    std::thread::scope(|scope| -> Result<()> {
+        let start = |build: repair::Build| {
+            let pass = build.pass().clone();
+            // The build reads sources at its cursor and derived streams at
+            // its published epoch while live passes move the cursor and let
+            // retention follow it. Pinned, so that no prune passes what the
+            // build reads or what `reconcile` asks for after its cursor.
+            // Retention is at most the cursor, and only this thread moves
+            // the cursor, so it has not passed the pass's own since
+            // `Pass::build` read it.
+            let pinned = crate::leases::Leases::pin(&shared.leases, pass.after);
+            let progress = Arc::new(repair::Progress::default());
+            let publishing = Arc::new(AtomicBool::new(false));
+            let clear = register(shared, &pass, &progress, &publishing);
+            let build = Arc::new(build);
+            let done = Arc::new(AtomicBool::new(false));
+            let running = {
+                let (build, done, progress) =
+                    (Arc::clone(&build), Arc::clone(&done), Arc::clone(&progress));
+                let (gate, clock) = (&gate, &clock);
+                scope.spawn(move || {
+                    let evaluated =
+                        build.run(store, executor, settings, gate, clock, Some(&progress));
+                    // Set under the state's lock, so that the wait below
+                    // cannot miss it between its check and its sleep.
+                    let state = shared.state();
+                    done.store(true, Ordering::Release);
+                    drop(state);
+                    shared.changed.notify_all();
+                    evaluated
+                })
+            };
+            Flight {
+                build,
+                running,
+                done,
+                progress,
+                publishing,
+                clear,
+                _pinned: pinned,
+            }
+        };
+        let mut flights = vec![start(build)];
+        // Whether planning beside the passes in flight found nothing to
+        // take: tried again once one of them has committed.
+        let mut blocked = false;
+        let mut build_published = false;
+        while !flights.is_empty() {
             let state = shared.state();
-            done.store(true, Ordering::Release);
+            // Give a due live pass a turn between build commits, even
+            // when new builds finish as quickly as we can plan them.
+            let live_turn = build_published && state.closing != Some(false) && due(&state);
+            let more = !live_turn
+                && flights.len() < IN_FLIGHT
+                && !blocked
+                && fault.is_none()
+                && state.closing.is_none()
+                && memory.may_build();
             drop(state);
-            shared.changed.notify_all();
-            evaluated
-        });
-        loop {
+            if more {
+                let beside = flights
+                    .iter()
+                    .flat_map(|f| f.build.reach().iter().cloned())
+                    .collect();
+                let next = Pass::build(store)?;
+                match repair::Build::plan(store, executor, settings, &next, memory, &beside)? {
+                    Some(build) if shared.state().closing.is_none() => {
+                        flights.push(start(build));
+                    }
+                    _ => blocked = true,
+                }
+                continue;
+            }
             let (state, _) = shared.wait_until(None, |s| {
-                done.load(Ordering::Acquire)
+                flights.iter().any(|f| f.done.load(Ordering::Acquire))
                     || (fault.is_none() && s.closing != Some(false) && due(s))
             });
             drop(state);
-            if done.load(Ordering::Acquire) {
-                break;
+            if (fault.is_some() || !live_turn)
+                && let Some(k) = flights.iter().position(|f| f.done.load(Ordering::Acquire))
+            {
+                let flight = flights.swap_remove(k);
+                let evaluated = flight
+                    .running
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                let evaluated = match (evaluated, &fault) {
+                    (Ok(evaluated), None) => evaluated,
+                    (Err(e), None) => {
+                        fault = Some(e.into());
+                        continue;
+                    }
+                    (_, Some(_)) => continue,
+                };
+                let committed = commit(
+                    shared,
+                    memory,
+                    evaluated,
+                    &flight.publishing,
+                    Some(&flight.build),
+                );
+                drop(flight.clear);
+                let committed = match committed {
+                    Ok(c) => c,
+                    Err(e) => {
+                        fault = Some(e);
+                        continue;
+                    }
+                };
+                report(shared, memory, &Ok(committed));
+                last = committed.or(last);
+                build_published |= committed.is_some();
+                blocked = false;
+                // The pass still in flight takes the entry in
+                // `Status::evaluating` this one leaves.
+                for f in flights.iter_mut().filter(|f| f.clear.is_none()) {
+                    f.clear = register(shared, f.build.pass(), &f.progress, &f.publishing);
+                }
+                continue;
             }
-            // The build sends no run while the live pass runs: the
-            // executor has at most its runs in flight ahead of the live
-            // pass's.
-            progress.pause();
+            // The live pass's runs go to the live workers, so the builds
+            // go on beside it.
             let result = match Pass::next_within(store, settings.pass_keys()) {
                 Ok(Some(next)) => live(shared, memory, &next),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e.into()),
             };
-            progress.resume();
             report(shared, memory, &result);
-            if let Err(e) = result {
-                // Tried again after the evaluator's pause, once the build
-                // has ended.
-                fault = Some(e);
+            build_published = false;
+            match result {
+                Ok(committed) => last = committed.or(last),
+                // Try again after the evaluator's pause, once the builds end.
+                Err(e) => fault = Some(e),
             }
         }
-        running
-            .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        Ok(())
     })?;
-    if let Some(e) = fault {
-        return Err(e);
+    match fault {
+        Some(e) => Err(e),
+        None => Ok(last),
     }
-    commit(shared, memory, evaluated, &publishing, Some(&build))
 }
 
 /// Commits `evaluated`; for a build pass planned as `build`, first
-/// reconciled with the live passes that committed while it ran
+/// reconciled with the passes that committed while it ran
 /// (`repair::reconcile`). `None` when a close without drain came, or
 /// nothing of a build is left.
 fn commit(

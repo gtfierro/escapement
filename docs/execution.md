@@ -272,11 +272,17 @@ that would put them at different depths:
   is computed whole reads alone.
 - Instances build runs of their own dirty windows up to the row budget. The
   single runs of a group's instances are sent together, in messages of up
-  to the row budget, at least one for each Python worker; an instance with
-  more than one run sends them alone, one after another. Messages execute
-  concurrently across the Rayon and Python worker pools.
+  to the row budget, at least one for each Python worker. An instance with
+  multiple runs sends them alone. During a build its independent runs can
+  go to different workers at once, and the evaluator applies their results
+  in window order. A live turn or a turn that reads its own output sends
+  its runs in sequence.
 - Tasks read only the pass's read view plus finished upstream changes and
   write only their own output streams—no locks, deterministic merge.
+- Live passes and builds have separate Rayon and Python pools. In Python,
+  `workers` sizes the live pool and `build_workers` sizes the build pool.
+  The build pool starts its processes as work arrives and defaults to
+  the live pool's size.
 
 ## The budget
 
@@ -339,30 +345,28 @@ forward at a fixed `G`:
 
 ```{figure} _generated/diagrams/build.svg
 :label: fig-build
-:alt: A timeline of epochs 10 through 15 published by the epoch driver and the evaluator: live pass, write, live pass, write, live pass, and the build commit. Below it, a build pass on its own thread reads at epoch 10 and evaluates its slices, paused while each live pass runs. It then reconciles, dropping the turns the live passes changed under it, and commits as epoch 15 at G = 13. Readers see the frontiers where the last build pass left them until epoch 15, then further forward.
+:alt: A timeline of epochs 10 through 15 published by the epoch driver and the evaluator. A build pass reads at epoch 10 and evaluates its slices while writes and their live passes run. It reconciles any turns affected by the live passes and commits as epoch 15 at G = 13. Readers see the new frontiers at epoch 15.
 
 A build pass beside live passes. Writes keep being evaluated promptly while the build runs; the build commits on top of the live passes, at the cursor they left.
 ```
 
-A build pass runs on a thread of its own, beside live passes. For each source
-epoch the evaluator **pauses** the build: no further run of it goes to the
-Python workers until the live pass has committed. A build run is at most
-`pass_rows / 64` input rows and a thirty-second of that in windows (244 by
-default; a worker's time goes mostly to windows, about a millisecond each),
-so the workers hold little of the build ahead of a live pass, and a write waits for at most one build run and one live pass
-before its derived values publish, never for a build. Build and live passes
-run on separate Rayon pools, so a paused build's waiting turns never hold a
-thread the live pass needs.
+A build pass runs on a thread of its own while live passes keep using their
+own workers. The build divides each slice into runs of up to
+`pass_rows / 64` input rows, subject to the run row budget, and up to a
+thirty-second as many windows (244 by default). On Eichler, a window takes
+about a millisecond of Python. Small runs give the build workers more pieces
+to pick up as they become free.
 
-Live work does not starve builds either. After eight live passes in a row
-that leave records to build, the next turn is a build pass's, even if another
-source epoch is already due; and the runs a paused build has waiting go to the
-workers when a live pass ends, even if the next live pass pauses it again at
-once. Under a steady stream of writes a build therefore moves at least one run
-per live pass, and a write that comes due just then waits for the build's
-planning.
+The evaluator starts a build after at most eight consecutive live passes
+with work eligible to build. While one build runs, it can plan and run a
+second. The second takes roots whose downstream instances, including the
+roots themselves, are disjoint from the first pass's. Either can commit
+first. The evaluator gives due live work a turn between build commits.
+Each build pass has its own `pass_rows` budget and keeps its changes until
+commit, so two in flight can hold about twice as many rows as one. Manual
+engines run one pass at a time.
 
-The build then commits on top of the live passes, with **optimistic
+The build then commits on top of earlier publications, with **optimistic
 concurrency**. It read sources at its own `G0` and derived streams at the
 epoch it started from. Before it commits, it **reconciles**, dropping the turn
 of every instance whose record a live pass changed, whose output or reads a
@@ -373,8 +377,7 @@ again, and the note counts it (`dropped`). Builds are usually far behind the
 newest readings that writes touch, so little is dropped. Only the
 evaluator's thread commits.
 
-`status()["evaluating"]` reports the pass in progress: the build pass while
-one runs, the live pass otherwise;
-`status()["backfilling"]` counts the instances still to build. A drain on
-close waits for the live passes, not for builds; a build that a close
-interrupts resumes from the committed frontiers on the next open.
+`status()["evaluating"]` reports one active pass and gives builds priority.
+`status()["backfilling"]` counts the instances still to build. A drain
+finishes live work and lets builds already in flight finish and commit.
+The next open resumes building from the committed frontiers.

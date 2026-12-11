@@ -93,6 +93,9 @@ Key calls:
 - **`Engine.open(target, ...)`**: accepts a DuckDB path or `postgres://` URL.
   Use as a context manager (`drain=True` on clean exit, `drain=False` on exception).
   `history_epochs=N` enables automatic retention pruning after each epoch.
+  `workers` sets the live Python pool size. `build_workers` defaults to
+  `workers` and sets the size of the separate pool for builds, whose
+  processes start as build work arrives.
 - **`activate(request_id, plan, *, source="admin", modules=())`**: verifies
   each template module's SHA-256 digest and stores its source bytes from
   `modules` (tuples of `(name, digest, file, is_package, source_bytes)`) or

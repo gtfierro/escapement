@@ -96,9 +96,9 @@ struct Job<'a> {
 }
 
 /// A pool of `threads` threads, made once for each size, and for build
-/// passes apart from live passes: a build pass paused for a live pass
-/// holds threads waiting for the executor (`Shared::enter`), which the
-/// live pass must not need.
+/// passes apart from live passes: a build pass holds threads waiting for
+/// a place with the build workers (`Shared::enter`), which a live pass
+/// beside it must not need.
 fn pool(threads: usize, build: bool) -> Result<Arc<ThreadPool>> {
     /// The pools made so far, by size and whether they run build passes.
     type Pools = BTreeMap<(usize, bool), Arc<ThreadPool>>;
@@ -155,7 +155,11 @@ pub(crate) fn run(
         readers: &groups.readers,
         waiting: waiting.iter().map(|w| AtomicUsize::new(*w)).collect(),
     };
-    pool(shared.settings.threads, shared.slices.is_some())?.scope(|scope| {
+    let threads = match shared.slices {
+        Some(_) => shared.settings.build_threads,
+        None => shared.settings.threads,
+    };
+    pool(threads, shared.slices.is_some())?.scope(|scope| {
         for (g, w) in waiting.iter().enumerate() {
             if *w == 0 {
                 spawn(scope, &job, g);
@@ -376,14 +380,10 @@ impl Job<'_> {
     /// the others of a message that crashes or times out run again alone,
     /// after waiting for it.
     fn message<'p>(&self, mut pending: Vec<Pending<'p>>) -> Result<Vec<(&'p InstanceId, Visited)>> {
-        // A build pass's message waits for a place with the executor, and
-        // while the pass is paused for a live pass (`Shared::enter`).
-        let entered = self.shared.enter();
         if pending.len() == 1 {
             let p = pending.pop().expect("one instance");
             let id = p.id();
             let visited = p.finish(None)?;
-            drop(entered);
             return Ok(vec![(id, visited)]);
         }
         let run = Run {
@@ -393,10 +393,11 @@ impl Job<'_> {
             stored: pending.iter().flat_map(|p| p.stored()).cloned().collect(),
         };
         let executor = self.shared.executor;
-        let attempt = (self.shared.clock).time(Part::Executor, || executor.evaluate(&run))?;
+        let attempt = {
+            let _entered = self.shared.enter();
+            (self.shared.clock).time(Part::Executor, || executor.evaluate(&run))?
+        };
         drop(run);
-        // Runs made again alone below do not wait for a place.
-        drop(entered);
         let (mut outcomes, mut outputs) = match attempt {
             Attempt::Finished(result) => {
                 let mut outputs: BTreeMap<String, Vec<OutputRow>> = BTreeMap::new();

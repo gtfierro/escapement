@@ -56,9 +56,7 @@ pub type Number = crate::series::Epoch;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Atomic counters updated while a pass runs, so callers can observe
-/// progress without blocking the evaluator; and, for a build pass, the
-/// places its runs take with the executor and the pause a live pass asks
-/// of it.
+/// progress without blocking the evaluator.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
     instances_total: AtomicU64,
@@ -71,91 +69,58 @@ pub(crate) struct Progress {
     /// The differences the pass holds to commit as of the last instance
     /// done: the rows it will write, which the budget does not bound.
     differences: AtomicU64,
-    /// A build pass's runs with the executor, and whether a live pass has
-    /// paused it ([`Progress::enter`]).
-    places: Mutex<Places>,
+}
+
+/// The places build runs take with the build workers: at most one run per
+/// worker, whichever build pass it belongs to. The evaluator keeps one for
+/// the build passes it has in flight at once.
+///
+/// Build runs wait here rather than in the pool's queue. A build pass has
+/// far more runs ready than workers, since every slice's runs are sent at
+/// once ([`instance`]'s `runs_at_once`), and two passes run at once; a run
+/// that waited in the pool past its `queue_wait` would fail its pass.
+#[derive(Debug)]
+pub struct Gate {
+    most: usize,
+    taken: Mutex<usize>,
     freed: Condvar,
 }
 
-/// The places a build pass's runs hold with the executor.
-#[derive(Debug, Default)]
-struct Places {
-    taken: usize,
-    paused: bool,
-    /// Runs waiting in [`Progress::enter`].
-    waiting: usize,
-    /// Runs that may enter while the pass is paused: those that waited
-    /// when the last pause ended ([`Progress::resume`]).
-    granted: usize,
-}
-
-/// A place a build pass's run holds with the executor
-/// ([`Progress::enter`]), given back when dropped.
-pub(crate) struct Entered<'a>(&'a Progress);
+/// A place a build run holds with the build workers ([`Gate::enter`]),
+/// given back when dropped.
+pub(crate) struct Entered<'a>(&'a Gate);
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        let mut places = self.0.places.lock().unwrap_or_else(|e| e.into_inner());
-        places.taken -= 1;
-        self.0.freed.notify_all();
+        let mut taken = self.0.taken.lock().unwrap_or_else(|e| e.into_inner());
+        *taken -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+impl Gate {
+    /// A gate with `most` places, at least one: the build executor's
+    /// [`Executor::parallelism`].
+    pub fn new(most: usize) -> Self {
+        Self {
+            most: most.max(1),
+            taken: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Waits for a free place and takes it, until the returned guard drops.
+    pub(crate) fn enter(&self) -> Entered<'_> {
+        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        while *taken >= self.most {
+            taken = self.freed.wait(taken).unwrap_or_else(|e| e.into_inner());
+        }
+        *taken += 1;
+        Entered(self)
     }
 }
 
 impl Progress {
-    /// Waits until the build pass is not paused and fewer than `most` of
-    /// its runs are with the executor, and takes a place, held until the
-    /// run is answered. A build pass's runs wait here rather than in the
-    /// executor's queue, so that a live pass that pauses the build finds
-    /// at most `most` runs ahead of its own.
-    ///
-    /// A run that was waiting when a pause ended may enter even if the
-    /// next pause has begun ([`Progress::resume`]).
-    pub(crate) fn enter(&self, most: usize) -> Entered<'_> {
-        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
-        places.waiting += 1;
-        loop {
-            if places.taken < most.max(1) {
-                if !places.paused {
-                    break;
-                }
-                if places.granted > 0 {
-                    places.granted -= 1;
-                    break;
-                }
-            }
-            places = self.freed.wait(places).unwrap_or_else(|e| e.into_inner());
-        }
-        places.waiting -= 1;
-        places.taken += 1;
-        Entered(self)
-    }
-
-    /// Pauses the build pass: no run of it is sent until
-    /// [`Progress::resume`], but those it granted. Its reads and
-    /// comparisons go on.
-    pub(crate) fn pause(&self) {
-        self.places.lock().unwrap_or_else(|e| e.into_inner()).paused = true;
-    }
-
-    /// Ends [`Progress::pause`], and grants every run waiting now a place
-    /// even if the next pause comes first.
-    ///
-    /// Under a steady stream of writes a source epoch is due whenever a
-    /// live pass ends, so the evaluator pauses the build again at once,
-    /// before a waiting run has woken to take its place, and the build
-    /// sent nothing for as long as the writes went on. With the grant,
-    /// each live pass lets the runs waiting before it through: the build
-    /// moves at least a run a live pass. The executor still holds at most
-    /// `most` runs of the build at once, so a live pass waits behind no
-    /// more of the build than before.
-    pub(crate) fn resume(&self) {
-        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
-        places.paused = false;
-        places.granted = places.waiting;
-        drop(places);
-        self.freed.notify_all();
-    }
-
     pub(crate) fn set_instances_total(&self, total: u64) {
         self.instances_total.store(total, Ordering::Release);
     }
@@ -221,8 +186,12 @@ pub struct Settings {
     pub limits: Limits,
     /// Input rows per run, at most, unless one window reads more.
     pub row_budget: usize,
-    /// Threads building runs, reading and comparing.
+    /// Threads building runs, reading and comparing in a live pass.
     pub threads: usize,
+    /// The same in a build pass, on a pool of their own: about twice the
+    /// build workers, so that while every worker has a run, as many
+    /// threads again read the next slices and take answers in.
+    pub build_threads: usize,
     /// The most stream time, in nanoseconds, that one shared read may
     /// cover. The dirty instances of one template at one depth of the DAG
     /// read storage together, one query for many, in parts of at most this
@@ -254,6 +223,8 @@ pub struct Settings {
     /// most about as many rows as they read, a cleaner's, so a pass holds
     /// about twice `pass_rows` in all; a function that wrote far more than
     /// it read would make a pass hold more.
+    /// Two build passes can hold about twice the memory of one, since
+    /// each has its own budget and keeps its own differences.
     pub pass_rows: usize,
     /// The width, in nanoseconds, of the buckets a build pass counts input
     /// rows in to size a slice, at least an anchor step: one day.
@@ -268,14 +239,9 @@ impl Settings {
     /// of [`Settings::pass_rows`] (7,812 by default), at least one, and at
     /// most [`Settings::row_budget`].
     ///
-    /// Not part of the budget, which bounds what a pass reads: this bounds
-    /// how long a live pass waits behind a build. A live pass pauses the
-    /// build pass beside it between runs, so the executor has at most one
-    /// run of the build per worker ahead of the live pass's runs: on
-    /// Eichler, about 0.15 s of a worker for cleaner windows, with
-    /// [`Settings::build_run_windows`] bounding runs of windows that read
-    /// few rows. Derived from `pass_rows` so that a smaller budget also
-    /// pauses sooner.
+    /// Runs divide a slice among build workers. The row cap bounds how
+    /// much input each message carries, and [`Settings::build_run_windows`]
+    /// also divides work when each window reads only a few rows.
     pub fn build_run_rows(&self) -> usize {
         (self.pass_rows / 64).clamp(1, self.row_budget.max(1))
     }
@@ -283,13 +249,10 @@ impl Settings {
     /// The most windows a build pass sends in one run: a thirty-second of
     /// [`Settings::build_run_rows`] (244 by default), at least one.
     ///
-    /// A run's time goes mostly to its windows, not its rows: on Eichler a
-    /// worker spends 1.1 to 1.7 ms a window, for cleaner windows of about
-    /// 25 rows and `kwh-*` windows of one alike. Bounded by rows alone, a
-    /// run of `kwh-*` windows held 7,000 of them, about 8 s of a worker,
-    /// and a write to a built cleaner's input waited that long for `G`
-    /// behind it. 244 windows are about 0.3 s, and leave the cleaners'
-    /// runs, of 100 to 350 windows, about as they were.
+    /// On Eichler, cleaner and `kwh-*` windows each take about a
+    /// millisecond of Python, even though a cleaner window reads many
+    /// more rows. The window cap splits the long runs of sparse streams
+    /// into enough pieces for the available workers.
     pub fn build_run_windows(&self) -> usize {
         (self.build_run_rows() / 32).max(1)
     }
@@ -411,6 +374,7 @@ impl Default for Settings {
             limits: Limits::default(),
             row_budget: 100_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
+            build_threads: std::thread::available_parallelism().map_or(1, usize::from),
             read_span: READ_SPAN,
             pass_rows: 500_000,
             build_bucket: BUILD_BUCKET,
@@ -996,6 +960,7 @@ pub(crate) fn live_on(
         clock,
         progress,
         budget: &budget,
+        gate: None,
     };
     let board = schedule::run(&shared, Changes::new(through), candidates)?;
     report.instances.extend(board.report);
@@ -1049,9 +1014,10 @@ pub(crate) fn build_on(
     clock: &Clock,
     progress: Option<&Progress>,
 ) -> Result<Option<Evaluated>> {
-    match Build::plan(store, executor, settings, pass, memory)? {
+    let gate = Gate::new(executor.parallelism());
+    match Build::plan(store, executor, settings, pass, memory, &BTreeSet::new())? {
         Some(build) => build
-            .run(store, executor, settings, clock, progress)
+            .run(store, executor, settings, &gate, clock, progress)
             .map(Some),
         None => Ok(None),
     }
@@ -1068,6 +1034,9 @@ pub(crate) fn build_on(
 /// or while live passes commit gives the same [`Evaluated`].
 pub struct Build {
     pass: Pass,
+    /// Every instance its turns may visit: its roots, and every instance
+    /// that reads one, at any depth.
+    reach: BTreeSet<InstanceId>,
     plan: Arc<Active>,
     base_plan: Arc<Active>,
     comparisons: BTreeMap<Number, Arc<Comparison>>,
@@ -1079,13 +1048,22 @@ pub struct Build {
 impl Build {
     /// Syncs `memory` to the published epoch, finds the roots and sizes
     /// their slices (`build::Planner`). `None` when no record can build,
-    /// and the memory is then marked stuck.
+    /// and the memory is then marked stuck; or when every root reaches an
+    /// instance in `beside`, and the memory is left as it is.
+    ///
+    /// `beside` holds what the build passes still in flight may visit
+    /// ([`Build::reach`]), so that this one is planned while they run: it
+    /// takes no root whose reach meets theirs. Neither pass then reads or
+    /// writes anything the other does, nor reads an instance whose record
+    /// the other moves, so each commits, after the other or before it,
+    /// with nothing for [`reconcile`] to drop on the other's account.
     pub fn plan(
         store: &dyn Store,
         executor: &dyn Executor,
         settings: &Settings,
         pass: &Pass,
         memory: &mut Memory,
+        beside: &BTreeSet<InstanceId>,
     ) -> Result<Option<Build>> {
         let cursor = pass.after;
         let plan = store.active(cursor)?;
@@ -1101,10 +1079,19 @@ impl Build {
         let reads =
             pass::PassStore::new(store, pass, Arc::clone(&known), BTreeMap::new(), &unlimited);
         let (records, sizes) = memory.sizing();
-        let roots = build::roots(records, &plan)?;
+        let mut roots = build::roots(records, &plan)?;
         if roots.is_empty() {
             memory.stuck();
             return Ok(None);
+        }
+        let dag = plan
+            .dag()
+            .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
+        if !beside.is_empty() {
+            roots.retain(|r| build::reach(dag, &r.id).is_disjoint(beside));
+            if roots.is_empty() {
+                return Ok(None);
+            }
         }
         let planner = build::Planner {
             store: &reads,
@@ -1115,8 +1102,10 @@ impl Build {
             parallelism: executor.parallelism(),
         };
         let slices = planner.plan(&roots, sizes)?;
+        let reach = slices.keys().flat_map(|id| build::reach(dag, id)).collect();
         Ok(Some(Build {
             pass: pass.clone(),
+            reach,
             plan,
             base_plan,
             comparisons,
@@ -1126,25 +1115,41 @@ impl Build {
         }))
     }
 
-    /// Runs the pass ([`Build::run`]) with no progress to report. Publishes
-    /// nothing: [`reconcile`] it with any live pass committed since it was
-    /// planned, then [`commit`] it.
+    /// The pass it was planned as.
+    pub fn pass(&self) -> &Pass {
+        &self.pass
+    }
+
+    /// Every instance its turns may visit: its roots, and every instance
+    /// that reads one, at any depth. What a build pass planned beside it
+    /// keeps clear of ([`Build::plan`]).
+    pub fn reach(&self) -> &BTreeSet<InstanceId> {
+        &self.reach
+    }
+
+    /// Runs the pass ([`Build::run`]) with no progress to report, its runs
+    /// as many at once as `executor` takes. Publishes nothing:
+    /// [`reconcile`] it with any pass committed since it was planned, then
+    /// [`commit`] it.
     pub fn evaluate(
         &self,
         store: &dyn Store,
         executor: &dyn Executor,
         settings: &Settings,
     ) -> Result<Evaluated> {
-        self.run(store, executor, settings, &Clock::default(), None)
+        let gate = Gate::new(executor.parallelism());
+        self.run(store, executor, settings, &gate, &Clock::default(), None)
     }
 
     /// Visits the chosen roots and the readers their new frontiers let move,
-    /// in dependency order (`schedule::run`), each turn a slice.
+    /// in dependency order (`schedule::run`), each turn a slice, each run
+    /// taking a place at `gate`.
     pub(crate) fn run(
         &self,
         store: &dyn Store,
         executor: &dyn Executor,
         settings: &Settings,
+        gate: &Gate,
         clock: &Clock,
         progress: Option<&Progress>,
     ) -> Result<Evaluated> {
@@ -1180,6 +1185,7 @@ impl Build {
             clock,
             progress,
             budget: &budget,
+            gate: Some(gate),
         };
         let board = schedule::run(&shared, Changes::new(cursor), candidates)?;
         Ok(Evaluated {

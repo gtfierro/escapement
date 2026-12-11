@@ -101,6 +101,7 @@ class Engine:
         history_epochs=None,
         memory_limit=None,
         pass_rows=500_000,
+        build_workers=None,
     ):
         """Open the store at `target` and start the epoch driver and the
         evaluator.
@@ -109,8 +110,8 @@ class Engine:
           URL.
         - `python`: the interpreter that runs functions; the caller's by
           default.
-        - `workers`: the Python worker processes that run functions, for
-          live and build passes alike.
+        - `workers`: the Python worker processes that run functions in live
+          passes, which bring derived values up to each write.
         - `schema`: the PostgreSQL schema to use, the default one if `None`.
         - `module_paths`: where `activate` looks for function modules;
           `sys.path` by default.
@@ -139,6 +140,13 @@ class Engine:
           frontier and is built in the background, in build passes of this
           size, while later writes go on being evaluated promptly. Its
           `describe` says `"backfilling"` until it is built.
+        - `build_workers`: the Python worker processes that run build
+          passes, in a pool of their own; `workers` by default. A build
+          evaluates every window of what it builds, and takes as long as
+          its Python takes divided by this count, so it may be larger than
+          what live passes need. The pool starts its workers only when a
+          build runs. Live passes never wait for a build's workers, though
+          they share the machine's cores with them.
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
@@ -149,7 +157,7 @@ class Engine:
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
             history_epochs=history_epochs, memory_limit=memory_limit,
-            pass_rows=pass_rows,
+            pass_rows=pass_rows, build_workers=build_workers,
         )
         return cls(inner, paths)
 

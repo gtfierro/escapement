@@ -41,7 +41,7 @@ use crate::geometry::{
 use crate::plan::{Active, Class, Comparison, Dag, InstanceId, Reads, Template};
 use crate::repair::prefetch::Wanted;
 use crate::repair::{
-    Budget, Clock, Error, InstanceReport, Number, Part, Progress, Result, Settings, Status,
+    Budget, Clock, Error, Gate, InstanceReport, Number, Part, Progress, Result, Settings, Status,
     building,
 };
 use crate::repair::{anchors, build};
@@ -50,6 +50,7 @@ use crate::series::{
     Changes, Edge, End, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
     by_stream,
 };
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What every instance's task in a pass shares.
@@ -86,6 +87,9 @@ pub(crate) struct Shared<'a> {
     pub progress: Option<&'a Progress>,
     /// What the pass has charged to its budget.
     pub budget: &'a Budget,
+    /// In a build pass, the places its runs take with the build workers;
+    /// `None` in a live pass, whose runs go to the live workers at once.
+    pub gate: Option<&'a Gate>,
 }
 
 /// A build pass's slice of one instance (section 5 of the design): the
@@ -192,8 +196,8 @@ impl<'a> Shared<'a> {
     }
 
     /// The most input rows one run sends: the row budget, or in a build
-    /// pass the smaller [`Settings::build_run_rows`], so that a build pass
-    /// paused for a live pass has at most that much with the executor.
+    /// pass the smaller [`Settings::build_run_rows`], the unit a build's
+    /// work is spread over its workers in.
     pub fn run_rows(&self) -> usize {
         match self.slices {
             Some(_) => self.settings.build_run_rows(),
@@ -211,12 +215,10 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// In a build pass, waits for a place with the executor for one run,
-    /// and while the pass is paused for a live pass (`Progress::enter`);
-    /// `None` in a live pass, whose runs go to the executor at once.
+    /// In a build pass, waits for a place with the build workers for one
+    /// run ([`Gate::enter`]); `None` in a live pass.
     pub(crate) fn enter(&self) -> Option<crate::repair::Entered<'a>> {
-        let progress = self.progress.filter(|_| self.slices.is_some())?;
-        Some(progress.enter(self.executor.parallelism()))
+        self.gate.map(Gate::enter)
     }
 
     /// The streams `id` owns: its outputs. A stream it output under an
@@ -621,16 +623,25 @@ impl<'a> Dirty<'a> {
                 dirty,
             }));
         }
-        // More than one run: the first, already taken, and then the rest,
-        // one after another, as `Work::runs` makes them.
         let Prepared {
             exists,
             rows,
             mut pending,
         } = prepared;
-        let entered = work.shared.enter();
+        if work.at_once() {
+            let run = Run {
+                context: work.context(),
+                windows,
+                rows: input,
+                stored: Vec::new(),
+            };
+            let first = (start, end, run);
+            let stopped = work.runs_at_once(&exists, &rows, first, &mut pending)?;
+            return Ok(Started::Done(work.finish(stopped, dirty)?));
+        }
+        // More than one run: the first, already taken, and then the rest,
+        // one after another, as `Work::runs_from` makes them.
         let step = work.evaluate(windows, &input)?;
-        drop(entered);
         let mut raised = None;
         let run = (&exists[..], &rows, start, end);
         let stopped = match work.absorb(run, step, &mut raised, &mut pending)? {
@@ -1521,8 +1532,12 @@ impl<'a> Work<'a> {
         loop {
             let run = Run::new(context, windows.clone(), rows, &stored);
             let executor = self.shared.executor;
-            let result =
-                (self.shared.clock).time(Part::Executor, || crate::exec::run(executor, &run))?;
+            let result = {
+                // Retries and the shorter run before a failed window use
+                // the same build worker places as the original runs.
+                let _entered = self.shared.enter();
+                (self.shared.clock).time(Part::Executor, || crate::exec::run(executor, &run))?
+            };
             let outcome = result.instances.get(&self.id.key);
             if let Some(step) = self.answer(outcome, result.outputs, rows.len())? {
                 return Ok(step);
@@ -1986,6 +2001,86 @@ impl<'a> Work<'a> {
             .collect()
     }
 
+    /// Whether the instance's runs may be evaluated at once rather than one
+    /// after another ([`Work::runs_at_once`]): in a build pass, for an
+    /// instance that does not read its own output. Such an instance's runs
+    /// are independent: a window reads only bound inputs, which no run of
+    /// the instance writes, so a run's windows and rows are the same
+    /// whatever the runs before it returned.
+    ///
+    /// An instance that reads its own output carries each run's output into
+    /// the next, and stays in order. A live turn's runs stay in order too:
+    /// a live pass's large work goes to building, and its runs go to the
+    /// live workers, which a single turn should not take all of.
+    fn at_once(&self) -> bool {
+        self.slice.is_some() && self.own.is_empty()
+    }
+
+    /// The runs of the windows from `first`, a run already cut, on, all
+    /// sent to the executor at once ([`Work::at_once`]), and their answers
+    /// taken in order as [`Work::runs_from`] takes them.
+    ///
+    /// The runs are cut first, in order, exactly as `runs_from` cuts them,
+    /// so that what each one holds does not depend on how they are sent.
+    /// Each waits for a place with the build's workers (`Shared::enter`),
+    /// so a slice of thousands of windows keeps every worker busy by
+    /// itself: on Eichler a build pass of one `kwh-*` reader's 50,000
+    /// windows used to keep one worker of two busy, its runs one after
+    /// another. Every answer is then taken in order: a crash or a timeout
+    /// is tried again alone, once, a raise names its windows and the later
+    /// runs' output is discarded, and a stop ends the turn, as if the runs
+    /// had been made one after another. What changes is only the work done:
+    /// runs after a stop were evaluated anyway, and the report counts the
+    /// runs answered.
+    fn runs_at_once(
+        &mut self,
+        exists: &[Time],
+        rows: &Rows,
+        first: (usize, usize, Run<'a>),
+        pending: &mut IntervalSet,
+    ) -> Result<Stopped<()>> {
+        let mut runs = vec![first];
+        let mut i = runs[0].1;
+        while let Some(start) = next(exists, pending, i) {
+            let until = start.saturating_add(self.shared.run_windows());
+            let (end, input) = self.take(exists, start, rows, until);
+            let windows = self.windows(&exists[start..end], pending);
+            let run = Run {
+                context: self.context(),
+                windows,
+                rows: input,
+                stored: Vec::new(),
+            };
+            runs.push((start, end, run));
+            i = end;
+        }
+        let shared = self.shared;
+        let answers = runs
+            .par_iter()
+            .map(|(_, _, run)| {
+                let _entered = shared.enter();
+                (shared.clock).time(Part::Executor, || crate::exec::run(shared.executor, run))
+            })
+            .collect::<Vec<_>>();
+        let mut raised = None;
+        for ((start, end, run), answer) in runs.into_iter().zip(answers) {
+            self.first = exists[start];
+            let crate::exec::RunResult { outputs, instances } = answer?;
+            let outcome = instances.get(&self.id.key);
+            let step = match self.answer(outcome, outputs, run.rows.len())? {
+                Some(step) => step,
+                None => self.evaluate(run.windows, &run.rows)?,
+            };
+            if let Some(stop) =
+                self.absorb((exists, rows, start, end), step, &mut raised, pending)?
+            {
+                return Ok(Err(stop));
+            }
+        }
+        self.rewound(pending);
+        self.conclude(raised)
+    }
+
     /// The runs from window `i` of `exists`, after a raise if `raised`.
     fn runs_from(
         &mut self,
@@ -1996,15 +2091,11 @@ impl<'a> Work<'a> {
         mut raised: Option<Stop>,
     ) -> Result<Stopped<()>> {
         while let Some(start) = next(exists, pending, i) {
-            // In a build pass the run waits here for a place with the
-            // executor, and while the pass is paused for a live pass.
-            let entered = self.shared.enter();
             let until = start.saturating_add(self.shared.run_windows());
             let (end, input) = self.take(exists, start, rows, until);
             self.first = exists[start];
             let windows = self.windows(&exists[start..end], pending);
             let step = self.evaluate(windows, &input)?;
-            drop(entered);
             if let Some(stop) =
                 self.absorb((exists, rows, start, end), step, &mut raised, pending)?
             {

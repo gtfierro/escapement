@@ -27,7 +27,7 @@ use crate::support::repair::{
 use escapement::geometry::Time;
 use escapement::plan::{InstanceId, Json, Plan};
 use escapement::repair::{
-    self, Build, Memory, Pass, Settings, commit, live_with, publish_sources, reconcile,
+    self, Build, Evaluated, Memory, Pass, Settings, commit, live_with, publish_sources, reconcile,
 };
 use escapement::series::{Records, Store, Value};
 use proptest::prelude::*;
@@ -89,6 +89,9 @@ enum Change {
 #[derive(Clone, Debug)]
 struct Round {
     early: bool,
+    /// A second build pass is planned beside the first, as the evaluator
+    /// plans the next while one runs, and the two commit in either order.
+    beside: Option<bool>,
     epochs: Vec<Vec<Aimed>>,
     change: Option<Change>,
 }
@@ -136,11 +139,13 @@ fn change() -> impl Strategy<Value = Change> {
 fn rounds() -> impl Strategy<Value = Vec<Round>> {
     let round = (
         any::<bool>(),
+        prop::option::weighted(0.5, any::<bool>()),
         prop::collection::vec(prop::collection::vec(aimed(), 1..4), 0..4),
         prop::option::weighted(0.15, change()),
     )
-        .prop_map(|(early, epochs, change)| Round {
+        .prop_map(|(early, beside, epochs, change)| Round {
             early,
+            beside,
             epochs,
             change,
         });
@@ -273,6 +278,8 @@ struct Tally {
     spent: AtomicUsize,
     /// Live passes whose read point the budget's keys pulled back.
     pulled: AtomicUsize,
+    /// Build passes planned beside another in flight that committed turns.
+    beside: AtomicUsize,
 }
 
 /// The maintenance law and the frontier law hold at every epoch published
@@ -338,17 +345,25 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
             }
             Ok(())
         };
-        // One build pass with `round`'s source epochs committing under it.
-        // Whether a build pass was planned.
+        // One build pass, or two planned one beside the other, with
+        // `round`'s source epochs committing under them. Whether a build
+        // pass was planned.
         let round = |memory: &mut Memory, plan: &mut Plan, round: &Round| -> Result<bool, TestCaseError> {
             let build = match memory.may_build() {
-                true => Build::plan(&store, &functions, &settings, &Pass::build(&store).unwrap(), memory).unwrap(),
+                true => Build::plan(&store, &functions, &settings, &Pass::build(&store).unwrap(), memory, &BTreeSet::new()).unwrap(),
                 false => None,
             };
-            let mut evaluated = match (&build, round.early) {
-                (Some(b), true) => Some(b.evaluate(&store, &functions, &settings).unwrap()),
+            let second = match (&build, round.beside) {
+                (Some(first), Some(_)) if memory.may_build() => Build::plan(&store, &functions, &settings, &Pass::build(&store).unwrap(), memory, first.reach()).unwrap(),
                 _ => None,
             };
+            let mut builds: Vec<(Build, Option<Evaluated>)> = build.into_iter().chain(second).map(|b| {
+                let early = round.early.then(|| b.evaluate(&store, &functions, &settings).unwrap());
+                (b, early)
+            }).collect();
+            if round.beside == Some(true) {
+                builds.reverse();
+            }
             let mut activated = false;
             for (k, aimed) in round.epochs.iter().enumerate() {
                 let writes: Vec<Write> = aimed
@@ -367,38 +382,44 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
                 }
                 live(memory, e)?;
                 if let Some(p) = next {
-                    activated |= build.is_some();
+                    activated |= !builds.is_empty();
                     *plan = p;
                 }
             }
-            let Some(build) = build else {
+            if builds.is_empty() {
                 return Ok(false);
-            };
-            let mut evaluated = match evaluated.take() {
-                Some(e) => e,
-                None => build.evaluate(&store, &functions, &settings).unwrap(),
-            };
-            let turns: BTreeSet<&InstanceId> =
-                evaluated.changed.iter().chain(evaluated.records.keys()).collect();
-            let turns = turns.len();
-            let go = reconcile(&store, &mut evaluated, &build, memory.records()).unwrap();
-            if !round.epochs.is_empty() {
-                tally.overlapped.fetch_add(1, Ordering::Relaxed);
-                tally.turns.fetch_add(turns, Ordering::Relaxed);
-                if activated {
-                    tally.whole.fetch_add(1, Ordering::Relaxed);
-                } else if !evaluated.dropped.is_empty() {
-                    tally.dropped.fetch_add(evaluated.dropped.len(), Ordering::Relaxed);
-                    tally.partly.fetch_add(1, Ordering::Relaxed);
-                }
             }
-            if go {
-                let n = commit(&store, &mut evaluated).unwrap();
-                memory.committed(&evaluated.records, n);
-                if evaluated.records.is_empty() {
-                    memory.stuck();
+            let two = builds.len() == 2;
+            for (build, evaluated) in builds {
+                let mut evaluated = match evaluated {
+                    Some(e) => e,
+                    None => build.evaluate(&store, &functions, &settings).unwrap(),
+                };
+                let turns: BTreeSet<&InstanceId> =
+                    evaluated.changed.iter().chain(evaluated.records.keys()).collect();
+                let turns = turns.len();
+                let go = reconcile(&store, &mut evaluated, &build, memory.records()).unwrap();
+                if !round.epochs.is_empty() {
+                    tally.overlapped.fetch_add(1, Ordering::Relaxed);
+                    tally.turns.fetch_add(turns, Ordering::Relaxed);
+                    if activated {
+                        tally.whole.fetch_add(1, Ordering::Relaxed);
+                    } else if !evaluated.dropped.is_empty() {
+                        tally.dropped.fetch_add(evaluated.dropped.len(), Ordering::Relaxed);
+                        tally.partly.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                law(n)?;
+                if go {
+                    let n = commit(&store, &mut evaluated).unwrap();
+                    memory.committed(&evaluated.records, n);
+                    if evaluated.records.is_empty() {
+                        memory.stuck();
+                    }
+                    if two && turns > 0 {
+                        tally.beside.fetch_add(1, Ordering::Relaxed);
+                    }
+                    law(n)?;
+                }
             }
             Ok(true)
         };
@@ -419,7 +440,7 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
             .fold(plan.clone(), |p, name| with_parameter(p, &every, name, None));
         live(&mut memory, repair::Epoch::new(changes(&store, &[])).activating(&lifted).retrying(every))?;
         plan = lifted;
-        let quiet = Round { early: false, epochs: Vec::new(), change: None };
+        let quiet = Round { early: false, beside: None, epochs: Vec::new(), change: None };
         let mut passes = 0;
         while round(&mut memory, &mut plan, &quiet)? {
             passes += 1;
@@ -434,7 +455,7 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
     });
     let get = |a: &AtomicUsize| a.load(Ordering::Relaxed);
     println!(
-        "{} build passes overlapped live passes, with {} instance turns: {} turns dropped one by one in {} passes, {} passes dropped whole; {} live passes spent their budget, {} had their read point pulled back",
+        "{} build passes overlapped live passes, with {} instance turns: {} turns dropped one by one in {} passes, {} passes dropped whole; {} live passes spent their budget, {} had their read point pulled back; {} build passes of two in flight committed turns",
         get(&tally.overlapped),
         get(&tally.turns),
         get(&tally.dropped),
@@ -442,10 +463,15 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
         get(&tally.whole),
         get(&tally.spent),
         get(&tally.pulled),
+        get(&tally.beside),
     );
     assert!(
         get(&tally.dropped) > 0,
         "no case made reconcile drop a turn"
     );
     assert!(get(&tally.spent) > 0, "no live pass spent its budget");
+    assert!(
+        get(&tally.beside) > 0,
+        "no build pass planned beside another committed"
+    );
 }

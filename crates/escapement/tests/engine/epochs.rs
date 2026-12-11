@@ -231,7 +231,7 @@ pub(super) fn gated(keys: &[&str]) -> (Executors, mpsc::Receiver<String>, Vec<mp
         release.push(send);
         resumes.insert(key.to_owned(), receive);
     }
-    let inner = executors(&Raising::default()).epochs;
+    let inner = executors(&Raising::default()).live;
     (
         Executors::shared(Arc::new(Gated {
             inner,

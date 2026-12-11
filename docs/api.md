@@ -35,7 +35,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000, build_workers=None)
 ```
 
 Open the store at `target` and start the epoch driver and the
@@ -45,8 +45,8 @@ evaluator.
   URL.
 - `python`: the interpreter that runs functions; the caller's by
   default.
-- `workers`: the Python worker processes that run functions, for
-  live and build passes alike.
+- `workers`: the Python worker processes that run functions in live
+  passes, which bring derived values up to each write.
 - `schema`: the PostgreSQL schema to use, the default one if `None`.
 - `module_paths`: where `activate` looks for function modules;
   `sys.path` by default.
@@ -75,6 +75,13 @@ evaluator.
   frontier and is built in the background, in build passes of this
   size, while later writes go on being evaluated promptly. Its
   `describe` says `"backfilling"` until it is built.
+- `build_workers`: the Python worker processes that run build
+  passes, in a pool of their own; `workers` by default. A build
+  evaluates every window of what it builds, and takes as long as
+  its Python takes divided by this count, so it may be larger than
+  what live passes need. The pool starts its workers only when a
+  build runs. Live passes never wait for a build's workers, though
+  they share the machine's cores with them.
 
 ### `Engine.write`
 

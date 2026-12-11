@@ -14,7 +14,7 @@ This plan takes derived work out of the write and rests the engine on three idea
 | 2. Batch, in today's engine | `scaling/step-2-batch` | Done. 300 dirty cleaners: 0.19 s, from 2.85 s; fixed cost 0.14 s, from 0.48 s; 2 store queries and 2 worker messages, from 601 and 300. Outputs identical on Eichler |
 | 3. The evaluator | `scaling/step-3` | 3a to 3c done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9; the evaluator's live passes, with sources visible in 0.12 s and derived values at `G` in 0.39 s for 300 cleaner inputs (step 2: 0.33 s), outputs identical on Eichler. 3d done: build passes beside live passes; redefining the 30,079 cleaners activates in 3.77 s (publication 1.18 s) and builds at about 43,000 output rows/s with writes reaching `G` in 0.13 to 0.32 s during the build; a live pass costs the same with 30,000 building records. 3e done: a randomized test of the laws while live passes commit under a build pass (it found a reconcile bug); every pass charged to `pass_rows` (500,000 by default, in Rust and Python), live passes ending early and a correction of 2.5 million readings on Eichler going to building in 26 build passes, with write-to-G and build throughput as in 3d. 3f done: the Python and Acquirium-facing API of the design's section 9 (`snapshot(after=receipt, built=True)` waits for builds, `status()["evaluating"]`, `describe`'s `activating` reason), a source epoch capped at `pass_rows / 8` keys (on Eichler it makes the 2.5-million-reading correction slower: `G` 55.7 s behind its first request against 5.5 s, since the driver publishes the 63 small epochs back to back before any live pass commits; reverted in 3g; see the design's 3f findings and Decision 5), the close tests' races fixed (0 failures in 50 runs), and the book rewritten around passes and builds. 3g done: the evaluator commits between the driver's source epochs, builds keep a turn under steady writes, readers build right behind their inputs, build runs bounded in windows, activation of 270,000 instances in 10.9 s (from 268 s) and their builds in 149 s (from 26 min), live turns reserve what they count. The checks on Eichler passed except two (the design's 3g results), both fixed after 3g: the streams are kept in memory and looked up, so a one-reading epoch costs 0.10 s to visible and 0.27 s to `G` with 300,000 instances against 0.09 s and 0.25 s with 30,000 (from 0.18 s and 0.44 s); and the budget bounds reads only (Decision 8), so the live passes of a bulk import onto 300 inputs read at most 475,000 rows and hold about as many differences, with RSS at most 18.2 GiB. Step 3 is done |
 | 4. Change log and sorted readings | | Not started |
-| 5. Build throughput | | Not started |
+| 5. Build throughput | `scaling/step-5` | Parallel runs within a build slice, a separate build worker pool, and two independent build passes in flight. Eichler throughput checks pending. |
 
 The branches stack in that order on `docs/scaling-plan`. Nothing is pushed.
 
@@ -323,7 +323,8 @@ An instance gets a frontier when:
 - its work in a pass exceeds the budget, as after a bulk import of old readings or a long range delete: the frontier starts at its earliest dirty window;
 - something it reads has a frontier: it is held behind it.
 
-Passes alternate between live work and building, and each commits on its own, so a build never adds more than one build pass to the delay of a live derived value.
+Live work and building each commit in their own passes. Step 5 gives
+builds separate workers and can overlap two independent build passes.
 
 A build pass:
 
@@ -446,9 +447,22 @@ On today's tables. "What changed" is one query over today's `since` and `until` 
 
 Python sets the floor: about 9.5 CPU-hours for the cleaner rebuild. The engine's job is to keep the workers busy.
 
-- Prepare the next slice while the workers run the current one. Workers were idle 42% of the time in the profile.
-- Give builds more workers than live work needs, and make the count a setting. Fewer, larger queries should ease the contention that eight workers showed.
+- Send independent runs of one slice to the build workers concurrently.
+  Apply answers in window order so a failure saves the same frontier.
+  Runs that read their own output stay serial.
+- Give builds a separate pool. `build_workers` defaults to `workers`, and
+  the build processes start on demand. Live passes continue evaluating
+  while the build workers run.
+- Plan the next build while one runs. The two passes take disjoint roots
+  and downstream instances and can commit in either order. Two in flight
+  can hold about twice the memory of one, with a `pass_rows` read budget
+  per pass.
 - **Check:** during a build the workers are busy at least 90% of the time, and the cleaner rebuild finishes within a small factor of the Python floor for the worker count.
+
+The first write after opening the store reached `G` in 4.4 s with 300,079
+instances, while the first pass loaded the maintenance records. Later
+writes took about 0.27 s at the median. Consider loading those records
+lazily if the engine starts reopening frequently.
 
 ### Order
 
