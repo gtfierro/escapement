@@ -48,8 +48,22 @@ const HORIZON: u32 = 8;
 const MOST_HORIZON: u32 = 4096;
 
 /// How many batches of roots a pass sizes before it stops looking for
-/// more to fill its half: each batch is four times the one before.
-const ROUNDS: usize = 3;
+/// more to fill its half: each batch is four times the one before, so the
+/// last of seven is 4,096 times the first. Each batch costs at most one
+/// extent query; a batch whose roots have rows to read fills the half and
+/// ends the search, so only roots with little or nothing to read take the
+/// later rounds. Three rounds, as it was, took at most 168 roots a pass at
+/// two workers: on Eichler 270,000 instances with nothing to read took
+/// 1,608 build passes and 26 minutes.
+const ROUNDS: usize = 7;
+
+/// The most roots one pass takes: a sixty-fourth of `pass_rows` (7,812 by
+/// default), at least the first batch. A turn costs something even with
+/// nothing to read (its record, its report), so this bounds a pass of
+/// roots that read nothing as the budget bounds one of roots that do.
+fn most_roots(settings: &Settings, first_batch: usize) -> usize {
+    (settings.pass_rows / 64).max(first_batch)
+}
 
 /// A root of a build pass: an instance with a record and no failure, whose
 /// frontier is short of its cap.
@@ -193,11 +207,12 @@ impl Planner<'_> {
         let mut planned = 0u64;
         let mut next = 0;
         let mut batch = 4 * parallelism;
+        let most = most_roots(self.settings, batch);
         for _ in 0..ROUNDS {
-            if next >= roots.len() || planned >= half {
+            if next >= roots.len() || planned >= half || next >= most {
                 break;
             }
-            let take = &roots[next..(next + batch).min(roots.len())];
+            let take = &roots[next..(next + batch).min(roots.len()).min(most)];
             next += take.len();
             batch *= 4;
             let inputs: Vec<Vec<Input>> = take

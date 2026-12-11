@@ -419,6 +419,27 @@ fn a_build_run_holds_few_windows_however_few_rows() {
     case.agrees();
 }
 
+/// Roots with nothing to read fill a pass, up to a sixty-fourth of
+/// `pass_rows` of them: 300 new instances of an empty stream build in one
+/// pass, not 168 or fewer a pass as three sizing rounds allowed.
+#[test]
+fn roots_with_nothing_to_read_build_together() {
+    let mut plan = templates();
+    let ids: Vec<InstanceId> = (0..300)
+        .map(|n| add(&mut plan, "sum", &format!("e{n:03}"), &["src:4"], &[]))
+        .collect();
+    let settings = Settings {
+        pass_rows: 64 * 300,
+        ..Settings::default()
+    };
+    let (mut case, _) = Case::new(plan, &ones(0, [0]), settings);
+    assert!(ids.iter().all(|id| case.record(id).is_some()));
+    let passes = case.settle();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].report.instances.len(), 300);
+    case.agrees();
+}
+
 /// The frontier law: after every live and build pass of a history with
 /// writes, corrections, deletes, failures and activations, in small
 /// slices, every built side equals the oracle at `G`, every stale side
