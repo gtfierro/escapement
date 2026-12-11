@@ -17,11 +17,12 @@ Assets:  modules (by digest), catalogs (by digest)           -- immutable Python
 ```
 
 `store_state` holds the layout, the published epoch, the retention point, the
-last request applied, and the cursor `G` (`evaluated`): the epoch whose sources
-the derived values reflect. Each `epochs` row keeps `G` as of its epoch. Today's
-engine evaluates inside every epoch, so `G` is the published epoch. This is
-layout 9; a store of another layout is refused on open, and no build upgrades
-one.
+last request applied, and the evaluator's cursor `G` (`evaluated`): the
+latest source epoch whose changes the current derived values reflect. Each
+`epochs` row keeps `G` as of its epoch, and a note: for a source epoch, the
+keys it wrote; for a pass epoch, the pass's kind, cursors, rows charged and
+the instances whose output or record changed. This is layout 9; a store of
+another layout is refused on open, and no build upgrades one.
 
 Every reading version lives in **exactly one** of `readings` or `history`.
 Separating current rows from history avoids scanning dead versions on current
@@ -55,8 +56,8 @@ Each epoch commits in one database transaction:
 1. Move every rewritten or deleted key from `readings` to `history` with
    `until = E`.
 2. Insert the epoch's new versions into `readings` with `since = E`.
-3. Write the `epochs` row, update `maintenance` and `store_state` (`G` with
-   the published epoch), and clear
+3. Write the `epochs` row, update `maintenance` and `store_state` (`G`, in
+   a pass epoch), and clear
    the applied requests' payloads in `log` (retaining recent request identities
    for deduplication).
 
@@ -71,14 +72,16 @@ table rather than one per row.
 :label: fig-versions
 :alt: The readings and history tables before and after epoch 3 in the tank example. After epoch 2, readings holds probe_1 at 09:00:10, probe_2 at 09:00:40, tank_a.mean at 09:00 with value 21.0 and tank_a.alarm at 09:00 with 0, all since epoch 2, and history is empty. Epoch 3 inserts probe_1 at 09:00:50 with 33.0 and tank_a.mean 25.0, both since 3, and moves the old mean row to history with until 3. A snapshot at epoch 2 still reads 21.0 by combining both tables; a snapshot at epoch 3 reads 25.0.
 
-`readings` and `history` after epochs 2 and 3. Epoch 3 inserts the late reading and new mean (`since = 3`) and moves the old mean to `history` (`until = 3`).
+`readings` and `history` after epochs 2 and 4. Source epoch 3 inserts the late reading (`since = 3`); pass epoch 4 inserts the new mean (`since = 4`) and moves the old mean to `history` (`until = 4`).
 ```
 
 ## Restart
 
 Opening a store reads `store_state` and resumes from the last published epoch.
-Nothing is replayed and no function runs on startup. Pending rows in `log`
-become the next epoch's input; an uncommitted epoch leaves no trace.
+Nothing is replayed. Pending rows in `log` become the next source epoch's
+input; the evaluator starts its next pass from the stored `G` and records, and
+builds resume at the committed frontiers. An uncommitted epoch leaves no
+trace.
 
 ## Snapshots
 
@@ -89,10 +92,12 @@ until dropped:
 | --- | --- |
 | `snapshot()` | Latest published epoch |
 | `snapshot(epoch)` | Specific epoch $\ge$ retention point |
-| `snapshot(after=receipt)` | First epoch including that request (blocks up to `timeout`) |
+| `snapshot(after=receipt)` | First epoch whose derived values reflect that request (blocks up to `timeout`) |
+| `snapshot(after=receipt, derived=False)` | The source epoch that applied it |
+| `snapshot(after=receipt, built=True)` | Once the builds it started are over too |
 
-All reads on one snapshot see that exact epoch, without blocking the driver or
-waiting on it.
+All reads on one snapshot see that exact epoch, without blocking the driver
+or the evaluator, or waiting on them.
 
 ## Reading readings
 
@@ -135,7 +140,8 @@ By default nothing is deleted and every epoch stays readable.
 - `snapshot(e)` for $e < H$ raises `Refused`.
 - A stale instance whose `reflects < H` recomputes in full on its next run.
 - $H$ never advances past any pinned epoch: a live `Snapshot`, an unconsumed
-  `Batches` stream, an in-flight refresh, or a stale instance's `reflects`.
+  `Batches` stream, the evaluator's cursor `G`, the cursor a build pass in
+  progress read at, or a stale instance's `reflects`.
 
 ```{figure} _generated/diagrams/retention.svg
 :label: fig-retention
@@ -170,7 +176,7 @@ CHECKPOINT escapement_backup_N; DETACH escapement_backup_N
 
 Each epoch publishes in one transaction, and a DuckDB transaction reads one
 snapshot for its whole life, so every table in the copy is as of epoch $E$.
-Readers never block writers in DuckDB: the epoch driver keeps publishing
+Readers never block writers in DuckDB: the driver and the evaluator keep publishing
 while the copy runs, and epochs after $E$ are not in it. Until the copy
 commits, DuckDB keeps the rows those epochs replace. DuckDB's thread count
 belongs to the whole database, not a connection, so the copy shares the

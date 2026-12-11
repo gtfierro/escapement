@@ -1,6 +1,7 @@
-// Epoch 3 in the tank example, level by level through the DAG. Each level runs
-// the dirty rule on the changes of the level before; the alarm's unchanged
-// result stops the cascade. Tank B is never visited.
+// The live pass over the tank example's late reading, level by level through
+// the DAG. The reading publishes in source epoch 3 and the pass in epoch 4.
+// Each level runs the dirty rule on the changes of the level before; the
+// alarm's unchanged result stops the cascade. Tank B is never visited.
 canvas page 1170 440
 param paper: Color = #ffffff
 param ink: Color = #243447
@@ -28,7 +29,7 @@ label l1 tank_mean
 rectangle l2 use:level
 label l2 high_alarm
 rectangle l3 use:level
-label l3 publication · epoch 3
+label l3 publication · epochs 3 and 4
 
 rectangle p1 use:stream
 label p1 probe_1  + 33.0 at 09:00:50
@@ -75,12 +76,12 @@ label r2_sign +
 label r2_stream tank_a.mean
 label r2_time 09:00
 label r2_value 25.0
-label r2_epoch since 3
+label r2_epoch since 4
 label r3_sign −
 label r3_stream tank_a.mean
 label r3_time 09:00
 label r3_value 21.0
-label r3_epoch until 3
+label r3_epoch until 4
 rectangle pub_note fill:none stroke:none color:ink font-size:13 align:left
 label pub_note No alarm row: the alarm did not change.
 

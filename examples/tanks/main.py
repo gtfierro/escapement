@@ -32,14 +32,12 @@ PLAN = {
             "window": {"anchors": {"grid": {"origin": 0, "step": MINUTE}}, "body": "bucket"},
             "roles": {"temperature": span()},
             "ports": ["mean"],
-            "freshness": "synchronous",
         }},
         {"id": "high_alarm", "annotations": None, "definition": {
             "function": function("high_alarm"),
             "window": {"anchors": {"instant": {}}, "body": "point"},
             "roles": {"temperature": span()},
             "ports": ["alarm"],
-            "freshness": "synchronous",
         }},
     ],
     "instances": [
@@ -77,7 +75,9 @@ def show(snapshot, label):
 
 with tempfile.TemporaryDirectory() as directory:
     with Engine.open(f"{directory}/plant.duckdb", module_paths=[str(HERE)]) as engine:
-        engine.activate("deploy-1", PLAN)
+        # The plan's instances are built in build passes after the activation;
+        # built=True waits for them, so that the first write is evaluated live.
+        engine.snapshot(after=engine.activate("deploy-1", PLAN), built=True)
         first = engine.write("gateway", "w-1", readings(
             ("probe_1", NINE + 10 * SECOND, 20.0),
             ("probe_2", NINE + 40 * SECOND, 22.0),

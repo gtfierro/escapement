@@ -8,6 +8,44 @@ release notes.
 
 ## Unreleased
 
+- Evaluate derived streams in an evaluator of their own. The epoch driver
+  applies requests as source epochs and evaluates nothing; the evaluator
+  follows with pass epochs that commit the derived values, the maintenance
+  records and its cursor `G` (`Status::evaluated`, `Snapshot.evaluated`)
+  together. Store layout 9; a layout-8 store is refused, with no migration.
+  **Breaking.**
+- `snapshot(after=receipt)` waits for the derived values (`G` at or past the
+  request's epoch); `derived=False` gives the epoch that applied it, and the
+  new `built=True` also waits for the builds the request started, such as an
+  activation's. In Rust: `Engine::snapshot_after`, `snapshot_applied` and
+  `snapshot_built`. **Breaking.**
+- Maintenance records carry a frontier: the instance's windows before it are
+  current, the rest are stale. New and redefined instances, and work that
+  does not fit a pass, are built in build passes that run beside live passes,
+  are paused while each live pass commits, and drop what a live pass changed
+  under them before committing. A failure keeps the windows before it.
+  Readers of an instance that is behind are held at a cap behind its
+  frontier and keep being evaluated before it. **Breaking.**
+- `describe` reasons are `activating`, `failed`, `held` and `backfilling`,
+  each with `frontier` and `reflects`; `refreshing` and `rejected` are gone.
+  **Breaking.**
+- Remove asynchronous templates and the refresher: a plan's `freshness` is
+  accepted and ignored. `Engine.open` loses `refresh_workers`,
+  `refresh_interval` and `backfill_budget_rows` and gains `pass_rows`, the
+  budget of one pass. `status()` loses `refreshing`, `refresh_fault` and
+  `building`, and gains `evaluated`, `evaluator_fault` and `evaluating`, the
+  pass in progress (`kind`, `after`, `through`, `epoch`, `phase`, counts and
+  `rows`). **Breaking.**
+- Bound each pass by `pass_rows`: a live pass reads source epochs while their
+  keys come to an eighth of it, and an instance whose work does not fit gets
+  a frontier instead. A source epoch takes writes only while their keys fit
+  that eighth; a larger write is an epoch of its own.
+- A wait for a request no longer holds retention while it looks up the
+  request's epoch, which could leave `history_epochs` pruning an epoch
+  behind until the next epoch published.
+- An activation evaluates nothing and writes plan rows and records
+  set-based, so a plan that changes 30,000 instances activates in seconds
+  rather than tens of seconds.
 - Remove the change feed: `Snapshot::changes` and `changes_schema` in Rust,
   `Snapshot.changes` in Python, and `Store::feed`, `FeedKey` and `FeedRow` in
   the storage interface. `Snapshot.versions(after=...)` stays, and a backup

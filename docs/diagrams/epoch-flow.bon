@@ -1,6 +1,7 @@
-// Data movement through one epoch. Clients on the left, the database in the
-// middle, the epoch driver on the right. Every arrow into the database is a
-// transaction; only admission and publication write.
+// Data movement through a source epoch and the live pass after it. Clients
+// on the left, the database in the middle, the epoch driver and the
+// evaluator on the right. Every arrow into the database is a transaction;
+// only admission and the two kinds of epoch write.
 canvas page 1240 610
 param paper: Color = #ffffff
 param ink: Color = #243447
@@ -56,7 +57,7 @@ admission: Client("Admission", "append to the log")
 readers: Client("Readers", "read as of an epoch")
 style admission.box use:action
 rectangle reader_note fill:none stroke:none color:ink font-size:14 align:left line-height:19
-label reader_note Readers never wait\nfor the epoch driver.
+label reader_note Readers never wait\nfor the driver or\nthe evaluator.
 
 // The database.
 rectangle db_frame fill:paper stroke:line stroke-width:1.25
@@ -69,7 +70,7 @@ label readings.body current value of every key\nwith since
 history: Table("history", 54)
 label history.body replaced versions\nwith since and until
 records: Table("epoch records", 54)
-label records.body requests applied · work done\nmaintenance records
+label records.body requests applied · cursor G\nmaintenance records
 column db {
   items db_title log.box readings.box history.box records.box
   gap 22
@@ -78,14 +79,14 @@ column db {
 // The epoch driver.
 rectangle drv_frame fill:frame_fill stroke:line stroke-width:1.25
 rectangle drv_title use:frame_title
-label drv_title Epoch driver
+label drv_title Epoch driver, then evaluator
 take: Step("Take requests", "a bounded prefix of the pending log")
-candidate: Step("Candidate", "published snapshot + source changes")
-dirty: Step("Dirty rule", "changed intervals → windows")
+candidate: Step("Source epoch", "publish the source changes")
+dirty: Step("Live pass · dirty rule", "changes after G → windows")
 runs: Step("Runs", "compute pool builds Arrow batches")
 python: Step("Python workers", "f(window) for each window")
 compare: Step("Compare", "keep only rows that differ")
-publish: Step("Publish", "one transaction")
+publish: Step("Pass epoch", "outputs · records · G in one transaction")
 style take.box use:action
 style candidate.box use:state
 style dirty.box use:action
@@ -118,6 +119,7 @@ style loop routing:orthogonal
 label loop changes feed\ndownstream\ninstances
 label_side loop right
 style loop use:edge_note
+edge w_source candidate.box.west -> readings.body.east
 edge w_readings publish.box.west(?) -> readings.body.east
 edge w_history publish.box.west(?) -> history.body.east
 edge w_records publish.box.west(?) -> records.body.east

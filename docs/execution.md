@@ -3,7 +3,8 @@
 ## Example
 
 Tank A has two probes. `tank_mean` computes their 1-minute bucket mean;
-`high_alarm` writes 1 when the mean exceeds 25, else 0. After epoch 2:
+`high_alarm` writes 1 when the mean exceeds 25, else 0. Epoch 1 writes the
+two readings and epoch 2 evaluates them:
 
 ```text
 time       09:00:10   09:00:40
@@ -13,8 +14,10 @@ probe_2               22.0
 mean @ 09:00 = 21.0        alarm @ 09:00 = 0
 ```
 
-Then a late reading arrives on `probe_1`: `33.0` at `09:00:50` (the numbers
-below match the [Python example](python.md)).
+Then a late reading arrives on `probe_1`: `33.0` at `09:00:50`. Epoch 3
+publishes it and epoch 4 evaluates it. (The [Python example](python.md)
+prints the same values; its epochs are numbered after the plan's activation
+and the build passes that follow it, so its epochs 5 and 7 are 2 and 4 here.)
 
 ## The log
 
@@ -31,29 +34,82 @@ receipt guarantees durability, not visibility yet.
 - When `max_pending` requests are queued, admission refuses new requests with
   `Capacity`.
 
-## Epochs
+## Two kinds of epoch
 
-One background thread—the **epoch driver**—applies pending requests in three
-steps:
+Two background threads publish epochs, one at a time:
 
-1. **Take**: pops up to `epoch_requests` pending requests in order. Writes
-   and retries batch together; a plan activation or catalog publish ends the
-   batch (so later writes validate against the new plan); a refresh runs alone.
-2. **Build**: starts from the last published snapshot and builds a private
-   **candidate**—first the source changes, then every derived change they cause.
-3. **Publish**: commits the candidate's changes, marks the requests applied,
-   and writes the epoch and maintenance records in one transaction.
+```text
+  log ──► epoch driver ──► source epoch ──► evaluator ──► pass epoch
+          applies requests     sources,      evaluates      derived values,
+          evaluates nothing    plans         every change   records, G
+```
 
-Readers see all of an epoch or none of it. In the example, the late reading is
-request 3; epoch 3 adds it to the candidate while readers keep seeing epoch 2
-until epoch 3 commits.
+- The **epoch driver** takes pending requests in order and applies them as a
+  **source epoch**: the source readings they write, the plans they activate,
+  the retries they ask for. It evaluates nothing, so its cost does not grow
+  with the plan.
+- The **evaluator** owns every derived stream. It keeps a cursor **`G`**
+  (`evaluated` in the status and on a snapshot): the latest source epoch
+  whose changes every current instance reflects. Each **pass** it runs
+  evaluates what changed after `G` and commits as a **pass epoch**: the
+  derived differences, the instances' maintenance records, and the new `G`,
+  in one transaction.
+
+Readers see all of an epoch or none of it. In the example, readers keep
+seeing a mean of 21.0 at epoch 3, which holds the late reading, and see 25.0
+from epoch 4.
 
 ```{figure} _generated/diagrams/epoch-flow.svg
 :label: fig-epoch-flow
-:alt: Writers append requests to the log through admission and get receipts. The epoch driver takes a prefix of pending requests and builds a candidate. Inside the epoch, the dirty rule finds windows, the compute pool builds runs, Python workers evaluate them, and results are compared with stored rows. Changes flow back into the candidate and on to downstream instances. One transaction publishes the candidate into the readings and history tables with the epoch record. Readers take a snapshot, which is an epoch number, and read the tables as of it without waiting on the driver.
+:alt: Writers append requests to the log through admission and get receipts. The epoch driver takes a prefix of pending requests and publishes them as a source epoch. The evaluator's live pass then runs the dirty rule on what changed, builds runs, has Python workers evaluate them, and compares the results with stored rows. Changes flow on to downstream instances. One transaction publishes the pass epoch with the derived changes, the records and the cursor G. Readers take a snapshot, which is an epoch number, and read the tables as of it without waiting on either thread.
 
-One epoch end to end. Writers append to the log; the epoch driver takes requests, builds the candidate, and publishes; readers query as of a snapshot without waiting.
+A source epoch and the live pass after it. Writers append to the log; the driver publishes the sources; the evaluator evaluates and publishes the derived values; readers query as of a snapshot without waiting.
 ```
+
+### Source epochs
+
+The driver takes up to `epoch_requests` pending requests in order:
+
+- Writes and retries batch together while the keys they write come to at most
+  an eighth of `pass_rows`, so that one live pass can read the epoch within its
+  budget. A write larger than that on its own is an epoch of its own.
+- A plan activation or a catalog publish ends the batch, so later writes
+  validate against the new plan.
+
+An activation writes the plan rows that differ and ends the records of the
+instances it removes. It evaluates nothing: the evaluator's next pass finds
+the activation among the epochs after `G`.
+
+### Waiting for an epoch
+
+`snapshot(after=receipt)` waits for the first epoch whose `G` reaches the
+epoch that applied the request: the derived values reflect it.
+`derived=False` waits only for the source epoch. `built=True` also waits for
+the build passes the request started, such as an activation's (see
+[Build passes](execution.md#build-passes)).
+
+## Live passes
+
+The evaluator runs a **live pass** whenever a source epoch is published after
+`G`. A pass:
+
+1. **Picks a read point `H`**: the latest source epoch the budget allows,
+   and at least the first one after `G` (see [The budget](execution.md#the-budget)).
+2. **Finds what changed in `(G, H]`**: one query over `readings` and
+   `history`, which gives each changed source stream its changed intervals.
+3. **Finds the candidates**: the instances bound to a changed stream, those an
+   activation in `(G, H]` added, redefined or rebound, and those a retry names.
+   No other instance is visited.
+4. **Visits them in DAG order**, applying the [dirty rule](execution.md#dirty-windows-and-existence)
+   to each and evaluating what is dirty. An instance whose output changes
+   makes its readers candidates too.
+5. **Commits** a pass epoch with `G = H`. An epoch with no differences still
+   publishes, to store `G`.
+
+A pass reads sources at `H` and derived streams at the latest published epoch
+when it started. Only the evaluator writes derived streams, so they hold the
+latest derived values however many source epochs publish during the pass.
+Differences flow from an instance to its readers in memory, before the commit.
 
 ## Changed intervals
 
@@ -93,7 +149,7 @@ storage once; each run travels to a Python worker as Arrow IPC tables
 
 When several instances of one template each have a single run, their runs
 travel together: one message carries the runs of many instances, up to the
-row budget, and an epoch sends at least one message for each worker so that
+row budget, and a pass sends at least one message for each worker so that
 none sits idle. The worker still evaluates each instance on its own, and
 each instance takes its own answer from the reply. An instance keeps only a
 successful answer from a shared message. If its function raised, or the
@@ -117,16 +173,16 @@ Stored was `21.0`, so `tank_a.mean` changes at `09:00`.
 
 ## Propagation and early cutoff
 
-Derived changes become changed intervals for downstream instances.
-`high_alarm/tank_a` sees `tank_a.mean` change at `09:00`, evaluates `25.0`,
-and returns `0`—equal to the stored `0`. No change is emitted and propagation
-stops (**early cutoff**).
+Derived changes become changed intervals for downstream instances in the same
+pass. `high_alarm/tank_a` sees `tank_a.mean` change at `09:00`, evaluates
+`25.0`, and returns `0`—equal to the stored `0`. No change is emitted and
+propagation stops (**early cutoff**).
 
 ```{figure} _generated/diagrams/cascade.svg
 :label: fig-cascade
-:alt: Epoch 3 in the tank example. The late probe_1 reading at 09:00:50 dirties tank_mean's 09:00 window. The mean changes from 21.0 to 25.0, which dirties high_alarm's 09:00 window. The alarm evaluates to 0, equal to the stored 0, so propagation stops. Tank B's instance is never visited because nothing it reads changed. Publication writes the late reading and the new mean, and moves the old mean to history.
+:alt: The live pass over the late reading in the tank example. The late probe_1 reading at 09:00:50 dirties tank_mean's 09:00 window. The mean changes from 21.0 to 25.0, which dirties high_alarm's 09:00 window. The alarm evaluates to 0, equal to the stored 0, so propagation stops. Tank B's instance is never visited because nothing it reads changed. Source epoch 3 writes the late reading; pass epoch 4 writes the new mean and moves the old mean to history.
 
-Epoch 3 through the DAG. The mean changes (`21.0 -> 25.0`); the alarm stays `0` and cuts off propagation; Tank B is untouched.
+The pass through the DAG. The mean changes (`21.0 -> 25.0`); the alarm stays `0` and cuts off propagation; Tank B is untouched.
 ```
 
 Lookbacks add along a chain (two 10-minute lookbacks can reach 20 minutes
@@ -157,7 +213,9 @@ until the first unchanged output stops the chain:
 Daily running total after a correction at 22:30. `22:00` and `23:00` change; `00:00` resets, stays unchanged, and stops the chain.
 ```
 
-This is the only case where an instance's windows cannot run in parallel.
+This is the only case where an instance's windows cannot run in parallel. A
+chain that early cutoff does not stop runs as far as the pass's budget
+allows; the rest of it is built in build passes.
 
 ## Other kinds of change
 
@@ -174,12 +232,11 @@ One rule handles every event; only the starting cut varies:
 
 | Change | Starting cut | Dirty windows |
 | --- | --- | --- |
-| Write, correction, late reading | Previous epoch | Windows reading the changed key |
-| Deletion | Previous epoch | Same; windows left with no driving reading are removed |
-| Binding moved / edited | Previous epoch | Both affected instances over the changed span |
-| New code or parameters | None | Every window of the instance |
-| Retry of failed instance | `reflects` epoch | Windows reading what changed since |
-| Background refresh | Last refresh's `reflects` | Windows reading what changed since |
+| Write, correction, late reading | `G` | Windows reading the changed key |
+| Deletion | `G` | Same; windows left with no driving reading are removed |
+| Binding moved / edited | `G` | Both affected instances over the changed span |
+| New code or parameters | None | Every window of the instance, built in build passes |
+| Build of a behind instance | its record's `reflects` | From its frontier on: windows reading what changed since |
 
 ## Parallelism
 
@@ -196,28 +253,103 @@ that would put them at different depths:
             deterministic merge (stream, key order) ──► atomic publish
 ```
 
-- A group becomes **ready** once every group it reads from finishes.
+- A group becomes **ready** once every group it reads from finishes. A
+  group with no candidate is passed over.
 - Its instances first find their dirty windows, in parallel. The group then
   reads, in one query, the inputs of every dirty window and the stored
   outputs those windows will replace, and each instance takes its own part
-  of the result. Shared reads change how many queries an epoch makes, never
+  of the result. Shared reads change how many queries a pass makes, never
   what it builds.
 - A group's reads come in parts of at most `read_span` of stream time
   (1,024 stream-hours by default) so that what it holds in memory stays
   bounded. An instance that reads more than that, reads its own output, or
-  is computed whole reads alone, as before.
+  is computed whole reads alone.
 - Instances build runs of their own dirty windows up to the row budget. The
   single runs of a group's instances are sent together, in messages of up
   to the row budget, at least one for each Python worker; an instance with
   more than one run sends them alone, one after another. Messages execute
   concurrently across the Rayon and Python worker pools.
-- Tasks read only the published snapshot plus finished upstream changes and
+- Tasks read only the pass's read view plus finished upstream changes and
   write only their own output streams—no locks, deterministic merge.
 
-## Large changes
+## The budget
 
-An epoch publishes whole or not at all; a large synchronous backfill (e.g. a
-new template over years of history) makes one long epoch. Optional per-instance
-engine limits (`windows`, `input_rows`, `output_rows`) can cap runaway work;
-exceeding one fails that instance like any other failure. Slow calculations
-belong in [asynchronous templates](freshness.md#asynchronous-templates).
+Every pass, live or build, has a budget of about `pass_rows` rows (500,000 by
+default). It counts every row a pass reads, inputs and the stored outputs it
+compares with, and every difference it holds until the commit. The budget is
+checked before each part of a group's reads, so a pass passes it by at most
+one part. The pass's note records what it charged (`rows`).
+
+The budget keeps a live pass short whatever arrives:
+
+- **The read point is pulled back.** Each source epoch's note counts the keys
+  it wrote. A live pass reads source epochs while their keys come to at most
+  `pass_rows / 8`, and always at least one; the next pass starts where it
+  stopped. The driver's cap on the keys one source epoch takes keeps that one
+  epoch within the same share.
+- **Large work gets a frontier.** An instance whose reads span more than a
+  sixteenth of `read_span` counts them first. If they do not fit what the
+  budget has left, it is not read: its record gets a **frontier** at its
+  earliest dirty window, and its readers are held behind it. Once the budget
+  is spent, every instance whose turn comes later and has work is treated
+  the same way.
+
+`G` always moves. The work that did not fit is built in build passes, and
+[`describe`](freshness.md#reasons) reports the instance `backfilling` until
+it is. The per-instance limits (`windows`, `input_rows`, `output_rows`) stay
+as failure limits: exceeding one fails that instance like any other failure.
+
+## Build passes
+
+An instance that is new, redefined, or whose work did not fit a live pass
+has a **maintenance record** with a frontier: its windows before the
+frontier are current at `G`, and the rest are stale
+([Failures and builds](freshness.md)). A **build pass** moves frontiers
+forward at a fixed `G`:
+
+1. It takes **roots**: instances with a record, no failure that is not due,
+   and a frontier below the cap their inputs set. Roots that hold the most
+   readers behind them go first.
+2. It gives each root a **slice** of event time from its frontier, sized
+   from the readings per day its inputs hold at `G` (`build_bucket`), until
+   half the budget is planned. The first root always gets at least one
+   anchor.
+3. It evaluates the slices through the same group reads, runs and
+   comparisons as a live pass: every window of a new or redefined instance,
+   the windows reading what changed since `reflects` otherwise. Readers held
+   behind a root follow it to their new caps while the budget lasts.
+4. It commits the differences and the new frontiers. A record whose frontier
+   reaches the end of the instance's windows is cleared.
+
+```{figure} _generated/diagrams/build.svg
+:label: fig-build
+:alt: A timeline of epochs 10 through 15 published by the epoch driver and the evaluator: live pass, write, live pass, write, live pass, and the build commit. Below it, a build pass on its own thread reads at epoch 10 and evaluates its slices, paused while each live pass runs. It then reconciles, dropping the turns the live passes changed under it, and commits as epoch 15 at G = 13. Readers see the frontiers where the last build pass left them until epoch 15, then further forward.
+
+A build pass beside live passes. Writes keep being evaluated promptly while the build runs; the build commits on top of the live passes, at the cursor they left.
+```
+
+A build pass runs on a thread of its own, beside live passes. For each source
+epoch the evaluator **pauses** the build: no further run of it goes to the
+Python workers until the live pass has committed. A build run is at most
+`pass_rows / 64` input rows, so the workers hold little of the build ahead of
+a live pass, and a write waits for at most one build run and one live pass
+before its derived values publish, never for a build. Build and live passes
+run on separate Rayon pools, so a paused build's waiting turns never hold a
+thread the live pass needs.
+
+The build then commits on top of the live passes, with **optimistic
+concurrency**. It read sources at its own `G0` and derived streams at the
+epoch it started from. Before it commits, it **reconciles**, dropping the turn
+of every instance whose record a live pass changed, whose output or reads a
+live pass changed within the windows the turn claims, one of whose inputs'
+records changed, or that reads a dropped instance. A plan activated
+meanwhile drops the whole build. What is dropped the next build pass makes
+again, and the note counts it (`dropped`). Builds are usually far behind the
+newest readings that writes touch, so little is dropped. Only the
+evaluator's thread commits.
+
+`status()["evaluating"]` reports the pass in progress: the build pass while
+one runs, the live pass otherwise;
+`status()["backfilling"]` counts the instances still to build. A drain on
+close waits for the live passes, not for builds; a build that a close
+interrupts resumes from the committed frontiers on the next open.

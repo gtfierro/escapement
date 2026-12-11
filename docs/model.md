@@ -66,15 +66,15 @@ Nothing is locked or copied.
 A **plan** declares what to compute in three relations:
 
 ```text
-Template { id, function, window, roles, ports, freshness, annotations }
+Template { id, function, window, roles, ports, annotations }
 Instance { template, key, parameters, outputs, annotations }
 Binding  { template, instance, role, stream, valid_from, valid_to, context }
 ```
 
 - **Template**: one calculation, written once. Names a Python **function**
   (pinned by source SHA-256 digest), a **window** shape
-  ([next chapter](windows.md)), input **roles**, output **ports**, and
-  **freshness** (`synchronous` or `asynchronous`).
+  ([next chapter](windows.md)), input **roles**, and output **ports**.
+  (A `freshness` field from earlier plans is accepted and ignored.)
 - **Instance**: applies a template to one group (e.g. one tank) with its own
   `parameters`. **Owns** one derived stream per port; every derived stream has
   exactly one owner.
@@ -98,12 +98,12 @@ Separating templates, instances, and bindings serves two goals:
 
 An instance's **definition** is what determines its computation: its template's
 `function`, `window`, `roles`, and `ports`, plus its own `parameters` and
-`outputs`. Bindings, `freshness`, and `annotations` are excluded.
+`outputs`. Bindings and `annotations` are excluded.
 
 ```text
-definition changed ──► recompute the instance's whole history
+definition changed ──► rebuild the instance's whole history, in build passes
 binding changed    ──► recompute only windows reading the changed span
-freshness / notes  ──► recompute nothing
+annotations        ──► recompute nothing
 ```
 
 ## The graph

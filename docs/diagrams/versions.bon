@@ -1,6 +1,8 @@
-// The readings and history tables after epoch 2 and after epoch 3 of the tank
-// example. Epoch 3 inserts the late reading and the new mean, and moves the
-// replaced mean to history with its until. Generated cells are plain labels.
+// The readings and history tables after epoch 2 and after epoch 4 of the tank
+// example. Epoch 1 writes the probes and epoch 2 is the live pass over them;
+// epoch 3 inserts the late reading, and epoch 4, the pass over it, inserts the
+// new mean and moves the replaced mean to history with its until. Generated
+// cells are plain labels.
 canvas page 1220 430
 param paper: Color = #ffffff
 param ink: Color = #243447
@@ -23,7 +25,7 @@ style_set edge_note color:ink font-size:13
 rectangle t2 use:title
 label t2 After epoch 2
 rectangle t3 use:title
-label t3 After epoch 3
+label t3 After epoch 4
 rectangle r2_name use:tname
 label r2_name readings
 rectangle h2_name use:tname
@@ -54,7 +56,7 @@ label ra_1_1 09:00:10
 style ra_1_1 use:cell
 label ra_1_2 20.0
 style ra_1_2 use:cell
-label ra_1_3 2
+label ra_1_3 1
 style ra_1_3 use:cell
 label ra_2_0 probe_2
 style ra_2_0 use:cell
@@ -62,7 +64,7 @@ label ra_2_1 09:00:40
 style ra_2_1 use:cell
 label ra_2_2 22.0
 style ra_2_2 use:cell
-label ra_2_3 2
+label ra_2_3 1
 style ra_2_3 use:cell
 label ra_3_0 tank_a.mean
 style ra_3_0 use:cell
@@ -105,7 +107,7 @@ label rb_1_1 09:00:10
 style rb_1_1 use:cell
 label rb_1_2 20.0
 style rb_1_2 use:cell
-label rb_1_3 2
+label rb_1_3 1
 style rb_1_3 use:cell
 label rb_2_0 probe_1
 style rb_2_0 use:ncell
@@ -121,7 +123,7 @@ label rb_3_1 09:00:40
 style rb_3_1 use:cell
 label rb_3_2 22.0
 style rb_3_2 use:cell
-label rb_3_3 2
+label rb_3_3 1
 style rb_3_3 use:cell
 label rb_4_0 tank_a.mean
 style rb_4_0 use:ncell
@@ -129,7 +131,7 @@ label rb_4_1 09:00
 style rb_4_1 use:ncell
 label rb_4_2 25.0
 style rb_4_2 use:ncell
-label rb_4_3 3
+label rb_4_3 4
 style rb_4_3 use:ncell
 label rb_5_0 tank_a.alarm
 style rb_5_0 use:cell
@@ -162,7 +164,7 @@ label hb_1_2 21.0
 style hb_1_2 use:ecell
 label hb_1_3 2
 style hb_1_3 use:ecell
-label hb_1_4 3
+label hb_1_4 4
 style hb_1_4 use:ecell
 
 column left {
@@ -178,10 +180,10 @@ column right {
 rectangle note2 use:note
 label note2 A snapshot at epoch 2 reads readings with since ≤ 2\nand history with since ≤ 2 < until. The mean is 21.0.
 rectangle note3 use:note
-label note3 A snapshot at epoch 3 reads 25.0.\nGreen: inserted by epoch 3. Orange: moved to history by epoch 3.
+label note3 A snapshot at epoch 4 reads 25.0.\nGreen: inserted by epochs 3 and 4. Orange: moved to history by epoch 4.
 
 edge moved ra_3_3.east -> hb_1_0.west
-label moved moved, until = 3
+label moved moved, until = 4
 label_side moved above
 style moved use:edge_note
 

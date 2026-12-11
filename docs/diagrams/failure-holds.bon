@@ -1,6 +1,7 @@
-// Failure isolation and holds in one epoch. A failing instance keeps its old
-// output and records an error; synchronous readers downstream are held so they
-// never mix current and stale inputs; independent branches publish normally.
+// Failure isolation and holds in one pass. A failing instance keeps the
+// windows before the failure and records an error with its frontier there;
+// readers downstream are held behind it so they never read its stale side;
+// independent branches publish normally.
 canvas page 1160 390
 param paper: Color = #ffffff
 param ink: Color = #243447
@@ -35,11 +36,11 @@ label p3 probe_3  (published)
 
 rectangle ma use:failed
 text ma_name in ma "tank_mean/tank_a" use:name color:fail_ink
-text ma_detail in ma "function raised\nkeeps old output · records Failed" use:detail
+text ma_detail in ma "function raised at 09:00\nfrontier at 09:00 · records Failed" use:detail
 
 rectangle al_a use:held
 text al_a_name in al_a "high_alarm/tank_a" use:name
-text al_a_detail in al_a "held · not evaluated\nkeeps old output · error = None" use:detail
+text al_a_detail in al_a "held · built up to its cap\nwindows reading 09:00 on wait" use:detail
 
 rectangle mb use:ok
 text mb_name in mb "tank_mean/tank_b" use:name
@@ -50,7 +51,7 @@ text al_b_name in al_b "high_alarm/tank_b" use:name
 text al_b_detail in al_b "evaluated · current\npublishes normally" use:detail
 
 rectangle note use:legend
-label note Failure never aborts the epoch. Source writes and independent branches publish; downstream readers wait until the failed instance recovers.
+label note A failure never aborts the pass. Sources and independent branches publish; readers are built up to the failed instance's frontier and wait there until it recovers.
 
 edge e1 p1.east -> ma.west
 edge e2 ma.east -> al_a.west

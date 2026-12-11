@@ -3,16 +3,20 @@
 Escapement keeps derived time series correct as readings arrive late, get
 corrected or deleted, sensors move between groups, and function code changes.
 
-Every change is a changed interval of event time. The engine finds the
-windows that read it, re-runs their Python functions, keeps only results that
-differ, and publishes the source and derived changes together in one atomic
-epoch. Readers pin an epoch and never wait.
+Every change is a changed interval of event time. The epoch driver
+publishes the sources atomically; the evaluator then finds the windows that
+read the change, re-runs their Python functions, keeps only results that
+differ, and publishes the derived changes in the next epoch. New and
+redefined calculations build in the background without holding up writes.
+Readers pin an epoch and never wait.
 
 ```text
-  writers ──► log (admission) ──► epoch driver ──► atomic publish ──► readings / history
-                                    │  changed intervals                     ▲
-                                    │  dirty windows → Python workers        │
-                                    └─ diff & cascade (early cutoff)    snapshots (lock-free)
+  writers ──► log (admission) ──► epoch driver ──► source epoch ──► readings / history
+                                                        │                   ▲      ▲
+                                                        ▼                   │      │
+                         evaluator: changed intervals → dirty windows ──────┘  snapshots
+                                    → Python workers → diff & cascade        (lock-free)
+                                    (live passes; build passes beside them)
 ```
 
 Escapement is a Rust library with Python bindings (`escapement-db`, imported

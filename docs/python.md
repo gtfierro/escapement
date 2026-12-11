@@ -14,9 +14,9 @@ uv run --project crates/python python examples/tanks/main.py
 ```
 
 ```text
-epoch 2: mean 21.0, alarm 0.0
-epoch 3: mean 25.0, alarm 0.0
-epoch 2 again: mean 21.0, alarm 0.0
+epoch 5: mean 21.0, alarm 0.0
+epoch 7: mean 25.0, alarm 0.0
+epoch 5 again: mean 21.0, alarm 0.0
 ```
 
 ## Functions
@@ -55,7 +55,6 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
         "roles": {"temperature": {"reach": {"span": {"before": 0, "after": 0}},
                                   "reads": "bound", "driving": True}},
         "ports": ["mean"],
-        "freshness": "synchronous",
     },
 }
 ```
@@ -67,7 +66,6 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
 | `window.body` | `"bucket"` or `"point"` |
 | `role.reach` | `{"span": {"before", "after"}}` or `{"latest": {"max_age"}}` (`max_age` may be `None`) |
 | `role.reads` | `"bound"` or `{"own_ports": [...]}` |
-| `freshness` | `"synchronous"` or `"asynchronous"` |
 | `valid_from`, `valid_to` | UTC nanoseconds or `None` (unbounded) |
 
 ## Lifecycle
@@ -77,7 +75,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
      ├── activate(id, plan, modules=...)        deploy plan + store module bytes
      ├── publish_catalog(id, bytes, plan=...)   store opaque catalog (+ optional plan)
      ├── write / write_group                    admit readings -> Receipt
-     ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / catalog
+     ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / describe
      ├── preview / status / epochs / retry / prune
      ├── backup(path)                           copy a DuckDB store at one epoch
      └── close(drain=True, timeout=None)        stop admission, drain, join workers
@@ -100,6 +98,9 @@ Key calls:
   `modules` (tuples of `(name, digest, file, is_package, source_bytes)`) or
   `module_paths`. Workers load stored bytes, so later edits on disk cannot
   mutate a running plan. Use `preview(plan)` to inspect blast radius first.
+  The activation evaluates nothing; its new and redefined instances are
+  built in the background, and `snapshot(after=receipt, built=True)` waits
+  for them.
 - **`write(source, request_id, rows=None, *, deletes=None)`**: accepts any
   Arrow table/batch/stream with columns `stream`, `time`, `number`, `text`
   (both null deletes the key); `deletes` lists `(stream, start, end)` ranges
@@ -110,18 +111,23 @@ Key calls:
 - **`publish_catalog(request_id, catalog, plan=None, ...)`**: stores opaque
   `bytes` content-addressed by SHA-256 (optionally alongside a plan
   activation), readable via `snapshot.catalog()` and `snapshot.catalog_revision`.
-- **`snapshot(epoch=None, *, after=None, timeout=30.0)`**: pins an epoch with
-  a retention lease until dropped. Methods: `read`, `extent`, `describe`,
+- **`snapshot(epoch=None, *, after=None, derived=True, built=False, timeout=30.0)`**:
+  pins an epoch with a retention lease until dropped. With `after`, waits for
+  the first epoch whose derived values reflect the request; `derived=False`
+  waits only for the epoch that applied it, and `built=True` also for the
+  builds it started, such as an activation's
+  ([Failures and builds](freshness.md#builds)). Methods: `read`, `extent`, `describe`,
   `plan`, `changed_since`, `versions`, `plan_versions`, `catalog`,
-  `catalog_revision`, `applied`. Each returned `Batches` stream is single-use
-  and keeps the store open until released.
+  `catalog_revision`, `applied`, `evaluated`. Each returned `Batches` stream
+  is single-use and keeps the store open until released.
 - **`backup(path)`**: copies a DuckDB store into a new file at one published
   epoch, which it returns, while epochs keep publishing; `Engine.open` on the
   copy resumes there. PostgreSQL stores use `pg_dump`
   ([Storage](storage.md#backup)).
 - **`close(drain=True, timeout=None)`**: closes admission first so racing
-  requests either drain or raise `Closed`; returns whether threads stopped in
-  time.
+  requests either drain or raise `Closed`; a drain applies them and evaluates
+  them live, but does not wait for builds. Returns whether threads stopped
+  in time.
 
 ## Errors
 

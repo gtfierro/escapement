@@ -1,16 +1,18 @@
-# Failures and refreshes
+# Failures and builds
 
 ## Falling behind
 
-Normally every instance's output matches the latest published inputs. An
-instance falls **behind** when:
+Normally every instance's output reflects the sources at the evaluator's
+cursor `G` ([Execution](execution.md#two-kinds-of-epoch)). An instance falls
+**behind** when:
 
+- a plan activation adds or redefines it, and it has not been built yet;
+- its work in a live pass does not fit the pass's [budget](execution.md#the-budget);
 - its function fails;
-- an upstream synchronous instance it reads is behind;
-- its template is asynchronous and refreshes in the background.
+- an instance it reads is behind.
 
-In every case the engine tracks which earlier epoch the instance's stored
-output reflects.
+In every case the engine knows how far the output is current and which epoch
+the rest reflects.
 
 ## Maintenance records
 
@@ -19,126 +21,170 @@ An instance that is behind carries a **maintenance record**:
 ```text
 Maintenance { definition, reflects, frontier, error }
 
-frontier = None                               nothing built: the whole output is behind
-         | Some(t)                            backfilling: every anchor before t is built
+definition   the definition the stale side was computed under ("" for none)
+reflects     the cursor the stale side reflects
+frontier     the first anchor not built (the start of time when nothing is)
 error = None
-      | Failed   { kind, message, windows }   function failed on these anchors
-      | Rejected { reader, message }          a sync reader failed on a refresh
+      | Failed { kind, message, windows }   the function failed on these anchors
 ```
 
-**Invariant:** at every published epoch, an instance's stored output equals
-its function applied to its inputs as of `reflects`, under `definition`; with
-a frontier, that holds from the frontier on, and the windows anchored before
-it are current. A backfill that has run no slice has its frontier at the
-earliest time.
+The frontier splits the instance's event time in two:
 
-Current instances have no record. The reason an instance is behind is derived
-in order:
+```text
+                       sources as of G                    stale
+event time ──────────────────────────────────────────┬──────────────────►
+instance, no record   ████████████████████████████████████████████████████
+instance with record  ███████████████████████████████│░░░░░░░░░░░░░░░░░░░
+                                                     frontier
+```
 
-| Condition | Reason |
+**Invariant**, at every published epoch:
+
+- **Before the frontier**, every window holds the current definition applied
+  to its inputs as of `G`.
+- **From the frontier on**, if `definition` is the current one, every window
+  holds its output on inputs as of `reflects` or later. If it is not (the
+  instance is new or redefined), nothing is claimed.
+
+An instance with no record is current: in effect its frontier is at the end
+of time. Work that cannot be done now moves the frontier back to the first
+window not done, which never breaks the invariant. When `G` moves, no record
+changes: the built side is always at the shared cursor.
+
+## Holds
+
+An instance that reads an instance with a record is **held**: its frontier is
+no later than the first of its own windows that would read its input's stale
+side.
+
+```text
+cap(B) = min over B's bindings to an output of A that has a record:
+           first anchor of B that reads A at or after A's frontier
+frontier(B) <= cap(B)
+```
+
+A role that reads back two days gets a cap two days behind its input's
+frontier, so a window that straddles the input's frontier is computed once,
+after the input has been built past it. A held instance keeps being evaluated
+before its cap in every live pass; it never computes from its input's stale
+side.
+
+## Reasons
+
+`snapshot.describe()` reports, for every derived stream, `behind = None` when
+its instance is current at the snapshot's `evaluated`, and otherwise its
+`frontier`, `reflects` and the first `reason` that applies:
+
+| Reason | Meaning |
 | --- | --- |
-| `error` is `Failed` or `Rejected` | Own failure, or refresh rejected by a reader |
-| Has a frontier | Backfilling |
-| Reads a synchronous instance with a record | Held |
-| Template is asynchronous | Refreshing (not yet up to date) |
+| `activating` | A plan activated after `evaluated` adds, redefines or rebinds the instance, and the evaluator has not reached the activation yet |
+| `failed` | Its function failed (`kind`, `message`, `windows`); the frontier stays at the first failure until a retry is due |
+| `held` | It reads an instance that is behind (`by` lists the failed, building or activating instances upstream), and is built only up to its cap |
+| `backfilling` | Its own windows from the frontier on are being built in build passes |
 
-## Failures and holds
+A reader of an `activating` instance reports `held` by it until the
+evaluator's pass over the activation gives the instance its record.
+
+## Failures
 
 A function fails if it raises, returns invalid rows/ports, fails to load,
 crashes, times out, or exceeds a limit (`kind`: `raised`, `invalid`, `load`,
 `crashed`, `timed_out`, `output_limit`, `limit`).
 
-A failure isolates to the failing branch—never the epoch:
-- The failing instance discards its new output, keeps its prior stored output,
-  and publishes a `Failed` record.
-- **Held** downstream synchronous readers are skipped, keep their prior output,
-  and record `reflects` with `error = None` so they never mix current and
-  stale inputs.
+A failure isolates to the failing branch—never the pass:
+
+- The failing instance's frontier moves to its first failed window, if that
+  is before its frontier, and its record names the failure. When the
+  function named the window it failed on (`raised`, `invalid`), the windows
+  before it keep their new results; otherwise (`load`, `crashed`,
+  `timed_out`, `limit`) nothing of the pass is kept and the frontier is the
+  earliest dirty window.
+- **Held** readers downstream keep being evaluated up to their caps, and
+  report `held` with the failed instance in `by`.
 - Source writes and independent branches publish normally.
 
 ```{figure} _generated/diagrams/failure-holds.svg
 :label: fig-failure-holds
-:alt: A two-branch DAG in one epoch. On the top branch, probe_1 publishes, tank_mean/tank_a fails and records Failed while keeping its old output, and high_alarm/tank_a is held and skipped with error None. On the bottom branch, probe_3, tank_mean/tank_b, and high_alarm/tank_b evaluate and publish normally.
+:alt: A two-branch DAG in one pass. On the top branch, probe_1 publishes, tank_mean/tank_a raises at 09:00 and records Failed with its frontier there, and high_alarm/tank_a is held, built up to its cap, with the windows reading 09:00 waiting. On the bottom branch, probe_3, tank_mean/tank_b, and high_alarm/tank_b evaluate and publish normally.
 
-Failure isolation and holds. `tank_mean/tank_a` fails and holds its downstream alarm; `tank_b` and all source writes publish normally.
+Failure isolation and holds. `tank_mean/tank_a` fails and holds its downstream alarm at its frontier; `tank_b` and all source writes publish normally.
 ```
 
-A failed database commit is different: nothing becomes visible, and the epoch
-driver retries after an exponential backoff.
+A failure in a build slice is at or after the frontier, so the frontier stays
+where it is and the built side keeps getting live work in every pass.
+
+A failed database commit is different: nothing becomes visible. The driver or
+the evaluator, whichever was committing, reports it in `status()` (`fault` or
+`evaluator_fault`) and tries again after a pause.
 
 ## Retries
 
 Because functions are deterministic, a failed instance is not retried every
-epoch. It retries only when:
+pass. It is **due** only when:
 
-- an input to one of its failed `windows` changes (or any earlier window, if
-  it reads its own output);
+- a live pass's dirty set meets one of its failed `windows` (or any earlier
+  window, if it reads its own output);
 - a plan activation changes its definition or bindings;
-- `engine.retry(...)` is called.
+- `engine.retry(...)` names it, or retries every failed instance.
 
-Transient failures (`crashed`, `timed_out`) are retried once immediately on a
+Transient failures (`crashed`, `timed_out`) are retried once at once on a
 solo run before recording a failure.
 
 ```text
-  Current ──(fn fails)──► Failed ──(input/plan change or retry())──► Current
-     │                                                                  ▲
-     └──(upstream fails)──► Held ──(upstream recovers in same epoch)────┘
+  Current ──(fn fails)──► Failed ──(input/plan change or retry())──► Backfilling ──► Current
+     │                                                                                 ▲
+     └──(upstream behind)──► Held ──(upstream built past its windows)──────────────────┘
 ```
 
-A retry applies the [dirty rule](execution.md#other-kinds-of-change) from the
-record's cut to the current epoch—paying only for what changed while behind.
-On success, its record clears and any held downstream instances evaluate in
-the same epoch.
+When a failed instance is due, the live pass clears its error, and build
+passes continue from its frontier, paying only for the windows that changed
+while it was behind.
 
-## Asynchronous templates
+## Builds
 
-Slow work (e.g. retraining a model over 30 days) would stall live writes if
-run synchronously. A template's `freshness` controls this:
+An activation evaluates nothing when it publishes. The evaluator's next live
+pass finds it among the epochs after `G`, and:
 
-- **`synchronous`** (default): evaluated in every epoch that dirties it.
-- **`asynchronous`**: never evaluated inside an epoch; updated by a background
-  **refresher** thread with its own Python worker pool. Downstream instances
-  treat its published output like a source stream (it never holds them).
+- gives each **new** or **redefined** instance a record with its frontier at
+  the start of time, which build passes then move forward;
+- applies a **rebound** instance's changed spans as live work, within the
+  budget, or gives it a frontier at the earliest rebound window;
+- forgets the records of **removed** instances, which the activation ended.
 
-## Refreshes
+A removed instance's stream reads as empty from the activation on; a later
+plan that outputs it again makes it readable again.
 
-The refresher picks the asynchronous instance furthest behind (excluding
-instances with errors or held by a behind synchronous input, and respecting
-`refresh_interval`):
+[Build passes](execution.md#build-passes) then run beside live passes until
+every frontier is at the end. While they do, writes keep being evaluated in
+live passes: each pauses the build, commits, and lets it go on
+([figure](#fig-build)). A long build hides only the stale side of the
+instances it builds, and `describe` says where each one stands.
 
-1. Pins the latest published epoch $P$ and applies the dirty rule from
-   `reflects` to $P$. (Per-instance epoch limits do not apply to refreshes.)
-2. Evaluates dirty windows in memory while live epochs keep publishing. (If
-   closed or crashed mid-refresh, the next attempt starts fresh from the
-   current published epoch.)
-3. Appends the completed replacement as an Arrow IPC refresh request in the
-   durable `log` (at most one pending at a time so refreshes cannot starve
-   writes).
-4. A dedicated epoch installs the queued rows, updates `reflects` to $P$ (or
-   clears the record if nothing it reads changed since $P$), and evaluates
-   synchronous readers—all in one transaction.
+To wait for a build, pass `built=True`:
 
-```{figure} _generated/diagrams/refresh.svg
-:label: fig-refresh
-:alt: A timeline of epochs 10 through 14 carrying live writes. Below it, a background refresh of an asynchronous trainer pins epoch 10, computes its output while epochs 11, 12 and 13 publish normally, and then appends a publication request. Epoch 14 applies it: the new model becomes visible, the trainer's record reflects epoch 10, and the synchronous scorer that reads the model is re-evaluated and published in the same epoch.
-
-Background refresh. Live epochs 11–13 publish unimpeded while the trainer computes as of epoch 10; epoch 14 installs the new model and re-evaluates its synchronous scorer atomically.
+```python
+receipt = engine.activate("deploy-2", plan)
+snapshot = engine.snapshot(after=receipt, built=True, timeout=600)
 ```
 
-## Rejected refreshes
+It returns once `G` has reached the activation and every build in progress
+then has ended: each of their instances is built, or stopped by a failure
+(`failed`, or `held` behind one). It does not wait for builds that later
+requests start. `status()["backfilling"]` counts the instances still to
+build, and `status()["evaluating"]` reports the pass in progress.
 
-A refresh publishes with its synchronous readers or not at all. If a
-synchronous reader fails on the refreshed output:
-- the refresh's output is not installed; old output and reader outputs stay intact;
-- the asynchronous instance gets a `Rejected { reader, message }` record.
+## Restarts and closing
 
-A rejected refresh retries when `retry()` is called, the plan changes the
-instance or rejecting reader, or new inputs dirty the instance. If the plan
-redefines an instance while a refresh is in flight, the stale refresh is
-discarded and the next refresh uses the new definition.
-
-## Staleness for readers
-
-`snapshot.describe()` reports for every derived stream whether it is current
-(`behind = None`) or behind (`reflects` plus `reason`: `"failed"`,
-`"rejected"`, `"held"`, or `"refreshing"`).
+- **A crash mid-pass loses at most that pass.** Nothing of a pass is visible
+  until its epoch commits. On open the evaluator reads `G` and the records
+  and starts the next pass from them; the same `(G, H]` gives the same
+  results.
+- **A crash mid-build resumes at the committed frontiers.** Every build pass
+  commits its frontiers with its slices' differences.
+- **Closing** with `drain=True` applies every pending request and runs live
+  passes until `G` reaches the last source epoch, so derived values reflect
+  every applied write. It does not wait for builds. A close without drain
+  gives up the pass in progress.
+- **Retention** keeps every epoch from the oldest of `G`, the oldest
+  `reflects` and the cursor a build in progress read at
+  ([Storage](storage.md#retention)).
