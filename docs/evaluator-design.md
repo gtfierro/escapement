@@ -957,9 +957,11 @@ the readers that follow them the rest, in the same pass while it lasts (section 
 **10. Fairness to live work.** Live passes run beside the build pass in progress and
 pause it, so a write's derived values wait for at most one run of the build
 (`pass_rows / 64` input rows a worker) and one live pass, not the build pass. A build
-pass runs whenever no live pass does, so live work cannot starve it; what a live pass
-changes under it costs only the turns `reconcile` drops. A live pass is small unless
-writes are large, and then the large part becomes builds.
+pass runs whenever no live pass does, and (since 3g) after eight live passes in a row
+that leave records to build, and its waiting runs go through between two live passes, so
+live work cannot starve it; what a live pass changes under it costs only the turns
+`reconcile` drops. A live pass is small unless writes are large, and then the large
+part becomes builds.
 
 **A delete that removes a window's last driving reading** is case 8.
 
@@ -1618,6 +1620,26 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   every other engine's passes of the same size need. Acquirium opens one
   engine a process, so this is not changed; giving each engine's memory pools
   of its own is a small change if that stops being true.
+
+## Found while building 3g
+
+- **A steady stream of writes starved builds.** A build pass was planned only
+  when no source epoch was due, and when one was, the evaluator paused the
+  build in progress again as soon as a live pass ended, before a waiting run
+  had woken to take its place. Under writes that keep a source epoch due
+  whenever a live pass ends (on Eichler, ten writes a second against live
+  passes of about 0.3 s), no build pass was planned and one in progress sent
+  nothing. `a_steady_stream_of_writes_does_not_starve_a_build` (writes every
+  millisecond, live passes of 5 ms) timed out at 30 s. Now, after
+  `LIVE_STREAK` (eight) live passes in a row that leave records to build, the
+  next turn is a build pass's (`State::live_streak`), and `Progress::resume`
+  grants the runs waiting then a place even if the next pause comes first. The
+  executor still holds at most one build run per worker. The test passes in
+  about 1.4 s; with the grant alone it timed out, and with the first version
+  of the turn alone (below) it took 18.6 s. A first version handed the turn to a build after every live pass;
+  on the replay that made the five Niagara writes wait 6.3 s for `G` behind the
+  first build pass's planning, so the turn now waits for a streak that writes
+  in ones and twos do not reach.
 
 ## Decisions
 

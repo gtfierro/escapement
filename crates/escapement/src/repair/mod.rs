@@ -78,6 +78,11 @@ pub(crate) struct Progress {
 struct Places {
     taken: usize,
     paused: bool,
+    /// Runs waiting in [`Progress::enter`].
+    waiting: usize,
+    /// Runs that may enter while the pass is paused: those that waited
+    /// when the last pause ended ([`Progress::resume`]).
+    granted: usize,
 }
 
 /// A place a build pass's run holds with the executor
@@ -98,24 +103,52 @@ impl Progress {
     /// run is answered. A build pass's runs wait here rather than in the
     /// executor's queue, so that a live pass that pauses the build finds
     /// at most `most` runs ahead of its own.
+    ///
+    /// A run that was waiting when a pause ended may enter even if the
+    /// next pause has begun ([`Progress::resume`]).
     pub(crate) fn enter(&self, most: usize) -> Entered<'_> {
         let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
-        while places.paused || places.taken >= most.max(1) {
+        places.waiting += 1;
+        loop {
+            if places.taken < most.max(1) {
+                if !places.paused {
+                    break;
+                }
+                if places.granted > 0 {
+                    places.granted -= 1;
+                    break;
+                }
+            }
             places = self.freed.wait(places).unwrap_or_else(|e| e.into_inner());
         }
+        places.waiting -= 1;
         places.taken += 1;
         Entered(self)
     }
 
     /// Pauses the build pass: no run of it is sent until
-    /// [`Progress::resume`]. Its reads and comparisons go on.
+    /// [`Progress::resume`], but those it granted. Its reads and
+    /// comparisons go on.
     pub(crate) fn pause(&self) {
         self.places.lock().unwrap_or_else(|e| e.into_inner()).paused = true;
     }
 
-    /// Ends [`Progress::pause`].
+    /// Ends [`Progress::pause`], and grants every run waiting now a place
+    /// even if the next pause comes first.
+    ///
+    /// Under a steady stream of writes a source epoch is due whenever a
+    /// live pass ends, so the evaluator pauses the build again at once,
+    /// before a waiting run has woken to take its place, and the build
+    /// sent nothing for as long as the writes went on. With the grant,
+    /// each live pass lets the runs waiting before it through: the build
+    /// moves at least a run a live pass. The executor still holds at most
+    /// `most` runs of the build at once, so a live pass waits behind no
+    /// more of the build than before.
     pub(crate) fn resume(&self) {
-        self.places.lock().unwrap_or_else(|e| e.into_inner()).paused = false;
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        places.paused = false;
+        places.granted = places.waiting;
+        drop(places);
         self.freed.notify_all();
     }
 

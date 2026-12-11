@@ -9,7 +9,9 @@
 //!              live first: Pass::next_within: G, H (the latest source
 //!                          epoch the budget's keys allow), P
 //!                          repair::live_on   (no lock: the driver goes on)
-//!              otherwise:  Pass::build: G, P; repair::Build::plan, then
+//!              otherwise, or after LIVE_STREAK live passes in a row
+//!              that left records to build (state.live_streak):
+//!                          Pass::build: G, P; repair::Build::plan, then
 //!                          Build::run on a thread of its own, while
 //!                          the evaluator runs and commits a live pass
 //!                          for each source epoch, the build paused
@@ -50,6 +52,16 @@ use crate::{ActiveBuild, Result, Shared, State};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// How many live passes in a row may leave records waiting to build before
+/// a build pass is planned with a source epoch due (`run_pass`). Under a
+/// steady stream of writes a source epoch is due whenever a live pass ends;
+/// the build pass then runs live passes beside it as usual. A write that
+/// comes due at that moment waits for the build's planning, so the streak
+/// is long enough that writes in ones and twos never meet it: at Eichler's
+/// 0.1 to 0.3 s live passes, a build is planned after about a second or two
+/// of back-to-back live work.
+pub(crate) const LIVE_STREAK: usize = 8;
 
 /// Whether a source epoch after the cursor waits for a pass.
 pub(crate) fn due(state: &State) -> bool {
@@ -152,16 +164,37 @@ type Committed = (Epoch, Epoch);
 fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Committed>> {
     let store = &*shared.store;
     let keys = shared.settings.repair.pass_keys();
-    if let Some(pass) = Pass::next_within(store, keys)? {
-        return live(shared, memory, &pass);
+    // Live passes go first, but not always. Under a steady stream of
+    // writes a source epoch is due whenever a live pass ends, and a build
+    // pass planned only when none is due was never planned: builds stopped
+    // for as long as the writes went on. So in a background engine, after
+    // `LIVE_STREAK` live passes in a row that left records to build, the
+    // next turn is a build pass's. A drain plans no build pass, and a
+    // manual engine runs its passes as it always has.
+    let build_turn = {
+        let state = shared.state();
+        state.live_streak >= LIVE_STREAK && state.closing.is_none()
+    };
+    if !build_turn && let Some(pass) = Pass::next_within(store, keys)? {
+        let committed = live(shared, memory, &pass)?;
+        let mut state = shared.state();
+        state.live_streak = match !shared.settings.manual && memory.may_build() {
+            true => state.live_streak + 1,
+            false => 0,
+        };
+        return Ok(committed);
     }
+    shared.state().live_streak = 0;
     // An engine that opened on records left mid-build has a memory that
     // knows none until it reads them.
     memory.refresh(store)?;
-    if !memory.may_build() {
-        return Ok(None);
+    if memory.may_build() {
+        return build(shared, memory, &Pass::build(store)?);
     }
-    build(shared, memory, &Pass::build(store)?)
+    match Pass::next_within(store, keys)? {
+        Some(pass) if build_turn => live(shared, memory, &pass),
+        _ => Ok(None),
+    }
 }
 
 /// Registers a pass's progress for `Status::evaluating`, unless a build pass

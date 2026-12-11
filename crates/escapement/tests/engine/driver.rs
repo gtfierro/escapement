@@ -1,7 +1,9 @@
 //! Epoch driver background execution, retries, fault backoff, and shutdown/drain.
 
 use crate::common::faulty::Faulty;
-use crate::common::fixture::{Raising, activate, built, executors, numbers_of, put, sums, write};
+use crate::common::fixture::{
+    Builder, Raising, activate, built, executors, numbers_of, put, sums, write,
+};
 use crate::common::{Backend, eventually, settings};
 use crate::support::MemoryStore;
 use crate::support::exec::MODULE;
@@ -534,6 +536,72 @@ fn live_passes_commit_between_the_source_epochs_of_pending_requests() {
     let between = kinds.trim_end_matches('p').matches('p').count();
     assert!(between >= 6, "{kinds}");
     assert_eq!(numbers_of(&last, "out"), [(0, 8.0)]);
+    engine.close(true).unwrap();
+}
+
+/// An executor that takes `delay` over each run.
+struct Slow {
+    inner: Arc<dyn Executor>,
+    delay: Duration,
+}
+
+impl Executor for Slow {
+    fn evaluate(&self, run: &Run<'_>) -> escapement::exec::Result<Attempt> {
+        thread::sleep(self.delay);
+        self.inner.evaluate(run)
+    }
+}
+
+/// A steady stream of writes does not starve a build. Each write lands in
+/// a new window of the built `t/a`, so its live pass runs a window, which
+/// takes 5 ms; writes come every millisecond, so a source epoch is always
+/// due when a live pass ends. `t/b`, added while they come, builds two
+/// hundred readings of another stream in build passes of a few windows,
+/// and finishes while the writes go on: a build pass is planned between
+/// two live passes, and its runs go to the executor between them.
+#[test]
+fn a_steady_stream_of_writes_does_not_starve_a_build() {
+    let slow = Slow {
+        inner: executors(&Raising::default()).epochs,
+        delay: Duration::from_millis(5),
+    };
+    let mut s = settings(false);
+    s.repair.pass_rows = 64;
+    let engine = Engine::open(
+        Backend::memory().store(),
+        Executors::shared(Arc::new(slow)),
+        s,
+    )
+    .unwrap();
+    built(&engine, activate(&engine, "plan", sums()));
+    let history: Vec<Row> = (0..200).map(|t| put("other", t, 1.0)).collect();
+    write(&engine, "history", history);
+    let stop = AtomicBool::new(false);
+    let (built_at, writes) = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut k = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                let row = put("src", 1_000 + k * 10, 1.0);
+                write(&engine, &format!("w{k}"), vec![row]);
+                k += 1;
+                thread::sleep(Duration::from_millis(1));
+            }
+            k
+        });
+        let plan = Builder(sums())
+            .instance("t", "b", &[("p", "b")], &[("x", "other")])
+            .build();
+        let receipt = activate(&engine, "two", plan);
+        let built_at = engine.snapshot_built(receipt, Duration::from_secs(30));
+        let during = writer.is_finished();
+        stop.store(true, Ordering::Relaxed);
+        let writes = writer.join().unwrap();
+        assert!(!during);
+        (built_at.unwrap(), writes)
+    });
+    let expected: Vec<(i64, f64)> = (0..20).map(|k| (k * 10, 10.0)).collect();
+    assert_eq!(numbers_of(&built_at, "b"), expected);
+    assert!(writes > 100, "{writes}");
     engine.close(true).unwrap();
 }
 

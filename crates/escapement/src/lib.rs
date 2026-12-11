@@ -420,6 +420,10 @@ pub(crate) struct State {
     /// Evaluator commits waiting for the turn. The driver does not take
     /// the turn while one waits.
     pub committing: usize,
+    /// Live passes in a row that left records to build. At
+    /// `evaluator::LIVE_STREAK` the next pass is a build pass, even with a
+    /// source epoch due (`evaluator::run_pass`).
+    pub live_streak: usize,
 }
 
 /// The turn to publish an epoch, held until dropped

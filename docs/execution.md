@@ -344,6 +344,14 @@ before its derived values publish, never for a build. Build and live passes
 run on separate Rayon pools, so a paused build's waiting turns never hold a
 thread the live pass needs.
 
+Live work does not starve builds either. After eight live passes in a row
+that leave records to build, the next turn is a build pass's, even if another
+source epoch is already due; and the runs a paused build has waiting go to the
+workers when a live pass ends, even if the next live pass pauses it again at
+once. Under a steady stream of writes a build therefore moves at least one run
+per live pass, and a write that comes due just then waits for the build's
+planning.
+
 The build then commits on top of the live passes, with **optimistic
 concurrency**. It read sources at its own `G0` and derived streams at the
 epoch it started from. Before it commits, it **reconciles**, dropping the turn
