@@ -1,7 +1,7 @@
 //! Epoch driver background execution, retries, fault backoff, and shutdown/drain.
 
 use crate::common::faulty::Faulty;
-use crate::common::fixture::{Raising, activate, executors, numbers_of, put, sums, write};
+use crate::common::fixture::{Raising, activate, built, executors, numbers_of, put, sums, write};
 use crate::common::{Backend, eventually, settings};
 use crate::support::MemoryStore;
 use crate::support::exec::MODULE;
@@ -44,7 +44,8 @@ fn background_replays_pending_requests_and_drains_bounded_epochs() {
     backend.reopen();
 
     let engine = open(&backend, false);
-    let pinned = engine.snapshot_after(initial, WAIT).unwrap();
+    // `t/a` builds after the pass over the activation.
+    let pinned = built(&engine, initial);
     let applying = engine.epochs_of(&[initial]).unwrap()[0].unwrap();
     assert!(pinned.evaluated().unwrap() >= applying);
     assert_eq!(numbers_of(&pinned, "out"), vec![(0, 20.0)]);
@@ -112,19 +113,20 @@ fn timing_reports_are_bounded_monotonic_and_independent_of_counters() {
     engine.step().unwrap();
     engine.close(true).unwrap();
 
-    // Each write's source epoch, then the pass over it.
+    // After the activation, its pass and the build pass: each write's
+    // source epoch, then the pass over it.
     let engine = backend.engine(crate::common::settings(true));
-    let records = engine.epochs(2, 4).unwrap();
+    let records = engine.epochs(3, 4).unwrap();
     assert_eq!(
         records
             .iter()
             .map(|r| (r.epoch, r.requests, r.evaluated))
             .collect::<Vec<_>>(),
         [
-            (3, Some((2, 2)), 1),
-            (4, None, 3),
-            (5, Some((3, 3)), 3),
-            (6, None, 5)
+            (4, Some((2, 2)), 1),
+            (5, None, 4),
+            (6, Some((3, 3)), 4),
+            (7, None, 6)
         ]
     );
     let notes: Vec<_> = records.iter().map(|r| r.note.as_ref().unwrap()).collect();
@@ -140,7 +142,7 @@ fn timing_reports_are_bounded_monotonic_and_independent_of_counters() {
         assert_eq!(report["input_rows"].as_u64(), Some(2));
     }
     assert_eq!(engine.epochs(0, 1).unwrap()[0].epoch, 1);
-    assert_eq!(engine.epochs(2, 4).unwrap(), records);
+    assert_eq!(engine.epochs(3, 4).unwrap(), records);
     assert_eq!(engine.status().applied, 3);
     assert_eq!(engine.status().pending(), 0);
 }
@@ -161,7 +163,7 @@ fn failed_drain_joins_worker_and_keeps_pending_work_for_restart() {
     backend.reopen();
 
     let engine = Engine::open(backend.store(), executors(&raising), settings(false)).unwrap();
-    let snapshot = engine.snapshot_after(receipt, WAIT).unwrap();
+    let snapshot = built(&engine, receipt);
     assert_eq!(numbers_of(&snapshot, "out"), vec![(0, 20.0)]);
     engine.close(true).unwrap();
 }
@@ -188,7 +190,7 @@ fn retry_reaches_a_repair_accepted_beyond_one_epoch() {
     let last = write(&engine, "last", vec![put("src", 2, 40.0)]);
     assert_eq!(engine.status().pending(), 8);
     faulty.heal();
-    let snapshot = engine.snapshot_after(last, WAIT).unwrap();
+    let snapshot = built(&engine, last);
     assert_eq!(numbers_of(&snapshot, "out"), vec![(0, 60.0)]);
     assert_eq!(
         engine.epochs_of(&[first, repair, last]).unwrap(),
@@ -327,9 +329,11 @@ fn an_executor_fault_holds_the_cursor_and_not_the_writes() {
         settings(false),
     )
     .unwrap();
-    engine
+    // Built before the write: with no readings, it evaluates nothing.
+    let plan = engine
         .activate(req_id("plan"), single_bucket_plan(), Vec::new())
         .unwrap();
+    built(&engine, plan);
     let w = engine
         .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
         .unwrap();
@@ -416,6 +420,58 @@ fn held(backend: &Backend) -> (Gate, Engine) {
     (gate, engine)
 }
 
+/// An engine whose build pass is held in its first run: two hundred
+/// readings of `src`, ten to a window of `sums`, one window a run.
+fn building(backend: &Backend) -> (Gate, Engine) {
+    let (gate, executors) = Gate::new();
+    let mut s = settings(false);
+    s.repair.pass_rows = 64;
+    let engine = Engine::open(backend.store(), executors, s).unwrap();
+    let history: Vec<Row> = (0..200).map(|t| put("src", t, 1.0)).collect();
+    write(&engine, "history", history);
+    activate(&engine, "plan", sums());
+    gate.entered();
+    (gate, engine)
+}
+
+/// A write does not wait for the build pass in progress: its live pass
+/// runs and commits while the build is held in a run, and the build
+/// commits after it.
+#[test]
+fn a_write_does_not_wait_for_the_build_pass() {
+    let backend = Backend::memory();
+    let (gate, engine) = building(&backend);
+    let late = write(&engine, "late", vec![put("src", 500, 5.0)]);
+    let at = engine.snapshot_after(late, WAIT).unwrap();
+    // `G` covers the write, and the build has committed nothing.
+    assert!(at.evaluated().unwrap() >= engine.epochs_of(&[late]).unwrap()[0].unwrap());
+    assert!(engine.status().backfilling.is_some());
+    assert!(numbers_of(&at, "out").is_empty());
+    gate.open();
+    let snapshot = built(&engine, late);
+    let mut expected: Vec<(i64, f64)> = (0..20).map(|k| (k * 10, 10.0)).collect();
+    expected.push((500, 5.0));
+    assert_eq!(numbers_of(&snapshot, "out"), expected);
+    engine.close(true).unwrap();
+}
+
+/// A build pass that read what a live pass then changed commits nothing
+/// of it: a correction to a reading the held run had read is in the
+/// output once the build is done, as the oracle has it.
+#[test]
+fn a_build_drops_what_a_live_pass_changed_under_it() {
+    let backend = Backend::memory();
+    let (gate, engine) = building(&backend);
+    let correction = write(&engine, "correction", vec![put("src", 5, 2.0)]);
+    engine.snapshot_after(correction, WAIT).unwrap();
+    gate.open();
+    let snapshot = built(&engine, correction);
+    let mut expected: Vec<(i64, f64)> = (0..20).map(|k| (k * 10, 10.0)).collect();
+    expected[0].1 = 11.0;
+    assert_eq!(numbers_of(&snapshot, "out"), expected);
+    engine.close(true).unwrap();
+}
+
 #[test]
 fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
     let backend = Backend::memory();
@@ -429,30 +485,38 @@ fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
         ),
         Err(Error::Closed)
     ));
-    // The writes published; the pass over the first is held.
-    assert_eq!(engine.status().evaluated, 1);
+    // The writes published, and their live passes committed: the pass
+    // held is a build pass, which a write does not wait for.
+    assert!(eventually(10, || {
+        let s = engine.status();
+        s.evaluated + 1 == s.published
+    }));
     assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
     gate.open();
     assert!(engine.shutdown(true, None).unwrap());
     let status = engine.status();
     assert_eq!((status.pending(), status.applied), (0, 3));
-    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 42.0)]);
+    // The build held committed the sum, or was dropped for the second
+    // write's and left to the next open: a drain does not wait for builds.
+    let out = numbers_of(&engine.snapshot(), "out");
+    assert!(out.is_empty() || out == [(0, 42.0)], "{out:?}");
     assert!(engine.shutdown(true, Some(Duration::ZERO)).unwrap());
 }
 
 /// A close without drain gives up a drain, and the pass being built: it
 /// commits nothing, and the next pass from the same cursor computes it.
+/// The pass held is a build pass; the writes' live passes committed.
 #[test]
 fn a_close_without_drain_gives_up_a_drain_and_the_pass_being_built() {
     let backend = Backend::memory();
     let (gate, engine) = held(&backend);
-    let before = engine.status().evaluated;
     assert!(!engine.shutdown(true, SHORT).unwrap());
     assert!(!engine.shutdown(false, SHORT).unwrap());
     gate.open();
     assert!(engine.shutdown(false, None).unwrap());
     let status = engine.status();
-    assert_eq!(status.evaluated, before);
+    // The last epoch is a live pass's, over the source epoch before it.
+    assert_eq!(status.evaluated + 1, status.published);
     assert_eq!(status.applied + status.pending(), 3);
     assert!(numbers_of(&engine.snapshot(), "out").is_empty());
 }
@@ -565,9 +629,10 @@ fn draining_tries_a_paused_pass_again() {
     let mut s = settings(false);
     s.fault_backoff = Duration::from_secs(3600);
     let engine = Engine::open(store.clone(), Executors::shared(Arc::new(broken)), s).unwrap();
-    engine
+    let plan = engine
         .activate(req_id("plan"), single_bucket_plan(), Vec::new())
         .unwrap();
+    built(&engine, plan);
     engine
         .write(req_id("w"), vec![], vec![row("src", 1, 2.0)])
         .unwrap();

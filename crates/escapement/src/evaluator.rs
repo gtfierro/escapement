@@ -1,26 +1,44 @@
 //! The evaluator: brings the derived streams up to the source epochs the
-//! driver publishes, one live pass at a time, and commits each pass as an
-//! epoch of its own that moves the cursor `G`.
+//! driver publishes in live passes, and builds what records hold back in
+//! build passes. Each pass commits as an epoch of its own; a live pass
+//! moves the cursor `G`, a build pass moves frontiers.
 //!
 //! ```text
 //!   driver     source epoch e ─► state.last_source = e ─► notify
-//!   evaluator  wakes: last_source > G
-//!              Pass::next: G, H (latest source epoch), P (published)
-//!              repair::live_on            (no lock: the driver goes on)
-//!              stepping lock: repair::commit ─► epoch C, G = H
-//!              state: published, evaluated ─► retain ─► notify
+//!   evaluator  wakes: last_source > G, or state.builds
+//!              live first: Pass::next: G, H (latest source epoch), P
+//!                          repair::live_on   (no lock: the driver goes on)
+//!              otherwise:  Pass::build: G, P; repair::Build::plan, then
+//!                          Build::run on a thread of its own, while
+//!                          the evaluator runs and commits a live pass
+//!                          for each source epoch, the build paused
+//!              stepping lock: repair::commit ─► epoch C (G = H if live;
+//!                          a build first reconciled with the live passes)
+//!              state: published, evaluated, builds ─► retain ─► notify
 //! ```
 //!
-//! The pass runs without the driver's `stepping` lock, so writes keep
+//! A write does not wait for the build pass in progress (section 5 of
+//! `docs/evaluator-design.md` had it wait). While a build pass runs, the
+//! evaluator's thread waits for it to end or for a source epoch. For a
+//! source epoch it pauses the build (`Progress::pause`: no further run of
+//! the build goes to the executor, each run at most
+//! `Settings::build_run_rows`), runs and commits the live pass, and lets
+//! the build go on. The build then commits on top of the live passes:
+//! `repair::reconcile` drops the turns of instances whose record, output
+//! or read inputs a live pass changed, and the next build pass makes those
+//! slices again. A manual engine runs passes one after another.
+//!
+//! A pass runs without the driver's `stepping` lock, so writes keep
 //! publishing while it evaluates; only the commit takes the lock, so that
 //! one epoch publishes at a time. Nothing of a pass is visible before its
-//! commit: a crash, or a close without drain, loses at most the pass in
-//! progress, and the next pass from the same cursor computes it again.
+//! commit: a crash, or a close without drain, loses at most the passes in
+//! progress, and the next pass from the same cursor computes them again.
 //!
 //! A fault commits nothing. It is reported in `Status::evaluator_fault`,
 //! and the evaluator tries again after a pause that doubles up to
-//! `fault_backoff`. A drain waits for the driver to stop, then runs passes
-//! until `G` reaches the last source epoch; a fault ends it.
+//! `fault_backoff`. A drain waits for the driver to stop, then runs live
+//! passes until `G` reaches the last source epoch, and no new build pass;
+//! a fault ends it.
 
 use crate::repair::{self, Pass};
 use crate::series::Epoch;
@@ -32,6 +50,11 @@ use std::time::{Duration, Instant};
 /// Whether a source epoch after the cursor waits for a pass.
 pub(crate) fn due(state: &State) -> bool {
     state.last_source > state.status.evaluated
+}
+
+/// Whether a live pass or a build pass waits.
+pub(crate) fn waiting(state: &State) -> bool {
+    due(state) || state.builds
 }
 
 /// Clears `state.active_build` however a pass ends.
@@ -54,7 +77,7 @@ pub(crate) fn run(shared: &Shared) {
             Some(false) => true,
             // A drain: catch up, then stop once the driver has.
             Some(true) => due(s) || !s.driving,
-            None => waiting.is_none() && due(s),
+            None => waiting.is_none() && self::waiting(s),
         });
         match state.closing {
             Some(false) => return,
@@ -80,27 +103,36 @@ pub(crate) fn run(shared: &Shared) {
     }
 }
 
-/// Runs and commits one live pass: the epoch it published, or `None` when
-/// no source epoch follows the cursor, or a close without drain came
-/// while it ran. A fault is recorded in the state, and returned.
+/// Runs and commits one pass: a live pass when a source epoch follows the
+/// cursor, and otherwise a build pass when a record may build. The epoch
+/// it published, or `None` when it had nothing to do, or a close without
+/// drain came while it ran. A fault is recorded in the state, and
+/// returned.
 pub(crate) fn pass(shared: &Shared) -> Result<Option<Epoch>> {
     // One pass at a time; the records, plans and comparisons are kept
-    // from one to the next.
+    // from one to the next. A build pass's live passes run under the same
+    // lock, on this thread.
     let mut memory = shared.memory.lock().unwrap_or_else(|e| e.into_inner());
     let result = run_pass(shared, &mut memory);
+    report(shared, &memory, &result);
+    result.map(|r| r.map(|(epoch, ..)| epoch))
+}
+
+/// Puts what a pass did into the state, and wakes its waiters.
+fn report(shared: &Shared, memory: &repair::Memory, result: &Result<Option<Committed>>) {
     let mut state = shared.state();
-    match &result {
+    match result {
         Ok(Some((epoch, evaluated))) => {
-            state.status.published = *epoch;
+            state.status.published = state.status.published.max(*epoch);
             state.status.evaluated = *evaluated;
             state.status.evaluator_fault = None;
         }
         Ok(None) => state.status.evaluator_fault = None,
         Err(e) => state.status.evaluator_fault = Some(e.to_string()),
     }
+    state.builds = memory.may_build();
     drop(state);
     shared.changed.notify_all();
-    result.map(|r| r.map(|(epoch, ..)| epoch))
 }
 
 /// What a pass's commit leaves for the status: the epoch, and the cursor.
@@ -108,31 +140,144 @@ type Committed = (Epoch, Epoch);
 
 fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Committed>> {
     let store = &*shared.store;
-    let Some(pass) = Pass::next(store)? else {
+    if let Some(pass) = Pass::next(store)? {
+        return live(shared, memory, &pass);
+    }
+    // An engine that opened on records left mid-build has a memory that
+    // knows none until it reads them.
+    memory.refresh(store)?;
+    if !memory.may_build() {
         return Ok(None);
-    };
+    }
+    build(shared, memory, &Pass::build(store)?)
+}
+
+/// Registers a pass's progress for `Status::building`, unless a build pass
+/// in progress has: a live pass run while a build is paused leaves the
+/// build's. Cleared when the returned guard drops.
+fn register<'a>(
+    shared: &'a Shared,
+    pass: &Pass,
+    progress: &Arc<repair::Progress>,
+    publishing: &Arc<AtomicBool>,
+) -> Option<ClearBuild<'a>> {
+    let mut state = shared.state();
+    if state.active_build.is_some() {
+        return None;
+    }
+    state.active_build = Some(ActiveBuild {
+        epoch: pass.derived + 1,
+        publishing: Arc::clone(publishing),
+        progress: Arc::clone(progress),
+    });
+    Some(ClearBuild(shared))
+}
+
+/// Runs and commits the live pass `pass`.
+fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Option<Committed>> {
     let progress = Arc::new(repair::Progress::default());
     let publishing = Arc::new(AtomicBool::new(false));
-    let _clear = ClearBuild(shared);
-    shared.state().active_build = Some(ActiveBuild {
-        epoch: pass.derived + 1,
-        publishing: Arc::clone(&publishing),
-        progress: Arc::clone(&progress),
-    });
-    let mut evaluated = repair::live_on(
-        store,
+    let _clear = register(shared, pass, &progress, &publishing);
+    let evaluated = repair::live_on(
+        &*shared.store,
         &*shared.executors.epochs,
         &shared.settings.repair,
-        &pass,
+        pass,
         memory,
         &repair::Clock::default(),
         Some(&progress),
     )?;
+    commit(shared, memory, evaluated, &publishing, None)
+}
+
+/// Plans, runs and commits the build pass `pass`. In a background engine
+/// the build runs on a thread of its own, and this thread runs a live pass
+/// for each source epoch published meanwhile, with the build paused.
+fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Option<Committed>> {
+    let store = &*shared.store;
+    let (executor, settings) = (&*shared.executors.epochs, &shared.settings.repair);
+    let Some(build) = repair::Build::plan(store, executor, settings, pass, memory)? else {
+        return Ok(None);
+    };
+    let progress = Arc::new(repair::Progress::default());
+    let publishing = Arc::new(AtomicBool::new(false));
+    let _clear = register(shared, pass, &progress, &publishing);
+    let clock = repair::Clock::default();
+    if shared.settings.manual {
+        let evaluated = build.run(store, executor, settings, &clock, Some(&progress))?;
+        return commit(shared, memory, evaluated, &publishing, Some(&build));
+    }
+    let done = AtomicBool::new(false);
+    let mut fault = None;
+    let evaluated = std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            let evaluated = build.run(store, executor, settings, &clock, Some(&progress));
+            // Set under the state's lock, so that the wait below cannot
+            // miss it between its check and its sleep.
+            let state = shared.state();
+            done.store(true, Ordering::Release);
+            drop(state);
+            shared.changed.notify_all();
+            evaluated
+        });
+        loop {
+            let (state, _) = shared.wait_until(None, |s| {
+                done.load(Ordering::Acquire)
+                    || (fault.is_none() && s.closing != Some(false) && due(s))
+            });
+            drop(state);
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            // The build sends no run while the live pass runs: the
+            // executor has at most its runs in flight ahead of the live
+            // pass's.
+            progress.pause();
+            let result = match Pass::next(store) {
+                Ok(Some(next)) => live(shared, memory, &next),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+            progress.resume();
+            report(shared, memory, &result);
+            if let Err(e) = result {
+                // Tried again after the evaluator's pause, once the build
+                // has ended.
+                fault = Some(e);
+            }
+        }
+        running
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })?;
+    if let Some(e) = fault {
+        return Err(e);
+    }
+    commit(shared, memory, evaluated, &publishing, Some(&build))
+}
+
+/// Commits `evaluated`; for a build pass planned as `build`, first
+/// reconciled with the live passes that committed while it ran
+/// (`repair::reconcile`). `None` when a close without drain came, or
+/// nothing of a build is left.
+fn commit(
+    shared: &Shared,
+    memory: &mut repair::Memory,
+    mut evaluated: repair::Evaluated,
+    publishing: &AtomicBool,
+    build: Option<&repair::Build>,
+) -> Result<Option<Committed>> {
+    let store = &*shared.store;
     // The commit publishes between two of the driver's epochs, and the
     // prune after it runs before the next epoch begins, as the driver's
     // does.
     let _one = shared.stepping.lock().unwrap_or_else(|e| e.into_inner());
     if shared.state().closing == Some(false) {
+        return Ok(None);
+    }
+    if let Some(build) = build
+        && !repair::reconcile(store, &mut evaluated, build, memory.records())?
+    {
         return Ok(None);
     }
     publishing.store(true, Ordering::Release);
@@ -144,15 +289,21 @@ fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Commi
     }
     let epoch = repair::commit_noting(store, &mut evaluated, extra)?;
     memory.committed(&evaluated.records, epoch);
+    if evaluated.pass.build && evaluated.records.is_empty() {
+        // A build pass always moves its first root's record; one that moved
+        // none would find the same roots again.
+        memory.stuck();
+    }
+    let through = evaluated.pass.through;
     {
         // The cursor and the oldest `reflects` move together, so that a
         // prune between them never passes history a record still needs.
         let mut state = shared.state();
         state.status.published = epoch;
-        state.status.evaluated = pass.through;
+        state.status.evaluated = through;
         state.status.backfilling = crate::backfilling(memory.unfailed());
         state.oldest_reflects = memory.oldest_reflects();
     }
     shared.retain();
-    Ok(Some((epoch, pass.through)))
+    Ok(Some((epoch, through)))
 }

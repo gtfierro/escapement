@@ -85,7 +85,8 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
             state.status.published = *epoch;
             state.status.applied = *through;
             state.status.fault = None;
-            // The evaluator wakes for it.
+            // The evaluator wakes for it, and runs its live pass at once,
+            // pausing a build pass in progress.
             state.last_source = *epoch;
             if let Some(backfilling) = backfilling {
                 state.status.backfilling = backfilling.clone();

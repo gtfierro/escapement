@@ -82,6 +82,11 @@ fn the_pools_run_the_bytes_the_store_keeps() {
         engine
             .snapshot_after(last.unwrap(), Duration::from_secs(120))
             .unwrap();
+        // The activation's instances build in build passes after its own.
+        assert!(crate::common::eventually(120, || engine
+            .status()
+            .backfilling
+            .is_none()));
     };
     let check = |model: &Model, engine: &Engine, backend: &Backend| {
         let store = backend.store();
@@ -305,8 +310,9 @@ fn malformed_python_results_never_publish_source_or_frontier() {
         let engine = open_python(&Backend::memory(), |_| {});
         let receipt = write_rows(&engine, "receipt", vec![put("src", 1, 20.)]);
         deploy(&engine, plan, module);
-        // The source epoch, then the pass that fails.
-        assert_eq!(engine.step().unwrap(), Some(2));
+        // The source epoch, the pass that gives the instance a record, then
+        // the build pass that fails.
+        assert_eq!(engine.step().unwrap(), Some(3));
         assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(1)]);
         assert_eq!(failure(&engine).0, "invalid", "{i}: {returned}");
         assert_eq!(numbers_of(&engine.snapshot(), "src"), [(1, 20.)]);
@@ -331,15 +337,16 @@ fn worker_timeout_and_changed_artifact_block_epoch_without_losing_receipt() {
     deploy(&engine, plan.clone(), module);
     std::fs::write(path, SUM).unwrap();
     let receipt = write_rows(&engine, "after-deploy", vec![put("src", 2, 30.)]);
-    // Each step's source epoch, then the pass over it.
-    assert_eq!(engine.step().unwrap(), Some(2));
+    // Each step's source epoch, then the pass over it; the first's
+    // instance fails in the build pass after it.
+    assert_eq!(engine.step().unwrap(), Some(3));
     assert_eq!(failure(&engine).0, "timed_out");
-    assert_eq!(engine.step().unwrap(), Some(4));
+    assert_eq!(engine.step().unwrap(), Some(5));
     assert_eq!(
         write_rows(&engine, "after-deploy", vec![put("src", 2, 30.)]),
         receipt
     );
-    assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(3)]);
+    assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(4)]);
     assert!(numbers_of(&engine.snapshot(), "out").is_empty());
     assert_eq!(engine.snapshot().plan().unwrap(), plan);
 }

@@ -199,6 +199,7 @@ impl Store for Faulty {
         self.inner.prune(before)
     }
     fn maintenance(&self, epoch: Epoch) -> Result<Records> {
+        self.check("maintenance")?;
         self.inner.maintenance(epoch)
     }
     fn accepted(&self) -> Result<Sequence> {

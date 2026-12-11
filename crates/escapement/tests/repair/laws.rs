@@ -234,7 +234,10 @@ proptest! {
     /// Preview bounds what an activation alone does, and writes nothing:
     /// an instance it does not mark as reading a changing one evaluates at
     /// most the windows it counts, reads at most the rows, and with neither
-    /// windows nor output rows counted keeps its output.
+    /// windows nor output rows counted keeps its output. An instance held
+    /// behind a redefined input is the exception to the counts: its build
+    /// evaluates the windows whose inputs changed since the record's
+    /// `reflects`, which include what the last live pass already read.
     #[test]
     fn preview_bounds_what_an_activation_evaluates(plan in prepared_plans(), steps in steps(6)) {
         let store = MemoryStore::new();
@@ -264,10 +267,13 @@ proptest! {
                 if p.change == Class::Removed {
                     continue;
                 }
-                prop_assert!(report.evaluated.len() as u64 <= p.windows, "{} evaluated {:?}, preview {:?}", id, report.evaluated, p);
-                prop_assert!(report.input_rows <= p.input_rows, "{} read {}, preview {:?}", id, report.input_rows, p);
+                let held = matches!(p.change, Class::Unchanged | Class::Rebound) && built.records.contains_key(id);
+                if !held {
+                    prop_assert!(report.evaluated.len() as u64 <= p.windows, "{} evaluated {:?}, preview {:?}", id, report.evaluated, p);
+                    prop_assert!(report.input_rows <= p.input_rows, "{} read {}, preview {:?}", id, report.input_rows, p);
+                }
                 if p.windows == 0 && p.output_rows == 0 {
-                    prop_assert_eq!(output_of(&store, &next, id, n), output_of(&store, &next, id, n - 1), "{} changed", id);
+                    prop_assert_eq!(output_of(&store, &next, id, n), output_of(&store, &next, id, before), "{} changed", id);
                 }
             }
         }

@@ -29,6 +29,7 @@
 //! to the next, so nothing in a pass is done per record it does not visit.
 
 mod anchors;
+mod build;
 mod instance;
 mod pass;
 mod prefetch;
@@ -39,31 +40,83 @@ pub use pass::{Memory, Pass};
 pub use preview::{InstancePreview, Preview, preview};
 
 use crate::exec::Executor;
-use crate::geometry::Time;
-use crate::plan::{Class, Comparison, InstanceId, Json, Object, Plan, Rows as PlanRows};
+use crate::geometry::{Interval, Time, UNBOUNDED_END, UNBOUNDED_START};
+use crate::plan::{Active, Class, Comparison, InstanceId, Json, Object, Plan, Rows as PlanRows};
 use crate::series::view::View;
 use crate::series::{
-    Changes, EpochNote, NewStream, Publication, RecordChanges, RecordError, Store, StreamId,
-    StreamKind, plan_streams,
+    Changes, EpochNote, NewStream, Publication, RecordChanges, RecordError, Records, Store,
+    StreamId, StreamKind, plan_streams,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// A published epoch's number.
 pub type Number = crate::series::Epoch;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Atomic counters updated while a pass runs, so callers can observe
-/// progress without blocking the evaluator.
+/// progress without blocking the evaluator; and, for a build pass, the
+/// places its runs take with the executor and the pause a live pass asks
+/// of it.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
     instances_total: AtomicU64,
     instances_done: AtomicU64,
     windows_done: AtomicU64,
     output_rows: AtomicU64,
+    /// A build pass's runs with the executor, and whether a live pass has
+    /// paused it ([`Progress::enter`]).
+    places: Mutex<Places>,
+    freed: Condvar,
+}
+
+/// The places a build pass's runs hold with the executor.
+#[derive(Debug, Default)]
+struct Places {
+    taken: usize,
+    paused: bool,
+}
+
+/// A place a build pass's run holds with the executor
+/// ([`Progress::enter`]), given back when dropped.
+pub(crate) struct Entered<'a>(&'a Progress);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        let mut places = self.0.places.lock().unwrap_or_else(|e| e.into_inner());
+        places.taken -= 1;
+        self.0.freed.notify_all();
+    }
 }
 
 impl Progress {
+    /// Waits until the build pass is not paused and fewer than `most` of
+    /// its runs are with the executor, and takes a place, held until the
+    /// run is answered. A build pass's runs wait here rather than in the
+    /// executor's queue, so that a live pass that pauses the build finds
+    /// at most `most` runs ahead of its own.
+    pub(crate) fn enter(&self, most: usize) -> Entered<'_> {
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        while places.paused || places.taken >= most.max(1) {
+            places = self.freed.wait(places).unwrap_or_else(|e| e.into_inner());
+        }
+        places.taken += 1;
+        Entered(self)
+    }
+
+    /// Pauses the build pass: no run of it is sent until
+    /// [`Progress::resume`]. Its reads and comparisons go on.
+    pub(crate) fn pause(&self) {
+        self.places.lock().unwrap_or_else(|e| e.into_inner()).paused = true;
+    }
+
+    /// Ends [`Progress::pause`].
+    pub(crate) fn resume(&self) {
+        self.places.lock().unwrap_or_else(|e| e.into_inner()).paused = false;
+        self.freed.notify_all();
+    }
+
     pub(crate) fn set_instances_total(&self, total: u64) {
         self.instances_total.store(total, Ordering::Release);
     }
@@ -124,6 +177,37 @@ pub struct Settings {
     /// every instance by itself. Sharing changes how many queries a pass
     /// issues, never what it computes.
     pub read_span: u64,
+    /// The rows a pass may read, about (section 4 of the design). For now
+    /// it sizes two things: a build pass gives its roots' slices half of
+    /// it in input rows, and a live pass lets an instance that reads its
+    /// own output carry a change forward for half of it in input rows
+    /// before its frontier moves back ([`Settings::carry_rows`]). Step 3e
+    /// charges every pass's reads to it.
+    pub pass_rows: usize,
+    /// The width, in nanoseconds, of the buckets a build pass counts input
+    /// rows in to size a slice, at least an anchor step: one day.
+    pub build_bucket: i64,
+}
+
+/// The default [`Settings::build_bucket`]: one day.
+pub const BUILD_BUCKET: i64 = 86_400_000_000_000;
+
+impl Settings {
+    /// The input rows an own-ports carry in a live pass sends before it
+    /// stops: half of [`Settings::pass_rows`], at least one.
+    pub fn carry_rows(&self) -> u64 {
+        (self.pass_rows / 2).max(1) as u64
+    }
+
+    /// The most input rows a build pass sends in one run: a sixty-fourth
+    /// of [`Settings::pass_rows`] (7,812 by default), at least one, and at
+    /// most [`Settings::row_budget`]. A live pass pauses a build pass
+    /// between its runs, so this bounds what the executor has of the build
+    /// ahead of the live pass's runs: on Eichler, about 0.15 s of a
+    /// worker. A fixed stand-in for step 3e's budget.
+    pub fn build_run_rows(&self) -> usize {
+        (self.pass_rows / 64).clamp(1, self.row_budget.max(1))
+    }
 }
 
 /// The default [`Settings::read_span`]: 1,024 stream-hours. A live pass
@@ -133,14 +217,17 @@ pub struct Settings {
 pub const READ_SPAN: u64 = 1024 * 3_600_000_000_000;
 
 impl Default for Settings {
-    /// No limits, runs of up to 100,000 rows, a thread for each core, and
-    /// shared reads of up to [`READ_SPAN`].
+    /// No limits, runs of up to 100,000 rows, a thread for each core,
+    /// shared reads of up to [`READ_SPAN`], passes of 500,000 rows and
+    /// slices counted by the day.
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             row_budget: 100_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             read_span: READ_SPAN,
+            pass_rows: 500_000,
+            build_bucket: BUILD_BUCKET,
         }
     }
 }
@@ -210,12 +297,20 @@ pub enum Status {
     Evaluated,
     /// Not dirty: its output was already the read point's.
     Current,
-    /// An instance it reads has a record, so it waits.
+    /// An input's record caps it: its windows from its frontier on read
+    /// the input's stale side, and wait for the input's build. The windows
+    /// before get the live work.
     Held,
+    /// It has a record and no failure, and its frontier is short of its
+    /// cap: build passes bring its stale windows a slice at a time. A new
+    /// or redefined instance starts here, with nothing built.
+    Building,
     /// Evaluated, and failed. A failure that names its windows keeps the
-    /// windows before the run that failed, and the record's frontier is
-    /// that run's first anchor; any other failure keeps nothing, and the
-    /// frontier is its first dirty anchor.
+    /// windows before the first it names, re-evaluated alone, and the
+    /// record's frontier is that window's anchor (or the frontier it had,
+    /// if earlier); any other failure keeps nothing, and the frontier is
+    /// its first dirty anchor in a live pass, or stays where it was in a
+    /// build pass.
     Failed,
     /// Failed earlier, and not due for a retry: its record is kept, and
     /// only its windows before the frontier are brought to the read point.
@@ -279,10 +374,11 @@ pub struct Evaluated {
 }
 
 impl Evaluated {
-    /// The pass epoch's note: `"pass": "live"`, the cursor before it
-    /// (`after`), the read point (`through`), and what each instance whose
-    /// output or record changed did. The note's `pass` key is what tells a
-    /// pass epoch from a source epoch ([`Pass::next`]).
+    /// The pass epoch's note: `"pass": "live"` or `"build"`, the cursor
+    /// before it (`after`), the read point (`through`, the cursor itself
+    /// in a build pass), and what each instance whose output or record
+    /// changed did. The note's `pass` key is what tells a pass epoch from a
+    /// source epoch ([`Pass::next`]).
     pub fn note(&self) -> Json {
         let instances: Object = self
             .changed
@@ -299,7 +395,11 @@ impl Evaluated {
             })
             .collect();
         let mut o = Object::new();
-        o.insert(pass::PASS_KEY.into(), Json::from("live"));
+        let kind = match self.pass.build {
+            true => "build",
+            false => "live",
+        };
+        o.insert(pass::PASS_KEY.into(), Json::from(kind));
         o.insert("after".into(), Json::from(self.pass.after));
         o.insert("through".into(), Json::from(self.pass.through));
         o.insert("instances".into(), Json::Object(instances));
@@ -313,6 +413,7 @@ pub fn status_name(status: Status) -> &'static str {
         Status::Evaluated => "evaluated",
         Status::Current => "current",
         Status::Held => "held",
+        Status::Building => "building",
         Status::Failed => "failed",
         Status::Kept => "kept",
         Status::Removed => "removed",
@@ -564,20 +665,29 @@ pub(crate) fn live_on(
     // was removed and added again after `H`: such a record waits for the
     // next pass, since only instances of the plan at `H` take a turn.
     memory.sync(store, pass.derived)?;
+    // Digested here, in parallel, rather than on the first turn that asks
+    // (`Active::digests`).
+    plan.digests();
     // How the plan at `H` differs from the plan at each cut: kept in
     // `memory` until the next activation.
     let comparisons = memory.comparisons(store, cursor, &plan)?;
     let base_plan = memory.plan(store, cursor, &plan)?;
-    let records = memory.records();
     let known = store.streams()?;
     let ids: BTreeMap<String, StreamId> = known.iter().map(|s| (s.name.clone(), s.id)).collect();
     // Derived streams change only in passes; their changes after `G` reach
     // readers through the overlay of the pass that made them.
     let kinds: BTreeMap<StreamId, StreamKind> = known.iter().map(|s| (s.id, s.kind)).collect();
-    let changed: BTreeMap<StreamId, crate::geometry::IntervalSet> = store
+    let summary: BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)> = store
         .changed_since(cursor, through)?
         .into_iter()
         .filter(|(s, _)| kinds.get(s) == Some(&StreamKind::Source))
+        .collect();
+    // Build passes size slices from the extents of source streams, kept
+    // from one pass to the next and widened by every change.
+    memory.widen(&summary);
+    let records = memory.records();
+    let changed: BTreeMap<StreamId, crate::geometry::IntervalSet> = summary
+        .into_iter()
         .map(|(s, (_, times))| (s, times))
         .collect();
 
@@ -650,6 +760,7 @@ pub(crate) fn live_on(
         retry: &retry,
         ids: &ids,
         comparisons: &comparisons,
+        slices: None,
         clock,
         progress,
     };
@@ -661,6 +772,336 @@ pub(crate) fn live_on(
         records: board.records,
         changed: board.changed,
         report,
+    })
+}
+
+/// Runs the build pass `pass` ([`Pass::build`]) on `store`, with the
+/// records and what sizes slices kept in `memory`: `None` when no
+/// instance has a frontier short of its cap. Publishes nothing:
+/// [`commit`] does, and [`Memory::committed`] takes its record changes.
+///
+/// The pass reads sources at the cursor `G` and derived streams at the
+/// published epoch, chooses roots and sizes their slices
+/// (`build::Planner`), and visits them and their readers in dependency
+/// order (`schedule::run`): each root's turn evaluates its slice and moves
+/// its frontier to the slice's end, and each reader whose cap that moves
+/// follows it as far as it can in the same pass (section 5 of the design).
+pub fn build_with(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    pass: &Pass,
+    memory: &mut Memory,
+) -> Result<Option<Evaluated>> {
+    build_on(
+        store,
+        executor,
+        settings,
+        pass,
+        memory,
+        &Clock::default(),
+        None,
+    )
+}
+
+/// [`build_with`], updating `progress` as instances finish.
+pub(crate) fn build_on(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    pass: &Pass,
+    memory: &mut Memory,
+    clock: &Clock,
+    progress: Option<&Progress>,
+) -> Result<Option<Evaluated>> {
+    match Build::plan(store, executor, settings, pass, memory)? {
+        Some(build) => build
+            .run(store, executor, settings, clock, progress)
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A build pass planned, holding what it reads of the evaluator's
+/// [`Memory`]: the records and plans as they were when it was planned, and
+/// its roots' slices. It borrows nothing of the memory, so that the
+/// evaluator can run and commit live passes while it runs; [`reconcile`]
+/// then drops what those passes made stale before it commits.
+pub(crate) struct Build {
+    pass: Pass,
+    plan: Arc<Active>,
+    base_plan: Arc<Active>,
+    comparisons: BTreeMap<Number, Arc<Comparison>>,
+    records: Records,
+    known: Vec<crate::series::StreamInfo>,
+    slices: BTreeMap<InstanceId, instance::Slice>,
+}
+
+impl Build {
+    /// Syncs `memory` to the published epoch, finds the roots and sizes
+    /// their slices (`build::Planner`). `None` when no record can build,
+    /// and the memory is then marked stuck.
+    pub(crate) fn plan(
+        store: &dyn Store,
+        executor: &dyn Executor,
+        settings: &Settings,
+        pass: &Pass,
+        memory: &mut Memory,
+    ) -> Result<Option<Build>> {
+        let cursor = pass.after;
+        let plan = store.active(cursor)?;
+        memory.sync(store, pass.derived)?;
+        // Digested here, in parallel, rather than on the first turn that
+        // asks (`Active::digests`).
+        plan.digests();
+        let comparisons = memory.comparisons(store, cursor, &plan)?;
+        let base_plan = memory.plan(store, cursor, &plan)?;
+        let known = store.streams()?;
+        let ids: BTreeMap<String, StreamId> =
+            known.iter().map(|s| (s.name.clone(), s.id)).collect();
+        let kinds: BTreeMap<StreamId, StreamKind> = known.iter().map(|s| (s.id, s.kind)).collect();
+        let reads = pass::PassStore::new(store, pass, &known, BTreeMap::new());
+        let (records, sizes) = memory.sizing();
+        let roots = build::roots(records, &plan)?;
+        if roots.is_empty() {
+            memory.stuck();
+            return Ok(None);
+        }
+        let planner = build::Planner {
+            store: &reads,
+            epoch: cursor,
+            plan: &plan,
+            ids: &ids,
+            kinds: &kinds,
+            settings,
+            parallelism: executor.parallelism(),
+        };
+        let slices = planner.plan(&roots, sizes)?;
+        Ok(Some(Build {
+            pass: pass.clone(),
+            plan,
+            base_plan,
+            comparisons,
+            records: memory.records().clone(),
+            known,
+            slices,
+        }))
+    }
+
+    /// Visits the chosen roots and the readers their new frontiers let move,
+    /// in dependency order (`schedule::run`), each turn a slice.
+    pub(crate) fn run(
+        &self,
+        store: &dyn Store,
+        executor: &dyn Executor,
+        settings: &Settings,
+        clock: &Clock,
+        progress: Option<&Progress>,
+    ) -> Result<Evaluated> {
+        let cursor = self.pass.after;
+        let dag = self
+            .plan
+            .dag()
+            .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
+        let ids: BTreeMap<String, StreamId> =
+            self.known.iter().map(|s| (s.name.clone(), s.id)).collect();
+        let reads = pass::PassStore::new(store, &self.pass, &self.known, BTreeMap::new());
+        let candidates: BTreeSet<InstanceId> = self.slices.keys().cloned().collect();
+        let retry = BTreeSet::new();
+        let shared = instance::Shared {
+            store: &reads,
+            executor,
+            settings,
+            base: cursor,
+            cursor,
+            base_plan: &self.base_plan,
+            plan: &self.plan,
+            dag,
+            records: &self.records,
+            retry: &retry,
+            ids: &ids,
+            comparisons: &self.comparisons,
+            slices: Some(&self.slices),
+            clock,
+            progress,
+        };
+        let board = schedule::run(&shared, Changes::new(cursor), candidates)?;
+        Ok(Evaluated {
+            pass: self.pass.clone(),
+            changes: board.changes,
+            records: board.records,
+            changed: board.changed,
+            report: Report {
+                instances: board.report,
+            },
+        })
+    }
+}
+
+/// Makes `evaluated`, a build pass planned as `build`, committable after
+/// the live passes that committed while it ran: what they made stale is
+/// dropped, and the pass is moved onto the cursor they left. Returns
+/// whether anything is left to commit. `records` are the records now, as
+/// the evaluator's memory has them. The caller holds the driver's
+/// `stepping` lock, so that nothing publishes between this and the commit.
+///
+/// The build read sources at its cursor `G0` and derived streams at its
+/// published epoch `P0`; the live passes moved the cursor to `G1`. An
+/// instance's turn stands if nothing it read or wrote changed under it:
+///
+/// - its record is the one the build started from: a live pass that
+///   evaluated it, failed it, retried it or held it changed the record;
+/// - no stream it outputs changed after `P0`;
+/// - within what the windows from its old frontier to its new one read,
+///   no derived stream it reads changed after `P0`, and no source it reads
+///   changed after `G0` up to `G1`. The live passes evaluated those source
+///   epochs against the old frontier, so not on the side the build moves
+///   it over; source epochs after `G1` the next live pass evaluates
+///   against the new frontier, as after any build pass;
+/// - no input it reads that the build also visited was dropped.
+///
+/// Every other instance's changes and record change are dropped; its
+/// record stays as the live passes left it, and a later build pass makes
+/// the slice again. A plan activated after `P0` drops the whole pass.
+/// Builds are usually far behind the newest readings that writes touch, so
+/// little is dropped. `false` only when something was dropped and nothing
+/// is left; a build that moved nothing commits, so that the evaluator
+/// marks the memory stuck.
+pub(crate) fn reconcile(
+    store: &dyn Store,
+    evaluated: &mut Evaluated,
+    build: &Build,
+    records: &Records,
+) -> Result<bool> {
+    let published = store.published()?;
+    let cursor = store.evaluated()?;
+    let pass = &evaluated.pass;
+    if published == pass.derived && cursor == pass.after {
+        return Ok(true);
+    }
+    let now = store.active(published)?;
+    if !Arc::ptr_eq(&now, &build.plan) && *now != *build.plan {
+        return Ok(false);
+    }
+    let kinds: BTreeMap<StreamId, StreamKind> =
+        build.known.iter().map(|s| (s.id, s.kind)).collect();
+    let mut changed = store.changed_since(pass.derived, published)?;
+    changed.retain(|s, _| kinds.get(s) == Some(&StreamKind::Derived));
+    if cursor > pass.after {
+        let sources = store.changed_since(pass.after, cursor)?;
+        changed.extend(
+            sources
+                .into_iter()
+                .filter(|(s, _)| kinds.get(s) == Some(&StreamKind::Source)),
+        );
+    }
+    let ids: BTreeMap<&str, StreamId> = build
+        .known
+        .iter()
+        .map(|s| (s.name.as_str(), s.id))
+        .collect();
+    let touched: BTreeSet<InstanceId> = evaluated
+        .changed
+        .iter()
+        .chain(evaluated.records.keys())
+        .cloned()
+        .collect();
+    let mut dropped: BTreeSet<InstanceId> = BTreeSet::new();
+    for id in &touched {
+        let instance = &build.plan.instances[id];
+        let from = build.records.get(id).map_or(UNBOUNDED_END, |r| r.frontier);
+        let to = match evaluated.records.get(id) {
+            Some(Some(r)) => r.frontier,
+            Some(None) => UNBOUNDED_END,
+            None => from,
+        };
+        let stale = records.get(id) != build.records.get(id)
+            || instance
+                .outputs
+                .values()
+                .filter_map(|s| ids.get(s.as_str()))
+                .any(|s| changed.contains_key(s))
+            || read_since(&build.plan, id, (from, to.max(from)), &ids, &changed);
+        if stale {
+            dropped.insert(id.clone());
+        }
+    }
+    // A reader that took its turn after a dropped input read the input's
+    // dropped output: dropped too, and its readers after it.
+    loop {
+        let outputs: BTreeSet<&str> = dropped
+            .iter()
+            .flat_map(|id| build.plan.instances[id].outputs.values())
+            .map(String::as_str)
+            .collect();
+        let more: Vec<InstanceId> = touched
+            .iter()
+            .filter(|id| !dropped.contains(*id))
+            .filter(|id| {
+                build
+                    .plan
+                    .bindings_of(id)
+                    .any(|b| outputs.contains(b.stream.as_str()))
+            })
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        dropped.extend(more);
+    }
+    if !dropped.is_empty() {
+        let owned: BTreeSet<StreamId> = dropped
+            .iter()
+            .flat_map(|id| build.plan.instances[id].outputs.values())
+            .filter_map(|s| ids.get(s.as_str()).copied())
+            .collect();
+        let kept: BTreeSet<StreamId> = evaluated
+            .changes
+            .streams()
+            .difference(&owned)
+            .copied()
+            .collect();
+        evaluated.changes = evaluated.changes.restrict(&kept);
+        evaluated.records.retain(|id, _| !dropped.contains(id));
+        evaluated.changed.retain(|id| !dropped.contains(id));
+        for id in &dropped {
+            evaluated.report.instances.remove(id);
+        }
+    }
+    // The pass now stands on the cursor the live passes left.
+    evaluated.pass.after = cursor;
+    evaluated.pass.through = cursor;
+    Ok(dropped.is_empty() || !evaluated.records.is_empty() || !evaluated.changed.is_empty())
+}
+
+/// Whether a stream `id` reads changed, in `changed`, within what the
+/// windows from frontier `from` to frontier `to` read: the range its turn
+/// claims as built, whether it evaluated a window there or found that
+/// none could exist.
+fn read_since(
+    plan: &Active,
+    id: &InstanceId,
+    (from, to): (Time, Time),
+    ids: &BTreeMap<&str, StreamId>,
+    changed: &BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)>,
+) -> bool {
+    let template = &plan.templates[&id.template];
+    let window = &template.window;
+    plan.bindings_of(id).any(|b| {
+        let Some((_, set)) = ids.get(b.stream.as_str()).and_then(|s| changed.get(s)) else {
+            return false;
+        };
+        let role = template.roles[&b.role].role();
+        let start = match from > UNBOUNDED_START {
+            true => window.reads(&role, from).start,
+            false => UNBOUNDED_START,
+        };
+        let end = match to < UNBOUNDED_END {
+            true => window.reads(&role, to).end,
+            false => UNBOUNDED_END,
+        };
+        set.meets(&Interval::new(start, end).intersect(&b.span))
     })
 }
 

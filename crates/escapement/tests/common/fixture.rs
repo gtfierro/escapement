@@ -324,6 +324,23 @@ pub fn activate(engine: &Engine, id: &str, plan: Plan) -> Receipt {
         .unwrap()
 }
 
+/// For an engine with threads: waits for the pass that reflects
+/// `receipt`, then for the build passes after it, until no instance
+/// without a failure has a record. The snapshot then. An activation's
+/// new and redefined instances build in build passes after its own pass,
+/// which only gives them records.
+pub fn built(engine: &Engine, receipt: Receipt) -> Snapshot {
+    engine
+        .snapshot_after(receipt, std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        crate::common::eventually(10, || engine.status().backfilling.is_none()),
+        "{:?}",
+        engine.status()
+    );
+    engine.snapshot()
+}
+
 pub fn write(engine: &Engine, id: &str, rows: Vec<Row>) -> Receipt {
     engine
         .write(RequestId::new("probe", id), Vec::new(), rows)

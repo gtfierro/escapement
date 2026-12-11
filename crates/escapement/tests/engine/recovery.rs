@@ -222,9 +222,10 @@ fn unified_log_replays_source_commands_and_derived_versions_without_execution() 
     assert_eq!(engine.epochs(0, 10).unwrap(), epochs);
     engine.close(false).unwrap();
     let engine = open(&backend);
-    // Three source epochs, each with its pass, came before.
-    assert_eq!(engine.step().unwrap(), Some(8));
-    assert_eq!(engine.epochs_of(&[pending]).unwrap(), [Some(7)]);
+    // Three source epochs, each with its pass, and the build pass after
+    // the activation's, came before.
+    assert_eq!(engine.step().unwrap(), Some(9));
+    assert_eq!(engine.epochs_of(&[pending]).unwrap(), [Some(8)]);
     assert_eq!(
         series(&engine.snapshot(), "src"),
         [(4, Value::text("offline")), (5, Value::Number(precise))]
@@ -289,31 +290,31 @@ fn process_exit_before_and_after_commit_recovers_one_complete_epoch() {
             write(&engine, "correct", vec![put("src", 3, 20.0)]),
             receipt
         );
-        // The initial source epoch and its pass came first. The exit came
-        // in the correction's source epoch; its pass is the step's either
-        // way.
+        // The initial source epoch, its pass and the build pass came
+        // first. The exit came in the correction's source epoch; its pass
+        // is the step's either way.
         if phase == "before" {
-            assert_eq!(engine.snapshot().epoch(), 2);
+            assert_eq!(engine.snapshot().epoch(), 3);
             assert_eq!(versions(&engine.snapshot(), None, None), original);
             assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [None]);
         } else {
-            assert_eq!(engine.snapshot().epoch(), 3);
+            assert_eq!(engine.snapshot().epoch(), 4);
             assert_eq!(engine.snapshot().evaluated().unwrap(), 1);
             assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 50.0)]);
         }
-        assert_eq!(engine.step().unwrap(), Some(4));
+        assert_eq!(engine.step().unwrap(), Some(5));
         assert_eq!(engine.step().unwrap(), None);
-        assert_eq!(engine.snapshot().epoch(), 4);
+        assert_eq!(engine.snapshot().epoch(), 5);
         assert_eq!(numbers_of(&engine.snapshot(), "out"), vec![(0, 40.0)]);
         assert_eq!(engine.status().applied, receipt.sequence);
-        assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(3)]);
-        let history = engine.epochs(2, 10).unwrap();
+        assert_eq!(engine.epochs_of(&[receipt]).unwrap(), [Some(4)]);
+        let history = engine.epochs(3, 10).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(
             history[0].requests,
             Some((receipt.sequence, receipt.sequence))
         );
-        assert_eq!((history[1].requests, history[1].evaluated), (None, 3));
+        assert_eq!((history[1].requests, history[1].evaluated), (None, 4));
         assert!(history.iter().all(|h| h.note.is_some()));
     }
 }
@@ -452,8 +453,9 @@ fn history_pages_resume_from_any_epoch_after_restart() {
         }
     }
     let full = engine.epochs(0, 1000).unwrap();
-    // Forty source epochs, each with its pass.
-    assert_eq!(full.len(), 80);
+    // Forty source epochs, each with its pass, and a build pass after each
+    // activation's.
+    assert_eq!(full.len(), 82);
     assert_eq!(full.iter().filter(|r| r.activated).count(), 2);
     assert!(full.iter().all(|r| r.note.is_some()));
     for from in [0, 1, 19, 21, 25, 39, 40, 51, 79, 80] {

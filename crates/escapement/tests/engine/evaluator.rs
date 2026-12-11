@@ -5,7 +5,9 @@
 
 use super::epochs::gated;
 use crate::common::faulty::Faulty;
-use crate::common::fixture::{Builder, Raising, activate, executors, numbers_of, put, sums, write};
+use crate::common::fixture::{
+    Builder, Raising, activate, built, executors, numbers_of, put, sums, write,
+};
 use crate::common::{Backend, settings};
 use escapement::series::Epoch;
 use escapement::store::{DuckStore, Options};
@@ -73,16 +75,17 @@ fn a_write_epoch_reads_no_plan() {
     )
     .unwrap();
     activate(&engine, "plan", sums());
-    assert_eq!(engine.step().unwrap(), Some(2));
+    // The activation's pass gives `t/a` a record; a build pass builds it.
+    assert_eq!(engine.step().unwrap(), Some(3));
     faulty.recount();
     seen.lock().unwrap().clear();
     write(&engine, "w", vec![put("src", 1, 20.0)]);
-    assert_eq!(engine.step().unwrap(), Some(4));
+    assert_eq!(engine.step().unwrap(), Some(5));
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     // None before the source epoch published; the pass read the plan.
-    assert_eq!(seen[0], (3, 0));
-    assert!(seen[1].0 == 4 && seen[1].1 > 0, "{seen:?}");
+    assert_eq!(seen[0], (4, 0));
+    assert!(seen[1].0 == 5 && seen[1].1 > 0, "{seen:?}");
     assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 20.0)]);
 }
 
@@ -93,7 +96,8 @@ fn a_write_epoch_reads_no_plan() {
 fn snapshot_after_waits_for_the_cursor() {
     let (executors, entered, release) = gated(&["a"]);
     let engine = Engine::open(Backend::memory().store(), executors, settings(false)).unwrap();
-    activate(&engine, "plan", sums());
+    // Built before the write: with no readings, it evaluates nothing.
+    built(&engine, activate(&engine, "plan", sums()));
     let receipt = write(&engine, "w", vec![put("src", 1, 20.0)]);
     assert_eq!(entered.recv_timeout(WAIT).unwrap(), "a");
     let applied = engine.snapshot_applied(receipt, WAIT).unwrap();
@@ -123,7 +127,7 @@ fn an_activation_during_a_pass_drops_only_removed_instances() {
     let backend = Backend::memory();
     let store = backend.store();
     let engine = Engine::open(store.clone(), executors, settings(false)).unwrap();
-    activate(&engine, "plan", two());
+    built(&engine, activate(&engine, "plan", two()));
     let first = write(&engine, "w", vec![put("src", 1, 20.0)]);
     // The pass over the write waits in `t/a`; `t/b` may have run.
     assert_eq!(entered.recv_timeout(WAIT).unwrap(), "a");
@@ -211,6 +215,7 @@ fn crash_pass_worker() {
     let hook = store.clone();
     let faulty = Faulty::with_publisher(store, move |epoch, publication| {
         hook.publish_with(epoch, publication, &mut || {
+            // The live pass, which gives both instances records.
             if epoch == 2 {
                 std::process::exit(73);
             }
@@ -280,22 +285,25 @@ fn a_crash_between_read_and_commit_computes_the_same_pass() {
         (1, 0, 0)
     );
     assert!(numbers_of(&engine.snapshot(), "out").is_empty());
-    assert_eq!(engine.step().unwrap(), Some(2));
+    // The live pass again, and the build pass after it.
+    assert_eq!(engine.step().unwrap(), Some(3));
 
     let straight = open(&Backend::memory());
     history(&straight);
-    assert_eq!(straight.step().unwrap(), Some(2));
+    assert_eq!(straight.step().unwrap(), Some(3));
     for stream in ["out", "b"] {
         assert_eq!(
             numbers_of(&engine.snapshot(), stream),
             numbers_of(&straight.snapshot(), stream)
         );
     }
-    let report = |engine: &Engine| {
-        let mut record = engine.epochs(1, 1).unwrap().pop().unwrap();
+    let report = |engine: &Engine, after: Epoch| {
+        let mut record = engine.epochs(after, 1).unwrap().pop().unwrap();
         record.note.as_mut().unwrap().committed = 0;
         record
     };
-    assert_eq!(report(&engine), report(&straight));
-    assert_eq!(report(&engine).evaluated, 1);
+    for after in [1, 2] {
+        assert_eq!(report(&engine, after), report(&straight, after));
+        assert_eq!(report(&engine, after).evaluated, 1);
+    }
 }

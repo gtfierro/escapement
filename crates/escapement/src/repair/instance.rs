@@ -8,12 +8,25 @@
 //! replaces the stored output in the pass's overlay.
 //!
 //! A record splits the output at its frontier (`series::maintenance`).
-//! Windows before it are current at `G` and get the live work since `G`;
-//! a failed instance that is not due for a retry gets only that, and the
-//! windows from its frontier on wait. A failure moves the frontier back:
-//! to the first anchor of the run that failed when the function named its
-//! windows, keeping the windows before it, and otherwise to the first
-//! dirty anchor, keeping nothing.
+//! Windows before it are built, current at `G`; the rest are stale, and
+//! wait for build passes. A turn is one of two kinds:
+//!
+//! ```text
+//!   live pass    windows before min(frontier, cap): the live work since G
+//!                a new or redefined instance: a record, frontier START
+//!                an own-ports carry past the carry budget: frontier back
+//!   build pass   a slice [frontier, end): every window when the record's
+//!                definition is not current, else those whose inputs
+//!                changed since `reflects`; frontier = end
+//! ```
+//!
+//! The cap ([`cap`]) keeps a reader behind its inputs' frontiers: no
+//! window before it reads an input's stale side (section 1 of
+//! `docs/evaluator-design.md`, holds). A failure moves the frontier back,
+//! or in a slice keeps it: to the first anchor that failed when the
+//! function named its windows, keeping the windows before it, and
+//! otherwise to the first dirty anchor (a live turn) or the slice's start,
+//! keeping nothing (section 7).
 
 use crate::exec::{Context, Executor, FailureKind, InputRow, Outcome, OutputRow, Run, WindowRef};
 use crate::geometry::{
@@ -40,7 +53,7 @@ pub(crate) struct Shared<'a> {
     pub executor: &'a dyn Executor,
     pub settings: &'a Settings,
     /// The read point `H`: the epoch the pass reads at and its overlay is
-    /// on top of.
+    /// on top of. `G` itself in a build pass.
     pub base: Number,
     /// The cursor `G`: the cut of every instance with no record.
     pub cursor: Number,
@@ -57,10 +70,37 @@ pub(crate) struct Shared<'a> {
     /// How the plan at the read point differs from the plan at each cut,
     /// by the cut's epoch.
     pub comparisons: &'a BTreeMap<Number, std::sync::Arc<Comparison>>,
+    /// In a build pass, the slice of each root it chose; `None` in a live
+    /// pass.
+    pub slices: Option<&'a BTreeMap<InstanceId, Slice>>,
     /// Where the time goes.
     pub clock: &'a Clock,
     /// Optional live progress counters updated as instances finish.
     pub progress: Option<&'a Progress>,
+}
+
+/// A build pass's slice of one instance (section 5 of the design): the
+/// anchors in `[start, stop)` are evaluated, and once they are the
+/// frontier moves to `end`. `frontier <= start <= stop <= end`.
+///
+/// The planner sets `start` past the frontier, and `stop` short of `end`,
+/// only where no window can exist: before the readers of the first input
+/// reading, after the readers of the last. There a record whose definition
+/// is not current has its stored output retracted instead, which needs no
+/// input read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slice {
+    pub start: Time,
+    pub stop: Time,
+    pub end: Time,
+}
+
+/// An instance's cap now, after its inputs' turns in the pass, and as the
+/// records stood before the pass (`was`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Caps {
+    pub now: Time,
+    pub was: Time,
 }
 
 /// What one instance's turn produced.
@@ -87,6 +127,46 @@ impl Visited {
     }
 }
 
+/// The cap of `id` (section 1 of the design, holds): the first of its
+/// anchors whose window reads an input's stale side, where `frontier`
+/// gives the frontier of each instance with a record. `UNBOUNDED_END` when
+/// no input has a record, or none that a binding's span reaches.
+///
+/// An input's stale side is its output from its frontier on: the windows
+/// before it own nothing later than their anchors' bodies, which start
+/// before the frontier, so `[frontier, end of time)` holds every stale row.
+/// A role that reads back two days gets a cap two days behind.
+pub(crate) fn cap(
+    plan: &Active,
+    dag: &Dag,
+    id: &InstanceId,
+    frontier: impl Fn(&InstanceId) -> Option<Time>,
+) -> Time {
+    let mut cap = UNBOUNDED_END;
+    if dag.sources(id).is_empty() {
+        return cap;
+    }
+    let template = &plan.templates[&id.template];
+    for b in plan.bindings_of(id) {
+        let Some((input, _)) = dag.owner(&b.stream) else {
+            continue;
+        };
+        let Some(f) = frontier(input) else {
+            continue;
+        };
+        let stale = Interval::new(f, UNBOUNDED_END).intersect(&b.span);
+        if stale.is_empty() {
+            continue;
+        }
+        let role = template.roles[&b.role].role();
+        let readers = template.window.readers(&role, stale);
+        if !readers.is_empty() {
+            cap = cap.min(readers.start);
+        }
+    }
+    cap
+}
+
 impl<'a> Shared<'a> {
     fn id_of(&self, name: &str) -> Result<StreamId> {
         self.ids
@@ -101,6 +181,24 @@ impl<'a> Shared<'a> {
         self.plan
             .context(template)
             .expect("a validated plan builds a context")
+    }
+
+    /// The most input rows one run sends: the row budget, or in a build
+    /// pass the smaller [`Settings::build_run_rows`], so that a build pass
+    /// paused for a live pass has at most that much with the executor.
+    pub fn run_rows(&self) -> usize {
+        match self.slices {
+            Some(_) => self.settings.build_run_rows(),
+            None => self.settings.row_budget,
+        }
+    }
+
+    /// In a build pass, waits for a place with the executor for one run,
+    /// and while the pass is paused for a live pass (`Progress::enter`);
+    /// `None` in a live pass, whose runs go to the executor at once.
+    pub(crate) fn enter(&self) -> Option<crate::repair::Entered<'a>> {
+        let progress = self.progress.filter(|_| self.slices.is_some())?;
+        Some(progress.enter(self.executor.parallelism()))
     }
 
     /// The streams `id` owns: its outputs. A stream it output under an
@@ -128,7 +226,7 @@ impl<'a> Shared<'a> {
     /// were built under the plan at the cursor; if that is not the
     /// definition `old` names, one definition no longer describes the
     /// stale side, and the record names none (`""`), which claims nothing
-    /// and is evaluated whole when due.
+    /// and is evaluated whole when built.
     fn given_up(&self, id: &InstanceId, old: &Record, frontier: Time) -> String {
         let built = self.base_plan.digest(id).unwrap_or_default();
         match frontier < old.frontier && old.definition != built {
@@ -148,10 +246,10 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// `id`'s turn in the pass, as far as its reads: `held` when an instance
-/// it reads has a record, `changes` the pass so far on the streams it
-/// touches. Every read the turn makes goes to `store`, which must answer
-/// as the pass's store would.
+/// `id`'s turn in the pass, as far as its reads: `caps` its cap now and
+/// before the pass, `changes` the pass so far on the streams it touches.
+/// Every read the turn makes goes to `store`, which must answer as the
+/// pass's store would.
 ///
 /// The turn is over unless the instance has dirty windows to bring
 /// ([`Begun::Dirty`]), which the scheduler reads for together with the
@@ -160,90 +258,171 @@ pub(crate) fn begin<'a>(
     shared: &'a Shared<'a>,
     store: &'a dyn Store,
     id: &'a InstanceId,
-    held: bool,
+    caps: Caps,
+    changes: Changes,
+) -> Result<Begun<'a>> {
+    match shared.slices {
+        Some(slices) => slice(shared, store, id, caps, slices.get(id).copied(), changes),
+        None => live(shared, store, id, caps.now, changes),
+    }
+}
+
+/// A live turn (section 3): the live work since `G` before the frontier,
+/// which is the record's, or none, and at most `cap`.
+fn live<'a>(
+    shared: &'a Shared<'a>,
+    store: &'a dyn Store,
+    id: &'a InstanceId,
+    cap: Time,
     changes: Changes,
 ) -> Result<Begun<'a>> {
     let template = &shared.plan.templates[&id.template];
     let record = shared.records.get(id);
-    let (reflects, definition) = shared.cut(id);
-    let unchanged = |status| Visited::unchanged(record.cloned(), status);
-    if held {
-        // Nothing is built while an input is behind: the frontier goes
-        // back to the start, and a failure stays recorded.
+    let class = shared.comparisons[&shared.cursor].instances.get(id);
+    if matches!(class, Some(Class::New | Class::Redefined)) {
+        // Section 6: nothing is evaluated now. Every window is stale,
+        // under a definition that is not current, and the build passes
+        // bring them from the start. A record already building keeps its
+        // `reflects` and starts over; a failure is lifted.
         let record = match record {
             Some(r) => Record {
                 definition: shared.given_up(id, r, UNBOUNDED_START),
                 frontier: UNBOUNDED_START,
+                error: None,
                 ..r.clone()
             },
             None => Record {
-                definition: definition
-                    .unwrap_or_else(|| shared.base_plan.digest(id).unwrap_or_default().to_owned()),
-                reflects,
+                definition: shared.base_plan.digest(id).unwrap_or_default().to_owned(),
+                reflects: shared.cursor,
                 frontier: UNBOUNDED_START,
                 error: None,
             },
         };
-        return Ok(Begun::Done(Visited {
-            record: Some(record),
-            ..unchanged(Status::Held)
-        }));
+        let status = match cap < UNBOUNDED_END {
+            true => Status::Held,
+            false => Status::Building,
+        };
+        return Ok(Begun::Done(Visited::unchanged(Some(record), status)));
     }
-    // No shortcut for an instance with no record: its source changes are
-    // in the store at the read point, not in `changes`, and the dirty rule
-    // finds them in memory (`PassStore::changed`) without a query.
+    let (reflects, definition) = shared.cut(id);
     let mut work = Work::new(shared, id, template, changes, reflects, definition)?.reading(store);
+    work.cap = cap;
+    let frontier = record.map_or(UNBOUNDED_END, |r| r.frontier).min(cap);
+    work.limit = (frontier < UNBOUNDED_END).then_some(frontier);
     if let Some(Record {
         error: Some(RecordError::Failed { windows, .. }),
-        frontier,
         ..
     }) = record
-        && !work.due(windows, shared.cursor)?
     {
-        // Not due: the windows before the frontier are current at the
-        // cursor and get the live work since it; the rest wait. Not being
-        // due means the plan left the instance alone since the cursor, so
-        // the dirty rule from there is never the whole instance. An
-        // instance that reads its own output has nothing built (below).
-        let before: IntervalSet = Interval::new(UNBOUNDED_START, *frontier).into();
-        let dirty = match work.dirty(shared.cursor)? {
-            Some(d) => d.intersect(&before),
-            None => before,
-        };
-        if dirty.is_empty() || !work.own.is_empty() {
-            return Ok(Begun::Done(unchanged(Status::Kept)));
-        }
-        work.limit = Some(*frontier);
-        work.report.status = Status::Kept;
-        return Ok(Begun::Dirty(Dirty {
-            work,
-            whole: false,
-            dirty,
-        }));
+        // Not due: the failure stays, and so does the frontier unless the
+        // cap moves it back. Due: the failure is lifted, the frontier
+        // stays, and the next build pass continues from it (section 7).
+        work.kept = !work.due(windows, shared.cursor)?;
     }
-    // The stale side from the record's cut, whole unless the record names
-    // the current definition; the built side, before the frontier, from
-    // the cursor, under the plan then.
-    let mut dirty = match record {
-        Some(r) if Some(r.definition.as_str()) != shared.plan.digest(id) => None,
-        _ => work.dirty(work.reflects)?,
+    // The built side, before the frontier, from the cursor under the plan
+    // then. The plan left the instance's definition alone since the
+    // cursor (that case is above), so this is never every window.
+    let before: IntervalSet = Interval::new(UNBOUNDED_START, frontier).into();
+    let dirty = match work.dirty(shared.cursor)? {
+        Some(d) => d.intersect(&before),
+        None => before,
     };
-    if let Some(r) = record
-        && r.frontier > UNBOUNDED_START
-    {
-        let before: IntervalSet = Interval::new(UNBOUNDED_START, r.frontier).into();
-        let built = match work.dirty(shared.cursor)? {
-            Some(d) => d.intersect(&before),
-            None => before,
-        };
-        dirty = dirty.map(|d| d.union(&built));
-    }
-    let whole = dirty.is_none();
-    let dirty = dirty.unwrap_or_else(|| Interval::ALL.into());
     if dirty.is_empty() {
-        return Ok(Begun::Done(Visited::unchanged(None, Status::Current)));
+        return Ok(Begun::Done(work.untouched(frontier)));
     }
-    Ok(Begun::Dirty(Dirty { work, whole, dirty }))
+    if work.kept {
+        work.report.status = Status::Kept;
+    }
+    Ok(Begun::Dirty(Dirty { work, dirty }))
+}
+
+/// A build turn (section 5): `chosen` the slice the planner gave a root,
+/// or for one of their readers, the windows up to its new cap when its
+/// frontier was at its cap before the pass.
+fn slice<'a>(
+    shared: &'a Shared<'a>,
+    store: &'a dyn Store,
+    id: &'a InstanceId,
+    caps: Caps,
+    chosen: Option<Slice>,
+    changes: Changes,
+) -> Result<Begun<'a>> {
+    let Some(r) = shared.records.get(id) else {
+        // Built through: a reader no stale side reaches.
+        return Ok(Begun::Done(Visited::unchanged(None, Status::Current)));
+    };
+    if r.error.is_some() {
+        // A failure stops the frontier until a live pass finds it due.
+        return Ok(Begun::Done(Visited::unchanged(
+            Some(r.clone()),
+            Status::Kept,
+        )));
+    }
+    let f = r.frontier;
+    let slice = match chosen {
+        Some(s) => Slice {
+            start: s.start.min(caps.now),
+            stop: s.stop.min(caps.now),
+            end: s.end.min(caps.now),
+        },
+        // A reader held at its cap follows its inputs, as far as they
+        // moved; one behind its cap is a root of its own, which waits to
+        // be chosen, since moving it past an unbuilt part is impossible.
+        None if f >= caps.was => Slice {
+            start: f,
+            stop: caps.now,
+            end: caps.now,
+        },
+        None => Slice {
+            start: f,
+            stop: f,
+            end: f,
+        },
+    };
+    let template = &shared.plan.templates[&id.template];
+    let mut work = Work::new(
+        shared,
+        id,
+        template,
+        changes,
+        r.reflects,
+        Some(r.definition.clone()),
+    )?
+    .reading(store);
+    work.cap = caps.now;
+    if slice.end <= f {
+        return Ok(Begun::Done(work.untouched(f)));
+    }
+    work.slice = Some(slice);
+    work.limit = (slice.end < UNBOUNDED_END).then_some(slice.end);
+    // Every window of the slice when the definition is not current, or the
+    // instance reads its own output, whose first window must read the one
+    // before the frontier as it is now; otherwise those whose inputs
+    // changed since `reflects`, which is every stale window that can
+    // differ (section 1).
+    let current = Some(r.definition.as_str()) == shared.plan.digest(id);
+    let all = Interval::new(f, slice.end);
+    let evaluated: IntervalSet = Interval::new(slice.start, slice.stop).into();
+    let changed = match current {
+        true => work.dirty(r.reflects)?.map(|d| d.intersect(&all.into())),
+        false => None,
+    };
+    let dirty = match (changed, work.own.is_empty()) {
+        (Some(changed), true) => changed,
+        (Some(changed), false) => changed.union(&evaluated),
+        (None, _) => {
+            // Where no window can exist, the old definition's output is
+            // retracted without reading anything.
+            let mut gone = IntervalSet::from(Interval::new(f, slice.start));
+            gone.insert(Interval::new(slice.stop, slice.end));
+            work.gone = gone;
+            evaluated
+        }
+    };
+    if dirty.is_empty() && work.gone.is_empty() {
+        return Ok(Begun::Done(work.untouched(slice.end)));
+    }
+    Ok(Begun::Dirty(Dirty { work, dirty }))
 }
 
 /// How far an instance's turn got before its reads.
@@ -257,8 +436,6 @@ pub(crate) enum Begun<'a> {
 /// An instance with dirty windows, before it reads them.
 pub(crate) struct Dirty<'a> {
     work: Work<'a>,
-    /// Whether every window is dirty: its definition is not the cut's.
-    whole: bool,
     dirty: IntervalSet,
 }
 
@@ -268,13 +445,12 @@ impl<'a> Dirty<'a> {
         self.work.id
     }
 
-    /// Whether its reads can be made with others': it is not computed
-    /// whole, does not read its own output, and its dirty anchors are
-    /// bounded, so that what it reads is known before it reads it.
+    /// Whether its reads can be made with others': it does not read its
+    /// own output, and its dirty anchors are bounded, so that what it reads
+    /// is known before it reads it.
     fn shareable(&self) -> bool {
         let w = &self.work;
-        !self.whole
-            && w.own.is_empty()
+        w.own.is_empty()
             && self
                 .dirty
                 .hull()
@@ -329,7 +505,7 @@ impl<'a> Dirty<'a> {
         // `view::apply` reads at most `READ_INTERVALS` intervals of a
         // stream, filling the gaps between them; past that many, the hull
         // holds whatever it reads.
-        let mut bodies = anchors::bodies(&w.window, &self.dirty);
+        let mut bodies = anchors::bodies(&w.window, &self.dirty.union(&w.gone));
         if bodies.len() > view::READ_INTERVALS {
             bodies = bodies.hull().map(IntervalSet::from).unwrap_or_default();
         }
@@ -348,12 +524,8 @@ impl<'a> Dirty<'a> {
     /// its dirty windows fit in one run, as far as that run, for the
     /// scheduler to send in one message with others of its group.
     pub fn start(self) -> Result<Started<'a>> {
-        let Self {
-            mut work,
-            whole,
-            dirty,
-        } = self;
-        let prepared = match work.prepare(whole, &dirty)? {
+        let Self { mut work, dirty } = self;
+        let prepared = match work.prepare(&dirty)? {
             Ok(p) => p,
             Err(stop) => return Ok(Started::Done(work.finish(Err(stop), dirty)?)),
         };
@@ -384,7 +556,9 @@ impl<'a> Dirty<'a> {
             rows,
             mut pending,
         } = prepared;
+        let entered = work.shared.enter();
         let step = work.evaluate(windows, &input)?;
+        drop(entered);
         let mut raised = None;
         let run = (&exists[..], &rows, start, end);
         let stopped = match work.absorb(run, step, &mut raised, &mut pending)? {
@@ -571,9 +745,23 @@ pub(crate) struct Work<'a> {
     bound: Vec<Bound>,
     outputs: BTreeMap<String, StreamId>,
     own: Vec<Own>,
-    /// For a failed instance not due for a retry, its frontier: nothing at
-    /// or after it is evaluated, retracted or carried to.
+    /// The frontier the turn works below: in a live turn the record's, or
+    /// the cap; in a slice its end. Nothing at or after it is evaluated,
+    /// retracted or carried to.
     limit: Option<Time>,
+    /// The cap, after the inputs' turns.
+    cap: Time,
+    /// A failed record that is not due: its failure stays, and grows by
+    /// any new one.
+    kept: bool,
+    /// In a build pass, the slice.
+    slice: Option<Slice>,
+    /// Anchors of a slice where no window can exist, whose stored output
+    /// is retracted.
+    gone: IntervalSet,
+    /// Where an own-ports carry in a live turn stopped, past the carry
+    /// budget: the next window it would have evaluated.
+    rewind: Option<Time>,
     /// The first anchor of the run being evaluated.
     first: Time,
     changes: Changes,
@@ -657,6 +845,11 @@ impl<'a> Work<'a> {
             outputs,
             own,
             limit: None,
+            cap: UNBOUNDED_END,
+            kept: false,
+            slice: None,
+            gone: IntervalSet::new(),
+            rewind: None,
             first: UNBOUNDED_START,
             changes,
             reflects,
@@ -768,19 +961,33 @@ impl<'a> Work<'a> {
         )
     }
 
-    /// For a grid, the anchors whose windows may exist: the readers of each
-    /// driving binding's readings. `None` for instant anchors.
-    fn hull(&self) -> Result<Option<IntervalSet>> {
+    /// For a grid, the anchors in `scope` whose windows may exist: the
+    /// readers of each driving binding's readings, found from what the
+    /// anchors in `scope` read only, so that a slice from its frontier to
+    /// the end of time asks for no more than its part of the stream.
+    /// `None` for instant anchors.
+    fn hull(&self, scope: &IntervalSet) -> Result<Option<IntervalSet>> {
         if matches!(self.window.anchors(), Anchors::Instant) {
             return Ok(None);
         }
         let mut hull = IntervalSet::new();
+        let Some(h) = scope.hull() else {
+            return Ok(Some(hull));
+        };
         for b in self.bound.iter().filter(|b| b.geometry.driving) {
+            let from = match h.start > UNBOUNDED_START {
+                true => self.window.reads(&b.geometry, h.start).start,
+                false => UNBOUNDED_START,
+            };
+            let to = match h.end < UNBOUNDED_END {
+                true => self.window.reads(&b.geometry, h.end).end,
+                false => UNBOUNDED_END,
+            };
             let found = view::extent(
                 self.store(),
                 &building(&self.changes),
                 Some(&[b.id]),
-                b.span,
+                b.span.intersect(&Interval::new(from, to)),
             )?;
             for e in found {
                 let readings = interval(e.first as i128, e.last as i128 + 1);
@@ -816,7 +1023,7 @@ impl<'a> Work<'a> {
                     .is_none_or(|h| h.start > UNBOUNDED_START && h.end < UNBOUNDED_END);
                 let scope = match bounded {
                     true => scope.clone(),
-                    false => scope.intersect(&self.hull()?.expect("a grid")),
+                    false => scope.intersect(&self.hull(scope)?.expect("a grid")),
                 };
                 return Ok(anchors::grid(&self.window, &scope).expect("a grid"));
             }
@@ -1165,7 +1372,7 @@ impl<'a> Work<'a> {
     ) -> (usize, Vec<InputRow>) {
         let clock = self.shared.clock;
         clock.time(Part::Reads, || {
-            let budget = self.shared.settings.row_budget;
+            let budget = self.shared.run_rows();
             // `exists` is strictly increasing, so each span binding's `covers`
             // has non-decreasing `start` and `end`. That means `covers` can only
             // overlap the last interval in `covered[k]`, and its fresh tail is
@@ -1304,95 +1511,139 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// The record once the turn is over, with `frontier` where the turn
+    /// leaves the frontier and `error` its failure: none once the instance
+    /// is built through with no failure. A frontier that moves back gives
+    /// up the record's definition when the plan at the cursor is another
+    /// ([`Shared::given_up`]).
+    fn record(&self, frontier: Time, error: Option<RecordError>) -> Option<Record> {
+        if frontier == UNBOUNDED_END && error.is_none() {
+            return None;
+        }
+        Some(match self.shared.records.get(self.id) {
+            Some(r) => Record {
+                definition: self.shared.given_up(self.id, r, frontier),
+                reflects: r.reflects,
+                frontier,
+                error,
+            },
+            None => Record {
+                definition: self.cut_definition(),
+                reflects: self.reflects,
+                frontier,
+                error,
+            },
+        })
+    }
+
+    /// The failure a turn that does not fail leaves: a kept one's.
+    fn kept_error(&self) -> Option<RecordError> {
+        match self.kept {
+            true => self.shared.records.get(self.id)?.error.clone(),
+            false => None,
+        }
+    }
+
+    /// What a turn that did not fail and leaves `record` reports.
+    fn status(&self, record: Option<&Record>, evaluated: bool) -> Status {
+        match record {
+            _ if self.kept => Status::Kept,
+            None if evaluated => Status::Evaluated,
+            None => Status::Current,
+            Some(r) if self.cap < UNBOUNDED_END && r.frontier >= self.cap => Status::Held,
+            Some(_) => Status::Building,
+        }
+    }
+
+    /// The turn of an instance with nothing to evaluate, which leaves its
+    /// frontier at `frontier`.
+    fn untouched(self, frontier: Time) -> Visited {
+        let record = self.record(frontier, self.kept_error());
+        let status = self.status(record.as_ref(), false);
+        Visited::unchanged(record, status)
+    }
+
     /// The instance's turn, from how its work stopped, if it did.
     ///
+    /// Work that did not fail leaves the frontier at the end of a slice, or
+    /// in a live turn where it worked below: the record's frontier or the
+    /// cap, or where an own-ports carry stopped.
+    ///
     /// A failure sets the frontier (section 7 of the design). One the
-    /// function named windows for keeps what the pass did before the body
-    /// of the run's first anchor, which becomes the frontier: the windows
-    /// evaluated before that run, and what was retracted there. From the
+    /// function named windows for keeps what the turn did before the body
+    /// of the first anchor that failed, which becomes the frontier: the
+    /// windows evaluated before it, and what was retracted there. From the
     /// frontier on the stored output stays as it was. Any other failure
-    /// keeps nothing, and the frontier is the first dirty anchor. A failed
-    /// instance's live work below its frontier can only move the frontier
-    /// back, and adds its windows to those already failed.
+    /// keeps nothing: a live turn's frontier is then the first dirty
+    /// anchor, and a slice's stays where it was. A frontier only moves
+    /// back in a live turn, never past where it worked below, and a kept
+    /// failure adds its windows to those already failed.
     fn finish(mut self, stopped: Stopped<()>, dirty: IntervalSet) -> Result<Visited> {
-        let old = self.shared.records.get(self.id);
-        match stopped {
+        let owned = self.shared.owned(self.id)?;
+        self.report.evaluated.sort_unstable();
+        let below = self.limit.unwrap_or(UNBOUNDED_END);
+        let stop = match stopped {
             Ok(()) => {
-                let owned = self.shared.owned(self.id)?;
-                let changes = self.changes.restrict(&owned);
-                self.report.evaluated.sort_unstable();
-                // Live work below a frontier leaves the record as it was.
-                let record = self.limit.and(old.cloned());
-                Ok(Visited {
+                let (frontier, changes) = match (self.slice, self.rewind) {
+                    (Some(slice), _) => (slice.end, self.changes.restrict(&owned)),
+                    (None, Some(at)) => {
+                        let built = Interval::new(UNBOUNDED_START, self.window.body(at).start);
+                        (at.min(below), self.changes.restrict_within(&owned, built))
+                    }
+                    (None, None) => (below, self.changes.restrict(&owned)),
+                };
+                let record = self.record(frontier, self.kept_error());
+                self.report.status = self.status(record.as_ref(), true);
+                return Ok(Visited {
                     changes: Some(changes),
                     owned,
                     record,
                     report: self.report,
-                })
+                });
             }
-            Err(stop) => {
-                // An instance that reads its own output keeps nothing and
-                // has nothing built: its carry compares each window with
-                // the stored one before it, which a frontier would leave
-                // at two cursors. Building it in slices is step 3d's.
-                let own = !self.own.is_empty();
-                let named = stop.named && stop.at.is_some() && !own;
-                let frontier = match (named, stop.at) {
-                    _ if own => UNBOUNDED_START,
-                    (true, Some(at)) => at,
-                    _ => dirty.hull().map_or(UNBOUNDED_START, |h| h.start),
-                };
-                let error = stop.error(dirty);
-                let record = match (old, self.limit) {
-                    (Some(r), Some(limit)) => {
-                        let frontier = frontier.min(limit).min(r.frontier);
-                        Record {
-                            definition: self.shared.given_up(self.id, r, frontier),
-                            frontier,
-                            error: Some(union(r.error.as_ref(), error)),
-                            ..r.clone()
-                        }
-                    }
-                    (Some(r), None) => Record {
-                        definition: self.shared.given_up(self.id, r, frontier),
-                        frontier,
-                        error: Some(error),
-                        ..r.clone()
-                    },
-                    (None, _) => Record {
-                        definition: self.cut_definition(),
-                        reflects: self.reflects,
-                        frontier,
-                        error: Some(error),
-                    },
-                };
-                let mut report = self.report;
-                report.status = Status::Failed;
-                if !named {
-                    report.evaluated.clear();
-                    return Ok(Visited {
-                        record: Some(record),
-                        report,
-                        ..Visited::unchanged(None, Status::Failed)
-                    });
-                }
-                report.evaluated.sort_unstable();
-                let owned = self.shared.owned(self.id)?;
-                let built = Interval::new(UNBOUNDED_START, self.window.body(record.frontier).start);
-                Ok(Visited {
-                    changes: Some(self.changes.restrict_within(&owned, built)),
-                    owned,
-                    record: Some(record),
-                    report,
-                })
-            }
+            Err(stop) => stop,
+        };
+        let named = stop.named && stop.at.is_some();
+        let old = self.shared.records.get(self.id).map(|r| r.frontier);
+        let frontier = match (self.slice, stop.at) {
+            (Some(_), Some(at)) if named => at.max(old.unwrap_or(at)),
+            (Some(_), _) => old.unwrap_or(UNBOUNDED_START),
+            (None, Some(at)) if named => at,
+            (None, _) => dirty.hull().map_or(UNBOUNDED_START, |h| h.start),
         }
+        .min(below);
+        let error = match self.kept {
+            true => union(
+                self.shared.records[self.id].error.as_ref(),
+                stop.error(dirty),
+            ),
+            false => stop.error(dirty),
+        };
+        let record = self.record(frontier, Some(error));
+        let mut report = self.report;
+        report.status = Status::Failed;
+        if !named {
+            report.evaluated.clear();
+            return Ok(Visited {
+                record,
+                report,
+                ..Visited::unchanged(None, Status::Failed)
+            });
+        }
+        let built = Interval::new(UNBOUNDED_START, self.window.body(frontier).start);
+        report.evaluated.retain(|t| *t < frontier);
+        Ok(Visited {
+            changes: Some(self.changes.restrict_within(&owned, built)),
+            owned,
+            record,
+            report,
+        })
     }
 
     /// Everything before the runs: the windows that exist and the rows
     /// they read, the limits that can be checked before any call, and the
     /// retraction of what no longer exists.
-    fn prepare(&mut self, whole: bool, dirty: &IntervalSet) -> Result<Stopped<Prepared>> {
+    fn prepare(&mut self, dirty: &IntervalSet) -> Result<Stopped<Prepared>> {
         let own = !self.own.is_empty();
         // An instance that reads its own output sends every window from its
         // first dirty one, so that its runs carry changes forward; never at
@@ -1427,24 +1678,13 @@ impl<'a> Work<'a> {
             return Ok(Err(self.limit("input_rows", limits.input_rows)));
         }
 
-        // What no longer exists is retracted: everything, when computed
-        // whole.
-        if whole {
-            let ops: Vec<Op> = self
-                .output_streams()
-                .map(|stream| Op::Delete {
-                    stream,
-                    interval: Interval::ALL,
-                })
-                .collect();
-            self.apply(&ops)?;
-        } else {
-            let existing = anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
-            let gone = dirty.subtract(&existing);
-            self.retract(&gone)?;
-        }
+        // What no longer exists is retracted, and in a slice, what cannot
+        // exist.
+        let existing = anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
+        let gone = dirty.subtract(&existing).union(&self.gone);
+        self.retract(&gone)?;
         let mut pending = dirty.clone();
-        if own && !whole {
+        if own {
             pending = pending.union(&self.carry(UNBOUNDED_START)?);
         }
         if let Some(limit) = self.limit {
@@ -1479,10 +1719,25 @@ impl<'a> Work<'a> {
         mut raised: Option<Stop>,
     ) -> Result<Stopped<()>> {
         while let Some(start) = next(exists, pending, i) {
+            // In a build pass the run waits here for a place with the
+            // executor, and while the pass is paused for a live pass.
+            let entered = self.shared.enter();
+            // In a live turn, an own-ports carry stops once it has sent the
+            // carry budget, and the frontier moves back to the window it
+            // would have evaluated next (section 5, a change behind the
+            // frontier). A slice is bounded by its end instead.
+            if self.slice.is_none()
+                && !self.own.is_empty()
+                && self.report.input_rows >= self.shared.settings.carry_rows()
+            {
+                self.rewind = Some(exists[start]);
+                break;
+            }
             let (end, input) = self.take(exists, start, rows, usize::MAX);
             self.first = exists[start];
             let windows = self.windows(&exists[start..end], pending);
             let step = self.evaluate(windows, &input)?;
+            drop(entered);
             if let Some(stop) =
                 self.absorb((exists, rows, start, end), step, &mut raised, pending)?
             {
@@ -1519,10 +1774,17 @@ impl<'a> Work<'a> {
             (Ok(_), Some(_)) => return Ok(None),
             (Ok(done), None) => done,
             (Err(mut stop), raised) if stop.named => {
-                if raised.is_none() && !own {
+                if raised.is_none() {
                     stop.at = Some(self.before_failure(run, &stop, pending)?);
                 }
                 if own {
+                    // Its later windows read this one's output, so it
+                    // stops at the first that failed, and records that one
+                    // alone: which others a run names depends on how the
+                    // windows fell into runs.
+                    if let Some(first) = stop.windows.hull() {
+                        stop.windows = Interval::point(first.start).into();
+                    }
                     return Ok(Some(stop));
                 }
                 match raised {

@@ -96,6 +96,18 @@ def value(snapshot, stream):
     return table(snapshot.read([stream]))["number"][0].as_py()
 
 
+def built(engine, receipt, timeout=10):
+    """The snapshot once `receipt`'s pass has run and the build passes after
+    it have built every instance it added or redefined: an activation's
+    pass only gives them records with nothing built."""
+    engine.snapshot(after=receipt, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while engine.status()["backfilling"] is not None:
+        assert time.monotonic() < deadline, engine.status()
+        time.sleep(0.005)
+    return engine.snapshot()
+
+
 class ArrowArray(ctypes.Structure):
     pass
 
@@ -297,7 +309,7 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         assert preview["instances"][("alarm", "a")]["may_change"]
         assert engine.status() == before
         activated = engine.activate("deploy", json.dumps(plan))
-        initial = engine.snapshot(after=activated)
+        initial = built(engine, activated)
         assert (value(initial, "mean"), value(initial, "alarm")) == (21, 0)
         assert initial.plan()["instances"][0]["key"] == "a"
         assert len(initial.plan_versions()["templates"]) == 2
@@ -323,12 +335,15 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         assert final.describe(["mean"]) == [
             {"stream": "mean", "kind": "derived", "instance": ("mean", "a"), "behind": None},
         ]
-        # Each request's source epoch comes before the pass that reflects it.
+        # Each request's source epoch comes before the pass that reflects it;
+        # the activation's pass is followed by the build pass.
         receipts = [seed, activated, late, corrected]
         assert engine.epochs_of(receipts) == [
             engine.snapshot(after=r, derived=False).epoch for r in receipts
         ]
-        assert [s.epoch - 1 for s in (base, initial, second, final)] == engine.epochs_of(receipts)
+        assert [s.epoch - 1 for s in (base, second, final)] == engine.epochs_of([seed, late, corrected])
+        assert initial.epoch - 2 == engine.epochs_of([activated])[0]
+        assert engine.epochs(initial.epoch - 1, 1)[0]["report"]["pass"] == "build"
         assert [r["epoch"] for r in engine.epochs(second.epoch, 2)] == [final.epoch - 1, final.epoch]
 
 
@@ -337,7 +352,7 @@ def test_snapshot_after_waits_for_the_cursor_unless_derived_is_false(tmp_path):
     plan = graph("functions", digest, ("mean", "mean", MINUTE, ["probe1"]))
     with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
         engine.write("probe", "initial", rows(("probe1", 10 * SECOND, 20)))
-        initial = engine.snapshot(after=engine.activate("deploy", json.dumps(plan)))
+        initial = built(engine, engine.activate("deploy", json.dumps(plan)))
         assert value(initial, "mean") == 20
         late = engine.write("probe", "late", rows(("probe1", 50 * SECOND, 24)))
         # The source epoch that applied the write: its derived streams may
@@ -424,7 +439,7 @@ def test_receipts_and_deployed_bytes_survive_reopen(tmp_path):
     digest = install(tmp_path)
     configured = graph("functions", digest, ("mean", "mean", MINUTE, ["src"]))
     with Engine.open(path, module_paths=[tmp_path]) as engine:
-        engine.activate("deploy", configured)
+        built(engine, engine.activate("deploy", configured))
         receipt = engine.write("probe", "initial", rows(("src", 1, 20)))
         epoch = engine.snapshot(after=receipt).epoch
     (tmp_path / "functions.py").unlink()
@@ -450,7 +465,7 @@ def offset(frame, ctx):
 ''', "sensor_fixture.functions")
     configured = graph("sensor_fixture.functions", digest, ("offset", "offset", None, ["src"]))
     with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
-        engine.activate("deploy", configured)
+        built(engine, engine.activate("deploy", configured))
         receipt = engine.write("probe", "initial", rows(("src", 2, 20)))
         assert value(engine.snapshot(after=receipt), "offset") == 22
         import sys
@@ -461,7 +476,7 @@ def test_python_function_with_own_output_repairs_later_windows(tmp_path):
     digest = install(tmp_path)
     plan = graph("functions", digest, ("total", "total", None, ["src"]))
     with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
-        engine.activate("deploy", plan)
+        built(engine, engine.activate("deploy", plan))
         seed = engine.write("probe", "initial", rows(("src", 1, 2), ("src", 2, 3), ("src", 3, 4)))
         assert table(engine.snapshot(after=seed).read(["total"]))["number"].to_pylist() == [2, 5, 9]
         correct = engine.write("probe", "correct", rows(("src", 1, 20), ("src", 2, None)))
@@ -584,7 +599,7 @@ def test_activation_captures_inline_module_bytes(tmp_path, entrypoint):
             receipt = engine.activate("plan", plan, modules=[module])
         else:
             receipt = engine.publish_catalog("plan", b'{"v":1}', plan, modules=[module])
-        assert value(engine.snapshot(after=receipt), "mean") == 21.0
+        assert value(built(engine, receipt), "mean") == 21.0
     with Engine.open(tmp_path / "inline.duckdb", module_paths=[]) as engine:
         reading = engine.write("src", "correct", rows(("probe", 10, 25.0)))
         assert value(engine.snapshot(after=reading), "mean") == 25.0
@@ -732,8 +747,9 @@ def test_status_reports_building_progress_while_epoch_runs(tmp_path):
     plan, started, release = gated_plan(tmp_path)
     with Engine.open(tmp_path / "progress.duckdb", module_paths=[tmp_path]) as engine:
         assert engine.status()["building"] is None
-        engine.snapshot(after=engine.activate("deploy", plan))
-        assert engine.status()["building"] is None
+        built(engine, engine.activate("deploy", plan))
+        # The build pass that found nothing to build may still be closing.
+        eventually(lambda: engine.status()["building"] is None)
         receipt = engine.write("probe", "slow", rows(("src", 1, 7.0)))
         eventually(started.exists)
         status = engine.status()
@@ -814,7 +830,7 @@ clean.__escapement_batch__ = clean_batch
             "deploy", plan,
             modules=[("hourly_batch", digest, "hourly_batch.py", False, code)],
         )
-        snap = engine.snapshot(after=receipt)
+        snap = built(engine, receipt)
         for i in range(4):
             out = table(snap.read([f"s{i}-clean"]))
             assert out.num_rows == 13  # 11 normal + FAULT + CAL (100.0 dropped)

@@ -386,6 +386,9 @@ pub(crate) struct State {
     /// The earliest epoch a maintenance record reflects, as the evaluator
     /// last committed them: retention keeps the history after it.
     pub oldest_reflects: Option<Epoch>,
+    /// A build pass may have work: some record has no error, and the last
+    /// build pass found a root or a record changed since.
+    pub builds: bool,
 }
 
 impl Shared {
@@ -560,6 +563,9 @@ impl Engine {
             },
             last_source,
             oldest_reflects: records.values().map(|r| r.reflects).min(),
+            // A crash mid-build resumes at the stored frontiers: the first
+            // build pass finds the roots again from the records.
+            builds: records.values().any(|r| r.error.is_none()),
             driving: !settings.manual,
             ..State::default()
         };
@@ -861,30 +867,32 @@ impl Engine {
     }
 
     /// Publishes one source epoch from the pending requests, then runs
-    /// live passes until the cursor reaches the last source epoch, on the
-    /// caller's thread: the last epoch either published, or `None` when
-    /// nothing was pending and no pass was due. For an engine opened with
-    /// `manual`. A pass's fault is returned once the source epoch has
-    /// published.
+    /// live passes until the cursor reaches the last source epoch, and
+    /// build passes until nothing builds, on the caller's thread: the last
+    /// epoch either published, or `None` when nothing was pending and no
+    /// pass was due. For an engine opened with `manual`. A pass's fault is
+    /// returned once the source epoch has published.
     pub fn step(&self) -> Result<Option<Epoch>> {
         self.manual()?;
         let epoch = driver::step(&self.shared)?;
         Ok(self.catch_up()?.or(epoch))
     }
 
-    /// Runs and commits one live pass on the caller's thread: the epoch it
-    /// published, or `None` when no source epoch follows the cursor. For an
+    /// Runs and commits one pass on the caller's thread, a live pass when
+    /// a source epoch follows the cursor and a build pass otherwise: the
+    /// epoch it published, or `None` when there was nothing to do. For an
     /// engine opened with `manual`.
     pub fn evaluate(&self) -> Result<Option<Epoch>> {
         self.manual()?;
         evaluator::pass(&self.shared)
     }
 
-    /// Runs live passes until the cursor reaches the last source epoch:
-    /// the last epoch a pass committed, if one did.
+    /// Runs live passes until the cursor reaches the last source epoch,
+    /// and build passes until no record builds: the last epoch a pass
+    /// committed, if one did.
     fn catch_up(&self) -> Result<Option<Epoch>> {
         let mut last = None;
-        while evaluator::due(&self.shared.state()) {
+        while evaluator::waiting(&self.shared.state()) {
             match evaluator::pass(&self.shared)? {
                 Some(epoch) => last = Some(epoch),
                 None => break,

@@ -60,16 +60,18 @@ fn behind(snapshot: &Snapshot, stream: &str) -> Option<Behind> {
         .behind
 }
 
+/// `stream`'s instance is held by `by`, at its cap: the first anchor whose
+/// window reads one of their stale sides.
 fn held(snapshot: &Snapshot, stream: &str, reflects: u64, by: &[&str]) {
+    let behind = behind(snapshot, stream).expect("a record");
     assert_eq!(
-        behind(snapshot, stream),
-        Some(Behind {
-            frontier: i64::MIN,
+        (behind.reflects, behind.reason),
+        (
             reflects,
-            reason: Reason::Held {
+            Reason::Held {
                 by: by.iter().copied().map(instance).collect()
-            },
-        })
+            }
+        )
     );
 }
 
@@ -108,7 +110,6 @@ fn sequential_recovery_rebuilds_state_and_discards_partial_attempts() {
             .collect(),
     );
     engine.step().unwrap();
-    let good = engine.snapshot();
     let broken = Builder(plan.clone())
         .parameter(
             "totals",
@@ -125,9 +126,13 @@ fn sequential_recovery_rebuilds_state_and_discards_partial_attempts() {
     activate(&engine, "broken", broken);
     engine.step().unwrap();
     failed(&engine.snapshot(), "out");
+    // The build keeps the window before the one that failed, with the new
+    // definition and the bad write; from the frontier at 2 on, the output
+    // is the good one.
+    assert_eq!(behind(&engine.snapshot(), "out").unwrap().frontier, 2);
     assert_eq!(
         numbers_of(&engine.snapshot(), "out"),
-        numbers_of(&good, "out")
+        vec![(1, 100.0), (2, 30.0), (3, 60.0)]
     );
     write(
         &engine,
@@ -135,9 +140,13 @@ fn sequential_recovery_rebuilds_state_and_discards_partial_attempts() {
         vec![put("src", 0, 1.0), delete("src", 2)],
     );
     engine.step().unwrap();
+    // The delete at 2 dirties the failed window, so the instance is
+    // retried from the start: window 2 has no reading left, and the
+    // failure moves to 3, where the old output stays.
+    assert_eq!(behind(&engine.snapshot(), "out").unwrap().frontier, 3);
     assert_eq!(
         numbers_of(&engine.snapshot(), "out"),
-        numbers_of(&good, "out")
+        vec![(0, 1.0), (1, 101.0), (3, 60.0)]
     );
     write(&engine, "last", vec![put("src", 4, 40.0)]);
     activate(&engine, "recover", plan);

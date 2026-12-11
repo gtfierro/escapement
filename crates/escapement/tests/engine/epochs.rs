@@ -119,8 +119,9 @@ fn evaluated_follows_publication(mut backend: Backend) {
     write(&engine, "after", vec![put("src", 16, 1.0)]);
     engine.step().unwrap();
     check(&backend);
-    // Five source epochs, each with its pass.
-    assert_eq!(backend.store().published().unwrap(), 10);
+    // Five source epochs, each with its pass, and the build passes after
+    // the two activations.
+    assert_eq!(backend.store().published().unwrap(), 12);
 }
 
 #[test]
@@ -286,11 +287,12 @@ fn independent_groups_publish_once_across_executor_batches() {
         (0..31).map(|t| put("src", 10 * t + 1, t as f64)).collect(),
     );
     activate(&engine, "plan", sums());
-    // The source epoch, then one pass over it.
-    assert_eq!(engine.step().unwrap(), Some(2));
+    // The source epoch, the pass over it, which gives `t/a` a record, and
+    // one build pass, which builds it.
+    assert_eq!(engine.step().unwrap(), Some(3));
     let epochs = engine.epochs(0, 10).unwrap();
-    assert_eq!(epochs.len(), 2);
-    let report = epochs[1].note.as_ref().unwrap().report.as_object().unwrap()["instances"]
+    assert_eq!(epochs.len(), 3);
+    let report = epochs[2].note.as_ref().unwrap().report.as_object().unwrap()["instances"]
         .as_object()
         .unwrap();
     let actual = report[&InstanceId::new("t", "a").to_string()]
@@ -311,16 +313,16 @@ fn ingestion_during_work_is_deferred_and_reads_pin_previous_epoch() {
     let second = thread::scope(|scope| {
         let worker = scope.spawn(|| engine.step().unwrap());
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)).unwrap(), "a");
-        // The source epoch is published; the pass over it is not.
-        assert_eq!(engine.snapshot().epoch(), 1);
+        // The source epoch and the live pass over it are published: the
+        // pass gave `t/a` a record, and the build pass that builds it is
+        // not.
+        assert_eq!(engine.snapshot().epoch(), 2);
         assert!(numbers_of(&engine.snapshot(), "out").is_empty());
         let receipt = write(&engine, "next", vec![put("src", 1, 40.0)]);
-        assert!(matches!(
-            engine.snapshot_after(initial, Duration::ZERO),
-            Err(Error::Timeout)
-        ));
+        let reached = engine.snapshot_after(initial, Duration::ZERO).unwrap();
+        assert!(numbers_of(&reached, "out").is_empty());
         release[0].send(()).unwrap();
-        assert_eq!(worker.join().unwrap(), Some(2));
+        assert_eq!(worker.join().unwrap(), Some(3));
         receipt
     });
     assert_eq!(pinned.epoch(), 0);
@@ -349,8 +351,9 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     let hook = inner.clone();
     let faulty = Faulty::with_publisher(inner, move |epoch, publication| {
         hook.publish_with(epoch, publication, &mut || {
-            // The correction's source epoch, after the seed's and its pass.
-            if epoch == 3 {
+            // The correction's source epoch, after the seed's, its pass
+            // and the build pass.
+            if epoch == 4 {
                 Err(escapement::series::Error::backend("injected commit fault"))
             } else {
                 Ok(())
@@ -365,7 +368,7 @@ fn rollback_preserves_frontier_feed_outbox_and_replay() {
     assert!(engine.step().is_err());
     assert_eq!(engine.snapshot().epoch(), before.epoch());
     assert_eq!(versions(&engine.snapshot(), None, None), feed);
-    assert_eq!(engine.epochs(0, 10).unwrap().len(), 2);
+    assert_eq!(engine.epochs(0, 10).unwrap().len(), 3);
     drop(before);
     engine.close(false).unwrap();
     let engine = Engine::open(store(), executors(&Raising::default()), settings(true)).unwrap();
@@ -467,12 +470,13 @@ fn queries_at_past_epochs_match_the_snapshots_published_then() {
         .collect();
     assert_eq!(
         history,
-        // Written by the passes, each after its source epoch.
+        // Written by the build pass after the activation's, then by the
+        // passes, each after its source epoch.
         [
-            (50., 2, Some(4)),
-            (40., 4, Some(6)),
-            (20., 6, Some(8)),
-            (60., 8, None)
+            (50., 3, Some(5)),
+            (40., 5, Some(7)),
+            (20., 7, Some(9)),
+            (60., 9, None)
         ]
     );
 }

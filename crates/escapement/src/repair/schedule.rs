@@ -41,7 +41,7 @@
 
 use crate::exec::{Attempt, Outcome, OutputRow, Run};
 use crate::plan::InstanceId;
-use crate::repair::instance::{self, Begun, Dirty, Pending, Shared, Started, Visited};
+use crate::repair::instance::{self, Begun, Caps, Dirty, Pending, Shared, Started, Visited};
 use crate::repair::prefetch::{Prefetched, Wanted};
 use crate::repair::{Error, InstanceReport, Part, Result};
 use crate::series::{Changes, Record, RecordChanges};
@@ -79,15 +79,20 @@ struct Job<'a> {
     waiting: Vec<AtomicUsize>,
 }
 
-/// A pool of `threads` threads, made once for each size.
-fn pool(threads: usize) -> Result<Arc<ThreadPool>> {
-    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<ThreadPool>>>> = OnceLock::new();
+/// A pool of `threads` threads, made once for each size, and for build
+/// passes apart from live passes: a build pass paused for a live pass
+/// holds threads waiting for the executor (`Shared::enter`), which the
+/// live pass must not need.
+fn pool(threads: usize, build: bool) -> Result<Arc<ThreadPool>> {
+    /// The pools made so far, by size and whether they run build passes.
+    type Pools = BTreeMap<(usize, bool), Arc<ThreadPool>>;
+    static POOLS: OnceLock<Mutex<Pools>> = OnceLock::new();
     let threads = threads.max(1);
     let mut pools = POOLS
         .get_or_init(Mutex::default)
         .lock()
         .expect("the pools' lock");
-    if let Some(pool) = pools.get(&threads) {
+    if let Some(pool) = pools.get(&(threads, build)) {
         return Ok(pool.clone());
     }
     let pool = ThreadPoolBuilder::new()
@@ -96,7 +101,7 @@ fn pool(threads: usize) -> Result<Arc<ThreadPool>> {
         .build()
         .map_err(|e| Error::Invalid(format!("could not start the repair threads: {e}")))?;
     let pool = Arc::new(pool);
-    pools.insert(threads, pool.clone());
+    pools.insert((threads, build), pool.clone());
     Ok(pool)
 }
 
@@ -134,7 +139,7 @@ pub(crate) fn run(
         readers: &groups.readers,
         waiting: waiting.iter().map(|w| AtomicUsize::new(*w)).collect(),
     };
-    pool(shared.settings.threads)?.scope(|scope| {
+    pool(shared.settings.threads, shared.slices.is_some())?.scope(|scope| {
         for (g, w) in waiting.iter().enumerate() {
             if *w == 0 {
                 spawn(scope, &job, g);
@@ -190,7 +195,7 @@ impl Job<'_> {
             .par_iter()
             .map(|id| shared.touched(id))
             .collect::<Result<Vec<_>>>()?;
-        let starts: Vec<(bool, Changes)> = {
+        let starts: Vec<(Caps, Changes)> = {
             let board = self.board.lock().expect("the board's lock");
             if board.error.is_some() {
                 return Ok(());
@@ -198,18 +203,18 @@ impl Job<'_> {
             ids.iter()
                 .zip(&touched)
                 .map(|(id, touched)| {
-                    // Decision 10: held while an instance it reads has a
-                    // record: as its turn left it, or as the pass found it
-                    // when it took no turn.
-                    let held = shared
-                        .dag
-                        .sources(id)
-                        .iter()
-                        .any(|s| match board.after.get(s) {
-                            Some(after) => after.is_some(),
-                            None => shared.records.contains_key(s),
-                        });
-                    (held, board.changes.restrict(touched))
+                    // Section 1, holds: the cap from each input's record as
+                    // its turn left it, or as the pass found it when it
+                    // took no turn; and as the pass found them all, which
+                    // tells a build pass whether the instance was held at
+                    // its cap.
+                    let (plan, dag, records) = (shared.plan, shared.dag, shared.records);
+                    let now = instance::cap(plan, dag, id, |s| match board.after.get(s) {
+                        Some(after) => after.as_ref().map(|r| r.frontier),
+                        None => records.get(s).map(|r| r.frontier),
+                    });
+                    let was = instance::cap(plan, dag, id, |s| records.get(s).map(|r| r.frontier));
+                    (Caps { now, was }, board.changes.restrict(touched))
                 })
                 .collect()
         };
@@ -220,7 +225,7 @@ impl Job<'_> {
         let begun = ids
             .par_iter()
             .zip(starts)
-            .map(|(id, (held, changes))| instance::begin(shared, &prefetched, id, held, changes))
+            .map(|(id, (caps, changes))| instance::begin(shared, &prefetched, id, caps, changes))
             .collect::<Result<Vec<_>>>()?;
         let mut dirty: Vec<Dirty> = Vec::new();
         let mut done: Vec<(&InstanceId, Visited)> = Vec::new();
@@ -293,7 +298,7 @@ impl Job<'_> {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        let budget = self.shared.settings.row_budget;
+        let budget = self.shared.run_rows();
         let most = pending
             .len()
             .div_ceil(self.shared.executor.parallelism().max(1));
@@ -331,9 +336,15 @@ impl Job<'_> {
     /// the others of a message that crashes or times out run again alone,
     /// after waiting for it.
     fn message<'p>(&self, mut pending: Vec<Pending<'p>>) -> Result<Vec<(&'p InstanceId, Visited)>> {
+        // A build pass's message waits for a place with the executor, and
+        // while the pass is paused for a live pass (`Shared::enter`).
+        let entered = self.shared.enter();
         if pending.len() == 1 {
             let p = pending.pop().expect("one instance");
-            return Ok(vec![(p.id(), p.finish(None)?)]);
+            let id = p.id();
+            let visited = p.finish(None)?;
+            drop(entered);
+            return Ok(vec![(id, visited)]);
         }
         let run = Run {
             context: pending[0].context(),
@@ -344,6 +355,8 @@ impl Job<'_> {
         let executor = self.shared.executor;
         let attempt = (self.shared.clock).time(Part::Executor, || executor.evaluate(&run))?;
         drop(run);
+        // Runs made again alone below do not wait for a place.
+        drop(entered);
         let (mut outcomes, mut outputs) = match attempt {
             Attempt::Finished(result) => {
                 let mut outputs: BTreeMap<String, Vec<OutputRow>> = BTreeMap::new();

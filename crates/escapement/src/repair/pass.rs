@@ -29,6 +29,7 @@
 //!
 //! [`View::building`]: crate::series::view::View::building
 
+use super::build::Sizes;
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, Comparison, InstanceId, Plan};
 use crate::series::{
@@ -39,10 +40,11 @@ use crate::series::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// What a live pass covers: the source epochs after the cursor `G`
-/// (`after`) through the read point `H` (`through`), with derived streams
-/// read at the published epoch `P` (`derived`), and the retries the
-/// driver noted in those epochs.
+/// What a pass covers. A live pass: the source epochs after the cursor
+/// `G` (`after`) through the read point `H` (`through`), with derived
+/// streams read at the published epoch `P` (`derived`), and the retries
+/// the driver noted in those epochs. A build pass (`build`): sources at
+/// `G` itself, which it does not move, and derived streams at `P`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pass {
     /// The cursor `G` before the pass.
@@ -57,6 +59,8 @@ pub struct Pass {
     pub retry: BTreeSet<InstanceId>,
     /// Whether a retry of every failed instance was requested then.
     pub retry_failed: bool,
+    /// Whether it is a build pass.
+    pub build: bool,
 }
 
 /// The note key that marks an epoch as a pass's commit.
@@ -78,6 +82,7 @@ impl Pass {
             derived,
             retry: BTreeSet::new(),
             retry_failed: false,
+            build: false,
         };
         if derived <= after {
             return Ok(None);
@@ -108,6 +113,20 @@ impl Pass {
             }
         }
         Ok((pass.through > after).then_some(pass))
+    }
+
+    /// A build pass on `store`: sources at its cursor, derived streams at
+    /// its published epoch.
+    pub fn build(store: &dyn Store) -> Result<Pass> {
+        let after = store.evaluated()?;
+        Ok(Pass {
+            after,
+            through: after,
+            derived: store.published()?,
+            retry: BTreeSet::new(),
+            retry_failed: false,
+            build: true,
+        })
     }
 }
 
@@ -142,6 +161,11 @@ pub struct Memory {
     /// The plan at each cut a pass used.
     plans: BTreeMap<Epoch, Arc<Active>>,
     comparisons: Comparisons,
+    /// What build passes size slices from.
+    sizes: Sizes,
+    /// The last build pass found no root, and no record has changed since:
+    /// a build pass now would find none either.
+    stuck: bool,
 }
 
 impl Memory {
@@ -174,6 +198,7 @@ impl Memory {
     fn load(&mut self, records: Records, at: Epoch) {
         self.reflects.clear();
         self.unfailed = 0;
+        self.stuck = false;
         for r in records.values() {
             *self.reflects.entry(r.reflects).or_default() += 1;
             self.unfailed += usize::from(r.error.is_none());
@@ -195,6 +220,44 @@ impl Memory {
         self.unfailed
     }
 
+    /// Whether a build pass may find a root: a record has no error, and
+    /// the last build pass found roots or a record changed since. Only as
+    /// of the last pass or [`Memory::refresh`]: a new memory knows no
+    /// record.
+    pub fn may_build(&self) -> bool {
+        self.unfailed > 0 && !self.stuck
+    }
+
+    /// Brings the records to the store's published epoch, reading them
+    /// only when an epoch since the last pass activated a plan or was
+    /// another evaluator's pass. An engine that opens on records left by
+    /// one that stopped mid-build learns of them here, before its first
+    /// build pass.
+    pub fn refresh(&mut self, store: &dyn Store) -> Result<()> {
+        self.sync(store, store.published()?)
+    }
+
+    /// Takes a live pass's source changes after the cursor into what build
+    /// passes size slices from.
+    pub(crate) fn widen(&mut self, changed: &BTreeMap<StreamId, (u64, IntervalSet)>) {
+        self.sizes.widen(changed);
+    }
+
+    /// Records that a build pass found nothing to do.
+    pub fn stuck(&mut self) {
+        self.stuck = true;
+    }
+
+    /// The records, and what build passes size slices from.
+    pub(crate) fn sizing(&mut self) -> (&Records, &mut Sizes) {
+        static NONE: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
+        let records = match &self.records {
+            Some(r) => r,
+            None => NONE.get_or_init(Records::new),
+        };
+        (records, &mut self.sizes)
+    }
+
     /// The earliest epoch a record reflects, if any record does.
     pub fn oldest_reflects(&self) -> Option<Epoch> {
         self.reflects.keys().next().copied()
@@ -207,7 +270,13 @@ impl Memory {
         let Some(kept) = self.records.as_mut() else {
             return;
         };
+        if !records.is_empty() {
+            self.stuck = false;
+        }
         for (id, change) in records {
+            if change.is_none() {
+                self.sizes.forget(id);
+            }
             if let Some(old) = kept.remove(id) {
                 if let Some(n) = self.reflects.get_mut(&old.reflects) {
                     *n -= 1;

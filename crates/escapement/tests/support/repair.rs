@@ -13,7 +13,7 @@ use escapement::exec::{
 };
 use escapement::geometry::{Anchors, Interval, Time};
 use escapement::plan::{InstanceId, Json, Plan, Reads};
-use escapement::repair::{Evaluated, Pass, Settings};
+use escapement::repair::{Evaluated, Memory, Pass, Settings, build_with, live_with};
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{Changes, Epoch, Op, Store, StreamId, StreamInfo, StreamKind, Value};
 use proptest::prelude::*;
@@ -613,8 +613,10 @@ pub fn every_source(time: Time) -> Vec<Write> {
 }
 
 /// Publishes `e` as a source epoch, then runs and commits the live pass
-/// over it, as the engine's driver and evaluator do. The pass's epoch, and
-/// what the pass did.
+/// over it and build passes until nothing builds, as the engine's driver
+/// and evaluator do with nothing else arriving. The last pass's epoch, and
+/// what the passes did: each instance's report from the last pass that
+/// visited it, the record changes of them all, the live pass's changes.
 pub fn epoch(
     store: &dyn Store,
     executor: &dyn Executor,
@@ -622,10 +624,43 @@ pub fn epoch(
     e: escapement::repair::Epoch,
 ) -> Result<(Evaluated, Epoch), escapement::repair::Error> {
     escapement::repair::publish_sources(store, &e)?;
+    let mut memory = Memory::default();
     let pass = Pass::next(store)?.expect("a source epoch after the cursor");
-    let mut evaluated = escapement::repair::live(store, executor, settings, &pass)?;
-    let n = escapement::repair::commit(store, &mut evaluated)?;
+    let mut evaluated = live_with(store, executor, settings, &pass, &mut memory)?;
+    let mut n = escapement::repair::commit(store, &mut evaluated)?;
+    memory.committed(&evaluated.records, n);
+    for (_, built) in builds(store, executor, settings, &mut memory)? {
+        evaluated.report.instances.extend(built.report.instances);
+        evaluated.records.extend(built.records);
+        evaluated.changed.extend(built.changed);
+        n = store.published()?;
+    }
     Ok((evaluated, n))
+}
+
+/// Runs and commits build passes on `store` until none finds a root, each
+/// with what it did and its epoch.
+pub fn builds(
+    store: &dyn Store,
+    executor: &dyn Executor,
+    settings: &Settings,
+    memory: &mut Memory,
+) -> Result<Vec<(Epoch, Evaluated)>, escapement::repair::Error> {
+    let mut done = Vec::new();
+    while memory.may_build() {
+        let pass = Pass::build(store)?;
+        let Some(mut built) = build_with(store, executor, settings, &pass, memory)? else {
+            break;
+        };
+        let n = escapement::repair::commit(store, &mut built)?;
+        memory.committed(&built.records, n);
+        if built.records.is_empty() {
+            memory.stuck();
+        }
+        done.push((n, built));
+        assert!(done.len() < 10_000, "build passes that never end");
+    }
+    Ok(done)
 }
 
 /// The cursor `G` as of `epoch`.
@@ -740,19 +775,49 @@ pub fn output_of(
         .collect()
 }
 
-/// The maintenance law at `epoch`, which has the cursor `G`, and the hold
-/// rule, under the plan at `G`:
+/// The cap of `id` under `plan` from `records` (section 1 of the design,
+/// holds), worked out here from the definition rather than the engine's:
+/// the first anchor whose window reads, through a binding's span, an
+/// output of an input with a record from that input's frontier on.
+pub fn cap(
+    plan: &Plan,
+    dag: &escapement::plan::Dag,
+    records: &escapement::series::Records,
+    id: &InstanceId,
+) -> Time {
+    let template = &plan.templates[&id.template];
+    let mut cap = Time::MAX;
+    for b in plan.bindings_of(id) {
+        let Some((input, _)) = dag.owner(&b.stream) else {
+            continue;
+        };
+        let Some(r) = records.get(input) else {
+            continue;
+        };
+        let stale = Interval::new(r.frontier, Time::MAX).intersect(&b.span);
+        let readers = template
+            .window
+            .readers(&template.roles[&b.role].role(), stale);
+        if !stale.is_empty() && !readers.is_empty() {
+            cap = cap.min(readers.start);
+        }
+    }
+    cap
+}
+
+/// The maintenance law at `epoch`, which has the cursor `G`, and the
+/// frontier law, under the plan at `G`:
 ///
 /// - an instance with no record holds [`recompute_at`] the cursor: sources
 ///   at `G`, derived streams as stored at `epoch`;
 /// - an instance with a record holds that at every time before the body of
 ///   its frontier (the built side); from there on (the stale side), when
 ///   its definition is the current one, each reading or its absence is the
-///   recomputation's at some cursor from its `reflects` to `G`;
+///   recomputation's at some cursor from its `reflects` to `G`, with
+///   derived streams as some epoch of that cursor stored them;
 /// - a record names the definition of the plan at its `reflects`, or none;
-/// - a record with no error belongs to an instance that an instance with a
-///   record holds, and no instance without a record reads one with a
-///   record.
+/// - every frontier is at most its cap ([`cap`]); one with no record is at
+///   the end of time.
 pub fn check_maintenance(
     store: &dyn Store,
     executor: &dyn Executor,
@@ -762,12 +827,14 @@ pub fn check_maintenance(
     let plan = store.plan(g).map_err(|e| e.to_string())?;
     let dag = plan.validate().map_err(|e| e.to_string())?;
     let records = store.maintenance(epoch).map_err(|e| e.to_string())?;
-    // The cursors before `G`, each with the epoch that committed it.
+    // Every epoch up to `epoch`, with its cursor: a stale window was
+    // computed at one of them, by a live pass or a build pass, reading
+    // derived streams as that epoch's passes left them.
     let cursors: Vec<(Epoch, Epoch)> = {
-        let mut seen: BTreeMap<Epoch, Epoch> = BTreeMap::new();
+        let mut seen: BTreeSet<(Epoch, Epoch)> = BTreeSet::new();
         for r in store.epochs(0, usize::MAX).map_err(|e| e.to_string())? {
-            if r.epoch <= epoch {
-                seen.entry(r.evaluated).or_insert(r.epoch);
+            if r.epoch <= epoch && r.epoch > 0 {
+                seen.insert((r.evaluated, r.epoch));
             }
         }
         seen.into_iter().collect()
@@ -820,11 +887,17 @@ pub fn check_maintenance(
         };
         if Some(r.definition.as_str()) == plan.digest(id).as_deref() && cut < Time::MAX {
             // Each cursor's output, and the first window it fails at, after
-            // which it says nothing.
+            // which it says nothing. Each under the plan at that cursor: a
+            // rebound instance's stale side keeps what its old bindings
+            // gave until a build reaches the rebound spans, which are dirty
+            // since `reflects`.
             let mut candidates = Vec::new();
             for &(c, at) in cursors.iter().filter(|(c, _)| *c >= r.reflects && *c <= g) {
-                let at = if c == g { epoch } else { at };
-                let all = recompute_until(store, executor, &plan, id, c, at, Time::MAX);
+                let then = store.plan(c).map_err(|e| e.to_string())?;
+                if then.digest(id).as_deref() != Some(r.definition.as_str()) {
+                    continue;
+                }
+                let all = recompute_until(store, executor, &then, id, c, at, Time::MAX);
                 if let Ok((out, failed)) = all {
                     candidates.push((out, failed.unwrap_or(Time::MAX)));
                 }
@@ -856,23 +929,12 @@ pub fn check_maintenance(
         }
     }
     for id in plan.instances.keys() {
-        let held_by = dag
-            .sources(id)
-            .iter()
-            .filter(|s| records.contains_key(*s))
-            .count();
-        match records.get(id) {
-            Some(r) if r.error.is_none() && held_by == 0 => {
-                return Err(format!(
-                    "{id} has a record with no error, and nothing holds it"
-                ));
-            }
-            None if held_by > 0 => {
-                return Err(format!(
-                    "{id} has no record, and reads an instance with one"
-                ));
-            }
-            _ => {}
+        let cap = cap(&plan, &dag, &records, id);
+        let frontier = records.get(id).map_or(Time::MAX, |r| r.frontier);
+        if frontier > cap {
+            return Err(format!(
+                "{id} at epoch {epoch}: its frontier {frontier} is past its cap {cap}"
+            ));
         }
     }
     Ok(())

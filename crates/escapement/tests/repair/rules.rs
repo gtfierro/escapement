@@ -263,12 +263,17 @@ fn a_deletion_retracts_a_window_that_stops_existing() {
 fn a_redefinition_evaluates_every_window() {
     let (plan, avg, alarm) = chain();
     let mut case = Case::new(plan.clone(), &every_five(&[0]));
+    let before = case.output(&alarm);
     let built = case.activate(with(&plan, &avg, "unused", Some(Json::from(1))), &[]);
     assert_eq!(
         evaluated(&built, &avg),
         (0..10).map(|k| k * 10).collect::<Vec<_>>()
     );
-    assert_eq!(status(&built, &alarm), Status::Current);
+    // Held behind the build, then brought forward: its input's rows since
+    // the record's `reflects` include those the first build wrote, so it
+    // evaluates again, and writes nothing.
+    assert_ne!(status(&built, &alarm), Status::Failed);
+    assert_eq!(case.output(&alarm), before);
     case.agrees();
 }
 
@@ -378,34 +383,35 @@ fn the_tank_example_takes_one_pass() {
         Settings::default(),
     );
     // Epoch 1 adds the source streams and epoch 2 activates the plan,
-    // both source epochs; the pass over them is epoch 3. (The design's
-    // picture starts at G = 2 with the late reading in epoch 3, which
-    // leaves out the epoch of the pass that moved G to 2.)
+    // both source epochs; the live pass over them is epoch 3, which gives
+    // both instances records, and the build pass that builds them is
+    // epoch 4. (The design's picture starts at G = 2 with the late reading
+    // in epoch 3, which leaves out the epochs of the passes.)
     let store = &case.store;
     assert_eq!(
         (store.published().unwrap(), store.evaluated().unwrap()),
-        (3, 2)
+        (4, 2)
     );
     assert_eq!(case.output(&mean), [(0, Value::Number(21.0))].into());
     assert_eq!(case.output(&alarm), [(0, Value::Number(0.0))].into());
 
     let pass = case.write(&[Write::Put(0, 8, Value::Number(29.0))]);
-    // Epoch 4 holds only the late reading, and the cursor it found.
-    let changed = store.changed_since(3, 4).unwrap();
+    // Epoch 5 holds only the late reading, and the cursor it found.
+    let changed = store.changed_since(4, 5).unwrap();
     let probe = store.stream_ids(&["src:0"]).unwrap()[0].unwrap();
     assert_eq!(changed.keys().collect::<Vec<_>>(), [&probe]);
     assert_eq!(changed[&probe].1, Interval::point(8).into());
-    assert_eq!(store.epochs(3, 1).unwrap()[0].evaluated, 2);
+    assert_eq!(store.epochs(4, 1).unwrap()[0].evaluated, 2);
     assert_eq!(
-        stored(store, 4, &out(&mean)),
+        stored(store, 5, &out(&mean)),
         [(0, Value::Number(21.0))].into()
     );
-    // Epoch 5 is the pass, from G = 2 through H = 4.
+    // Epoch 6 is the pass, from G = 2 through H = 5.
     assert_eq!(
         (store.published().unwrap(), store.evaluated().unwrap()),
-        (5, 4)
+        (6, 5)
     );
-    assert_eq!((pass.pass.after, pass.pass.through), (2, 4));
+    assert_eq!((pass.pass.after, pass.pass.through), (2, 5));
     assert_eq!(case.output(&mean), [(0, Value::Number(25.0))].into());
     let report = &pass.report.instances;
     assert_eq!(report.keys().collect::<Vec<_>>(), [&alarm, &mean]);
@@ -421,7 +427,7 @@ fn the_tank_example_takes_one_pass() {
     assert_eq!(pass.changed, [mean.clone()].into());
     assert_eq!(
         store
-            .changed_since(4, 5)
+            .changed_since(5, 6)
             .unwrap()
             .keys()
             .collect::<Vec<_>>(),
@@ -721,8 +727,19 @@ fn a_live_pass_visits_only_what_a_change_reaches() {
     };
     let e = Epoch::new(changes(&*store, &every_five(&[0, 1]))).activating(&plan);
     let first = step(e);
-    assert_eq!(first.records.len(), 40);
-    assert_eq!(status(&first, &a), Status::Evaluated);
+    // Every new instance builds; the forty fail in the build pass.
+    assert_eq!(first.records.len(), 41);
+    assert_eq!(status(&first, &a), Status::Building);
+    drop(step);
+    crate::support::repair::builds(&*store, &functions, &settings, &mut memory).unwrap();
+    let mut step = |e: Epoch| {
+        publish_sources(&*store, &e).unwrap();
+        let pass = Pass::next(&*store).unwrap().unwrap();
+        let mut evaluated = live_with(&*store, &functions, &settings, &pass, &mut memory).unwrap();
+        let n = commit(&*store, &mut evaluated).unwrap();
+        memory.committed(&evaluated.records, n);
+        evaluated
+    };
     for t in [15, 25, 35] {
         store.recount();
         let e = Epoch::new(changes(&*store, &[Write::Put(0, t, Value::Number(3.0))]));
