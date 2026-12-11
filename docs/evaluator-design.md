@@ -489,6 +489,7 @@ The pass:
 1. Orders roots by how many instances are held behind them (most first), then by
    DAG depth, then by id. At Eichler this puts the 75 cleaners that the `kwh-*`
    instances read ahead of the other 30,004, so the energy sensors come back first.
+   (3g: deepest first, so that the `kwh-*` instances come right behind them.)
 2. Gives roots at most half the budget. It takes roots in that order, sizing each
    one's slice (below), until the half is planned. The first root always gets at
    least one anchor, so every pass makes progress.
@@ -1640,6 +1641,15 @@ What 3f does differently from sections 2, 4 and 9, and what it found.
   on the replay that made the five Niagara writes wait 6.3 s for `G` behind the
   first build pass's planning, so the turn now waits for a streak that writes
   in ones and twos do not reach.
+- **Readers built after every other root.** Roots were ordered by readers held,
+  then shallowest first. On the replay the 75 cleaners the `kwh-*` instances
+  read were built first, as section 5 has it, but the `kwh-*` instances did not
+  follow them within a pass (the roots' slices spent the budget, 500,000 to
+  640,000 rows a pass), and as roots of their own, at depth 1, they came after
+  all 30,004 other cleaners: after 83 build passes none had built a window.
+  Roots are now ordered deepest first among those holding as many readers. A
+  reader is a root only once its cap has passed its frontier, so it never waits
+  on its inputs.
 
 ## Decisions
 

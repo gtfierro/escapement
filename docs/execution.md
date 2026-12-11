@@ -316,7 +316,8 @@ forward at a fixed `G`:
 
 1. It takes **roots**: instances with a record, no failure that is not due,
    and a frontier below the cap their inputs set. Roots that hold the most
-   readers behind them go first.
+   readers behind them go first, then the deepest, so that a reader builds
+   right behind its inputs rather than after every other root.
 2. It gives each root a **slice** of event time from its frontier, sized
    from the readings per day its inputs hold at `G` (`build_bucket`), until
    half the budget is planned. The first root always gets at least one

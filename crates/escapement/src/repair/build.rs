@@ -7,7 +7,8 @@
 //!
 //! ```text
 //!   roots   records with no failure whose frontier is short of their cap,
-//!           those with the most readers first, then by depth, then by id
+//!           those with the most readers first, then the deepest, then by
+//!           id
 //!   size    for a batch of roots: how many input rows lie past each one's
 //!           frontier, from the extents the memory keeps of source streams
 //!           and, for a root that cannot take the rest at once, a count by
@@ -61,8 +62,16 @@ pub(crate) struct Root {
 
 /// The roots among `records` under `plan`, in the order they build: most
 /// readers first, so that what holds the most comes back first (at
-/// Eichler, the 75 cleaners the `kwh-*` instances read), then by depth in
-/// the DAG, then by id.
+/// Eichler, the 75 cleaners the `kwh-*` instances read), then the deepest
+/// in the DAG, then by id.
+///
+/// Deepest first, among roots holding as many readers, so that a reader
+/// comes right behind its inputs. A reader is a root only once its inputs'
+/// frontiers have let its cap pass its own frontier, so it never waits on
+/// them; and readers rarely follow their inputs within the pass, since the
+/// roots' slices usually spend the budget. Shallowest first, as it was,
+/// put the 75 `kwh-*` instances behind all 30,004 other cleaners on the
+/// Eichler replay: after 83 build passes none had built a window.
 pub(crate) fn roots(records: &Records, plan: &Active) -> Result<Vec<Root>> {
     let dag = plan
         .dag()
@@ -77,7 +86,7 @@ pub(crate) fn roots(records: &Records, plan: &Active) -> Result<Vec<Root>> {
         }
         let cap = instance::cap(plan, dag, id, |s| records.get(s).map(|r| r.frontier));
         if r.frontier < cap {
-            let order = (Reverse(dag.readers(id).len()), groups.of[id]);
+            let order = (Reverse(dag.readers(id).len()), Reverse(groups.of[id]));
             roots.push((
                 order,
                 Root {

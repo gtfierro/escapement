@@ -536,6 +536,47 @@ fn a_chain_never_reads_an_unbuilt_input() {
     case.agrees();
 }
 
+/// A reader builds right behind its input, not after every other root:
+/// `b` reads `a`, and `x`, `y` and `z` read sources only. All four are
+/// redefined, so each slice of theirs charges its stored outputs and
+/// differences too, and `a`'s spends the budget before `b`'s turn: `b`
+/// is left behind, as the `kwh-*` instances were at Eichler, and builds
+/// as a root. `a` holds `b`, so it goes first; then `b`, the deepest,
+/// before `x`, `y` and `z`. Ordered shallowest first, `b` waited until all
+/// three were built.
+#[test]
+fn a_reader_builds_right_behind_its_input() {
+    let mut plan = templates();
+    let a = add(&mut plan, "sum", "a", &["src:0"], &[]);
+    let b = add(&mut plan, "sum", "b", &[&out(&a)], &[]);
+    let others: Vec<InstanceId> = ["x", "y", "z"]
+        .iter()
+        .enumerate()
+        .map(|(n, key)| add(&mut plan, "sum", key, &[&format!("src:{}", n + 1)], &[]))
+        .collect();
+    let mut writes = Vec::new();
+    for n in 0..4 {
+        writes.extend(ones(n, (0..100).map(|k| k * 5)));
+    }
+    let (mut case, _) = Case::new(plan.clone(), &writes, small(20));
+    case.settle();
+    let mut redefined = plan;
+    for id in std::iter::once(&a).chain(&others) {
+        redefined = with(&redefined, id, "k", Json::from(2));
+    }
+    case.activate(&redefined);
+    let mut b_built_with = None;
+    while case.build().is_some() {
+        if b_built_with.is_none() && case.record(&b).is_none() {
+            b_built_with = Some(others.iter().filter(|x| case.record(x).is_some()).count());
+        }
+    }
+    // When `b` is built, at least two of the others are still building.
+    let behind = b_built_with.expect("b built");
+    assert!(behind >= 2, "{behind} of x, y and z still building");
+    case.agrees();
+}
+
 /// A diamond: `d` reads `a`, building, and `c`, current. `c`'s changes
 /// before `d`'s cap reach `d` in the live pass; those after wait for the
 /// build. `d` never reads a stale value of `a`.
