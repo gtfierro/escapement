@@ -11,7 +11,7 @@ use escapement::exec::{Attempt, Executor, Run};
 use escapement::geometry::Window;
 use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
 use escapement::series::{Store, Value};
-use escapement::{Engine, Error, Executors, RequestId, Row, Settings};
+use escapement::{Engine, Error, Executors, Receipt, RequestId, Row, Settings};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -409,15 +409,26 @@ impl Gate {
     }
 }
 
-fn held(backend: &Backend) -> (Gate, Engine) {
+/// An engine whose build pass is held in its run over `sums`' first
+/// window, with two writes into that window made while it is held, and
+/// the receipt of the second. The writes' live passes evaluate nothing,
+/// since the window is past the instance's frontier, and commit beside the
+/// held build.
+///
+/// The reading written before the plan is what makes the held pass a build
+/// pass. With none, the build pass that follows the activation finds no
+/// window, and can end the instance's record before the first write
+/// publishes; that write's live pass then evaluates the window itself and
+/// is the pass the gate holds, and no later live pass can run.
+fn held(backend: &Backend) -> (Gate, Engine, Receipt) {
     let (gate, executors) = Gate::new();
     let engine = Engine::open(backend.store(), executors, settings(false)).unwrap();
-    let plan = activate(&engine, "plan", sums());
-    engine.snapshot_after(plan, WAIT).unwrap();
-    write(&engine, "first", vec![put("src", 1, 20.0)]);
+    write(&engine, "seed", vec![put("src", 0, 0.0)]);
+    activate(&engine, "plan", sums());
     gate.entered();
-    write(&engine, "second", vec![put("src", 2, 22.0)]);
-    (gate, engine)
+    write(&engine, "first", vec![put("src", 1, 20.0)]);
+    let second = write(&engine, "second", vec![put("src", 2, 22.0)]);
+    (gate, engine, second)
 }
 
 /// An engine whose build pass is held in its first run: two hundred
@@ -475,7 +486,7 @@ fn a_build_drops_what_a_live_pass_changed_under_it() {
 #[test]
 fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
     let backend = Backend::memory();
-    let (gate, engine) = held(&backend);
+    let (gate, engine, second) = held(&backend);
     assert!(!engine.shutdown(true, SHORT).unwrap());
     assert!(matches!(
         engine.write(
@@ -485,17 +496,16 @@ fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
         ),
         Err(Error::Closed)
     ));
-    // The writes published, and their live passes committed: the pass
-    // held is a build pass, which a write does not wait for.
-    assert!(eventually(10, || {
-        let s = engine.status();
-        s.evaluated + 1 == s.published
-    }));
+    // The drain applies the writes, and their live passes commit: the pass
+    // held is a build pass, which a write does not wait for. They may
+    // share a pass, or have one each, so the cursor is checked against the
+    // second write's epoch, not against the number of epochs.
+    engine.snapshot_after(second, WAIT).unwrap();
     assert!(!engine.shutdown(true, Some(Duration::ZERO)).unwrap());
     gate.open();
     assert!(engine.shutdown(true, None).unwrap());
     let status = engine.status();
-    assert_eq!((status.pending(), status.applied), (0, 3));
+    assert_eq!((status.pending(), status.applied), (0, 4));
     // The build held committed the sum, or was dropped for the second
     // write's and left to the next open: a drain does not wait for builds.
     let out = numbers_of(&engine.snapshot(), "out");
@@ -509,22 +519,36 @@ fn a_close_that_runs_out_of_time_can_be_waited_on_again() {
 #[test]
 fn a_close_without_drain_gives_up_a_drain_and_the_pass_being_built() {
     let backend = Backend::memory();
-    let (gate, engine) = held(&backend);
+    let (gate, engine, second) = held(&backend);
+    // The writes' live passes commit beside the held build. Waited for
+    // here, not left to the drain's few milliseconds: the close without
+    // drain that follows would give them up too.
+    let evaluated = engine.snapshot_after(second, WAIT).unwrap();
+    let source = engine.epochs_of(&[second]).unwrap()[0].unwrap();
+    assert_eq!(evaluated.evaluated().unwrap(), source);
     assert!(!engine.shutdown(true, SHORT).unwrap());
     assert!(!engine.shutdown(false, SHORT).unwrap());
     gate.open();
     assert!(engine.shutdown(false, None).unwrap());
+    // The build gave up: the last epoch is a live pass's, over the second
+    // write's source epoch, and nothing was built.
     let status = engine.status();
-    // The last epoch is a live pass's, over the source epoch before it.
-    assert_eq!(status.evaluated + 1, status.published);
-    assert_eq!(status.applied + status.pending(), 3);
+    assert_eq!(status.evaluated, source);
+    let last = engine
+        .epochs(status.published - 1, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let report = last.note.unwrap().report;
+    assert_eq!(report["pass"].as_str(), Some("live"), "{report}");
+    assert_eq!(status.applied + status.pending(), 4);
     assert!(numbers_of(&engine.snapshot(), "out").is_empty());
 }
 
 #[test]
 fn dropping_an_engine_after_a_close_ran_out_of_time_does_not_wait() {
     let backend = Backend::memory();
-    let (gate, engine) = held(&backend);
+    let (gate, engine, _) = held(&backend);
     assert!(!engine.shutdown(false, SHORT).unwrap());
     let (dropped, done) = mpsc::channel();
     thread::spawn(move || {
