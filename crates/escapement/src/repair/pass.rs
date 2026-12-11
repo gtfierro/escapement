@@ -507,6 +507,31 @@ impl Store for PassStore<'_> {
         Ok(out)
     }
 
+    /// At `H`, sources at `H` and derived streams at `P`, in stream and
+    /// bucket order.
+    fn counts(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        width: i64,
+    ) -> Result<Vec<crate::series::Count>> {
+        if epoch != self.through {
+            return self.inner.counts(epoch, streams, interval, width);
+        }
+        let (sources, derived) = self.split(streams, |s| *s);
+        let mut out = Vec::new();
+        for (at, epoch) in [(sources, self.through), (derived, self.derived)] {
+            if at.is_empty() {
+                continue;
+            }
+            let asked: Vec<StreamId> = at.iter().map(|&i| streams[i]).collect();
+            out.extend(self.inner.counts(epoch, &asked, interval, width)?);
+        }
+        out.sort_by_key(|c| (c.stream, c.start));
+        Ok(out)
+    }
+
     /// From the cursor `G` through `H`: sources from the pass's query,
     /// derived streams nothing. From any other epoch through `H`: the
     /// store's, sources through `H` and derived streams through `P`.

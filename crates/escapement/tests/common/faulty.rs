@@ -136,6 +136,16 @@ impl Store for Faulty {
         self.check("extent")?;
         self.inner.extent(epoch, streams, interval, values)
     }
+    fn counts(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        width: i64,
+    ) -> Result<Vec<escapement::series::Count>> {
+        self.check("counts")?;
+        self.inner.counts(epoch, streams, interval, width)
+    }
     fn changed(
         &self,
         streams: &[StreamId],

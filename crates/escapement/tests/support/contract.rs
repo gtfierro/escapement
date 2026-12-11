@@ -34,7 +34,7 @@ use escapement::series::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind
 use escapement::series::{Record, RecordChanges, RecordError};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -403,6 +403,9 @@ enum Probe {
     Latest(Vec<LatestRequest>),
     Extent(Option<Vec<StreamId>>, Interval),
     FilteredExtent(Option<Vec<StreamId>>, Interval, Values),
+    /// Counts in buckets of a width: small, so buckets hold several keys
+    /// and some start before zero, or wide enough to hold every time.
+    Counts(Vec<StreamId>, Interval, i64),
     /// Epochs are reduced modulo the epoch read, plus one.
     Changed(Vec<StreamId>, u64),
     Versions(Option<Vec<StreamId>>, Interval, Option<u64>),
@@ -473,6 +476,12 @@ fn probe() -> impl Strategy<Value = Probe> {
         (prop::option::of(streams_probed()), interval()).prop_map(|(s, i)| Probe::Extent(s, i)),
         (prop::option::of(streams_probed()), interval(), values_kind)
             .prop_map(|(s, i, v)| Probe::FilteredExtent(s, i, v)),
+        (
+            streams_probed(),
+            interval(),
+            prop_oneof![1i64..7, Just(i64::MAX / 2), Just(i64::MAX)]
+        )
+            .prop_map(|(s, i, w)| Probe::Counts(s, i, w)),
         (streams_probed(), any::<u64>()).prop_map(|(s, a)| Probe::Changed(s, a)),
         (
             prop::option::of(streams_probed()),
@@ -497,6 +506,7 @@ enum Outcome {
     Readings(Vec<Reading>),
     Edges(Vec<EdgeRow>),
     Extents(Vec<Extent>),
+    Counts(Vec<escapement::series::Count>),
     Changed(Vec<IntervalSet>),
     Versions(Vec<Version>),
     Refused(&'static str),
@@ -539,6 +549,7 @@ impl PartialEq for Outcome {
                     })
             }
             (Extents(a), Extents(b)) => a == b,
+            (Counts(a), Counts(b)) => a == b,
             (Changed(a), Changed(b)) => a == b,
             (Versions(a), Versions(b)) => {
                 a.len() == b.len()
@@ -621,6 +632,30 @@ fn run_view(store: &dyn Store, view: &View, probe: &Probe, epoch: Epoch) -> Chec
         Probe::FilteredExtent(streams, interval, values) => store
             .extent(epoch, streams.as_deref(), *interval, Some(*values))
             .map(Outcome::Extents),
+        // A view has no counts of its own: they are what its readings
+        // give, bucketed as the store's default does.
+        Probe::Counts(streams, interval, width) if view.changes.is_some() => {
+            let distinct: BTreeSet<StreamId> = streams.iter().copied().collect();
+            let requests: Vec<(StreamId, Interval)> =
+                distinct.iter().map(|s| (*s, *interval)).collect();
+            view::range(store, view, &requests).map(|found| {
+                let mut counted: BTreeMap<(StreamId, i64), u64> = BTreeMap::new();
+                for r in found {
+                    *counted
+                        .entry((r.stream, r.time.div_euclid(*width)))
+                        .or_default() += 1;
+                }
+                Outcome::Counts(
+                    counted
+                        .into_iter()
+                        .map(|((s, k), n)| escapement::series::Count::new(s, k, *width, n))
+                        .collect(),
+                )
+            })
+        }
+        Probe::Counts(streams, interval, width) => store
+            .counts(epoch, streams, *interval, *width)
+            .map(Outcome::Counts),
         Probe::Changed(streams, after) => {
             if view.changes.is_some() {
                 view::changed(store, view, streams, pick(*after).min(view.epoch))

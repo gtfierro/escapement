@@ -1424,6 +1424,47 @@ impl Store for PostgresStore {
         )
     }
 
+    /// One query, as [`Store::extent`] makes, grouped by bucket too.
+    fn counts(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        width: i64,
+    ) -> Result<Vec<crate::series::Count>> {
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |client| {
+                if streams.is_empty() || interval.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let predicate = sql::streams_within(Some(streams), interval);
+                let inner = sql::as_of(epoch, "stream, event_time", &predicate, None);
+                let bucket = sql::bucket(width, "/");
+                let rows = client
+                    .query(
+                        &format!(
+                            "SELECT stream, {bucket} AS bucket, count(*) \
+                             FROM ({inner}) x GROUP BY 1, 2 ORDER BY 1, 2"
+                        ),
+                        &[],
+                    )
+                    .map_err(Error::backend)?;
+                Ok(rows
+                    .iter()
+                    .map(|r| {
+                        crate::series::Count::new(
+                            StreamId(r.get::<_, i32>(0) as u32),
+                            r.get::<_, i64>(1),
+                            width,
+                            r.get::<_, i64>(2) as u64,
+                        )
+                    })
+                    .collect())
+            },
+        )
+    }
+
     fn changed(
         &self,
         streams: &[StreamId],

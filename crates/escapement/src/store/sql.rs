@@ -166,6 +166,16 @@ pub fn as_of(epoch: Epoch, columns: &str, predicate: &str, values: Option<Values
     )
 }
 
+/// The bucket of `width` that `event_time` lies in, `floor(event_time /
+/// width)`, written so that no step overflows: subtracting the remainder
+/// from the time could pass the earliest time. `divide` is the dialect's
+/// integer division, `//` in DuckDB and `/` in PostgreSQL; both truncate
+/// towards zero, as `%` does.
+pub fn bucket(width: i64, divide: &str) -> String {
+    let w = width.max(1);
+    format!("(event_time {divide} {w} - CASE WHEN event_time % {w} < 0 THEN 1 ELSE 0 END)")
+}
+
 /// The keys of `streams` that had a version begin or end in
 /// `(after, through]`.
 pub fn touched(streams: &str, after: Epoch, through: Epoch) -> String {

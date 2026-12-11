@@ -165,6 +165,34 @@ impl<'a> Publication<'a> {
     }
 }
 
+/// How many readings of a stream one bucket of time holds
+/// ([`Store::counts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Count {
+    /// The stream.
+    pub stream: StreamId,
+    /// The bucket's first time, `k * width`, or the earliest time for the
+    /// bucket that starts before it.
+    pub start: Time,
+    /// The readings in the bucket.
+    pub rows: u64,
+}
+
+impl Count {
+    /// The count of `rows` readings of `stream` in bucket `bucket` of
+    /// `width`.
+    pub fn new(stream: StreamId, bucket: i64, width: i64, rows: u64) -> Self {
+        let start = (i128::from(bucket) * i128::from(width.max(1)))
+            .clamp(i128::from(UNBOUNDED_START), i128::from(UNBOUNDED_END))
+            as Time;
+        Self {
+            stream,
+            start,
+            rows,
+        }
+    }
+}
+
 /// A lazy sequence of reading pages read from storage.
 pub type ReadingPages = Box<dyn Iterator<Item = Result<Vec<Reading>>> + Send>;
 
@@ -260,6 +288,38 @@ pub trait Store: Send + Sync {
         interval: Interval,
         values: Option<Values>,
     ) -> Result<Vec<Extent>>;
+
+    /// The readings of `streams` in `interval` as of `epoch`, counted in
+    /// buckets of `width` nanoseconds: bucket `k` holds the times in
+    /// `[k * width, (k + 1) * width)`. One [`Count`] for each stream and
+    /// bucket with a reading, ordered by stream and bucket.
+    ///
+    /// A build pass sizes its slices from these: how many rows each
+    /// stretch of time really holds, rather than a stream's average
+    /// (section 5 of `docs/evaluator-design.md`). By default it counts what
+    /// [`Store::range`] returns; the SQL stores count in one query, which
+    /// costs what reading `interval`'s row groups costs, so callers keep
+    /// `interval` short.
+    fn counts(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        width: i64,
+    ) -> Result<Vec<Count>> {
+        let streams: BTreeSet<StreamId> = streams.iter().copied().collect();
+        let requests: Vec<(StreamId, Interval)> = streams.iter().map(|s| (*s, interval)).collect();
+        let mut counted: BTreeMap<(StreamId, i64), u64> = BTreeMap::new();
+        for r in self.range(epoch, &requests, None)? {
+            *counted
+                .entry((r.stream, r.time.div_euclid(width.max(1))))
+                .or_default() += 1;
+        }
+        Ok(counted
+            .into_iter()
+            .map(|((stream, bucket), rows)| Count::new(stream, bucket, width, rows))
+            .collect())
+    }
 
     /// For each stream, a set of times that holds every key whose value
     /// differs between epochs `after` and `through`. It holds exactly the

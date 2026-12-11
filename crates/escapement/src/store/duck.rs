@@ -1620,6 +1620,47 @@ impl Store for DuckStore {
         )
     }
 
+    /// One query, as [`Store::extent`] makes, grouped by bucket too.
+    fn counts(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        width: i64,
+    ) -> Result<Vec<crate::series::Count>> {
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |conn| {
+                if streams.is_empty() || interval.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let predicate = sql::streams_within(Some(streams), interval);
+                let inner = sql::as_of(epoch, "stream, event_time", &predicate, None);
+                let bucket = sql::bucket(width, "//");
+                let query = format!(
+                    "SELECT stream::UINTEGER, {bucket} AS bucket, count(*)::UBIGINT \
+                     FROM ({inner}) x GROUP BY 1, 2 ORDER BY 1, 2"
+                );
+                let mut statement = conn.prepare(&query).map_err(Error::backend)?;
+                let mut out = Vec::new();
+                for b in statement.query_arrow([]).map_err(Error::backend)? {
+                    let stream = b.column(0).as_primitive::<UInt32Type>();
+                    let bucket = b.column(1).as_primitive::<Int64Type>();
+                    let rows = b.column(2).as_primitive::<UInt64Type>();
+                    for i in 0..b.num_rows() {
+                        out.push(crate::series::Count::new(
+                            StreamId(stream.value(i)),
+                            bucket.value(i),
+                            width,
+                            rows.value(i),
+                        ));
+                    }
+                }
+                Ok(out)
+            },
+        )
+    }
+
     fn changed(
         &self,
         streams: &[StreamId],
