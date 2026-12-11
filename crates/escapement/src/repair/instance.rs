@@ -583,14 +583,20 @@ impl<'a> Dirty<'a> {
             dirty,
             alone,
         } = self;
+        let mut reserved = 0;
         if alone && work.slice.is_none() {
-            match work.fit(&dirty)? {
+            let (fit, rows) = work.fit(&dirty)?;
+            reserved = rows;
+            match fit {
                 Fit::All => {}
                 Fit::None => return Ok(Started::Done(work.postpone(&dirty))),
                 Fit::Until(cut) => work.cut = Some(cut),
             }
         }
-        let prepared = match work.prepare(&dirty)? {
+        let prepared = work.prepare(&dirty);
+        // Its reads are charged now: what `fit` reserved for them is let go.
+        work.shared.budget.release(reserved);
+        let prepared = match prepared? {
             Ok(p) => p,
             Err(stop) => return Ok(Started::Done(work.finish(Err(stop), dirty)?)),
         };
@@ -1735,12 +1741,17 @@ impl<'a> Work<'a> {
     /// on; when that does not fit, its rows are counted by bucket
     /// ([`Store::counts`]) and the turn reads as far as they fit, at least
     /// one bucket ([`Fit::Until`]).
-    fn fit(&self, dirty: &IntervalSet) -> Result<Fit> {
+    ///
+    /// What fits is reserved in the pass's budget ([`Budget::reserve`]),
+    /// so that turns counted in parallel do not each take what is left;
+    /// the rows reserved are returned, for the caller to release once the
+    /// turn's reads are charged.
+    fn fit(&self, dirty: &IntervalSet) -> Result<(Fit, u64)> {
         let Some(hull) = dirty.hull() else {
-            return Ok(Fit::All);
+            return Ok((Fit::All, 0));
         };
+        let budget = &self.shared.budget;
         let below = self.limit.unwrap_or(UNBOUNDED_END);
-        let left = self.shared.budget.left();
         if self.own.is_empty() {
             let mut scopes: Vec<Interval> = dirty.iter().copied().collect();
             if scopes.len() > FIT_INTERVALS {
@@ -1750,18 +1761,21 @@ impl<'a> Work<'a> {
             for scope in scopes {
                 let scope = scope.intersect(&Interval::new(UNBOUNDED_START, below));
                 rows += self.count(scope)?.map_or(0, |(n, _, _)| n);
-                if rows > left {
-                    return Ok(Fit::None);
+                if rows > budget.left() {
+                    return Ok((Fit::None, 0));
                 }
             }
-            return Ok(Fit::All);
+            return Ok(match budget.reserve(rows) {
+                true => (Fit::All, rows),
+                false => (Fit::None, 0),
+            });
         }
         let scope = Interval::new(hull.start, below);
         let Some((rows, streams, reads)) = self.count(scope)? else {
-            return Ok(Fit::All);
+            return Ok((Fit::All, 0));
         };
-        if rows <= left {
-            return Ok(Fit::All);
+        if budget.reserve(rows) {
+            return Ok((Fit::All, rows));
         }
         // Count by bucket from the first bucket read, and read as far as
         // the buckets fit. A cut in read time is a cut in anchor time to
@@ -1778,19 +1792,23 @@ impl<'a> Work<'a> {
         for c in counts {
             *buckets.entry(build::floor(c.start, width)).or_default() += c.rows;
         }
+        // The first bucket is read whatever is left, so that the carry
+        // moves; the others only while they can be reserved.
         let mut taken = 0u64;
         let mut until = None;
         for (&at, &n) in &buckets {
-            if until.is_some() && taken + n > left {
-                break;
+            match until {
+                None => budget.hold(n),
+                Some(_) if !budget.reserve(n) => break,
+                Some(_) => {}
             }
             taken += n;
             until = Some(at.saturating_add(width));
         }
         let cut = until.unwrap_or(below).max(hull.start.saturating_add(1));
         Ok(match cut < below {
-            true => Fit::Until(cut),
-            false => Fit::All,
+            true => (Fit::Until(cut), taken),
+            false => (Fit::All, taken),
         })
     }
 

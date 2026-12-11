@@ -1109,6 +1109,51 @@ fn a_bulk_import_becomes_builds_within_the_budget() {
     case.agrees();
 }
 
+/// Live turns that count their reads first, made in parallel, do not each
+/// take what is left of the budget: what fits is reserved. Five
+/// corrections of 40 readings, each counted (`read_span` 160), into a
+/// budget of 100 rows: at most two are read, the rest get frontiers, and
+/// the pass charges no more than the budget and the differences it holds.
+#[test]
+fn parallel_live_turns_share_the_budget() {
+    let mut plan = templates();
+    let ids: Vec<InstanceId> = (0..5)
+        .map(|n| {
+            add(
+                &mut plan,
+                "sum",
+                &format!("i{n}"),
+                &[&format!("src:{n}")],
+                &[],
+            )
+        })
+        .collect();
+    let mut writes = Vec::new();
+    for n in 0..5 {
+        writes.extend(ones(n, 0..400));
+    }
+    let settings = Settings {
+        read_span: 160,
+        threads: 8,
+        ..small(100)
+    };
+    let (mut case, _) = Case::new(plan, &writes, settings);
+    case.settle();
+    let correction: Vec<Write> = (0..5)
+        .flat_map(|n| (100..140).map(move |t| Write::Put(n, t, Value::Number(2.0))))
+        .collect();
+    let built = case.write(&correction);
+    let read = ids
+        .iter()
+        .filter(|id| !evaluated(&built, id).is_empty())
+        .count();
+    assert!(read <= 2, "{read} corrections read");
+    // The differences of two turns of four windows each.
+    assert!(built.rows.0 <= 100 + 8, "{} rows", built.rows.0);
+    case.settle();
+    case.agrees();
+}
+
 /// The read point is pulled back (section 4 of the design): a live pass
 /// reads source epochs while their keys come to at most an eighth of the
 /// budget, the first always, and the next pass reads on from there.

@@ -288,10 +288,18 @@ impl Settings {
 /// pass's store (`pass::PassStore`), and differences as each instance's
 /// turn merges into the pass; a turn that starts once the budget is spent
 /// does not read, and its instance gets a frontier instead.
+///
+/// A live turn that counts its reads before making them (`Work::fit`)
+/// reserves what it counted until its reads are charged. Turns start in
+/// parallel, and without the reservation each saw the same rows left: on
+/// Eichler, a bulk import onto 300 cleaner inputs had live passes charge
+/// up to 1.2 million rows of a 500,000 budget, about one turn's 43,200
+/// rows for each of the 16 threads.
 #[derive(Debug)]
 pub(crate) struct Budget {
     limit: u64,
     charged: AtomicU64,
+    reserved: AtomicU64,
 }
 
 impl Budget {
@@ -300,6 +308,7 @@ impl Budget {
         Self {
             limit: limit.max(1),
             charged: AtomicU64::new(0),
+            reserved: AtomicU64::new(0),
         }
     }
 
@@ -318,9 +327,45 @@ impl Budget {
         self.charged.load(Ordering::Relaxed)
     }
 
-    /// The rows left before the budget is spent.
+    /// The rows left before the budget is spent: neither charged nor
+    /// reserved.
     pub(crate) fn left(&self) -> u64 {
-        self.limit.saturating_sub(self.charged())
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        self.limit
+            .saturating_sub(self.charged())
+            .saturating_sub(reserved)
+    }
+
+    /// Reserves `rows` if that many are left, for reads about to be made:
+    /// whether it did. Released with [`Budget::release`] once the reads
+    /// are charged.
+    pub(crate) fn reserve(&self, rows: u64) -> bool {
+        let mut reserved = self.reserved.load(Ordering::Relaxed);
+        loop {
+            let used = self.charged().saturating_add(reserved);
+            if used.saturating_add(rows) > self.limit {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                reserved,
+                reserved + rows,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => reserved = now,
+            }
+        }
+    }
+
+    /// Reserves `rows` whatever is left: for the least a turn reads.
+    pub(crate) fn hold(&self, rows: u64) {
+        self.reserved.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// Lets go of `rows` reserved.
+    pub(crate) fn release(&self, rows: u64) {
+        self.reserved.fetch_sub(rows, Ordering::Relaxed);
     }
 
     /// Whether nothing is left.

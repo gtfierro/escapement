@@ -290,6 +290,18 @@ impl Store for Prefetched<'_> {
         self.inner.extent(epoch, streams, interval, values)
     }
 
+    /// The inner store's: a count reads no rows into the pass, so it is
+    /// not charged to its budget as the default, made of `range`, would be.
+    fn counts(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        width: i64,
+    ) -> Result<Vec<crate::series::Count>> {
+        self.inner.counts(epoch, streams, interval, width)
+    }
+
     fn changed(
         &self,
         streams: &[StreamId],
