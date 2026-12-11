@@ -225,7 +225,6 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     let next_epoch = base + 1;
     let streams = crate::repair::sources(store, &epoch)?;
     let mut report = crate::repair::source_note(&epoch);
-    report.insert("keys".into(), Json::from(epoch.changes.len() as u64));
     if let Some(catalog) = &catalog {
         report.insert("catalog_revision".into(), Json::from(catalog.as_str()));
     }

@@ -29,6 +29,7 @@
 //!
 //! [`View::building`]: crate::series::view::View::building
 
+use super::Budget;
 use super::build::Sizes;
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, Comparison, InstanceId, Plan};
@@ -74,6 +75,17 @@ impl Pass {
     /// A source epoch is any epoch but a pass's commit, which its note
     /// marks. The retries are those the epochs' notes name.
     pub fn next(store: &dyn Store) -> Result<Option<Pass>> {
+        Self::next_within(store, u64::MAX)
+    }
+
+    /// [`Pass::next`], with the read point pulled back (section 4 of the
+    /// design): the latest source epoch such that the keys the source
+    /// epochs after the cursor wrote through it, as their notes count them
+    /// (`keys`), come to at most `keys`. The first source epoch is always
+    /// taken, however many keys it wrote, so that every pass moves the
+    /// cursor; a bulk import's epochs then get a pass each, and the writes
+    /// behind them the next.
+    pub fn next_within(store: &dyn Store, keys: u64) -> Result<Option<Pass>> {
         let after = store.evaluated()?;
         let derived = store.published()?;
         let mut pass = Pass {
@@ -87,6 +99,7 @@ impl Pass {
         if derived <= after {
             return Ok(None);
         }
+        let mut taken = 0u64;
         for record in store.epochs(after, usize::MAX)? {
             if record.epoch > derived {
                 break;
@@ -95,6 +108,14 @@ impl Pass {
             if report.and_then(|r| r.get(PASS_KEY)).is_some() {
                 continue;
             }
+            let written = report
+                .and_then(|r| r.get("keys"))
+                .and_then(|k| k.as_u64())
+                .unwrap_or(0);
+            if pass.through > after && taken.saturating_add(written) > keys {
+                break;
+            }
+            taken = taken.saturating_add(written);
             pass.through = record.epoch;
             if let Some(report) = report {
                 if let Some(ids) = report.get("retry").and_then(|r| r.as_array()) {
@@ -407,9 +428,12 @@ impl Comparisons {
 
 /// A [`Store`] that answers reads at a pass's read point `H` with sources
 /// at `H` and derived streams at `P`, and the dirty rule's
-/// [`Store::changed`] from the pass's own query.
+/// [`Store::changed`] from the pass's own query. Every row a range or edge
+/// read returns is charged to the pass's [`Budget`]: whatever the instance
+/// code reads, alone or for a group, it reads through here.
 pub(crate) struct PassStore<'a> {
     inner: &'a dyn Store,
+    budget: &'a Budget,
     /// The cursor `G`.
     after: Epoch,
     /// The read point `H`.
@@ -424,21 +448,79 @@ pub(crate) struct PassStore<'a> {
 
 impl<'a> PassStore<'a> {
     /// `inner` read as `pass` reads it, with `streams` every stream it may
-    /// read and `changed` the source streams that changed in the pass.
+    /// read and `changed` the source streams that changed in the pass; the
+    /// rows read are charged to `budget`.
     pub fn new(
         inner: &'a dyn Store,
         pass: &Pass,
         streams: &[StreamInfo],
         changed: BTreeMap<StreamId, IntervalSet>,
+        budget: &'a Budget,
     ) -> Self {
         Self {
             inner,
+            budget,
             after: pass.after,
             through: pass.through,
             derived: pass.derived,
             kinds: streams.iter().map(|s| (s.id, s.kind)).collect(),
             changed,
         }
+    }
+
+    /// [`Store::range`] at `H`, uncharged.
+    fn range_at(
+        &self,
+        epoch: Epoch,
+        requests: &[(StreamId, Interval)],
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
+        if epoch != self.through {
+            return self.inner.range(epoch, requests, values);
+        }
+        let (sources, derived) = self.split(requests, |r| r.0);
+        if derived.is_empty() {
+            return self.inner.range(self.through, requests, values);
+        }
+        let pick = |at: &[usize]| at.iter().map(|&i| requests[i]).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        if !sources.is_empty() {
+            out = self.inner.range(self.through, &pick(&sources), values)?;
+        }
+        out.extend(self.inner.range(self.derived, &pick(&derived), values)?);
+        if !sources.is_empty() {
+            out.sort_by_key(|r| (r.stream, r.time));
+        }
+        Ok(out)
+    }
+
+    /// [`Store::edges`] at `H`, uncharged.
+    fn edges_at(
+        &self,
+        epoch: Epoch,
+        requests: &[Edge],
+        values: Option<Values>,
+    ) -> Result<Vec<EdgeRow>> {
+        if epoch != self.through {
+            return self.inner.edges(epoch, requests, values);
+        }
+        let (sources, derived) = self.split(requests, |e| e.stream);
+        if derived.is_empty() {
+            return self.inner.edges(self.through, requests, values);
+        }
+        let mut out = Vec::new();
+        for (at, epoch) in [(sources, self.through), (derived, self.derived)] {
+            if at.is_empty() {
+                continue;
+            }
+            let asked: Vec<Edge> = at.iter().map(|&i| requests[i]).collect();
+            for mut row in self.inner.edges(epoch, &asked, values)? {
+                row.request = at[row.request as usize] as u32;
+                out.push(row);
+            }
+        }
+        out.sort_by_key(|r| r.request);
+        Ok(out)
     }
 
     fn derived(&self, stream: StreamId) -> bool {
@@ -474,30 +556,16 @@ impl Store for PassStore<'_> {
     }
 
     /// At `H`, sources at `H` and derived streams at `P`, in
-    /// `(stream, time)` order as one read would give them.
+    /// `(stream, time)` order as one read would give them. Charged.
     fn range(
         &self,
         epoch: Epoch,
         requests: &[(StreamId, Interval)],
         values: Option<Values>,
     ) -> Result<Vec<Reading>> {
-        if epoch != self.through {
-            return self.inner.range(epoch, requests, values);
-        }
-        let (sources, derived) = self.split(requests, |r| r.0);
-        if derived.is_empty() {
-            return self.inner.range(self.through, requests, values);
-        }
-        let pick = |at: &[usize]| at.iter().map(|&i| requests[i]).collect::<Vec<_>>();
-        let mut out = Vec::new();
-        if !sources.is_empty() {
-            out = self.inner.range(self.through, &pick(&sources), values)?;
-        }
-        out.extend(self.inner.range(self.derived, &pick(&derived), values)?);
-        if !sources.is_empty() {
-            out.sort_by_key(|r| (r.stream, r.time));
-        }
-        Ok(out)
+        let found = self.range_at(epoch, requests, values)?;
+        self.budget.charge(found.len() as u64);
+        Ok(found)
     }
 
     fn stream_range(
@@ -514,33 +582,16 @@ impl Store for PassStore<'_> {
     }
 
     /// At `H`, sources at `H` and derived streams at `P`, each row with
-    /// the position of its request in `requests`.
+    /// the position of its request in `requests`. Charged.
     fn edges(
         &self,
         epoch: Epoch,
         requests: &[Edge],
         values: Option<Values>,
     ) -> Result<Vec<EdgeRow>> {
-        if epoch != self.through {
-            return self.inner.edges(epoch, requests, values);
-        }
-        let (sources, derived) = self.split(requests, |e| e.stream);
-        if derived.is_empty() {
-            return self.inner.edges(self.through, requests, values);
-        }
-        let mut out = Vec::new();
-        for (at, epoch) in [(sources, self.through), (derived, self.derived)] {
-            if at.is_empty() {
-                continue;
-            }
-            let asked: Vec<Edge> = at.iter().map(|&i| requests[i]).collect();
-            for mut row in self.inner.edges(epoch, &asked, values)? {
-                row.request = at[row.request as usize] as u32;
-                out.push(row);
-            }
-        }
-        out.sort_by_key(|r| r.request);
-        Ok(out)
+        let found = self.edges_at(epoch, requests, values)?;
+        self.budget.charge(found.len() as u64);
+        Ok(found)
     }
 
     /// At `H`, sources at `H` and derived streams at `P`. Every stream

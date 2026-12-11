@@ -32,6 +32,14 @@
 //!             once; each instance then takes its answer (Job::message)
 //! ```
 //!
+//! The pass's budget (`repair::Budget`) is checked before each part is
+//! read: once it is spent, the instances of the parts not yet read take
+//! no reads, and in a live pass get frontiers at their earliest dirty
+//! windows (`Dirty::postpone`). In a live pass an instance that reads
+//! alone, or whose reads span more than a sixteenth of `read_span`
+//! ([`COUNTED`]), counts what it would read first and reads alone
+//! (`Dirty::start`). Each turn's differences are charged as it merges.
+//!
 //! Grouping changes how many queries and worker messages an epoch makes,
 //! never what it builds: an instance reads the same rows whether they come
 //! from its own query or the group's, one whose reads cannot be told in
@@ -50,6 +58,13 @@ use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// In a live pass, an instance whose reads span more than `read_span /
+/// COUNTED` of stream time reads alone, counted against the budget before
+/// it reads. Sixteen keeps a write's windows (on Eichler a few six-hour
+/// buckets against `read_span`'s 1,024 hours) sharing reads with no count,
+/// and sends a correction over days to be counted.
+pub(crate) const COUNTED: u128 = 16;
 
 /// What the tasks have done.
 pub(crate) struct Board {
@@ -245,13 +260,22 @@ impl Job<'_> {
         // told, or are larger, are brought with the first part, reading
         // through to the store.
         let limit = u128::from(shared.settings.read_span);
+        // In a live pass, an instance whose reads span more than this
+        // reads alone, counted against the budget first (`Dirty::start`):
+        // a large change goes to building rather than into a part. Smaller
+        // ones, a write's few windows, share reads uncounted, and a part
+        // passes the budget by at most its `read_span`.
+        let counted = match shared.slices {
+            None => limit / COUNTED,
+            Some(_) => u128::MAX,
+        };
         let sizes: Vec<Option<u128>> = dirty.par_iter().map(Dirty::size).collect();
         let mut alone: Vec<Dirty> = Vec::new();
         let mut parts: Vec<Vec<Dirty>> = Vec::new();
         let mut held = 0;
         for (d, size) in dirty.into_iter().zip(sizes) {
-            let Some(size) = size else {
-                alone.push(d);
+            let Some(size) = size.filter(|s| *s <= counted) else {
+                alone.push(d.alone());
                 continue;
             };
             if parts.is_empty() || held + size > limit {
@@ -268,6 +292,14 @@ impl Job<'_> {
         for mut part in parts {
             if self.failed() {
                 return Ok(());
+            }
+            if shared.budget.spent() {
+                // Section 4: nothing more is read once the budget is
+                // spent, and the work left builds instead.
+                let rest = part.into_iter().chain(alone.take().into_iter().flatten());
+                let visited = rest.map(|d| (d.id(), d.postpone())).collect();
+                self.merge_all(visited)?;
+                continue;
             }
             prefetched.clear();
             self.read(&prefetched, &part)?;
@@ -438,6 +470,8 @@ impl Job<'_> {
         let mut changed = false;
         if let Some(changes) = &visited.changes {
             changed = !changes.is_empty();
+            // The differences the pass holds until its commit.
+            self.shared.budget.charge(changes.len() as u64);
             (self.shared.clock).time(Part::Comparison, || {
                 board.changes.replace(&visited.owned, changes)
             })?;

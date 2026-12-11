@@ -269,6 +269,10 @@ struct Tally {
     whole: AtomicUsize,
     /// Passes some of whose turns were dropped and the rest committed.
     partly: AtomicUsize,
+    /// Live passes that spent their budget, and so left work to build.
+    spent: AtomicUsize,
+    /// Live passes whose read point the budget's keys pulled back.
+    pulled: AtomicUsize,
 }
 
 /// The maintenance law and the frontier law hold at every epoch published
@@ -282,6 +286,10 @@ struct Tally {
 /// fail, lift or retry an instance. Once the rounds are done, failures are
 /// lifted, every instance retried, and build passes run until no record is
 /// left: every stream then equals the oracle at the last epoch.
+///
+/// The budget is a few rows and `read_span` a few windows, so that live
+/// passes leave work to build (section 4 of the design) and read points
+/// are pulled back, as often as builds are dropped.
 #[test]
 fn the_laws_hold_while_live_passes_commit_under_a_build() {
     let tally = Tally::default();
@@ -295,6 +303,7 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
         initial in prop::collection::vec(aimed(), 0..12),
         rounds in rounds(),
         pass_rows in 2usize..40,
+        read_span in 0u64..60,
     )| {
         let store = MemoryStore::new();
         let probe = Probe::default();
@@ -304,6 +313,7 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
         probe.raising.lock().unwrap().extend(plan.instances.keys().map(|i| i.key.clone()));
         let settings = Settings {
             pass_rows,
+            read_span,
             build_bucket: 7,
             threads: 2,
             ..Settings::default()
@@ -311,13 +321,22 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
         let mut memory = Memory::default();
         let mut plan = plan;
         let law = |n| check_maintenance(&store, &functions, n).map_err(TestCaseError::fail);
+        // Live passes, as the evaluator runs them, until `e` is read.
         let live = |memory: &mut Memory, e: repair::Epoch| -> Result<(), TestCaseError> {
             publish_sources(&store, &e).unwrap();
-            let pass = Pass::next(&store).unwrap().unwrap();
-            let mut built = live_with(&store, &functions, &settings, &pass, memory).unwrap();
-            let n = commit(&store, &mut built).unwrap();
-            memory.committed(&built.records, n);
-            law(n)
+            while let Some(pass) = Pass::next_within(&store, settings.pass_keys()).unwrap() {
+                if pass.through < store.published().unwrap() {
+                    tally.pulled.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut built = live_with(&store, &functions, &settings, &pass, memory).unwrap();
+                if built.rows.0 >= pass_rows as u64 {
+                    tally.spent.fetch_add(1, Ordering::Relaxed);
+                }
+                let n = commit(&store, &mut built).unwrap();
+                memory.committed(&built.records, n);
+                law(n)?;
+            }
+            Ok(())
         };
         // One build pass with `round`'s source epochs committing under it.
         // Whether a build pass was planned.
@@ -415,15 +434,18 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
     });
     let get = |a: &AtomicUsize| a.load(Ordering::Relaxed);
     println!(
-        "{} build passes overlapped live passes, with {} instance turns: {} turns dropped one by one in {} passes, {} passes dropped whole",
+        "{} build passes overlapped live passes, with {} instance turns: {} turns dropped one by one in {} passes, {} passes dropped whole; {} live passes spent their budget, {} had their read point pulled back",
         get(&tally.overlapped),
         get(&tally.turns),
         get(&tally.dropped),
         get(&tally.partly),
         get(&tally.whole),
+        get(&tally.spent),
+        get(&tally.pulled),
     );
     assert!(
         get(&tally.dropped) > 0,
         "no case made reconcile drop a turn"
     );
+    assert!(get(&tally.spent) > 0, "no live pass spent its budget");
 }

@@ -217,13 +217,25 @@ impl Case {
         (case, built)
     }
 
-    /// Publishes `e` and runs and commits the live pass over it.
+    /// Publishes `e` and runs and commits live passes until one has read
+    /// it: the last of them.
     fn live(&mut self, e: repair::Epoch) -> Evaluated {
         if let Some(plan) = e.activate {
             self.plan = plan.clone();
         }
         publish_sources(&*self.store, &e).unwrap();
-        let pass = Pass::next(&*self.store).unwrap().unwrap();
+        let mut last = self.next().unwrap();
+        while let Some(built) = self.next() {
+            last = built;
+        }
+        last
+    }
+
+    /// Runs and commits the next live pass, its read point pulled back to
+    /// what the budget's keys allow, as the evaluator's is: `None` when no
+    /// source epoch waits.
+    fn next(&mut self) -> Option<Evaluated> {
+        let pass = Pass::next_within(&*self.store, self.settings.pass_keys()).unwrap()?;
         let mut built = live_with(
             &*self.store,
             &self.functions,
@@ -235,7 +247,7 @@ impl Case {
         let n = commit(&*self.store, &mut built).unwrap();
         self.memory.committed(&built.records, n);
         self.check();
-        built
+        Some(built)
     }
 
     fn write(&mut self, writes: &[Write]) -> Evaluated {
@@ -515,7 +527,10 @@ fn a_chain_never_reads_an_unbuilt_input() {
                 Write::Put(0, fa + 15, Value::Number(3.0)),
             ]);
         }
-        assert!(built.report.instances.contains_key(&a) || built.report.instances.contains_key(&b));
+        // Every pass builds `a` or `b` until both are built; `c` may then
+        // take a pass of its own, when the budget left it behind.
+        let reported = |id| built.report.instances.contains_key(id);
+        assert!(reported(&a) || reported(&b) || (fa.is_none() && fb.is_none()));
     }
     assert!(held >= 3, "{held} passes with b held");
     case.agrees();
@@ -577,8 +592,8 @@ fn floor(t: Time) -> Time {
 /// A running total builds in order, a slice at a time, its carry crossing
 /// slices through the published output. A correction a little behind its
 /// frontier is carried forward to the frontier in the live pass; one far
-/// behind runs out of carry budget, and the frontier moves back to the
-/// next window the carry would have evaluated.
+/// behind reads only as far as the pass budget allows, and the frontier
+/// moves back to the next window the carry would have evaluated.
 #[test]
 fn a_running_total_builds_in_slices_and_rewinds() {
     let mut plan = templates();
@@ -816,7 +831,11 @@ fn writes_during_a_build_land_on_both_sides() {
     add(&mut plan, "look", "b", &[&out(&a), "src:1"], &[]);
     let mut writes = ones(0, (0..80).map(|k| k * 6));
     writes.extend(ones(1, (0..80).map(|k| k * 6)));
-    let (mut case, _) = Case::new(plan, &writes, small(24));
+    // The budget lets a live pass carry a write behind `a`'s frontier to
+    // its end, once `a` is built, with `a`'s stored output and `b` read
+    // too; a smaller one moves the frontier back after every build and
+    // the loop never ends.
+    let (mut case, _) = Case::new(plan, &writes, small(64));
     let mut k = 0;
     while case.build().is_some() {
         k += 1;
@@ -950,4 +969,73 @@ fn a_live_pass_costs_the_same_with_30000_building_records() {
         building <= none * 3 + Duration::from_millis(30),
         "{building:?} with 30,000 records, {none:?} with none"
     );
+}
+
+/// A bulk import too large for a live pass, one epoch of corrections (section
+/// 4 of the design): the instance it reaches reads nothing of it, its frontier
+/// moves back to the first window the import reaches, and build passes bring
+/// it forward within the budget. A small write in the same epoch is evaluated
+/// in the live pass.
+#[test]
+fn a_bulk_import_becomes_builds_within_the_budget() {
+    let mut plan = templates();
+    let a = add(&mut plan, "sum", "a", &["src:0"], &[]);
+    let b = add(&mut plan, "sum", "b", &["src:1"], &[]);
+    let mut writes = ones(0, 0..400);
+    writes.extend(ones(1, 0..400));
+    // Reads over more than one window (10 of `read_span`'s 160) are
+    // counted before they are made.
+    let settings = Settings {
+        read_span: 160,
+        ..small(64)
+    };
+    let (mut case, _) = Case::new(plan, &writes, settings);
+    case.settle();
+    case.agrees();
+    let mut correction: Vec<Write> = (53..353)
+        .map(|t| Write::Put(0, t, Value::Number(2.0)))
+        .collect();
+    correction.push(Write::Put(1, 391, Value::Number(5.0)));
+    let built = case.write(&correction);
+    assert_eq!(status(&built, &a), Some(Status::Building));
+    assert_eq!(evaluated(&built, &a), Vec::<Time>::new());
+    assert_eq!(case.frontier(&a), Some(50));
+    assert_eq!(evaluated(&built, &b), [390]);
+    assert!(built.rows.0 <= 64, "{} rows", built.rows.0);
+    let passes = case.settle();
+    assert!(passes.len() >= 5, "{} build passes", passes.len());
+    for pass in &passes {
+        // A slice of half the budget, at least one bucket, and what it
+        // compares with and holds.
+        assert!(pass.rows.0 <= 2 * 64, "{} rows", pass.rows.0);
+    }
+    case.agrees();
+}
+
+/// The read point is pulled back (section 4 of the design): a live pass
+/// reads source epochs while their keys come to at most an eighth of the
+/// budget, the first always, and the next pass reads on from there.
+#[test]
+fn the_read_point_is_pulled_back() {
+    let mut plan = templates();
+    let a = add(&mut plan, "sum", "a", &["src:0"], &[]);
+    let (mut case, _) = Case::new(plan, &ones(0, 0..10), small(64));
+    case.settle();
+    assert_eq!(case.settings.pass_keys(), 8);
+    let first = case.store.published().unwrap();
+    // Epochs of 3, 4, 20 and 1 keys.
+    for times in [10..13, 13..17, 17..37, 37..38] {
+        let e = repair::Epoch::new(changes(&*case.store, &ones(0, times)));
+        publish_sources(&*case.store, &e).unwrap();
+    }
+    let all = Pass::next(&*case.store).unwrap().unwrap();
+    assert_eq!(all.through, first + 4);
+    let mut through = Vec::new();
+    while let Some(built) = case.next() {
+        through.push(built.pass.through);
+    }
+    // 3 + 4 keys; 20 alone, being the first; 1.
+    assert_eq!(through, [first + 2, first + 3, first + 4]);
+    assert_eq!(case.frontier(&a), None);
+    case.agrees();
 }

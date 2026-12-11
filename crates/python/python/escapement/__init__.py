@@ -96,6 +96,7 @@ class Engine:
         batch_rows=65_536,
         history_epochs=None,
         memory_limit=None,
+        pass_rows=500_000,
     ):
         """Open the store at `target` and start the epoch driver.
 
@@ -122,6 +123,10 @@ class Engine:
           `"8GB"` or `"512MiB"`. `None` checks the
           `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
           leaves DuckDB at its default (80% of host RAM).
+        - `pass_rows`: about how many rows one evaluation pass reads and
+          holds. A write whose evaluation would read more is evaluated in
+          the background, in build passes of this size, while later writes
+          go on being evaluated promptly.
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
@@ -132,6 +137,7 @@ class Engine:
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
             history_epochs=history_epochs, memory_limit=memory_limit,
+            pass_rows=pass_rows,
         )
         return cls(inner, paths)
 

@@ -18,6 +18,10 @@
 //!
 //! Roots get half of `Settings::pass_rows`, `share` rows each, so that a
 //! pass holds at least as many roots as the executor runs at once. The
+//! other half is for the readers that follow them, the stored outputs the
+//! turns compare with and the differences they hold, all charged to the
+//! pass's budget as they are read (`repair::Budget`); a reader the spent
+//! budget leaves behind is a root in a later pass. The
 //! first root always gets a slice, so every pass makes progress. A slice
 //! ends on a bucket boundary, or at the root's cap when its inputs hold
 //! nothing more: its windows past the last reading cannot exist.
@@ -427,14 +431,19 @@ impl Planner<'_> {
         })
     }
 
-    /// The width of the buckets rows are counted in: the settings' bucket,
-    /// a whole number of anchor steps on a grid.
+    /// The width of the buckets rows are counted in for `window`.
     fn width(&self, window: &Window) -> i64 {
-        let bucket = self.settings.build_bucket.max(1);
-        match window.anchors() {
-            Anchors::Grid { step, .. } => step.saturating_mul((bucket / step).max(1)),
-            Anchors::Instant => bucket,
-        }
+        width(window, self.settings.build_bucket)
+    }
+}
+
+/// The width of the buckets rows are counted in for `window`: `bucket`
+/// ([`Settings::build_bucket`]), a whole number of anchor steps on a grid.
+pub(crate) fn width(window: &Window, bucket: i64) -> i64 {
+    let bucket = bucket.max(1);
+    match window.anchors() {
+        Anchors::Grid { step, .. } => step.saturating_mul((bucket / step).max(1)),
+        Anchors::Instant => bucket,
     }
 }
 
@@ -447,7 +456,7 @@ fn reads_from(window: &Window, role: &Role, t: Time) -> Time {
 }
 
 /// `t` rounded down to a multiple of `width`.
-fn floor(t: Time, width: i64) -> Time {
+pub(crate) fn floor(t: Time, width: i64) -> Time {
     (i128::from(t).div_euclid(i128::from(width)) * i128::from(width))
         .max(i128::from(UNBOUNDED_START)) as Time
 }

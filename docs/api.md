@@ -31,7 +31,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000)
 ```
 
 Open the store at `target` and start the epoch driver.
@@ -59,6 +59,10 @@ Open the store at `target` and start the epoch driver.
   `"8GB"` or `"512MiB"`. `None` checks the
   `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
   leaves DuckDB at its default (80% of host RAM).
+- `pass_rows`: about how many rows one evaluation pass reads and
+  holds. A write whose evaluation would read more is evaluated in
+  the background, in build passes of this size, while later writes
+  go on being evaluated promptly.
 
 ### `Engine.write`
 

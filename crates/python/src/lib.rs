@@ -218,7 +218,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, history_epochs=None, memory_limit=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, history_epochs=None, memory_limit=None, pass_rows=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -232,9 +232,12 @@ impl NativeEngine {
         batch_rows: usize,
         history_epochs: Option<u64>,
         memory_limit: Option<&Bound<'_, PyAny>>,
+        pass_rows: Option<usize>,
     ) -> PyResult<Self> {
-        if workers == 0 || batch_rows == 0 {
-            return Err(Refused::new_err("workers and batch_rows must be positive"));
+        if workers == 0 || batch_rows == 0 || pass_rows == Some(0) {
+            return Err(Refused::new_err(
+                "workers, batch_rows and pass_rows must be positive",
+            ));
         }
         let memory_limit = match memory_limit {
             None => None,
@@ -274,6 +277,9 @@ impl NativeEngine {
         // histories in memory waiting on `Pool::lease`.
         let max_threads = std::thread::available_parallelism().map_or(1, usize::from);
         settings.repair.threads = workers.saturating_mul(2).min(max_threads).max(1);
+        if let Some(rows) = pass_rows {
+            settings.repair.pass_rows = rows;
+        }
         let store = engine::StoreOptions {
             schema,
             memory_limit,

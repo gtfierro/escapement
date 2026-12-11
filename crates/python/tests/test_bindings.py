@@ -852,3 +852,14 @@ def test_duckdb_memory_limit_option(tmp_path):
             Engine.open(tmp_path / "mem_bad.duckdb", workers=1, memory_limit=bad)
 
 
+
+
+def test_pass_rows_option(tmp_path):
+    with pytest.raises(Refused, match="pass_rows"):
+        Engine.open(tmp_path / "bad.duckdb", workers=1, pass_rows=0)
+    with Engine.open(tmp_path / "rows.duckdb", workers=1, pass_rows=1_000) as engine:
+        snapshot = engine.snapshot(after=engine.write("src", "w1", rows(("s0", 1, 1.0))))
+        # Each pass's note says how many rows it charged to the budget.
+        report = engine.epochs(snapshot.epoch - 1, 1)[0]["report"]
+        assert report["pass"] == "live"
+        assert report["rows"] == 0

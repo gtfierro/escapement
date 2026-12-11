@@ -14,11 +14,17 @@
 //! ```text
 //!   live pass    windows before min(frontier, cap): the live work since G
 //!                a new or redefined instance: a record, frontier START
-//!                an own-ports carry past the carry budget: frontier back
+//!                work that does not fit the pass budget: frontier back to
+//!                its earliest dirty window, nothing read; for an own-ports
+//!                carry, back to where the budget ran out
 //!   build pass   a slice [frontier, end): every window when the record's
 //!                definition is not current, else those whose inputs
 //!                changed since `reflects`; frontier = end
 //! ```
+//!
+//! The budget (`repair::Budget`, section 4 of the design) is checked when
+//! a turn begins and, for an instance that reads alone, again with a count
+//! of what it would read before it reads it ([`Work::fit`]).
 //!
 //! The cap ([`cap`]) keeps a reader behind its inputs' frontiers: no
 //! window before it reads an input's stale side (section 1 of
@@ -33,11 +39,12 @@ use crate::geometry::{
     Anchors, Interval, IntervalSet, Reach, Role, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
 };
 use crate::plan::{Active, Class, Comparison, Dag, InstanceId, Reads, Template};
-use crate::repair::anchors;
 use crate::repair::prefetch::Wanted;
 use crate::repair::{
-    Clock, Error, InstanceReport, Number, Part, Progress, Result, Settings, Status, building,
+    Budget, Clock, Error, InstanceReport, Number, Part, Progress, Result, Settings, Status,
+    building,
 };
+use crate::repair::{anchors, build};
 use crate::series::view;
 use crate::series::{
     Changes, Edge, End, Op, Reading, Record, RecordError, Records, Store, StreamId, Value,
@@ -77,6 +84,8 @@ pub(crate) struct Shared<'a> {
     pub clock: &'a Clock,
     /// Optional live progress counters updated as instances finish.
     pub progress: Option<&'a Progress>,
+    /// What the pass has charged to its budget.
+    pub budget: &'a Budget,
 }
 
 /// A build pass's slice of one instance (section 5 of the design): the
@@ -330,10 +339,19 @@ fn live<'a>(
     if dirty.is_empty() {
         return Ok(Begun::Done(work.untouched(frontier)));
     }
+    if shared.budget.spent() {
+        // Section 4: a turn that comes once the budget is spent reads
+        // nothing; its work builds instead.
+        return Ok(Begun::Done(work.postpone(&dirty)));
+    }
     if work.kept {
         work.report.status = Status::Kept;
     }
-    Ok(Begun::Dirty(Dirty { work, dirty }))
+    Ok(Begun::Dirty(Dirty {
+        work,
+        dirty,
+        alone: false,
+    }))
 }
 
 /// A build turn (section 5): `chosen` the slice the planner gave a root,
@@ -366,9 +384,11 @@ fn slice<'a>(
             end: s.end.min(caps.now),
         },
         // A reader held at its cap follows its inputs, as far as they
-        // moved; one behind its cap is a root of its own, which waits to
-        // be chosen, since moving it past an unbuilt part is impossible.
-        None if f >= caps.was => Slice {
+        // moved, while the budget lasts (the roots had half of it); one
+        // behind its cap is a root of its own, which waits to be chosen,
+        // since moving it past an unbuilt part is impossible. A reader the
+        // budget leaves behind is a root in the next pass.
+        None if f >= caps.was && !shared.budget.spent() => Slice {
             start: f,
             stop: caps.now,
             end: caps.now,
@@ -422,10 +442,16 @@ fn slice<'a>(
     if dirty.is_empty() && work.gone.is_empty() {
         return Ok(Begun::Done(work.untouched(slice.end)));
     }
-    Ok(Begun::Dirty(Dirty { work, dirty }))
+    Ok(Begun::Dirty(Dirty {
+        work,
+        dirty,
+        alone: false,
+    }))
 }
 
 /// How far an instance's turn got before its reads.
+// Each lives only until its group's turns have begun, as `Started` does.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Begun<'a> {
     /// The turn is over.
     Done(Visited),
@@ -437,12 +463,30 @@ pub(crate) enum Begun<'a> {
 pub(crate) struct Dirty<'a> {
     work: Work<'a>,
     dirty: IntervalSet,
+    /// It reads by itself, not with a part of its group: in a live pass,
+    /// what it reads is counted against the budget first ([`Work::fit`]).
+    alone: bool,
 }
 
 impl<'a> Dirty<'a> {
     /// The instance.
     pub fn id(&self) -> &'a InstanceId {
         self.work.id
+    }
+
+    /// The same, reading by itself rather than with a part of its group.
+    pub fn alone(self) -> Self {
+        Self {
+            alone: true,
+            ..self
+        }
+    }
+
+    /// Its turn when the pass's budget is spent before its part is read:
+    /// in a live pass, a frontier at its earliest dirty window; in a build
+    /// pass, its frontier where it was.
+    pub fn postpone(self) -> Visited {
+        self.work.postpone(&self.dirty)
     }
 
     /// Whether its reads can be made with others': it does not read its
@@ -524,12 +568,24 @@ impl<'a> Dirty<'a> {
     /// its dirty windows fit in one run, as far as that run, for the
     /// scheduler to send in one message with others of its group.
     pub fn start(self) -> Result<Started<'a>> {
-        let Self { mut work, dirty } = self;
+        let Self {
+            mut work,
+            dirty,
+            alone,
+        } = self;
+        if alone && work.slice.is_none() {
+            match work.fit(&dirty)? {
+                Fit::All => {}
+                Fit::None => return Ok(Started::Done(work.postpone(&dirty))),
+                Fit::Until(cut) => work.cut = Some(cut),
+            }
+        }
         let prepared = match work.prepare(&dirty)? {
             Ok(p) => p,
             Err(stop) => return Ok(Started::Done(work.finish(Err(stop), dirty)?)),
         };
         let Some(start) = next(&prepared.exists, &prepared.pending, 0) else {
+            work.rewound(&prepared.pending);
             let stopped = work.conclude(None)?;
             return Ok(Started::Done(work.finish(stopped, dirty)?));
         };
@@ -759,8 +815,12 @@ pub(crate) struct Work<'a> {
     /// Anchors of a slice where no window can exist, whose stored output
     /// is retracted.
     gone: IntervalSet,
-    /// Where an own-ports carry in a live turn stopped, past the carry
-    /// budget: the next window it would have evaluated.
+    /// In a live turn of an instance that reads its own output, the time
+    /// its reads stop at, where the pass budget runs out ([`Work::fit`]):
+    /// no window at or after it is read or evaluated.
+    cut: Option<Time>,
+    /// Where an own-ports carry in a live turn stopped at the cut: the
+    /// next window it would have evaluated.
     rewind: Option<Time>,
     /// The first anchor of the run being evaluated.
     first: Time,
@@ -849,6 +909,7 @@ impl<'a> Work<'a> {
             kept: false,
             slice: None,
             gone: IntervalSet::new(),
+            cut: None,
             rewind: None,
             first: UNBOUNDED_START,
             changes,
@@ -1563,6 +1624,186 @@ impl<'a> Work<'a> {
         Visited::unchanged(record, status)
     }
 
+    /// The turn of an instance whose work, the windows in `dirty`, does not
+    /// fit the pass's budget, before it reads anything (section 4 of the
+    /// design). In a live pass its frontier moves back to the earliest
+    /// dirty window, which is the general rule: work that cannot be done
+    /// now moves the frontier back to the first window not done. The
+    /// windows before it are current at the read point, since none is
+    /// dirty; those after it were computed at the cursor, which is the
+    /// record's `reflects` for an instance that had none, or later. Build
+    /// passes then evaluate the windows whose inputs changed since. In a
+    /// build pass the frontier stays where it was.
+    fn postpone(self, dirty: &IntervalSet) -> Visited {
+        let old = self.shared.records.get(self.id).map(|r| r.frontier);
+        let frontier = match self.slice {
+            Some(_) => old.unwrap_or(UNBOUNDED_END),
+            None => {
+                let below = self.limit.unwrap_or(UNBOUNDED_END);
+                let start = dirty.hull().map_or(below, |h| h.start);
+                if start == UNBOUNDED_START {
+                    // Nothing is built: the frontier stays unbounded. Its
+                    // first anchor would be a time just after it, which
+                    // later passes would enumerate windows from, one by one.
+                    return self.untouched(UNBOUNDED_START);
+                }
+                // On a grid, the first anchor of the dirty set.
+                let range = self.window.anchors_in(Interval::new(start, below));
+                let first = range.and_then(|r| r.first()).unwrap_or(start);
+                first.min(below)
+            }
+        };
+        self.untouched(frontier)
+    }
+
+    /// The streams the `Span` roles read for the windows anchored in
+    /// `scope`, bound and own-ports alike, and the hull of the times they
+    /// read there; `None` when they read nothing. A `Latest` role reads at
+    /// most one row a window, which the windows' driving rows bound, so it
+    /// is left out.
+    fn span_reads(&self, scope: Interval) -> Option<(Vec<StreamId>, Interval)> {
+        if scope.is_empty() {
+            return None;
+        }
+        let reads = |role: &Role| {
+            let start = match scope.start > UNBOUNDED_START {
+                true => self.window.reads(role, scope.start).start,
+                false => UNBOUNDED_START,
+            };
+            let end = match scope.end < UNBOUNDED_END {
+                true => self.window.reads(role, scope.end).end,
+                false => UNBOUNDED_END,
+            };
+            Interval::new(start, end)
+        };
+        let bound = self
+            .bound
+            .iter()
+            .filter(|b| !b.latest)
+            .map(|b| (b.id, reads(&b.geometry).intersect(&b.span)));
+        let own = self
+            .own
+            .iter()
+            .filter(|o| matches!(o.reach, Reach::Span { .. }))
+            .flat_map(|o| o.ports.iter().map(move |(_, id)| (*id, reads(&o.geometry))));
+        let (mut from, mut to) = (UNBOUNDED_END, UNBOUNDED_START);
+        let mut streams = Vec::new();
+        for (id, read) in bound.chain(own).filter(|(_, r)| !r.is_empty()) {
+            streams.push(id);
+            from = from.min(read.start);
+            to = to.max(read.end);
+        }
+        streams.sort_unstable();
+        streams.dedup();
+        (!streams.is_empty()).then(|| (streams, Interval::new(from, to)))
+    }
+
+    /// The rows the `Span` roles hold for the windows anchored in
+    /// `scope`, counted without reading them ([`Store::extent`]), with the
+    /// streams and times counted.
+    fn count(&self, scope: Interval) -> Result<Option<(u64, Vec<StreamId>, Interval)>> {
+        let Some((streams, reads)) = self.span_reads(scope) else {
+            return Ok(None);
+        };
+        let found = view::extent(
+            self.store(),
+            &building(&self.changes),
+            Some(&streams),
+            reads,
+        )?;
+        let rows = found.iter().map(|e| e.count).sum();
+        Ok(Some((rows, streams, reads)))
+    }
+
+    /// Whether what a live turn over `dirty` would read fits what is left
+    /// of the pass's budget, counted before reading it. Any instance but
+    /// one that reads its own output counts each interval of `dirty` (the
+    /// hull, past [`FIT_INTERVALS`] of them), and either fits or reads
+    /// nothing ([`Fit::None`]). One that reads its own output reads from
+    /// its first dirty window to its frontier, so that its carry can go
+    /// on; when that does not fit, its rows are counted by bucket
+    /// ([`Store::counts`]) and the turn reads as far as they fit, at least
+    /// one bucket ([`Fit::Until`]).
+    fn fit(&self, dirty: &IntervalSet) -> Result<Fit> {
+        let Some(hull) = dirty.hull() else {
+            return Ok(Fit::All);
+        };
+        let below = self.limit.unwrap_or(UNBOUNDED_END);
+        let left = self.shared.budget.left();
+        if self.own.is_empty() {
+            let mut scopes: Vec<Interval> = dirty.iter().copied().collect();
+            if scopes.len() > FIT_INTERVALS {
+                scopes = vec![hull];
+            }
+            let mut rows = 0u64;
+            for scope in scopes {
+                let scope = scope.intersect(&Interval::new(UNBOUNDED_START, below));
+                rows += self.count(scope)?.map_or(0, |(n, _, _)| n);
+                if rows > left {
+                    return Ok(Fit::None);
+                }
+            }
+            return Ok(Fit::All);
+        }
+        let scope = Interval::new(hull.start, below);
+        let Some((rows, streams, reads)) = self.count(scope)? else {
+            return Ok(Fit::All);
+        };
+        if rows <= left {
+            return Ok(Fit::All);
+        }
+        // Count by bucket from the first bucket read, and read as far as
+        // the buckets fit. A cut in read time is a cut in anchor time to
+        // within a window, which is all the budget needs.
+        let width = build::width(&self.window, self.shared.settings.build_bucket);
+        let start = build::floor(reads.start, width);
+        let counts = self.store().counts(
+            self.shared.base,
+            &streams,
+            Interval::new(start, reads.end),
+            width,
+        )?;
+        let mut buckets: BTreeMap<Time, u64> = BTreeMap::new();
+        for c in counts {
+            *buckets.entry(build::floor(c.start, width)).or_default() += c.rows;
+        }
+        let mut taken = 0u64;
+        let mut until = None;
+        for (&at, &n) in &buckets {
+            if until.is_some() && taken + n > left {
+                break;
+            }
+            taken += n;
+            until = Some(at.saturating_add(width));
+        }
+        let cut = until.unwrap_or(below).max(hull.start.saturating_add(1));
+        Ok(match cut < below {
+            true => Fit::Until(cut),
+            false => Fit::All,
+        })
+    }
+
+    /// After the runs of a turn with a cut: if the carry would have gone on
+    /// past it, the frontier moves back to the first anchor it would have
+    /// evaluated there (section 5 of the design, a change behind the
+    /// frontier).
+    fn rewound(&mut self, pending: &IntervalSet) {
+        let Some(cut) = self.cut else {
+            return;
+        };
+        let below = self.limit.unwrap_or(UNBOUNDED_END);
+        let rest = pending.intersect(&Interval::new(cut, below).into());
+        if let Some(h) = rest.hull() {
+            let at = h.start.max(cut);
+            // On a grid, the first anchor at or after it.
+            let at = match self.window.anchors_in(Interval::new(at, UNBOUNDED_END)) {
+                Some(range) => range.first().unwrap_or(at),
+                None => at,
+            };
+            self.rewind = Some(at.min(below));
+        }
+    }
+
     /// The instance's turn, from how its work stopped, if it did.
     ///
     /// Work that did not fail leaves the frontier at the end of a slice, or
@@ -1655,6 +1896,9 @@ impl<'a> Work<'a> {
         if let Some(limit) = self.limit {
             scope = scope.intersect(&Interval::new(UNBOUNDED_START, limit).into());
         }
+        if let Some(cut) = self.cut {
+            scope = scope.intersect(&Interval::new(UNBOUNDED_START, cut).into());
+        }
         let candidates = self.candidates(&scope)?;
         let rows = self.read(&candidates)?;
         let exists = self.existing(&candidates, &rows)?;
@@ -1680,8 +1924,13 @@ impl<'a> Work<'a> {
 
         // What no longer exists is retracted, and in a slice, what cannot
         // exist.
-        let existing = anchors::points(exists.iter().copied().filter(|t| dirty.contains(*t)));
-        let gone = dirty.subtract(&existing).union(&self.gone);
+        // Past a cut nothing was looked for, so nothing there is gone.
+        let looked = match self.cut {
+            Some(cut) => dirty.intersect(&Interval::new(UNBOUNDED_START, cut).into()),
+            None => dirty.clone(),
+        };
+        let existing = anchors::points(exists.iter().copied().filter(|t| looked.contains(*t)));
+        let gone = looked.subtract(&existing).union(&self.gone);
         self.retract(&gone)?;
         let mut pending = dirty.clone();
         if own {
@@ -1722,17 +1971,6 @@ impl<'a> Work<'a> {
             // In a build pass the run waits here for a place with the
             // executor, and while the pass is paused for a live pass.
             let entered = self.shared.enter();
-            // In a live turn, an own-ports carry stops once it has sent the
-            // carry budget, and the frontier moves back to the window it
-            // would have evaluated next (section 5, a change behind the
-            // frontier). A slice is bounded by its end instead.
-            if self.slice.is_none()
-                && !self.own.is_empty()
-                && self.report.input_rows >= self.shared.settings.carry_rows()
-            {
-                self.rewind = Some(exists[start]);
-                break;
-            }
             let (end, input) = self.take(exists, start, rows, usize::MAX);
             self.first = exists[start];
             let windows = self.windows(&exists[start..end], pending);
@@ -1745,6 +1983,7 @@ impl<'a> Work<'a> {
             }
             i = end;
         }
+        self.rewound(pending);
         self.conclude(raised)
     }
 
@@ -1905,4 +2144,19 @@ fn union(old: Option<&RecordError>, new: RecordError) -> RecordError {
         message,
         windows,
     }
+}
+
+/// The most intervals of dirty windows [`Work::fit`] counts one by one.
+const FIT_INTERVALS: usize = 16;
+
+/// How much of a live turn fits the pass's budget ([`Work::fit`]).
+enum Fit {
+    /// All of it.
+    All,
+    /// None of it: the instance gets a frontier at its earliest dirty
+    /// window.
+    None,
+    /// For an instance that reads its own output, the windows before this
+    /// time.
+    Until(Time),
 }

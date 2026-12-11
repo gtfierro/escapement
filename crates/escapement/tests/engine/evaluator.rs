@@ -307,3 +307,24 @@ fn a_crash_between_read_and_commit_computes_the_same_pass() {
         assert_eq!(report(&engine, after).evaluated, 1);
     }
 }
+
+/// A pass's note lists only the instances whose output or record changed,
+/// however many the plan holds, and the rows the pass charged to its
+/// budget (`rows`).
+#[test]
+fn an_epoch_record_lists_only_changed_instances() {
+    let engine = open(&Backend::memory());
+    let plan = Builder(sums())
+        .instance("t", "b", &[("p", "b")], &[("x", "other")])
+        .build();
+    activate(&engine, "plan", plan);
+    write(&engine, "seed", vec![put("other", 1, 1.0)]);
+    while engine.step().unwrap().is_some() {}
+    write(&engine, "w", vec![put("src", 1, 20.0)]);
+    let at = engine.step().unwrap().unwrap();
+    assert_eq!(noted(&engine, at), ["t/a"]);
+    let record = engine.epochs(at - 1, 1).unwrap().pop().unwrap();
+    let report = record.note.unwrap().report;
+    assert!(report["rows"].as_u64().is_some_and(|n| n > 0), "{report}");
+    assert_eq!(numbers_of(&engine.snapshot(), "b"), [(0, 1.0)]);
+}

@@ -6,7 +6,8 @@
 //! ```text
 //!   driver     source epoch e ─► state.last_source = e ─► notify
 //!   evaluator  wakes: last_source > G, or state.builds
-//!              live first: Pass::next: G, H (latest source epoch), P
+//!              live first: Pass::next_within: G, H (the latest source
+//!                          epoch the budget's keys allow), P
 //!                          repair::live_on   (no lock: the driver goes on)
 //!              otherwise:  Pass::build: G, P; repair::Build::plan, then
 //!                          Build::run on a thread of its own, while
@@ -142,7 +143,8 @@ type Committed = (Epoch, Epoch);
 
 fn run_pass(shared: &Shared, memory: &mut repair::Memory) -> Result<Option<Committed>> {
     let store = &*shared.store;
-    if let Some(pass) = Pass::next(store)? {
+    let keys = shared.settings.repair.pass_keys();
+    if let Some(pass) = Pass::next_within(store, keys)? {
         return live(shared, memory, &pass);
     }
     // An engine that opened on records left mid-build has a memory that
@@ -242,7 +244,7 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
             // executor has at most its runs in flight ahead of the live
             // pass's.
             progress.pause();
-            let result = match Pass::next(store) {
+            let result = match Pass::next_within(store, settings.pass_keys()) {
                 Ok(Some(next)) => live(shared, memory, &next),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e.into()),

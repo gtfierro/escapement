@@ -177,12 +177,21 @@ pub struct Settings {
     /// every instance by itself. Sharing changes how many queries a pass
     /// issues, never what it computes.
     pub read_span: u64,
-    /// The rows a pass may read, about (section 4 of the design). For now
-    /// it sizes two things: a build pass gives its roots' slices half of
-    /// it in input rows, and a live pass lets an instance that reads its
-    /// own output carry a change forward for half of it in input rows
-    /// before its frontier moves back ([`Settings::carry_rows`]). Step 3e
-    /// charges every pass's reads to it.
+    /// The pass budget (section 4 of the design): about how many rows one
+    /// pass reads and holds. A pass charges every row it reads at every
+    /// level, inputs and the stored outputs it compares with, and every
+    /// difference it holds until its commit ([`Budget`]). It is checked
+    /// before each read part and before each instance's turn, so a pass
+    /// passes it by at most one part, which [`Settings::read_span`]
+    /// bounds. In a live pass an instance that reads alone, or whose reads
+    /// span more than a sixteenth of `read_span`, counts what it would read
+    /// first ([`Store::extent`]) and reads nothing if that does not fit.
+    ///
+    /// A live pass reads source epochs while their keys come to at most an
+    /// eighth of it ([`Pass::next_within`]); an instance whose work does
+    /// not fit what is left gets a frontier at its earliest dirty window
+    /// instead, and builds. A build pass gives its roots' slices half of
+    /// it, and the readers that follow them the rest.
     pub pass_rows: usize,
     /// The width, in nanoseconds, of the buckets a build pass counts input
     /// rows in to size a slice, at least an anchor step: one day.
@@ -193,20 +202,73 @@ pub struct Settings {
 pub const BUILD_BUCKET: i64 = 86_400_000_000_000;
 
 impl Settings {
-    /// The input rows an own-ports carry in a live pass sends before it
-    /// stops: half of [`Settings::pass_rows`], at least one.
-    pub fn carry_rows(&self) -> u64 {
-        (self.pass_rows / 2).max(1) as u64
-    }
-
     /// The most input rows a build pass sends in one run: a sixty-fourth
     /// of [`Settings::pass_rows`] (7,812 by default), at least one, and at
-    /// most [`Settings::row_budget`]. A live pass pauses a build pass
-    /// between its runs, so this bounds what the executor has of the build
-    /// ahead of the live pass's runs: on Eichler, about 0.15 s of a
-    /// worker. A fixed stand-in for step 3e's budget.
+    /// most [`Settings::row_budget`].
+    ///
+    /// Not part of the budget, which bounds what a pass reads: this bounds
+    /// how long a live pass waits behind a build. A live pass pauses the
+    /// build pass beside it between runs, so the executor has at most one
+    /// run of the build per worker ahead of the live pass's runs: on
+    /// Eichler, about 0.15 s of a worker. Derived from `pass_rows` so that
+    /// a smaller budget also pauses sooner.
     pub fn build_run_rows(&self) -> usize {
         (self.pass_rows / 64).clamp(1, self.row_budget.max(1))
+    }
+
+    /// The most keys the source epochs one live pass reads may hold
+    /// ([`Pass::next_within`]): an eighth of [`Settings::pass_rows`], at
+    /// least one. A changed key costs several rows, the rest of its
+    /// windows, the stored output and the difference, so the divisor keeps
+    /// the read point honest (section 4 of the design, pulling `H` back).
+    pub fn pass_keys(&self) -> u64 {
+        (self.pass_rows / 8).max(1) as u64
+    }
+}
+
+/// What a pass has charged to its budget ([`Settings::pass_rows`]), shared
+/// by every thread of the pass. Rows are charged as they are read, by the
+/// pass's store (`pass::PassStore`), and differences as each instance's
+/// turn merges into the pass; a turn that starts once the budget is spent
+/// does not read, and its instance gets a frontier instead.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    limit: u64,
+    charged: AtomicU64,
+}
+
+impl Budget {
+    /// A budget of `limit` rows, nothing charged.
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            limit: limit.max(1),
+            charged: AtomicU64::new(0),
+        }
+    }
+
+    /// A budget that is never spent: for reads that size a pass rather
+    /// than make it.
+    pub(crate) fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    pub(crate) fn charge(&self, rows: u64) {
+        self.charged.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// The rows charged so far.
+    pub(crate) fn charged(&self) -> u64 {
+        self.charged.load(Ordering::Relaxed)
+    }
+
+    /// The rows left before the budget is spent.
+    pub(crate) fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.charged())
+    }
+
+    /// Whether nothing is left.
+    pub(crate) fn spent(&self) -> bool {
+        self.left() == 0
     }
 }
 
@@ -375,15 +437,32 @@ pub struct Evaluated {
     /// because live passes changed what they read or wrote; empty for a
     /// live pass.
     pub dropped: BTreeSet<InstanceId>,
+    /// The rows the pass charged to its budget ([`Settings::pass_rows`]):
+    /// those it read, at every level, and the differences it held.
+    pub rows: Charged,
+}
+
+/// The rows a pass charged to its budget ([`Evaluated::rows`]). How many
+/// depends on how the pass shared its reads and cut its runs, which the
+/// laws make invisible, so two passes are equal whatever they charged:
+/// every `Charged` equals every other.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Charged(pub u64);
+
+impl PartialEq for Charged {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Evaluated {
     /// The pass epoch's note: `"pass": "live"` or `"build"`, the cursor
     /// before it (`after`), the read point (`through`, the cursor itself
     /// in a build pass), what each instance whose output or record changed
-    /// did, and for a build pass how many instance turns [`reconcile`]
-    /// dropped (`dropped`). The note's `pass` key is what tells a pass
-    /// epoch from a source epoch ([`Pass::next`]).
+    /// did, the rows charged to its budget (`rows`), and for a build pass
+    /// how many instance turns [`reconcile`] dropped (`dropped`). The
+    /// note's `pass` key is what tells a pass epoch from a source epoch
+    /// ([`Pass::next`]).
     pub fn note(&self) -> Json {
         let instances: Object = self
             .changed
@@ -408,6 +487,7 @@ impl Evaluated {
         o.insert("after".into(), Json::from(self.pass.after));
         o.insert("through".into(), Json::from(self.pass.through));
         o.insert("instances".into(), Json::Object(instances));
+        o.insert("rows".into(), Json::from(self.rows.0));
         if self.pass.build {
             o.insert("dropped".into(), Json::from(self.dropped.len() as u64));
         }
@@ -550,11 +630,14 @@ pub fn sources(store: &dyn Store, epoch: &Epoch) -> Result<Vec<NewStream>> {
     Ok(streams)
 }
 
-/// What a source epoch notes for the evaluator: the instances it retries
-/// (`retry`, as `[template, key]` pairs) and whether it retries every
-/// failed one (`retry_failed`). The next pass reads them ([`Pass::next`]).
+/// What a source epoch notes for the evaluator: how many keys it writes
+/// (`keys`), which pull a live pass's read point back
+/// ([`Pass::next_within`]), the instances it retries (`retry`, as
+/// `[template, key]` pairs) and whether it retries every failed one
+/// (`retry_failed`). The next pass reads them ([`Pass::next`]).
 pub fn source_note(epoch: &Epoch) -> Object {
     let mut o = Object::new();
+    o.insert("keys".into(), Json::from(epoch.changes.len() as u64));
     if !epoch.retry.is_empty() {
         let ids = epoch
             .retry
@@ -754,7 +837,8 @@ pub(crate) fn live_on(
             }
         }
     }
-    let reads = pass::PassStore::new(store, pass, &known, changed);
+    let budget = Budget::new(settings.pass_rows as u64);
+    let reads = pass::PassStore::new(store, pass, &known, changed, &budget);
     let shared = instance::Shared {
         store: &reads,
         executor,
@@ -771,6 +855,7 @@ pub(crate) fn live_on(
         slices: None,
         clock,
         progress,
+        budget: &budget,
     };
     let board = schedule::run(&shared, Changes::new(through), candidates)?;
     report.instances.extend(board.report);
@@ -781,6 +866,7 @@ pub(crate) fn live_on(
         changed: board.changed,
         report,
         dropped: BTreeSet::new(),
+        rows: Charged(budget.charged()),
     })
 }
 
@@ -873,7 +959,9 @@ impl Build {
         let ids: BTreeMap<String, StreamId> =
             known.iter().map(|s| (s.name.clone(), s.id)).collect();
         let kinds: BTreeMap<StreamId, StreamKind> = known.iter().map(|s| (s.id, s.kind)).collect();
-        let reads = pass::PassStore::new(store, pass, &known, BTreeMap::new());
+        // Sizing reads counts and extents, no rows: nothing to charge.
+        let unlimited = Budget::unlimited();
+        let reads = pass::PassStore::new(store, pass, &known, BTreeMap::new(), &unlimited);
         let (records, sizes) = memory.sizing();
         let roots = build::roots(records, &plan)?;
         if roots.is_empty() {
@@ -930,7 +1018,8 @@ impl Build {
             .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
         let ids: BTreeMap<String, StreamId> =
             self.known.iter().map(|s| (s.name.clone(), s.id)).collect();
-        let reads = pass::PassStore::new(store, &self.pass, &self.known, BTreeMap::new());
+        let budget = Budget::new(settings.pass_rows as u64);
+        let reads = pass::PassStore::new(store, &self.pass, &self.known, BTreeMap::new(), &budget);
         let candidates: BTreeSet<InstanceId> = self.slices.keys().cloned().collect();
         let retry = BTreeSet::new();
         let shared = instance::Shared {
@@ -949,6 +1038,7 @@ impl Build {
             slices: Some(&self.slices),
             clock,
             progress,
+            budget: &budget,
         };
         let board = schedule::run(&shared, Changes::new(cursor), candidates)?;
         Ok(Evaluated {
@@ -960,6 +1050,7 @@ impl Build {
                 instances: board.report,
             },
             dropped: BTreeSet::new(),
+            rows: Charged(budget.charged()),
         })
     }
 }
@@ -988,7 +1079,7 @@ impl Build {
 /// - the record of every instance it reads is the one the build started
 ///   from. Its cap, and so how far its turn may move its frontier, comes
 ///   from those records: a live pass that gave an input a frontier, by a
-///   failure or a carry, may have changed no output at all,
+///   failure, a carry or the budget, may have changed no output at all,
 ///   and only the input's record says that the reader's new frontier is
 ///   now past its cap.
 ///
