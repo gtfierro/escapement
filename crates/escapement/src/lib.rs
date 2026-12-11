@@ -78,7 +78,10 @@ pub const MAX_GROUP_ROWS: usize = 100_000;
 pub struct Settings {
     /// How the evaluator runs its passes.
     pub repair: crate::repair::Settings,
-    /// The most requests one epoch applies.
+    /// The most requests one epoch applies. An epoch also takes writes only
+    /// while their rows come to at most an eighth of `repair.pass_rows`,
+    /// the most keys one live pass reads; a larger write is an epoch of its
+    /// own.
     pub epoch_requests: usize,
     /// The most requests pending at once. A full inbox refuses new ones.
     pub max_pending: u64,

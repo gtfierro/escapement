@@ -583,6 +583,44 @@ fn a_manual_engine_drains_on_the_closing_thread_between_epochs() {
     assert_eq!(status.evaluated, 3);
 }
 
+/// A source epoch takes writes while their rows fit what one live pass
+/// reads, an eighth of `pass_rows`: a bulk import is published in epochs
+/// the read point can split, so the writes behind it wait for no larger
+/// pass. A write larger than that is an epoch of its own.
+#[test]
+fn a_source_epoch_takes_writes_while_their_keys_fit_a_pass() {
+    let mut s = settings(true);
+    s.repair.pass_rows = 64;
+    assert_eq!(s.repair.pass_keys(), 8);
+    let engine =
+        Engine::open(Backend::memory().store(), executors(&Raising::default()), s).unwrap();
+    let rows = |times: std::ops::Range<i64>| times.map(|t| put("src", t, 1.0)).collect();
+    // 3 and 4 rows fit together; 20 do not fit with anything; then 1.
+    let receipts: Vec<_> = [0..3, 3..7, 7..27, 27..28]
+        .into_iter()
+        .enumerate()
+        .map(|(n, times)| write(&engine, &format!("w{n}"), rows(times)))
+        .collect();
+    while engine.status().pending() > 0 {
+        engine.step().unwrap();
+    }
+    let epochs: Vec<u64> = (engine.epochs_of(&receipts).unwrap())
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    assert_eq!(epochs[0], epochs[1]);
+    assert!(epochs[1] < epochs[2] && epochs[2] < epochs[3], "{epochs:?}");
+    let keys: Vec<u64> = [epochs[0], epochs[2], epochs[3]]
+        .into_iter()
+        .map(|e| {
+            let record = engine.epochs(e - 1, 1).unwrap().pop().unwrap();
+            record.note.unwrap().report["keys"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(keys, [7, 20, 1]);
+    engine.close(true).unwrap();
+}
+
 #[test]
 fn closing_without_draining_keeps_requests_pending() {
     let mut backend = Backend::duckdb();
