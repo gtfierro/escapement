@@ -578,11 +578,12 @@ pub fn check_publish(epoch: Epoch, published: Epoch, publication: &Publication) 
             },
         });
     }
-    for (i, s) in streams.iter().enumerate() {
-        if streams[..i]
-            .iter()
-            .any(|t| t.id == s.id || t.name == s.name)
-        {
+    // Sets, not a scan of the streams before each: an activation adding
+    // 270,000 instances adds 540,000 streams, and the scan took minutes.
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for s in streams {
+        if !ids.insert(s.id) || !names.insert(s.name.as_str()) {
             return Err(Error::StreamExists {
                 id: s.id,
                 name: s.name.clone(),
