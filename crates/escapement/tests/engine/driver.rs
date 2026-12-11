@@ -10,7 +10,7 @@ use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::exec::{Attempt, Executor, Run};
 use escapement::geometry::Window;
 use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
-use escapement::series::{Store, Value};
+use escapement::series::{Epoch, Store, Value};
 use escapement::{Engine, Error, Executors, Receipt, RequestId, Row, Settings};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,23 +179,36 @@ fn retry_reaches_a_repair_accepted_beyond_one_epoch() {
     faulty.fail("publish", usize::MAX);
     let first = write(&engine, "first", vec![put("src", 1, 20.0)]);
     assert!(eventually(10, || engine.status().fault.is_some()));
+    let mut receipts = vec![first];
     for i in 0..5 {
-        write(
+        receipts.push(write(
             &engine,
             &format!("more-{i}"),
             vec![put("src", 2, f64::from(i))],
-        );
+        ));
     }
     let repair = activate(&engine, "deploy", sums());
     let last = write(&engine, "last", vec![put("src", 2, 40.0)]);
+    receipts.extend([repair, last]);
     assert_eq!(engine.status().pending(), 8);
     faulty.heal();
     let snapshot = built(&engine, last);
     assert_eq!(numbers_of(&snapshot, "out"), vec![(0, 60.0)]);
-    assert_eq!(
-        engine.epochs_of(&[first, repair, last]).unwrap(),
-        [Some(1), Some(4), Some(5)]
-    );
+    // Two requests a source epoch, the activation ending its own: five
+    // source epochs, the repair in the fourth and the last write in the
+    // fifth. Pass epochs may come between them, so their numbers are not
+    // fixed: the evaluator commits between two source epochs whenever it
+    // takes the publication lock before the driver does.
+    let epochs: Vec<Epoch> = (engine.epochs_of(&receipts).unwrap())
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    let mut sources = epochs.clone();
+    sources.dedup();
+    assert_eq!(sources.len(), 5, "{epochs:?}");
+    assert!(sources.is_sorted(), "{epochs:?}");
+    assert_eq!(epochs[0], 1);
+    assert_eq!((epochs[6], epochs[7]), (sources[3], sources[4]));
     assert_eq!(engine.status().pending(), 0);
     engine.close(true).unwrap();
 }
