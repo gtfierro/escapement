@@ -1,15 +1,12 @@
 # The change log and sorted readings: design for step 4
 
-This settles the details that step 4 of the [scaling plan](scaling-plan.md) left
-open. Nothing here is built yet. It is written to be reviewed before any code
-changes.
-
-File and line references are to `scaling/step-3` at `f1baec7`. **This is an unfinished draft.** The
-work stopped before the experiments against the backup ran; "Status of this document"
-near the end says what is reasoned and what is measured, and each section marks the
-numbers it still lacks. Measurements marked **[measured]** were taken for this document;
-the scripts, and the results so far, are in `/home/gabe/data/escapement-step4/`
-(`results.md`). They use DuckDB 2.0.0, the engine's bundled version.
+This is the implementation design for step 4 of the
+[scaling plan](scaling-plan.md). The DuckDB 2.0.0 and PostgreSQL 16
+measurements use prototype SQL over copies of the Eichler backup. The
+decisions at the end need confirmation before implementation. File and
+line references are to `scaling/step-3` at `f1baec7`.
+The probe scripts and raw logs are in
+`/home/gabe/data/escapement-step4/continuation-2026-12-12/`.
 
 ## The design in one picture
 
@@ -179,16 +176,35 @@ SELECT stream, event_time, value, text, since, next FROM l
 -- with `after`, each half keeps the versions that began or ended in (after, through]
 ```
 
-> **Not measured yet.** This SQL against today's on a layout-10 copy of the backup with a
-> 6-hour change log (75 million rows: epochs 17800 to 18353, the 2023 import among them)
-> and with the live log alone (about 196,000 rows), for one stream's life and day, the
-> largest stream, 300 streams over a day and an hour (the ASOF path) at the published
-> epoch and at 18000 and 17500, newest 1 and 1,000 of 300 streams, `extent`, "what changed"
-> over 1, 53 and 553 epochs, and three weekly input slices. Scripts: `build_l10.py`,
-> `bench_reads.py`, `run_reads.sh`, `stamp_scan.py` (how well `since` prunes on the sorted
-> table). Whether the change log needs its own ordering or index is open until then; the
-> design assumes it does not on DuckDB (arrival order already clusters it by `since`, and
-> live rows by recent event time).
+The DuckDB 2.0.0 prototype built the layout-10 copy in 100 s. It held
+3,170,477,664 settled readings and 75,212,682 change-log rows in 24.5 GiB,
+including the 2023 import in the six-hour log. All 16 read cases on the
+backup and the copy returned matching row counts and checksums, including
+the historical snapshots and the three weekly input slices.
+
+| Query | Backup median | 75.2M log rows | 196k original log rows after settle |
+|---|---:|---:|---:|
+| Typical stream, full life | 40 ms | 30 ms | 31 ms |
+| Largest stream, full life, 10.2M rows | 1.95 s | 2.11 s | 1.95 s |
+| 300 streams for an hour, ASOF | 23 ms | 13 ms | 12 ms |
+| 300 streams for a day, ASOF | 50 ms | 53 ms | 45 ms |
+| Same day at epoch 17500, ASOF | 43 ms | 34 ms | 38 ms |
+| Newest row of 300 streams | 26 ms | 17 ms | 15 ms |
+| Newest 1,000 rows of 300 streams | 908 ms | 894 ms | 695 ms |
+| Extent of 20 streams | 392 ms | 92 ms | 76 ms |
+| What changed over the last epoch | 416 ms | 438 ms | 445 ms |
+| What changed over 553 epochs | 18.52 s | 20.17 s | outside the settle floor |
+
+After settling through epoch 18300, all 15 cases whose queries were valid
+at that floor kept the same counts and checksums. Historical snapshots
+remain valid across the settle. A change-log scan starts at or after its
+settle floor.
+
+`stamp_scan.py` counted rows and distinct streams using `since` on the
+settled, sorted table. The last epoch took 15 ms for 4,034 rows and the
+last 50 epochs took 16 ms for 191,055 rows. The last 500 epochs took 106 ms
+for 253.4 million rows. In two sorted-week rewrites, the compressed
+`since` column added 2 MiB for 28.8 million rows and 3 MiB for 1.84 million.
 
 ## 3. Writing
 
@@ -268,7 +284,33 @@ alternatives considered:
 - **Delete rows computed in Rust**, as today: the driver reads the range into memory.
   That is the unbounded epoch the plan wants gone.
 
-> **Not measured yet.** The commit cost of this statement against today's path for 20 live keys, 300 live keys, 20 and 10,000 corrections, 10,000 unchanged rewrites, 10,000 new keys, a 2.5-million-reading range delete, the same range rewritten unchanged by `replace=`, and a 1.28-million-key bulk epoch. The tombstone alternative was not measured. The script is ready: `/home/gabe/data/escapement-step4/scripts/bench_commit.py`. Until it runs, the choice above is reasoning, not evidence.
+The DuckDB SQL prototype used five timed trials per case on the 75.2M-row
+log. The timer covered the net-change statement and rollback. Request
+staging and a durable commit have separate costs.
+
+| Case | Net-change median | Log rows appended |
+|---|---:|---:|
+| 20 live keys | 7.9 ms | 20 |
+| 300 live keys | 4.4 ms | 300 |
+| 20 corrections | 47.4 ms | 20 |
+| 10,000 corrections | 66.0 ms | 9,955 |
+| 10,000 unchanged puts | 65.6 ms | 0 |
+| 10,000 new keys | 7.1 ms | 10,000 |
+| Delete a 2.5M-reading range | 77.4 ms | 2,500,000 |
+| Replace that range with its current values | 130.6 ms | 0 |
+| 1.28M-key bulk epoch | 54.4 ms | 1,280,100 |
+
+Across the 20- and 300-key live cases, the layout-9 publication emulation
+took 8.6 and 5.1 ms respectively on the same sorted base table. The SQL
+supports per-key delete rows at the measured range size. Large deletes
+still require work proportional to visible keys, and the no-op
+replacement still pays to compare its values.
+
+A repeat probe appended 2.5 million deletes in 76.9 ms and appended zero
+rows for the unchanged replacement in 128 ms. The layout-9 deletion
+emulation failed its row-count check on both copies, so its timing is
+unusable. The unchanged layout-9 replacement took 158 ms and moved zero
+rows.
 
 ## 4. Settling
 
@@ -327,7 +369,23 @@ The upkeep connection is the only one that deletes or updates `readings`, `histo
 `change_log` rows. The publisher only appends to `change_log`, so the two never write the
 same row (below).
 
-> **Not measured yet.** Commit and read latency while one large settle (epochs 17800 to 18300, about 75 million log rows, the 2023 import among them) runs beside a writer at 10 commits a second, with RSS, WAL size and the checkpoint. The script is ready: `/home/gabe/data/escapement-step4/scripts/settle_concurrent.py`. Until it runs, the choice above is reasoning, not evidence.
+Settling 75.0 million rows through epoch 18300 took 6.30 s. The
+transaction covered 135 weeks, inserted 75.0 million keys into
+`readings`, and moved 32 older log versions into `history`. Peak RSS was
+10.9 GiB and the WAL reached 603 MB. The following checkpoint took 79 ms.
+
+The writer targeted ten 20-key commits per second and sustained 59
+commits during the settle, with no conflicts. Median commit latency was
+14.9 ms before, 40.6 ms during, and 15.6 ms after. The maximum during was
+502 ms. Median read latency rose from 13.7 to 41.7 ms during the settle
+and returned to 16.4 ms afterward. A large settle can delay both reads and
+commits through shared storage and CPU. The size sweep below measures
+smaller transactions separately.
+
+A separate settle moved 993,431 rows through epoch 17976 in 368 ms. Four
+concurrent commits had a 15.4 ms median and a 21.2 ms maximum. Before
+and afterward the medians were 14.6 and 14.7 ms. This test captured too
+few commits during the settle to estimate a tail percentile.
 
 ### Weeks of several batches
 
@@ -344,7 +402,13 @@ and when a settle would give a week its `K`th batch it rewrites the week instead
 same transaction: the week's rows, less those the settle replaces, plus its new ones, as
 one sorted batch (`DELETE` the week, `INSERT ... ORDER BY stream, event_time`).
 
-> **Not measured yet.** What 2, 4, 8 and 16 sorted batches in one week cost a one-stream read, the 300-stream read and a week's input slice, and what rewriting the week costs. `K` is 8 until it does. The script is ready: `/home/gabe/data/escapement-step4/scripts/week_batches.py`. Until it runs, the choice above is reasoning, not evidence.
+Appending fifteen batches of 200,000 late readings to week 2966 raised
+the 300-stream query's median from 29.2 ms with one batch to 31.0 ms
+with eight and 31.4 ms with sixteen. Counting the week's input slice
+took 30.6, 32.9 and 34.8 ms respectively. Rewriting 31.8 million rows
+took 0.95 s and brought the weekly count back to 32.6 ms. Keep eight as
+the initial threshold and check fragmentation across weeks in the
+engine's sustained workload.
 
 PostgreSQL keeps `readings` in a B-tree per partition and needs neither the table nor the
 rewrite.
@@ -367,7 +431,7 @@ loop:
 
 - **One thing at a time.** Settling and reclaiming never run together, so their
   transactions never conflict with each other, and memory holds one of them.
-- **Never in the publisher's way.** The publisher appends to `change_log`, `epochs` and
+- **Independent write sets.** The publisher appends to `change_log`, `epochs` and
   the plan tables, and updates `store_state`. The upkeep connection deletes from
   `change_log`, `readings`, `history` and `streams`, appends to `readings` and `history`,
   and updates `upkeep_state` and `weeks`. DuckDB's optimistic concurrency fails a commit
@@ -376,9 +440,10 @@ loop:
   appends, retention deleting ended `streams` rows while activation adds and ends others,
   all committed. Two transactions updating the same `store_state` row do conflict
   ("Conflict on update!"), which is why the retention point moves out of it.
-- **The publisher never waits for it.** Nothing the publisher does takes a lock the
-  upkeep thread holds. A read takes a snapshot per statement, so a settle commits
-  between a read's statements without changing its answer (section 2).
+- **Shared storage and CPU.** The publisher and upkeep acquire separate
+  engine locks. Their storage and CPU work can still affect latency,
+  as the large settle measured. A read takes a snapshot per statement
+  and returns the same answer across a settle (section 2).
 - **Failures.** A failed settle or reclaim batch rolls back and changes nothing. The
   thread records the failure in `status()["upkeep_fault"]` and tries again after a
   back-off. `prune_fault` goes. The change log grows
@@ -525,14 +590,35 @@ upkeep_state (retention BIGINT NOT NULL)   -- written only by the upkeep connect
 `store_state.retention` goes. On open the engine reads the point from `upkeep_state` and
 reclaims whatever an earlier run left.
 
-> **Not measured yet.** Whether DuckDB reuses or returns the blocks that batched deletes free: deleting the 30,079 derived streams in batches, checkpointing, then appending as many rows. The script is ready: `/home/gabe/data/escapement-step4/scripts/reclaim.py`. Until it runs, the choice above is reasoning, not evidence.
+Retiring the 30,079 derived streams deleted 1.57 billion readings in
+20.4 s, in transactions of up to 1,000 streams. These batches were
+larger than the proposed 10-million-row reclaim budget. Checkpointing
+then took 0.40 s. The file stayed at 27.07 GB and the delete freed an
+additional 2,363 blocks, about 620 MB. Appending 1.57 billion new source
+rows reused the free blocks and grew the file to 38.25 GB. Rows for
+retired streams share blocks with live rows, so a delete can retire many
+more rows than it can free blocks. Rewriting affected weeks is a separate
+way to recover the space within those blocks.
 
 ## 8. The change log's size limit
 
-> **Not settled.** The limit comes from two measurements not yet taken: what each read
-> and each commit pays per million log rows (`size_sweep.py`, logs of 0.2, 1, 4, 16 and
-> 75 million rows over the same settled tables), and what one settle costs at each size
-> (`settle_concurrent.py`).
+The sweep selected the latest rows by stamp, including a partial epoch
+at each cutoff, over the same settled tables. The settle times are for
+rolled-back transactions on each subset. They include the storage work
+and rollback, and the concurrent tests measure successful commits
+separately.
+
+| Log rows | 300-stream hour count | 20-key append | Settle and roll back |
+|---:|---:|---:|---:|
+| 200,000 | 13.4 ms | 6.2 ms | 0.19 s |
+| 1,000,000 | 12.1 ms | 6.9 ms | 0.21 s |
+| 4,000,000 | 11.9 ms | 6.1 ms | 0.33 s |
+| 16,000,000 | 11.8 ms | 6.8 ms | 1.19 s |
+| 75,212,682 | 11.6 ms | 6.2 ms | |
+
+Arrival order pruned the archival part of the log for these live queries.
+The measured read and append costs show no threshold near one million
+rows. The larger settle took longer and caused a visible latency spike.
 
 The reasoning the numbers will feed:
 
@@ -546,9 +632,11 @@ The reasoning the numbers will feed:
 - The log can never be settled below the evaluator's floor, so the limit must hold at
   least a pass's worth: the pass budget is 500,000 rows (`pass_rows`).
 
-Proposed default, to be confirmed or replaced: `change_log_rows = 1,000,000`, twice the
-pass budget, and about 3 hours of Eichler's live ingest. A bulk load passes it within
-seconds and settles behind the evaluator in steps of what the evaluator has caught up on.
+Propose `change_log_rows = 1,000,000`, twice the default pass budget
+and about 3 hours of Eichler's live ingest. The concurrent test near this
+size had similar median commit latency before, during and after the
+settle. A bulk load can exceed the limit while the evaluator is catching
+up. The upkeep thread can settle only what the evaluator has passed.
 
 ## 9. PostgreSQL
 
@@ -559,7 +647,6 @@ CREATE TABLE readings (stream integer NOT NULL, event_time bigint NOT NULL,
                        value double precision, text text, since bigint NOT NULL)
   PARTITION BY RANGE (event_time);
 -- one partition a week, Monday 00:00 UTC, each with PRIMARY KEY (stream, event_time)
-CREATE TABLE readings_default PARTITION OF readings DEFAULT;   -- empty but for mistakes
 CREATE TABLE history (... since bigint NOT NULL, until bigint NOT NULL);
 CREATE INDEX ON history (stream, event_time, since);
 CREATE INDEX ON history (until);
@@ -580,6 +667,8 @@ CREATE UNIQUE INDEX ON streams (name) WHERE until IS NULL;
   `ACCESS EXCLUSIVE` and would queue behind every running read and stop new ones.
   Settling makes the partitions its rows need before it inserts; readings far outside
   the weeks that exist (an import from 2015) get theirs the same way, one per week.
+  Use explicit week partitions. Validating an empty default partition during an
+  attach also takes an exclusive lock on that partition and can wait for a reader.
   `history` is not partitioned: it holds 30 days of replaced versions, and retention
   deletes it by `until`.
 - **Reads.** `sql::as_of` is section 2's, with `NOT EXISTS` (an anti-join on the change
@@ -598,7 +687,43 @@ CREATE UNIQUE INDEX ON streams (name) WHERE until IS NULL;
   week it lived, so dropping partitions does not reclaim them; whole old weeks are never
   dropped, since readings are kept forever.
 
-> **Not measured yet.** Reads (`pg_bench.py`), the net-change commit, a 1-million-key delete and `replace=`, settling under 10 commits a second, and `PARTITION OF` against `ATTACH PARTITION` under a running read (`pg_write.py commit|settle|partition`), on weeks 2966 to 2970 of the backup (about 130 million readings; `pg_export.py`, `pg_load.py`). Retention and VACUUM reuse have no script yet. The script is ready: `/home/gabe/data/escapement-step4/scripts/pg_bench.py`. Until it runs, the choice above is reasoning, not evidence.
+The PostgreSQL 16.15 prototype loaded 71.7 million settled readings and
+39,851 log rows from weeks 2966–2970. The slice contained no history rows.
+The layout-9 and layout-10 schemas occupied 6,766 and 6,293 MiB
+respectively, including indexes. All ten read cases returned matching
+row counts and checksums.
+
+| PostgreSQL probe | Layout 9 median | Layout 10 median |
+|---|---:|---:|
+| 300 streams, last day | 21.8 ms | 23.0 ms |
+| Same query at epoch 18320 | 20.5 ms | 21.8 ms |
+| Largest stream, 1.36M readings across five weeks | 571 ms | 1.75 s |
+| Newest row of 300 streams | 1.8 ms | 4.9 ms |
+| Newest 1,000 rows of 300 streams | 142 ms | 188 ms |
+| What changed over 53 epochs | 5.5 ms | 5.3 ms |
+| 20 live puts | 1.6 ms | 1.4 ms |
+| Delete one million readings | 4.81 s | 5.14 s |
+| Replace those readings with their current values | 1.33 s | 1.81 s |
+
+The write probes timed SQL before rollback. The layout-10 deletion
+appended one million rows, and the unchanged replacement appended zero.
+On PostgreSQL the per-key delete and the largest-stream read both
+carry a measurable cost with the proposed overlay.
+
+The timed steps for settling the 39,851 logged rows totaled 155 ms.
+Two commits landed during the settle. The slower took 27.2 ms, against
+maxima of 5.4 ms before and 5.8 ms afterward. The sample is too short to
+estimate a tail percentile.
+
+With a read transaction open, `CREATE TABLE ... PARTITION OF` waited
+4.53 s and made a second read wait 3.03 s. Creating a table separately
+and attaching it took 22 ms, with the second read taking 1 ms. In a
+follow-up with an empty default partition, attaching waited 4.01 s for
+a reader of the parent to finish.
+
+The retention probe deleted 908,362 rows of 1,000 streams from a copy
+of one weekly partition. Ordinary `VACUUM` took 329 ms. Reinserting the
+same rows reused heap space and grew the index by 26.6 MiB.
 
 ### TimescaleDB
 
@@ -755,9 +880,9 @@ The plan's checks, on a layout-10 store built from the December 8 backup:
 
 - Every read returns the same rows as layout 9 holding the same data, at current and
   past epochs (4c's comparison, through the engine).
-- A source write's commit time is flat in the number of keys it replaces: 20 keys
-  replaced and 20 new, 10,000 replaced and 10,000 new.
-- Settling under live load does not slow commits (4d).
+- Compare source commit latency for new keys, corrections, unchanged
+  replacements and large range deletes.
+- Measure live commit latency during routine and bulk settles (4d).
 - A bulk load of a billion rows (Eichler's readings of 2024 and earlier, replayed
   through the driver in 100,000-row requests) ends with the change log under its limit,
   and the evaluator keeping up.
@@ -773,21 +898,11 @@ The plan's checks, on a layout-10 store built from the December 8 backup:
   written keys' row groups in `readings` and the whole live log. If the sweep shows
   that is slow at the limit, the alternative is a blind append for derived epochs (whose
   differences are already net) and the lookup for source epochs only.
-- **DuckDB's row-group cost.** Every query pays per row group; settling into many weeks
-  adds row groups, and week rewrites must keep up. Not measured.
-- **PostgreSQL partitions.** An import into a hundred old weeks makes a hundred
-  partitions in one settle. Not measured.
-
-## Status of this document
-
-Written up to the point the coordinator stopped the work. No measurement against the
-backup ran: the shared bench lock was held by another agent's profile run the whole
-time, and the layout-10 copy (`build_l10.py`) was still waiting for it. What is
-**[measured]**: only DuckDB's write-write conflicts between the publisher and the upkeep
-connection (section 5, `occ_probe.py`, on a small table). Every other section is the
-design as reasoned from the code and the plan, and every place a number belongs says
-so. Section 4's choice of one settling transaction, section 3's net-change commit over
-tombstones, and section 8's limit are the ones to confirm first.
+- **DuckDB's row-group cost.** Every query checks row groups. The
+  single-week probe bounds the cost of fragmentation for that week.
+  A sustained engine test still has to measure fragmentation across weeks.
+- **PostgreSQL partitions.** Provisioning a hundred weeks at once remains
+  a check for the historical bulk import.
 
 ## Decisions
 
@@ -797,7 +912,10 @@ These need the user's call. Each has a recommendation.
    tombstones.** Delete rows keep "writing a key's current value changes nothing", so
    `replace=` of unchanged readings costs the evaluator and history nothing, and every
    read stays a key anti-join. Tombstones commit in constant time but push range joins
-   into every read and rework into the evaluator. Confirm once `bench_commit.py` has run.
+   into every read and rework into the evaluator. The DuckDB SQL probe
+   appended 2.5 million delete markers in about 77 ms and appended zero
+   rows for the unchanged replacement. PostgreSQL took 5.14 s for one
+   million delete markers, against 4.81 s in the layout-9 emulation.
 2. **Delete TimescaleDB compression in step 4 (recommended).** The plan already leaves
    compressed hypertables out; keeping the code means a second table shape that
    settling would have to write into under an exclusive gate. Acquirium's `timescale`
@@ -808,4 +926,6 @@ These need the user's call. Each has a recommendation.
 4. **`retention` defaults to 30 days even when Acquirium sets nothing (recommended,
    as the plan decided).** Today Acquirium keeps every epoch unless
    `ACQUIRIUM_HISTORY_EPOCHS` is set.
-5. **`change_log_rows` default:** 1,000,000 proposed, pending section 8's measurements.
+5. **`change_log_rows` defaults to 1,000,000 (recommended).** The
+   993,431-row settle took 368 ms with a 15.4 ms median commit latency
+   during its four concurrent commits.

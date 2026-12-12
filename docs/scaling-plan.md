@@ -13,7 +13,7 @@ This plan takes derived work out of the write and rests the engine on three idea
 | 1. Remove the change feed, add backup | `scaling/step-1-feed-backup` | Done. Acquirium's side is PR #161 |
 | 2. Batch, in today's engine | `scaling/step-2-batch` | Done. 300 dirty cleaners: 0.19 s, from 2.85 s; fixed cost 0.14 s, from 0.48 s; 2 store queries and 2 worker messages, from 601 and 300. Outputs identical on Eichler |
 | 3. The evaluator | `scaling/step-3` | 3a to 3c done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9; the evaluator's live passes, with sources visible in 0.12 s and derived values at `G` in 0.39 s for 300 cleaner inputs (step 2: 0.33 s), outputs identical on Eichler. 3d done: build passes beside live passes; redefining the 30,079 cleaners activates in 3.77 s (publication 1.18 s) and builds at about 43,000 output rows/s with writes reaching `G` in 0.13 to 0.32 s during the build; a live pass costs the same with 30,000 building records. 3e done: a randomized test of the laws while live passes commit under a build pass (it found a reconcile bug); every pass charged to `pass_rows` (500,000 by default, in Rust and Python), live passes ending early and a correction of 2.5 million readings on Eichler going to building in 26 build passes, with write-to-G and build throughput as in 3d. 3f done: the Python and Acquirium-facing API of the design's section 9 (`snapshot(after=receipt, built=True)` waits for builds, `status()["evaluating"]`, `describe`'s `activating` reason), a source epoch capped at `pass_rows / 8` keys (on Eichler it makes the 2.5-million-reading correction slower: `G` 55.7 s behind its first request against 5.5 s, since the driver publishes the 63 small epochs back to back before any live pass commits; reverted in 3g; see the design's 3f findings and Decision 5), the close tests' races fixed (0 failures in 50 runs), and the book rewritten around passes and builds. 3g done: the evaluator commits between the driver's source epochs, builds keep a turn under steady writes, readers build right behind their inputs, build runs bounded in windows, activation of 270,000 instances in 10.9 s (from 268 s) and their builds in 149 s (from 26 min), live turns reserve what they count. The checks on Eichler passed except two (the design's 3g results), both fixed after 3g: the streams are kept in memory and looked up, so a one-reading epoch costs 0.10 s to visible and 0.27 s to `G` with 300,000 instances against 0.09 s and 0.25 s with 30,000 (from 0.18 s and 0.44 s); and the budget bounds reads only (Decision 8), so the live passes of a bulk import onto 300 inputs read at most 475,000 rows and hold about as many differences, with RSS at most 18.2 GiB. Step 3 is done |
-| 4. Change log and sorted readings | | Design in draft: [change-log-design.md](change-log-design.md), experiments not yet run |
+| 4. Change log and sorted readings | `scaling/step-4-design` | [Prototype measurements](change-log-design.md) complete on DuckDB and PostgreSQL. Implementation decisions pending. |
 | 5. Build throughput | | Not started |
 
 The branches stack in that order on `docs/scaling-plan`. Nothing is pushed.
@@ -127,7 +127,10 @@ What this says:
 - **Every newest-first read today pays about 0.4 s** for one `max(event_time)` query over `readings` (`bound_edges`). On the freshly written table it takes 17 ms. The likely cause is that DuckDB cannot answer `max` from statistics once rows have been deleted from a row group; that is not verified.
 - **A per-stream table of counts and time ranges did not help.** It cut rows scanned but added a query, and reads were no faster.
 
-Not measured: the sorted table in the experiment had no `since` column, the engine itself was not run on the new layout, and nothing was run on PostgreSQL. The one-query read of 300 streams left out the ASOF join the engine adds above 64 intervals, in both layouts.
+The December 10 prototype used a sorted table without `since` and the
+300-stream query omitted the engine's ASOF join. The
+[step 4 experiments](change-log-design.md) cover the stamped layout,
+ASOF reads and PostgreSQL with prototype SQL.
 
 ## How a write happens
 
@@ -136,20 +139,18 @@ The tank example from [Execution](execution.md): `probe_1` and `probe_2` feed `t
 1. **Admission**, unchanged. The request is validated, appended to the request log, and the writer gets a receipt.
 2. **The epoch driver takes a batch**, unchanged.
 3. **The driver commits epoch 3 in one transaction:**
-   - appends the batch's rows to the change log with `since = 3`;
+   - compares the batch's writes with visible values and appends the net
+     changes to the change log with `since = 3`.
    - writes the `epochs` row and marks the requests applied.
 4. **Readers see it.** A snapshot at epoch 3 or later includes the late reading.
 5. **The evaluator wakes**, because the published epoch is past its cursor. See the next section.
 6. **Later, the change log settles** into `readings`.
 
-A correction and a delete are rows in the change log too. A point delete marks one key. A range delete names a stream and a time range.
-
-What the commit no longer does:
-
-- It does not look up the keys it writes. Today each epoch finds the rows it replaces and moves them to `history`.
-- It does not load the plan, visit instances, compare plans or run Python.
-
-So a write costs what it writes.
+A correction and a delete are rows in the change log too. Under the
+proposed design a range delete appends a delete row for each visible key
+in the range. The driver finds those keys in SQL and leaves any version
+moves to the settling thread. Plan activation stays separate from
+derived evaluation.
 
 ### Reading
 
@@ -427,9 +428,10 @@ On today's tables. "What changed" is one query over today's `since` and `until` 
 
 ### 4. The change log and sorted readings (layout 10)
 
-[The change log design](change-log-design.md) drafts this step and splits it into sub-steps 4a to 4g. It is unfinished: its experiments against the backup have not run, and it marks the sections that wait on them.
+[The change log design](change-log-design.md) splits this step into
+sub-steps 4a to 4g and records the prototype measurements.
 
-- Add the change log. The commit appends to it and looks up no keys.
+- Add the change log. The commit computes and appends the epoch's net change in SQL.
 - Reads lay the change log over `readings` and `history`.
 - Add the settling thread, behind the evaluator's shared cursor.
 - `streams` gains `since` and `until`. Removal ends a stream. Retention reclaims ended streams and old `history` in bounded batches.
@@ -439,7 +441,7 @@ On today's tables. "What changed" is one query over today's `since` and `until` 
 - Docs: [Storage](storage.md) and [Data and plans](model.md) describe the change log, settling and stream lifetimes.
 - **Check:**
   - Every read returns the same rows as layout 9 holding the same data, at current and past epochs.
-  - Commit time for a write does not depend on how many keys it replaces.
+  - Measure commit time for live writes, corrections, unchanged replacements and range deletes.
   - Settling under live load does not slow commits.
   - A bulk load of a billion rows ends with the change log back under its size limit.
   - Measure the `since` column's size, the settling join, and "what changed" by stamp on the sorted table.
@@ -516,15 +518,20 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
-- **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
+- **The change log's size limit.** Start with the proposed 1,000,000 rows,
+  twice the default `pass_rows`. The DuckDB sweep showed stable live
+  read and append costs at this size. Confirm the default with the user.
 
 Decided: the three ideas, the stamp on every version, derived values following their inputs, whole-graph passes, holds, builds that roll forward, a 30-day configurable retention window, PostgreSQL in every step, `snapshot(after=receipt)` waiting for derived values by default, the windows before a failure publishing, and no migration in the engine.
 
 Accepted costs, from the evaluator design:
 
 - A pass that changes nothing still commits an epoch, to store `G`. Under steady writes that is about twice as many epochs, which matters for `history_epochs` until step 4's duration-based window replaces it.
-- Until step 4, removed streams stay on disk, hidden by the read rule.
-- Until step 4, a range delete is one unbounded epoch in the driver, as Acquirium's `replace=` makes.
+- Removed streams stay on disk until retention can reclaim them. A
+  DuckDB checkpoint can reuse only the blocks a delete frees.
+- A range delete can still make a large epoch. The proposed SQL commit
+  appends one delete per visible key and filters unchanged replacements
+  before the evaluator sees them.
 
 ## Not in this plan
 
