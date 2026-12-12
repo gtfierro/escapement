@@ -8,6 +8,10 @@ line references are to `scaling/step-3` at `f1baec7`.
 The probe scripts and raw logs are in
 `/home/gabe/data/escapement-step4/continuation-2026-12-12/`.
 
+The [hybrid storage comparison](hybrid-storage.md) tests this native
+layout against a DuckDB catalog with immutable Parquet files and a
+DuckLake store. Native tables remain the reference for the SQL below.
+
 The [Phase A storage experiments](storage-experiments.md) add a
 comparison of DuckDB layouts, plus a proposed correction to the settle
 floor based on the completed step 5 replay. The SQL below uses

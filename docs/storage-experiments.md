@@ -15,6 +15,9 @@ how long history lasts or which time windows a function evaluates.
 
 ## Recommendation
 
+See also the [hybrid comparison](hybrid-storage.md) for the same
+workload on immutable Parquet and DuckLake.
+
 Start DuckDB with **separate settled source and derived tables** and a
 **seven-day default** for the sort interval. Keep it configurable per
 store. A longer interval merits testing for a mostly historical archive.
