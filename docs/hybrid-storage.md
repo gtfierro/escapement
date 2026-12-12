@@ -9,6 +9,11 @@ query for latest values. Settling sparse corrections also cost less
 with native tables. These tradeoffs matter to the evaluator, which can
 read many long histories and correct small numbers of keys.
 
+The [stream index follow-up](segment-index.md) found that sparse
+history reads benefit from skipping files. All 12 sampled build groups
+still touched every source file. Native DuckDB read those groups 3.6
+times as fast as indexed Parquet with a concurrent log writer.
+
 The next comparison should replay actual evaluator requests, including
 historical corrections, while compaction and streaming ingest run.
 Use the same Python worker settings and compare end-to-end build time,
