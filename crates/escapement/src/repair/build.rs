@@ -116,16 +116,17 @@ pub(crate) fn roots(records: &Records, plan: &Active) -> Result<Vec<Root>> {
     Ok(roots.into_iter().map(|(_, r)| r).collect())
 }
 
-/// `id` and every instance that reads it, at any depth: what a build
-/// pass whose root is `id` may visit.
-pub(crate) fn reach(dag: &crate::plan::Dag, id: &InstanceId) -> BTreeSet<InstanceId> {
-    let mut reach = BTreeSet::from([id.clone()]);
-    let mut next = vec![id];
+/// Follows dependency edges from all the starting instances. Each
+/// instance is visited once even when many roots share a reader.
+pub(crate) fn reachable<'a>(
+    start: impl IntoIterator<Item = &'a InstanceId>,
+    edges: impl Fn(&InstanceId) -> &'a [InstanceId],
+) -> BTreeSet<&'a InstanceId> {
+    let mut reach = BTreeSet::new();
+    let mut next: Vec<_> = start.into_iter().collect();
     while let Some(id) = next.pop() {
-        for reader in dag.readers(id) {
-            if reach.insert(reader.clone()) {
-                next.push(reader);
-            }
+        if reach.insert(id) {
+            next.extend(edges(id));
         }
     }
     reach

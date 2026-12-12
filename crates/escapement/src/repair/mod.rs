@@ -1053,10 +1053,8 @@ impl Build {
     ///
     /// `beside` holds what the build passes still in flight may visit
     /// ([`Build::reach`]), so that this one is planned while they run: it
-    /// takes no root whose reach meets theirs. Neither pass then reads or
-    /// writes anything the other does, nor reads an instance whose record
-    /// the other moves, so each commits, after the other or before it,
-    /// with nothing for [`reconcile`] to drop on the other's account.
+    /// takes no root whose reach meets theirs. Each pass visits
+    /// independent instances and can commit in either order.
     pub fn plan(
         store: &dyn Store,
         executor: &dyn Executor,
@@ -1088,7 +1086,11 @@ impl Build {
             .dag()
             .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
         if !beside.is_empty() {
-            roots.retain(|r| build::reach(dag, &r.id).is_disjoint(beside));
+            // A root whose readers meet the other pass is upstream of
+            // one of that pass's instances. Walk those upstream edges
+            // once, even when many roots share downstream instances.
+            let blocked = build::reachable(beside, |id| dag.sources(id));
+            roots.retain(|r| !blocked.contains(&r.id));
             if roots.is_empty() {
                 return Ok(None);
             }
@@ -1102,7 +1104,10 @@ impl Build {
             parallelism: executor.parallelism(),
         };
         let slices = planner.plan(&roots, sizes)?;
-        let reach = slices.keys().flat_map(|id| build::reach(dag, id)).collect();
+        let reach = build::reachable(slices.keys(), |id| dag.readers(id))
+            .into_iter()
+            .cloned()
+            .collect();
         Ok(Some(Build {
             pass: pass.clone(),
             reach,

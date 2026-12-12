@@ -450,8 +450,8 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
 }
 
 /// Commits `evaluated`; for a build pass planned as `build`, first
-/// reconciled with the passes that committed while it ran
-/// (`repair::reconcile`). `None` when a close without drain came, or
+/// reconciled if a source epoch follows its cursor (`repair::reconcile`).
+/// `None` when a close without drain came, or
 /// nothing of a build is left.
 fn commit(
     shared: &Shared,
@@ -467,10 +467,19 @@ fn commit(
     // (`Shared::stepping`): a live pass over one epoch of a bulk import
     // commits before the import's next epoch, not after its last.
     let _one = shared.stepping(true);
-    if shared.state().closing == Some(false) {
+    let state = shared.state();
+    if state.closing == Some(false) {
         return Ok(None);
     }
+    let last_source = state.last_source;
+    drop(state);
+    // With no source epoch past the build's cursor, any intervening
+    // commits are from builds planned with disjoint roots and readers.
+    // Their changes cannot invalidate this pass. The stepping turn keeps
+    // the driver from publishing a source epoch between this check and
+    // the commit.
     if let Some(build) = build
+        && last_source > build.pass().after
         && !repair::reconcile(store, &mut evaluated, build, memory.records())?
     {
         return Ok(None);
