@@ -22,6 +22,10 @@ pub const HULL_TERMS: usize = 8;
 /// The earliest valid time, written in place of an unbounded start.
 pub const FIRST_TIME: i64 = i64::MIN + 1;
 
+/// The first epoch covered by the current plan cache on open.
+pub(super) const LAST_ACTIVATION: &str =
+    "SELECT coalesce(max(epoch), 0) FROM epochs WHERE activated";
+
 /// Requests merged per stream, so that overlapping requests read each
 /// reading once.
 pub fn merge(requests: &[(StreamId, Interval)]) -> BTreeMap<StreamId, IntervalSet> {

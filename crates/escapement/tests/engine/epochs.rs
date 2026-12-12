@@ -140,6 +140,38 @@ fn evaluated_follows_publication_on_postgres() {
     evaluated_follows_publication(Backend::postgres());
 }
 
+/// A reopened evaluator can read at its older cursor without loading a
+/// second copy of the current plan. A read before activation still sees
+/// the plan that was active then.
+fn reopened_store_shares_its_active_plan(mut backend: Backend) {
+    let engine = open(&backend, settings(true));
+    seed(&engine);
+    let activation = activate(&engine, "rebind", change_plan());
+    while engine.step().unwrap().is_some() {}
+    let activation = engine.epochs_of(&[activation]).unwrap()[0].unwrap();
+    engine.close(false).unwrap();
+    backend.reopen();
+
+    let store = backend.store();
+    let published = store.published().unwrap();
+    assert!(published > activation);
+    let active = store.active(published).unwrap();
+    assert_eq!(active.plan(), &change_plan());
+    assert_eq!(store.active(activation - 1).unwrap().plan(), &sums());
+    assert!(Arc::ptr_eq(&active, &store.active(activation).unwrap()));
+}
+
+#[test]
+fn reopened_duckdb_shares_its_active_plan() {
+    reopened_store_shares_its_active_plan(Backend::duckdb());
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn reopened_postgres_shares_its_active_plan() {
+    reopened_store_shares_its_active_plan(Backend::postgres());
+}
+
 fn recompute(source: &BTreeMap<i64, f64>) -> Vec<(i64, f64)> {
     let mut sums = BTreeMap::<i64, f64>::new();
     for (&t, &x) in source {

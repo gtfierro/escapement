@@ -282,6 +282,10 @@ impl PostgresStore {
             return Err(wrong_layout(&format!("schema {schema:?}"), layout));
         }
         let (published, retention): (i64, i64) = (row.get(1), row.get(2));
+        let activated: i64 = client
+            .query_one(sql::LAST_ACTIVATION, &[])
+            .map_err(Error::backend)?
+            .get(0);
         client
             .batch_execute(
                 "CREATE TEMP TABLE keys (stream INTEGER, event_time BIGINT) ON COMMIT DELETE ROWS;
@@ -321,7 +325,7 @@ impl PostgresStore {
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
-            current: Current::new(published as u64),
+            current: Current::new(activated as u64),
             run_gap: options.run_gap,
             compress_after: options.compress_after,
             recompressed: Mutex::new(None),

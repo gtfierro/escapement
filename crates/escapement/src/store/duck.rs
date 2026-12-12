@@ -513,6 +513,9 @@ impl DuckStore {
         if layout != LAYOUT {
             return Err(wrong_layout(&path.display().to_string(), layout));
         }
+        let activated: i64 = conn
+            .query_row(sql::LAST_ACTIVATION, [], |r| r.get(0))
+            .map_err(Error::backend)?;
         // The publisher's scratch tables: the keys an epoch alters and its
         // new versions, and the keys of the plan rows and records it ends.
         conn.execute_batch(
@@ -537,7 +540,7 @@ impl DuckStore {
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
-            current: Current::new(published as u64),
+            current: Current::new(activated as u64),
             run_gap: options.run_gap,
             times: Mutex::new(None),
             _file: file,

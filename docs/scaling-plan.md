@@ -459,6 +459,11 @@ Python sets the floor: about 9.5 CPU-hours for the cleaner rebuild. The engine's
   per pass.
 - **Check:** during a build the workers are busy at least 90% of the time, and the cleaner rebuild finishes within a small factor of the Python floor for the worker count.
 
+On reopen, the store shares the current plan from its last activation
+through the published epoch. A build can keep the same cursor through many
+build commits, and caching from the newest published epoch made each pass
+reload the plan at that older cursor.
+
 The first write after opening the store reached `G` in 4.4 s with 300,079
 instances, while the first pass loaded the maintenance records. Later
 writes took about 0.27 s at the median. Consider loading those records
