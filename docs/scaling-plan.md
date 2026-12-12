@@ -13,7 +13,7 @@ This plan takes derived work out of the write and rests the engine on three idea
 | 1. Remove the change feed, add backup | `scaling/step-1-feed-backup` | Done. Acquirium's side is PR #161 |
 | 2. Batch, in today's engine | `scaling/step-2-batch` | Done. 300 dirty cleaners: 0.19 s, from 2.85 s; fixed cost 0.14 s, from 0.48 s; 2 store queries and 2 worker messages, from 601 and 300. Outputs identical on Eichler |
 | 3. The evaluator | `scaling/step-3` | 3a to 3c done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9; the evaluator's live passes, with sources visible in 0.12 s and derived values at `G` in 0.39 s for 300 cleaner inputs (step 2: 0.33 s), outputs identical on Eichler. 3d done: build passes beside live passes; redefining the 30,079 cleaners activates in 3.77 s (publication 1.18 s) and builds at about 43,000 output rows/s with writes reaching `G` in 0.13 to 0.32 s during the build; a live pass costs the same with 30,000 building records. 3e done: a randomized test of the laws while live passes commit under a build pass (it found a reconcile bug); every pass charged to `pass_rows` (500,000 by default, in Rust and Python), live passes ending early and a correction of 2.5 million readings on Eichler going to building in 26 build passes, with write-to-G and build throughput as in 3d. 3f done: the Python and Acquirium-facing API of the design's section 9 (`snapshot(after=receipt, built=True)` waits for builds, `status()["evaluating"]`, `describe`'s `activating` reason), a source epoch capped at `pass_rows / 8` keys (on Eichler it makes the 2.5-million-reading correction slower: `G` 55.7 s behind its first request against 5.5 s, since the driver publishes the 63 small epochs back to back before any live pass commits; reverted in 3g; see the design's 3f findings and Decision 5), the close tests' races fixed (0 failures in 50 runs), and the book rewritten around passes and builds. 3g done: the evaluator commits between the driver's source epochs, builds keep a turn under steady writes, readers build right behind their inputs, build runs bounded in windows, activation of 270,000 instances in 10.9 s (from 268 s) and their builds in 149 s (from 26 min), live turns reserve what they count. The checks on Eichler passed except two (the design's 3g results), both fixed after 3g: the streams are kept in memory and looked up, so a one-reading epoch costs 0.10 s to visible and 0.27 s to `G` with 300,000 instances against 0.09 s and 0.25 s with 30,000 (from 0.18 s and 0.44 s); and the budget bounds reads only (Decision 8), so the live passes of a bulk import onto 300 inputs read at most 475,000 rows and hold about as many differences, with RSS at most 18.2 GiB. Step 3 is done |
-| 4. Change log and sorted readings | `scaling/step-4-design` | [Prototype measurements](change-log-design.md) complete on DuckDB and PostgreSQL. Implementation decisions pending. |
+| 4. Change log and sorted readings | `scaling/step-4-design` | [Prototype measurements](change-log-design.md) on both backends and [Phase A storage experiments](storage-experiments.md) on DuckDB. Implementation decisions pending. |
 | 5. Build throughput | | Not started |
 
 The branches stack in that order on `docs/scaling-plan`. Nothing is pushed.
@@ -176,7 +176,10 @@ When the change log is over its size limit, a background thread moves rows from 
 2. The newest version of each key is inserted into `readings`, with its `since`, sorted by week, stream and time. If the change log holds older versions of the same key, they go to `history`.
 3. Those rows leave the change log.
 
-A week that has collected several sorted batches is rewritten as one.
+The proposed DuckDB layout uses separate source and derived tables with
+the same sort order. Seven days is the initial configurable interval.
+Several batches can be compacted together when the benefit warrants it.
+See the [interval and reclamation experiments](storage-experiments.md).
 
 Where the 09:00 mean lives as the example continues (epoch 4 is the evaluator's commit, below):
 
@@ -193,7 +196,10 @@ A read at epoch 4 or later returns 25.0.
 Two rules:
 
 - **Settling changes where a version lives, never what a read returns.** It needs no epoch and readers never wait for it.
-- **A row settles only after the evaluator's shared cursor has passed it.** The evaluator therefore finds new changes in the change log. A building instance never holds settling back; it reads `readings` by event time.
+- **Preserve changes required by every active pass.** When only builds
+  publish, the boundary for source change scans can advance beyond
+  `G`. Each pass keeps a pin until publication or discard. See the
+  [replay calculation](storage-experiments.md#settling-during-a-build-with-no-incoming-data).
 
 ## How cursors work
 
@@ -294,7 +300,8 @@ A reading is out of order when its event time is earlier than readings already s
 
 - **Writing.** The change log is in arrival order, so an old event time is just another row. The commit costs the same as for a new reading.
 - **Reading.** A read lays the change log over `readings`, so the row is visible at once.
-- **Settling.** The row joins its own week in `readings`. A week that collects several late batches is rewritten sorted, about 1 s for a full week at Eichler.
+- **Settling.** The row joins a sorted batch for its event time.
+  Background compaction can combine overlapping batches later.
 - **Instances.** The row appears in "what changed after the cursor" with its event time. The dirty rule turns that time into the windows that read it, however old. Only those windows rerun, and early cutoff stops the change where outputs stop differing.
 - **Past reads.** The row carries the epoch that wrote it. A read pinned before that epoch does not see it.
 
@@ -433,7 +440,7 @@ sub-steps 4a to 4g and records the prototype measurements.
 
 - Add the change log. The commit computes and appends the epoch's net change in SQL.
 - Reads lay the change log over `readings` and `history`.
-- Add the settling thread, behind the evaluator's shared cursor.
+- Add the settling thread, respecting every active change scan.
 - `streams` gains `since` and `until`. Removal ends a stream. Retention reclaims ended streams and old `history` in bounded batches.
 - A layout-9 store is refused; see "Upgrading" below. The experiment's sorted rewrite of Eichler's readings took under two minutes, so a store built fresh is not slowed by sorting.
 - PostgreSQL: `readings` partitioned by week with an index on stream and time, and the change log indexed on `since`. The store contract cases cover it.

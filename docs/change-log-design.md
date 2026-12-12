@@ -8,6 +8,14 @@ line references are to `scaling/step-3` at `f1baec7`.
 The probe scripts and raw logs are in
 `/home/gabe/data/escapement-step4/continuation-2026-12-12/`.
 
+The [Phase A storage experiments](storage-experiments.md) add a
+comparison of DuckDB layouts, plus a proposed correction to the settle
+floor based on the completed step 5 replay. The SQL below uses
+`readings` for the logical set of settled rows. In the proposed split
+DuckDB layout, route by the stream ID's immutable kind to one of two
+tables with that schema. Only mixed queries need both. PostgreSQL
+keeps its weekly partitions.
+
 ## The design in one picture
 
 Three facts carry the design.
@@ -18,7 +26,8 @@ Three facts carry the design.
 2. **Settling takes a prefix of epochs.** A separate upkeep connection moves every
    change-log row up to an epoch `S` into `readings` (newest versions, sorted by week,
    stream and time) and `history` (replaced versions), in one transaction. `S` never
-   passes the evaluator's cursor, so "what changed since `G`" is the change log alone.
+   passes the earliest change scan any pass still needs. In a build with
+   no new source requests, this boundary can advance beyond `G`.
 3. **A read lays the change log over the settled tables.** Per key, the newest version
    at or before the read's epoch wins. Because settling takes a prefix, every change-log
    row is newer than every settled row of its key, and the read is today's `as_of` less
@@ -62,8 +71,9 @@ CREATE TABLE change_log (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
                          value DOUBLE, text VARCHAR, since BIGINT NOT NULL);
 -- Written only by the upkeep connection: the retention point.
 CREATE TABLE upkeep_state (retention BIGINT NOT NULL);
--- Written only by the upkeep connection, DuckDB only: sorted batches per week.
-CREATE TABLE weeks (week BIGINT NOT NULL, batches INTEGER NOT NULL);
+-- The DuckDB upkeep connection counts sorted batches per kind and bucket.
+CREATE TABLE buckets (kind VARCHAR NOT NULL, bucket BIGINT NOT NULL,
+                      batches INTEGER NOT NULL, PRIMARY KEY (kind, bucket));
 ```
 
 - `store_state` loses `retention` (it moves to `upkeep_state`, section 5).
@@ -136,8 +146,10 @@ end, also takes the change log's `min` and `max`.
 
 ### What changed
 
-The evaluator asks with `after = G` and settling never passes `G`, so its question is the
-change log alone, in arrival order, which DuckDB prunes by `since`:
+The evaluator can restrict its source change scans to epochs after
+the boundary described in section 4. Build reconciliation also checks
+derived changes since the published epoch it read. Both scans use only
+the change log, which DuckDB prunes by `since`.
 
 ```sql
 -- Store::changed_since(after, through) when after >= S
@@ -316,14 +328,28 @@ rows.
 
 ### When, and how far
 
-An upkeep thread, with its own connection, settles when the change log holds more than
-`change_log_rows` rows (section 8). It settles every row it may in one go: those with
-`since <= S`, where `S` is the settle floor the evaluator publishes in the engine's state,
-the oldest cursor any pass in progress reads from (`G` at the start of a live pass, the
-`after` of a build pass that `reconcile` will ask about, `repair/mod.rs:1259-1262`). So
-`changed_since(G, H)` is always the change log alone. The store counts the log's rows in
-memory: every publication adds what it appended, every settle subtracts what it removed,
-and open counts them once.
+The upkeep thread uses its own connection when the change log exceeds
+`change_log_rows` (section 8). Choose a prefix of complete epochs ending
+at `S` within the eligible range. Limit work per transaction independently
+of the event-time sort interval. Allow the first eligible epoch through
+even if it alone exceeds the target. Recheck the backlog after each commit.
+
+The [replay calculation](storage-experiments.md#settling-during-a-build-with-no-incoming-data)
+shows why the last source epoch `G` cannot bound this work. Track a
+second epoch `E` through which the evaluator knows there are no new
+source requests after `G`. When caught up, a build commit can advance
+`E` to its own epoch without moving `G`. Reconstruct `E` on open from
+epoch notes, including requests with zero changed keys.
+
+Every pass pins its starting `E` until publication or discard. The
+eligible prefix ends at the minimum of the current `E` and all active
+pins. A source summary starts after the pass's pin, and reconciliation
+still checks derived changes since its original published epoch. That
+epoch is at least as new as the pin. The read epochs, retention leases,
+and public cursor keep their existing meanings.
+
+Count rows in memory. Publication adds what it appended, settling
+subtracts what it removed, and open counts the rows once.
 
 Nothing else holds settling back. Readers do not: settling changes no answer at any
 epoch, and each statement of a read sees one committed state.
@@ -387,28 +413,29 @@ concurrent commits had a 15.4 ms median and a 21.2 ms maximum. Before
 and afterward the medians were 14.6 and 14.7 ms. This test captured too
 few commits during the settle to estimate a tail percentile.
 
-### Weeks of several batches
+### Several sorted batches in a bucket
 
-Each settle appends one sorted batch to every week it touches. A batch's row groups cover
-one week and a run of streams, so a stream's read in that week touches one row group per
-batch, and every query checks every row group's statistics. Settling therefore keeps, in a
-small table only it writes,
+Group settled rows by an event-time interval, initially seven days.
+Keep its width as a fixed per-store setting in DuckDB, recorded at
+creation and reused on reopen. Intervals share one UTC origin and all
+streams use the same boundaries. Use floor division for dates before
+the origin. A change to the setting would require rebuilding the
+physical grouping. There is no automatic tuning.
 
-```text
-weeks (week BIGINT PRIMARY KEY, batches INTEGER NOT NULL)
-```
-
-and when a settle would give a week its `K`th batch it rewrites the week instead, in the
-same transaction: the week's rows, less those the settle replaces, plus its new ones, as
-one sorted batch (`DELETE` the week, `INSERT ... ORDER BY stream, event_time`).
+The weekly SQL examples illustrate the default. In DuckDB keep counts
+separately for each kind and bucket. Late arrivals add sorted batches.
+When compaction is justified, rewrite surviving rows sorted by stream
+and time, preserving every version stamp. Independent rewrites can
+yield between transactions to let settling proceed.
 
 Appending fifteen batches of 200,000 late readings to week 2966 raised
 the 300-stream query's median from 29.2 ms with one batch to 31.0 ms
 with eight and 31.4 ms with sixteen. Counting the week's input slice
 took 30.6, 32.9 and 34.8 ms respectively. Rewriting 31.8 million rows
-took 0.95 s and brought the weekly count back to 32.6 ms. Keep eight as
-the initial threshold and check fragmentation across weeks in the
-engine's sustained workload.
+took 0.95 s and brought the weekly count back to 32.6 ms. The 300-stream
+query took 31.5 ms after the rewrite. These results give little reason
+to force a rewrite on every eighth batch. Test the benefit against
+actual read costs and reclaimed space under sustained mixed loads.
 
 PostgreSQL keeps `readings` in a B-tree per partition and needs neither the table nor the
 rewrite.
@@ -423,10 +450,10 @@ publication (`Shared::retain`, `lib.rs:543-565`, called from `driver.rs:109` and
 
 ```text
 loop:
-    wait until: the change log is over its limit, the retention point moved,
-                reclaiming has more to do, or shutdown
-    if the change log is over its limit and the settle floor has moved: settle to it
+    wait for eligible work, a retention advance, a retry timer or shutdown
+    if the change log is over its limit and a prefix is eligible: settle one batch
     else if reclaiming has work: one batch
+    else if a rewrite is due: compact one range
 ```
 
 - **One thing at a time.** Settling and reclaiming never run together, so their
@@ -434,7 +461,7 @@ loop:
 - **Independent write sets.** The publisher appends to `change_log`, `epochs` and
   the plan tables, and updates `store_state`. The upkeep connection deletes from
   `change_log`, `readings`, `history` and `streams`, appends to `readings` and `history`,
-  and updates `upkeep_state` and `weeks`. DuckDB's optimistic concurrency fails a commit
+  and updates `upkeep_state` and `buckets`. DuckDB's optimistic concurrency fails a commit
   only when two transactions change the same row, and these never do **[measured]**:
   settling while the publisher appends to the change log, moving readings while it
   appends, retention deleting ended `streams` rows while activation adds and ends others,
@@ -451,11 +478,11 @@ loop:
 - **Shutdown** stops the thread between transactions. A settle in progress finishes or
   is abandoned by closing; either leaves the store consistent.
 
-The settle floor is the evaluator's. `Shared` gains it beside `G`: a live pass holds
-the floor at its `G` from start to commit, and a build pass at the oldest of its
-`after` and `derived` (`repair/mod.rs:1235-1262`). A stalled evaluator (an input that
-fails forever, a build that cannot commit) holds the floor and the change log grows
-past its limit; `status()` reports both, and section 8 says what that costs.
+Register and release the pins in shared state under the same lock the
+upkeep thread uses to sample eligibility. A stalled pass can still hold
+up settling. Report the oldest pin, eligible epoch, settled epoch and log
+size separately so a slow operation can be distinguished from a lack of
+eligible work.
 
 ## 6. Streams over time
 
@@ -629,14 +656,14 @@ The reasoning the numbers will feed:
 - Every settle pays a fixed cost (scanning the touched weeks of `readings` for the keys
   it moves) and a cost per row. Settling more often keeps the log small and pays the
   fixed cost more often.
-- The log can never be settled below the evaluator's floor, so the limit must hold at
-  least a pass's worth: the pass budget is 500,000 rows (`pass_rows`).
+- In-flight passes can keep several epochs in the log. The read budget
+  (`pass_rows`) does not bound the number of output rows they publish.
 
 Propose `change_log_rows = 1,000,000`, twice the default pass budget
 and about 3 hours of Eichler's live ingest. The concurrent test near this
 size had similar median commit latency before, during and after the
 settle. A bulk load can exceed the limit while the evaluator is catching
-up. The upkeep thread can settle only what the evaluator has passed.
+up. A build alone can also exceed it while an older pass has a pin.
 
 ## 9. PostgreSQL
 
@@ -755,7 +782,7 @@ Noted only; nothing in Acquirium changes with this document.
   between two running servers through the HTTP API and the destination's ingest. It does
   not touch either store's tables, so layout 10 needs no change to it. What changes is
   what the destination does with the copy: every request goes through the change log and
-  settles behind `G`, so a long migration is a bulk load, the case check 4g measures. Its
+  settles in eligible batches, so a long migration is a bulk load, the case check 4g measures. Its
   docs (`docs/reference/server/legacy-migration.md`) should say that a layout-9 store
   needs fresh storage, as they already say for any new layout, and that history (older
   versions of corrected readings) is not copied.
@@ -810,7 +837,7 @@ hypertables, which plain SQL reads and writes the same way.
 
 ### 4b. Layout 10's tables and stream lifetimes
 
-The tables of section 1, on both stores, with `change_log` and `weeks` created and still
+Create the tables of section 1 with `buckets` on DuckDB only, `change_log`
 empty, and `upkeep_state` holding the retention point. `streams` gets `since` and
 `until`; activation ends removed outputs and gives a re-added name a new id; `Streams`,
 admission, plan activation and every snapshot read follow section 6. Step 3's
@@ -844,14 +871,17 @@ yet.
 
 ### 4d. The upkeep thread
 
-Section 5: settling behind the settle floor when the log passes `change_log_rows`, week
-rewrites at `K` batches, PostgreSQL partitions made ahead, `upkeep_fault` and the
+Section 5 covers settling eligible prefixes when the log passes
+`change_log_rows`, selective compaction, PostgreSQL partitions made
+ahead, `upkeep_fault` and the
 change log's size in `status()`.
 
 - **Tests:** a store under a writer thread with a small `change_log_rows` settles many
   times while reads from another thread compare against a reference; a failing settle
-  (an injected error) leaves reads correct and is retried; a build pass in flight holds
-  settling at its `after`.
+  (an injected error) leaves reads correct and is retried. Two in-flight
+  builds retain independent pins when they commit out of order. A
+  rebuild with no incoming writes drains its eligible backlog. Repeat
+  after reopen with a pending activation and a zero-key write.
 - **Check:** settling under the live-load replay (section 4's experiment, through the
   engine) keeps commit latency within 2x of the idle median at p99.
 
