@@ -14,7 +14,7 @@ This plan takes derived work out of the write and rests the engine on three idea
 | 2. Batch, in today's engine | `scaling/step-2-batch` | Done. 300 dirty cleaners: 0.19 s, from 2.85 s; fixed cost 0.14 s, from 0.48 s; 2 store queries and 2 worker messages, from 601 and 300. Outputs identical on Eichler |
 | 3. The evaluator | `scaling/step-3` | 3a to 3c done: set-based plan writes (activation publication 1.55 s, from 38.65 s), `changed_since`, `Changes::rebase`, the stream index, layout 9; the evaluator's live passes, with sources visible in 0.12 s and derived values at `G` in 0.39 s for 300 cleaner inputs (step 2: 0.33 s), outputs identical on Eichler. 3d done: build passes beside live passes; redefining the 30,079 cleaners activates in 3.77 s (publication 1.18 s) and builds at about 43,000 output rows/s with writes reaching `G` in 0.13 to 0.32 s during the build; a live pass costs the same with 30,000 building records. 3e done: a randomized test of the laws while live passes commit under a build pass (it found a reconcile bug); every pass charged to `pass_rows` (500,000 by default, in Rust and Python), live passes ending early and a correction of 2.5 million readings on Eichler going to building in 26 build passes, with write-to-G and build throughput as in 3d. 3f done: the Python and Acquirium-facing API of the design's section 9 (`snapshot(after=receipt, built=True)` waits for builds, `status()["evaluating"]`, `describe`'s `activating` reason), a source epoch capped at `pass_rows / 8` keys (on Eichler it makes the 2.5-million-reading correction slower: `G` 55.7 s behind its first request against 5.5 s, since the driver publishes the 63 small epochs back to back before any live pass commits; reverted in 3g; see the design's 3f findings and Decision 5), the close tests' races fixed (0 failures in 50 runs), and the book rewritten around passes and builds. 3g done: the evaluator commits between the driver's source epochs, builds keep a turn under steady writes, readers build right behind their inputs, build runs bounded in windows, activation of 270,000 instances in 10.9 s (from 268 s) and their builds in 149 s (from 26 min), live turns reserve what they count. The checks on Eichler passed except two (the design's 3g results), both fixed after 3g: the streams are kept in memory and looked up, so a one-reading epoch costs 0.10 s to visible and 0.27 s to `G` with 300,000 instances against 0.09 s and 0.25 s with 30,000 (from 0.18 s and 0.44 s); and the budget bounds reads only (Decision 8), so the live passes of a bulk import onto 300 inputs read at most 475,000 rows and hold about as many differences, with RSS at most 18.2 GiB. Step 3 is done |
 | 4. Change log and sorted readings | | Not started |
-| 5. Build throughput | `scaling/step-5` | Parallel runs, a separate build worker pool, and two independent build passes in flight. Cleaner samples peak at 88.1% Python worker utilization. The full rebuild is pending. |
+| 5. Build throughput | `scaling/step-5` | Parallel runs, a separate build worker pool, and two independent build passes in flight. The full replay built all instances in 3 h 43 min at eight build workers. Sustained cleaner utilization was 67.1%, below the 90% target. |
 
 The branches stack in that order on `docs/scaling-plan`. Nothing is pushed.
 
@@ -490,6 +490,23 @@ sections.
 With two build workers and the default budget, 150 writes to inputs of
 built cleaners took a median of 51 ms to become visible and 304 ms to
 reach `G`. The 90th percentile to `G` was 457 ms.
+
+The full replay used eight build workers and `pass_rows=2,000,000`, the
+fastest settings in the cleaner samples. It finished in 3 h 43 min,
+including the kWh readers. It rebuilt 44.2 million cleaner windows and
+3.85 million kWh windows, with no failed turns and no remaining maintenance
+records. Peak process RSS was 36.4 GiB.
+
+During the kWh sample, Python requests occupied 97.5% of worker time.
+The sustained cleaner phase after the write probe occupied 67.1%.
+Build commits took 2.10 s at the median. Workers were idle during commits
+for 16.4% of the sampled worker time. The cleaner phase after
+the final kWh commit took about 3 h 30 min, roughly three times the
+9.5 CPU-hour floor divided by eight.
+
+During the full replay, 148 writes to inputs of built cleaners took a
+median of 70 ms to become visible and 361 ms to reach `G`. The 90th
+percentiles were 770 ms and 1.85 s respectively.
 
 ### Order
 

@@ -141,12 +141,10 @@ class Engine:
           size, while later writes go on being evaluated promptly. Its
           `describe` says `"backfilling"` until it is built.
         - `build_workers`: the Python worker processes that run build
-          passes, in a pool of their own; `workers` by default. A build
-          evaluates every window of what it builds, and takes as long as
-          its Python takes divided by this count, so it may be larger than
-          what live passes need. The pool starts its workers only when a
-          build runs. Live passes never wait for a build's workers, though
-          they share the machine's cores with them.
+          passes, in a pool of their own; `workers` by default. The pool
+          starts on demand. A build evaluates every window of what it
+          builds, so it can benefit from more workers than live passes.
+          The pools share the machine's cores.
         """
         paths = [os.path.abspath(path or ".") for path in (
             sys.path if module_paths is None else module_paths
