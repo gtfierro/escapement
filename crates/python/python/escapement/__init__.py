@@ -228,6 +228,11 @@ class Engine:
         `describe` reports the changed instances `"activating"`; until they
         are built, `"backfilling"` or `"held"`. `snapshot(after=receipt,
         built=True)` waits for that.
+
+        On DuckDB an output omitted from the new plan ends at activation.
+        Earlier snapshots retain their readings. A later plan can reuse
+        the name for a fresh output, or a write can claim it as a source.
+        Outputs present in both plans keep their readings during rebuild.
         """
         text = _plan_text(plan)
         modules = self._activation_modules(text, modules)

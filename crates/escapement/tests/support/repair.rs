@@ -300,7 +300,7 @@ pub fn sources(store: &dyn Store) {
 /// Every reading of stream `name` as of `epoch`; none for a stream the
 /// store lacks.
 pub fn stored(store: &dyn Store, epoch: Epoch, name: &str) -> Series {
-    let Some(id) = store.streams().expect("streams").id(name) else {
+    let Some(id) = store.streams().expect("streams").at(epoch).id(name) else {
         return Series::new();
     };
     store

@@ -286,6 +286,26 @@ def test_catalog_payload_is_published_and_survives_restart(tmp_path):
         assert engine.snapshot(first).catalog() == first_payload
 
 
+def test_retired_catalog_output_can_become_a_source(tmp_path):
+    """Catalog activation and ordinary writes share DuckDB name lifetimes."""
+    digest = install(tmp_path)
+    plan = graph("functions", digest, ("mean", "mean", MINUTE, ["probe"]))
+    with Engine.open(tmp_path / "retired", module_paths=[tmp_path]) as engine:
+        engine.write("src", "seed", rows(("probe", 10, 21.0)))
+        old = built(engine, engine.activate("deploy", plan))
+        ended = engine.publish_catalog("withdraw", b'{"v":2}', graph("functions", digest))
+        claim = engine.write("src", "claim", rows(("mean", 20, 42.0)))
+        gap = engine.snapshot(after=ended, derived=False)
+        with pytest.raises(NotFound):
+            gap.describe(["mean"])
+        assert table(gap.read(["mean"])).num_rows == 0
+        now = engine.snapshot(after=claim)
+        assert now.describe(["mean"])[0]["kind"] == "source"
+        assert now.changed_since(old.epoch, ["mean"]) == {"mean": [(None, None)]}
+        assert table(now.versions(["mean"]))["number"].to_pylist() == [42.0]
+        assert value(old, "mean") == 21.0
+
+
 def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
     digest = install(tmp_path)
     plan = graph(

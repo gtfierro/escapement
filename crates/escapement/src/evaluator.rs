@@ -497,6 +497,12 @@ fn commit(
     // Their changes cannot invalidate this pass. The stepping turn keeps
     // the driver from publishing a source epoch between this check and
     // the commit.
+    // A concurrent activation may have ended records independently
+    // of our pass. Refresh before applying its delta, or committed()
+    // would advance the cache past those removals.
+    if last_source > evaluated.pass.derived {
+        memory.refresh(store)?;
+    }
     if let Some(build) = build
         && last_source > build.pass().after
         && !repair::reconcile(store, &mut evaluated, build, memory.records())?

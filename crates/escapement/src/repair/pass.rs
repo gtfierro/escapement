@@ -356,7 +356,9 @@ impl Memory {
             return Ok(Arc::clone(plan));
         }
         let mut plan = store.active(epoch)?;
-        if !Arc::ptr_eq(&plan, now) {
+        // A name can leave and re-enter an otherwise identical plan.
+        // Interning those two activations would hide the change of ID.
+        if !store.retires_outputs() && !Arc::ptr_eq(&plan, now) {
             // Another cut's plan, or the read point's, may be this one under
             // another pointer: a store keeps only its current plan shared.
             // Comparing plans costs far less than comparing them with the
@@ -378,6 +380,7 @@ impl Memory {
         &mut self,
         store: &dyn Store,
         cursor: Epoch,
+        through: Epoch,
         now: &Arc<Active>,
     ) -> Result<BTreeMap<Epoch, Arc<Comparison>>> {
         let cuts: BTreeSet<Epoch> = self
@@ -390,7 +393,12 @@ impl Memory {
         let mut out = BTreeMap::new();
         for cut in cuts {
             let then = self.plan(store, cut, now)?;
-            out.insert(cut, self.comparisons.get(&then, now));
+            out.insert(
+                cut,
+                self.comparisons.get(&then, now, || {
+                    super::compare_at(store, cut, &then, through, now)
+                })?,
+            );
         }
         self.comparisons.sweep();
         Ok(out)
@@ -433,19 +441,24 @@ struct Kept {
 
 impl Comparisons {
     /// How `then` differs from `now`.
-    pub(crate) fn get(&mut self, then: &Arc<Active>, now: &Arc<Active>) -> Arc<Comparison> {
+    fn get(
+        &mut self,
+        then: &Arc<Active>,
+        now: &Arc<Active>,
+        compare: impl FnOnce() -> Result<Comparison>,
+    ) -> Result<Arc<Comparison>> {
         if let Some(k) = self
             .kept
             .iter_mut()
             .find(|k| Arc::ptr_eq(&k.then, then) && Arc::ptr_eq(&k.now, now))
         {
             k.used = true;
-            return Arc::clone(&k.comparison);
+            return Ok(Arc::clone(&k.comparison));
         }
         let comparison = Arc::new(if Arc::ptr_eq(then, now) {
             super::unchanged_comparison(now)
         } else {
-            crate::plan::compare_active(then, now)
+            compare()?
         });
         self.kept.push(Kept {
             then: Arc::clone(then),
@@ -453,7 +466,7 @@ impl Comparisons {
             comparison: Arc::clone(&comparison),
             used: true,
         });
-        comparison
+        Ok(comparison)
     }
 
     /// Ends a pass: forgets every comparison it did not use, and marks the

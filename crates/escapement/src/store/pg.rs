@@ -628,7 +628,7 @@ impl PostgresStore {
         }
         before_commit()?;
         tx.commit().map_err(Error::backend)?;
-        self.current.published(epoch, publication);
+        self.current.published(epoch, publication, None);
         self.published.store(epoch, Ordering::Release);
         Ok(())
     }
@@ -1279,7 +1279,8 @@ impl Store for PostgresStore {
     }
 
     fn streams(&self) -> Result<Arc<Streams>> {
-        self.current.streams(|| self.load_streams())
+        self.current
+            .streams(|| self.load_streams().map(Streams::new))
     }
 
     fn range(

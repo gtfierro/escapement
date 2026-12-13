@@ -33,6 +33,8 @@ struct Inner {
     /// The cursor `G`.
     evaluated: Epoch,
     streams: BTreeMap<StreamId, StreamInfo>,
+    /// Exclusive ends, independent of the public name index.
+    ended: BTreeMap<StreamId, Epoch>,
     /// The same streams, as [`Store::streams`] shares them.
     index: Arc<Streams>,
     /// Each key's versions, oldest first.
@@ -78,7 +80,7 @@ impl Inner {
     }
 
     fn readings(&self, epoch: Epoch, stream: StreamId, interval: Interval) -> Vec<Reading> {
-        if interval.is_empty() {
+        if interval.is_empty() || self.ended.get(&stream).is_some_and(|end| *end <= epoch) {
             return Vec::new();
         }
         self.versions
@@ -141,6 +143,10 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    fn retires_outputs(&self) -> bool {
+        true
+    }
+
     fn published(&self) -> Result<Epoch> {
         Ok(self.read().published)
     }
@@ -303,7 +309,11 @@ impl Store for MemoryStore {
         let wanted: Option<BTreeSet<StreamId>> = streams.map(|s| s.iter().copied().collect());
         let mut rows = Vec::new();
         for (key, held) in &inner.versions {
-            if !interval.contains(key.time)
+            if inner
+                .ended
+                .get(&key.stream)
+                .is_some_and(|end| *end <= through)
+                || !interval.contains(key.time)
                 || wanted.as_ref().is_some_and(|w| !w.contains(&key.stream))
             {
                 continue;
@@ -337,7 +347,12 @@ impl Store for MemoryStore {
         let (streams, changes) = (publication.streams, publication.changes);
         // Check everything before changing anything.
         let mut ids: BTreeSet<StreamId> = inner.streams.keys().copied().collect();
-        let mut names: BTreeSet<&str> = inner.streams.values().map(|s| s.name.as_str()).collect();
+        let live: Vec<_> = inner
+            .streams
+            .values()
+            .filter(|s| !inner.ended.contains_key(&s.id))
+            .collect();
+        let mut names: BTreeSet<&str> = live.iter().map(|s| s.name.as_str()).collect();
         for s in streams {
             if !ids.insert(s.id) || !names.insert(&s.name) {
                 return Err(Error::StreamExists {
@@ -346,8 +361,19 @@ impl Store for MemoryStore {
                 });
             }
         }
+        let active = inner.plan_at(inner.published)?;
+        let after = publication.plan.unwrap_or(&active);
+        let outputs: BTreeSet<_> = after.outputs().map(|(name, _, _)| name).collect();
+        let retired: Vec<_> = active
+            .outputs()
+            .filter(|(name, _, _)| !outputs.contains(name))
+            .map(|(name, _, _)| inner.index.id(name).unwrap())
+            .collect();
         for (key, change) in changes.iter() {
-            if !ids.contains(&key.stream) {
+            if !ids.contains(&key.stream)
+                || inner.ended.contains_key(&key.stream)
+                || retired.contains(&key.stream)
+            {
                 return Err(Error::UnknownStream(key.stream));
             }
             if let Some(value) = &change.after {
@@ -360,12 +386,10 @@ impl Store for MemoryStore {
                 )));
             }
         }
-        let active = inner.plan_at(inner.published)?;
         let plan_rows = match publication.plan {
             Some(plan) => {
-                let kinds: BTreeMap<&str, escapement::series::StreamKind> = inner
-                    .streams
-                    .values()
+                let kinds: BTreeMap<&str, escapement::series::StreamKind> = live
+                    .into_iter()
                     .chain(streams)
                     .map(|s| (s.name.as_str(), s.kind))
                     .collect();
@@ -375,7 +399,6 @@ impl Store for MemoryStore {
             }
             None => None,
         };
-        let after = publication.plan.unwrap_or(&active);
         check_records(epoch, after, publication.records)?;
         // An activation ends the records of the instances it removes; the
         // publication's own changes then apply to what is left.
@@ -398,7 +421,8 @@ impl Store for MemoryStore {
         for s in streams {
             inner.streams.insert(s.id, s.clone());
         }
-        inner.index.add(streams);
+        inner.ended.extend(retired.iter().map(|id| (*id, epoch)));
+        inner.index.publish(epoch, streams, &retired);
         for (key, change) in changes.iter() {
             let held = inner.versions.entry(*key).or_default();
             if let Some(current) = held.iter_mut().find(|h| h.until.is_none()) {

@@ -46,6 +46,8 @@ type Answers = Vec<(u64, Result<Receipt>)>;
 
 /// What the requests accepted so far settled.
 struct Book {
+    /// Output names still owned after all pending activations.
+    outputs: BTreeSet<String>,
     /// Every stream name a request has settled, with its kind.
     kinds: BTreeMap<String, StreamKind>,
     /// The instances of the plan the last accepted activation activates,
@@ -59,19 +61,19 @@ impl Book {
     /// What the store's streams, its published plan and its pending
     /// requests settle.
     fn load(store: &dyn Store) -> Result<Self> {
+        let active = store.active(store.published()?)?;
         let mut book = Self {
+            outputs: active
+                .outputs()
+                .map(|(name, _, _)| name.to_owned())
+                .collect(),
             kinds: store
                 .streams()?
                 .list()
                 .into_iter()
                 .map(|s| (s.name, s.kind))
                 .collect(),
-            instances: store
-                .active(store.published()?)?
-                .instances
-                .keys()
-                .cloned()
-                .collect(),
+            instances: active.instances.keys().cloned().collect(),
         };
         for (seq, request) in store.pending(store.applied()?, usize::MAX)? {
             // Accepted requests passed these checks; module bytes were
@@ -126,6 +128,15 @@ impl Book {
                 } else {
                     Vec::new()
                 };
+                // Only successful activations release ownership. A write
+                // queued immediately behind one may claim a released name.
+                if store.retires_outputs() {
+                    let outputs = plan.outputs().map(|(name, _, _)| name.to_owned()).collect();
+                    for name in self.outputs.difference(&outputs) {
+                        self.kinds.remove(name);
+                    }
+                    self.outputs = outputs;
+                }
                 for s in new {
                     self.kinds.insert(s.name, s.kind);
                 }

@@ -89,10 +89,58 @@ correctness on these fixtures and do not establish optimal timing. The
 30-day default history window uses commit timestamps. Set `retention=None`
 in Python when the application needs unlimited history.
 
+### Stream retirement · 2026-12-13 · Neutra
+
+DuckDB now closes an absent derived name in the plan transaction. It
+computes the difference by output name across the whole plan, so a
+continuing output keeps its ID. Admission projects the same change across
+pending activations. Snapshot lookups follow the name's chain of IDs at
+the requested epoch. A removed name is absent from `describe` until a
+write or activation establishes a new ID. The evaluator compares IDs
+even if a withdrawal and reactivation leave identical plan text.
+
+Activation writes no per-reading tombstones for the removed streams.
+A name-based `changed_since` comparison invalidates the whole timeline
+when the old ID ends. Raw transition counts exclude these endings.
+Versions refer to the lifetime visible at the requested endpoint.
+
+Upkeep waits for both R and S to reach the exclusive end. Each turn
+replaces one affected derived group, deletes up to 100,000 rows from
+one native derived span or removes up to 4,096 expired catalog entries.
+These batch sizes are initial choices. The sparse index identifies mixed
+groups that need a rewrite and wholly retired files that need no decode.
+The usual generation pins protect superseded files. Native DELETE frees
+space for database reuse. Returning that space to the filesystem by
+repacking the database remains separate work.
+
+The new `retired_names` table preserves the ID and name needed by plan
+history below R. Reopen checks the allocator against both dictionaries.
+Create a fresh directory when testing this schema. Earlier experimental
+layout 10 directories lack the table. PostgreSQL retirement is deferred.
+
+The four `engine::retirement` tests cover rollback, reuse, a continuing
+output during rebuild, a late live pass, a paused build, native cleanup,
+a failed mixed rewrite and retry, an empty replacement, stable source
+file IDs and digests, reopen and high-water ID protection. The independent
+memory model and randomized snapshot and feed checks now track lifetimes.
+
+A separate small Python run in `retire-cycles.sh` kept snapshots of
+12 successive derived lifetimes. After a source claimed the name, the
+snapshots returned their 12 distinct values. Releasing them allowed
+pruning to epoch 85. The backup reopened at epoch 86 with one source
+file, the new value and all 12 historical instance rows. The script and
+`retire-cycles.log` are local in `../layout10-logs/`.
+
+| Final run | Evidence |
+|---|---|
+| `retire-final.log` | 55 unit, 355 integration, 1 bundled Parquet and 4 policy tests passed. The 14.5-million-reading Benicia fixture remained ignored |
+| `retire-final-bind.log`, `retire-final-py.log` | 30 Python tests passed with the rebuilt local extension. Polars issued one FutureWarning |
+| `retire-final-clippy.log`, `retire-final-pg.log` | Clippy passed with warnings denied. PostgreSQL feature compilation passed without a runtime trial |
+
 **Remaining gates.** H0 still needs the final schema and interface review.
-H2 remains open for stream lifetime handling, retirement of removed outputs,
-bounded staging of very large epochs, deeper observability, the full
-randomized matrix and the full automatic crossing trace with a held reader.
+H2 remains open for bounded staging of very large epochs, deeper
+observability, the full randomized matrix and the full automatic crossing
+trace with a held reader.
 Keep H3–H5 open.
 Unreferenced files left by interrupted staging still need safe reclamation.
 Recovery testing, repack, the packaged wheel, consumer migration and full

@@ -348,7 +348,7 @@ fn names_of(q: &Query, names: &[String]) -> Option<Vec<String>> {
 fn ask(run: &Run, q: &Query) -> Result<Answer, TestCaseError> {
     let published = &run.published[q.epoch.index(run.published.len())];
     let snapshot = &published.snapshot;
-    let names = all_names(&*run.backend.store());
+    let names: Vec<_> = published.data.keys().cloned().collect();
     let named = names_of(q, &names);
     let streams: Option<Vec<&str>> = named
         .as_ref()
@@ -395,7 +395,7 @@ fn ask(run: &Run, q: &Query) -> Result<Answer, TestCaseError> {
 fn check(run: &Run, q: &Query, answer: &Answer) -> Result<(), TestCaseError> {
     let published = &run.published[q.epoch.index(run.published.len())];
     let (epoch, data) = (published.epoch, &published.data);
-    let names = all_names(&*run.backend.store());
+    let names: Vec<_> = published.data.keys().cloned().collect();
     let named: Vec<String> = names_of(q, &names)
         .map(|n| n.into_iter().collect::<BTreeSet<_>>().into_iter().collect())
         .unwrap_or_else(|| names.clone());
@@ -467,13 +467,28 @@ fn check(run: &Run, q: &Query, answer: &Answer) -> Result<(), TestCaseError> {
             );
         }
     }
-    prop_assert!(answer.changed.keys().all(|n| named.contains(n)));
+    // An implicit all-stream comparison also invalidates retired names.
+    prop_assert!(
+        answer
+            .changed
+            .keys()
+            .all(|n| named.contains(n) || (q.streams.is_none() && then.contains_key(n)))
+    );
 
     // The versions after `since`, folded onto what was stored then, give
     // what is stored now.
+    let catalog = run.backend.store().streams().unwrap();
+    let (before, after) = (catalog.at(since), catalog.at(epoch));
     let mut folded: BTreeMap<String, Series> = named
         .iter()
-        .map(|n| (n.clone(), then.get(n).cloned().unwrap_or_default()))
+        .map(|n| {
+            let base = if before.id(n) == after.id(n) {
+                then.get(n).cloned().unwrap_or_default()
+            } else {
+                Series::new()
+            };
+            (n.clone(), base)
+        })
         .collect();
     for (name, t, value, epochs) in &answer.versions {
         let (s, u) = epochs.expect("epochs");
@@ -539,6 +554,7 @@ fn described(
     let kinds: BTreeMap<String, StreamKind> = store
         .streams()
         .unwrap()
+        .at(published.epoch)
         .list()
         .into_iter()
         .map(|s| (s.name, s.kind))
@@ -688,28 +704,34 @@ impl Follower {
         merge(&mut history.instances, &feed.instances, a);
         merge(&mut history.bindings, &feed.bindings, a);
 
-        // Every stream the leader has, added in the first epoch pulled.
-        let mut ids: BTreeMap<String, StreamId> = store
-            .streams()
-            .unwrap()
-            .list()
-            .into_iter()
-            .map(|s| (s.name, s.id))
-            .collect();
-        let mut next = ids.values().map(|s| s.0 + 1).max().unwrap_or(0);
-        let mut added = Vec::new();
-        for d in leader.describe(None).map_err(fail)? {
-            if !ids.contains_key(&d.stream) {
-                ids.insert(d.stream.clone(), StreamId(next));
-                added.push(StreamInfo {
-                    id: StreamId(next),
-                    name: d.stream,
-                    kind: d.kind,
-                });
-                next += 1;
-            }
-        }
+        // Reconstruct ownership at each activation. A stream can end
+        // and restart between pulls, even with identical plan text.
         for k in a + 1..=t {
+            let plan = Plan::from_rows(&history.at(k)).unwrap();
+            let catalog = store.streams().unwrap();
+            let mut added = escapement::series::plan_streams(
+                &plan,
+                |name| catalog.get(name).map(|(_, kind)| kind),
+                catalog.next(),
+            )
+            .map_err(fail)?;
+            let mut ids: BTreeMap<_, _> = catalog
+                .list()
+                .into_iter()
+                .chain(added.iter().cloned())
+                .map(|s| (s.name, s.id))
+                .collect();
+            for (name, _, _, epochs) in &versions {
+                if epochs.unwrap().0 == k && !ids.contains_key(name) {
+                    let id = StreamId(catalog.next().0 + added.len() as u32);
+                    added.push(StreamInfo {
+                        id,
+                        name: name.clone(),
+                        kind: StreamKind::Source,
+                    });
+                    ids.insert(name.clone(), id);
+                }
+            }
             let mut ops = Vec::new();
             for (name, time, _, epochs) in &versions {
                 if epochs.unwrap().1 == Some(k) {
@@ -730,12 +752,7 @@ impl Follower {
             }
             let mut changes = Changes::new(k - 1);
             view::apply(store, &mut changes, &ops).unwrap();
-            let plan = Plan::from_rows(&history.at(k)).unwrap();
-            let streams = if k == a + 1 {
-                std::mem::take(&mut added)
-            } else {
-                Vec::new()
-            };
+            let streams = added;
             let mut publication = Publication::new(&streams, &changes);
             if plan != store.plan(k - 1).unwrap() {
                 publication = publication.activating(&plan);
@@ -803,11 +820,15 @@ fn feed_integrates(backend: &dyn Fn() -> Backend, cases: u32) {
                 .filter(|d| d.kind == StreamKind::Source || d.instance.is_some())
                 .map(|d| d.stream)
                 .collect();
+            // The pull only carries versions of the final lifetime.
+            let catalog = run.backend.store().streams().unwrap();
             for p in &run.published {
                 let names: Vec<String> = p
                     .data
                     .keys()
-                    .filter(|n| pulled.contains(*n))
+                    .filter(|n| {
+                        pulled.contains(*n) && catalog.at(p.epoch).id(n) == catalog.at(t).id(n)
+                    })
                     .cloned()
                     .collect();
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();

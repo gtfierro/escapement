@@ -129,6 +129,7 @@ fn an_activation_during_a_pass_drops_only_removed_instances() {
     let store = backend.store();
     let engine = Engine::open(store.clone(), executors, settings(false)).unwrap();
     built(&engine, activate(&engine, "plan", two()));
+    let b = store.streams().unwrap().id("b").unwrap();
     let first = write(&engine, "w", vec![put("src", 1, 20.0)]);
     // The pass over the write waits in `t/a`; `t/b` may have run, and
     // entered first.
@@ -146,7 +147,7 @@ fn an_activation_during_a_pass_drops_only_removed_instances() {
         .find(|r| r.evaluated == source)
         .expect("the pass over the write");
     assert_eq!(noted(&engine, pass.epoch), ["t/a"]);
-    let b = store.streams().unwrap().id("b").unwrap();
+    assert_eq!(store.streams().unwrap().id("b"), None);
     let out = store.streams().unwrap().id("out").unwrap();
     let written = store.changed_since(pass.epoch - 1, pass.epoch).unwrap();
     assert!(written.contains_key(&out) && !written.contains_key(&b));
@@ -177,8 +178,10 @@ fn a_removed_instances_stream_reads_empty_from_its_removal() {
     let removed = engine.snapshot_applied(removal, WAIT).unwrap();
     for snapshot in [&removed, &engine.snapshot()] {
         assert!(numbers_of(snapshot, "b").is_empty());
-        let described = snapshot.describe(Some(&["b"])).unwrap().pop().unwrap();
-        assert_eq!((described.instance, described.behind), (None, None));
+        assert!(matches!(
+            snapshot.describe(Some(&["b"])),
+            Err(Error::NotFound(_))
+        ));
         assert!(
             snapshot
                 .extent(Some(&["b"]), escapement::Range::ALL)
@@ -187,11 +190,10 @@ fn a_removed_instances_stream_reads_empty_from_its_removal() {
         );
     }
     assert_eq!(numbers_of(&before, "b"), [(0, 20.0)]);
-    // The readings stay stored.
+    // The old ID remains readable only at a retained epoch.
     let store = backend.store();
-    let latest = store.published().unwrap();
     assert_eq!(
-        crate::support::repair::stored(&*store, latest, "b").len(),
+        crate::support::repair::stored(&*store, before.epoch(), "b").len(),
         1
     );
     activate(&engine, "again", two());

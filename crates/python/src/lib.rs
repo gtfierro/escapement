@@ -808,7 +808,8 @@ impl Snapshot {
     ///   - `"backfilling"`: its own windows from the frontier on are being
     ///     built, in build passes.
     ///
-    /// Raises `NotFound` for a name no stream has.
+    /// Raises `NotFound` for a name absent at this snapshot. On DuckDB
+    /// this includes an output between retirement and reuse.
     #[pyo3(signature = (streams=None))]
     fn describe<'py>(
         &self,
@@ -860,6 +861,8 @@ impl Snapshot {
     /// differs. It is exact for a few changes, and otherwise a few intervals
     /// that cover them. Streams that did not change are left out, as are
     /// names no stream has. `streams=None` asks about every stream.
+    /// On DuckDB a name that ended or changed identity since `epoch`
+    /// returns `[(None, None)]`. Discard the old contents for that name.
     #[pyo3(signature = (epoch, streams=None))]
     fn changed_since<'py>(
         &self,
@@ -888,9 +891,10 @@ impl Snapshot {
     /// that wrote the version, and `until`, the epoch that ended it, null
     /// for a version current at the snapshot. Rows are ordered by stream
     /// name, time and `since`. With `after`, only the versions that began
-    /// or ended after that epoch: applied to a copy that holds every version
-    /// through `after`, they bring it to the snapshot. `streams=None` reads
-    /// every stream; a name no stream has gives no rows.
+    /// or ended after that epoch are returned. Each name selects the
+    /// lifetime visible at this snapshot. Retirement emits no per-row
+    /// deletions. When updating a copy, use `changed_since` to invalidate
+    /// ended or reused names. `streams=None` reads every visible stream.
     #[pyo3(signature = (streams=None, *, start=None, end=None, after=None))]
     fn versions(
         &self,

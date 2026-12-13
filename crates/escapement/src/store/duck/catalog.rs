@@ -18,6 +18,9 @@ CREATE TABLE streams (
     since BIGINT NOT NULL CHECK (since > 0), until BIGINT,
     CHECK (until IS NULL OR since < until)
 );
+-- Plan history outlives readings and refers to streams by ID. Keep
+-- only the immutable dictionary entry once its routing data is gone.
+CREATE TABLE retired_names (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);
 -- Dropping the highest retired ID cannot make it available again.
 CREATE TABLE stream_state (next_id BIGINT NOT NULL CHECK (next_id >= 0));
 CREATE TABLE storage_policy (
@@ -109,7 +112,7 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
     let missing: Option<String> = db
         .query_row(
             "SELECT string_agg(name, ', ' ORDER BY name)
-         FROM (VALUES ('streams'), ('stream_state'), ('storage_policy'),
+         FROM (VALUES ('streams'), ('retired_names'), ('stream_state'), ('storage_policy'),
           ('upkeep_state'), ('spans'), ('change_log'), ('retired_segments'),
           ('segments'), ('stream_ranges'), ('history'), ('templates'),
           ('instances'), ('bindings'), ('maintenance'), ('store_state'),
@@ -136,6 +139,17 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
          ), false)
          FROM store_state, log_state, upkeep_state, stream_state, storage_policy",
         "invalid DuckDB catalog state or singleton row count",
+    )?;
+    // Reopening after reclamation must never lower the allocator past
+    // an ID retained only by the historical plan dictionary.
+    reject_if(
+        db,
+        "SELECT next_id <= greatest(
+            coalesce((SELECT max(id) FROM streams), -1),
+            coalesce((SELECT max(id) FROM retired_names), -1))
+        OR EXISTS (SELECT 1 FROM streams JOIN retired_names USING(id))
+        FROM stream_state",
+        "invalid stream ID allocation",
     )?;
     let (width, origin): (i64, i64) = db
         .query_row(

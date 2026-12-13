@@ -52,7 +52,7 @@ fn rejects_cycles_conflicting_outputs_and_ambiguous_context() {
 }
 
 #[test]
-fn admission_identity_limits_and_reserved_ownership_are_durable() {
+fn admission_identity_limits_and_released_ownership_are_durable() {
     let mut backend = Backend::duckdb();
     let limits = Settings {
         max_pending: 1,
@@ -88,11 +88,10 @@ fn admission_identity_limits_and_reserved_ownership_are_durable() {
     backend.reopen();
     let engine = open(&backend, limits);
     assert_eq!(activate(&engine, "plan", sums()), first);
-    assert!(
-        engine
-            .write(admin("still-owned"), vec![], vec![put("out", 1, 2.0)])
-            .is_err()
-    );
+    // Replaying the original receipt must not resurrect its ownership.
+    write(&engine, "released", vec![put("out", 1, 2.0)]);
+    engine.step().unwrap();
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(1, 2.0)]);
 }
 
 #[test]

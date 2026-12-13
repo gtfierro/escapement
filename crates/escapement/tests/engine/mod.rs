@@ -13,5 +13,6 @@ mod python;
 mod queries;
 mod recovery;
 mod retention;
+mod retirement;
 mod upkeep;
 mod windows;

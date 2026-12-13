@@ -60,7 +60,7 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let known = store.streams()?;
+    let known = store.streams()?.at(base);
     let ids: BTreeMap<&str, StreamId> = names
         .iter()
         .filter_map(|n| Some((*n, known.id(n)?)))

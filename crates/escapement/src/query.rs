@@ -6,8 +6,9 @@
 //! no readings, so the reads of readings ([`Snapshot::read`],
 //! [`Snapshot::extent`], [`Snapshot::versions`] and
 //! [`Snapshot::changed_since`]) answer a name no stream has as they would a
-//! stream with nothing in it. Only [`Snapshot::describe`], which reports
-//! what a stream is, refuses one.
+//! stream with nothing in it. [`Snapshot::describe`] refuses a name
+//! absent at the snapshot. [`Snapshot::changed_since`] also considers
+//! the earlier endpoint so clients can invalidate a retired name.
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{Active, Class, InstanceId, Plan};
@@ -348,10 +349,10 @@ impl Snapshot {
 
     /// What each stream is, in name order: every stream with none named.
     /// A name no stream has is refused with [`Error::NotFound`]: it has no
-    /// kind to report. A derived stream the snapshot's plan does not output
-    /// is described, with no instance: it reads as empty ([`readable`]).
+    /// kind to report. On DuckDB an ended output leaves the catalog at
+    /// activation. Earlier snapshots still describe its old lifetime.
     pub fn describe(&self, streams: Option<&[&str]>) -> Result<Vec<Description>> {
-        let known = self.store.streams()?;
+        let known = self.store.streams()?.at(self.epoch);
         // Shared with the store, not copied: a copy of Eichler's plan cost
         // 90 ms in every call.
         let plan = self.store.active(self.epoch)?;
@@ -428,7 +429,7 @@ impl Snapshot {
             return Ok(BTreeSet::new());
         }
         let then = self.store.active(cursor)?;
-        let comparison = crate::plan::compare_active(&then, plan);
+        let comparison = crate::repair::compare_at(&*self.store, cursor, &then, self.epoch, plan)?;
         Ok(comparison
             .instances
             .into_iter()
@@ -442,8 +443,9 @@ impl Snapshot {
 
     /// For each stream that changed after epoch `epoch`, a set of times
     /// that holds every reading that differs at the snapshot: exact for a
-    /// few changes, and otherwise intervals covering them. Every stream
-    /// with none named; a name no stream has did not change.
+    /// few changes, and otherwise intervals covering them. A name that
+    /// ended or changed identity invalidates the entire timeline. With
+    /// no names, include streams that existed at either endpoint.
     pub fn changed_since(
         &self,
         epoch: Epoch,
@@ -460,15 +462,34 @@ impl Snapshot {
             )));
         }
         crate::series::check_read(epoch, published, retention)?;
-        let streams = self.known_or_all(streams)?;
-        let ids: Vec<StreamId> = streams.iter().map(|(_, id)| *id).collect();
+        let current = self.known_or_all(streams)?;
+        let ids: Vec<StreamId> = current.iter().map(|(_, id)| *id).collect();
         let sets = self.store.changed(&ids, epoch, self.epoch)?;
-        Ok(streams
+        let mut changes: BTreeMap<_, _> = current
             .into_iter()
             .zip(sets)
             .filter(|(_, set)| !set.is_empty())
             .map(|((name, _), set)| (name, set))
-            .collect())
+            .collect();
+        // Ending a lifetime writes no per-key changes. A client caching
+        // the old ID must invalidate the name even across an empty gap.
+        if self.store.retires_outputs() && epoch < self.epoch {
+            let catalog = self.store.streams()?;
+            let before = catalog.at(epoch);
+            let after = catalog.at(self.epoch);
+            let mut check = |name: &str| {
+                if let Some(old) = before.id(name)
+                    && after.id(name) != Some(old)
+                {
+                    changes.insert(name.to_owned(), Interval::ALL.into());
+                }
+            };
+            match streams {
+                Some(names) => names.iter().for_each(|name| check(name)),
+                None => before.list().iter().for_each(|s| check(&s.name)),
+            }
+        }
+        Ok(changes)
     }
 
     /// Every version of each stream in the range the snapshot can see, a
@@ -527,7 +548,7 @@ impl Snapshot {
     fn known(&self, names: &[&str]) -> Result<Vec<(String, StreamId)>> {
         let names: BTreeSet<&str> = names.iter().copied().collect();
         let names: Vec<&str> = names.into_iter().collect();
-        let known = self.store.streams()?;
+        let known = self.store.streams()?.at(self.epoch);
         let found: Vec<Option<(StreamId, StreamKind)>> =
             names.iter().map(|n| known.get(n)).collect();
         // The plan is read only for a derived stream; the store keeps the
@@ -567,6 +588,7 @@ impl Snapshot {
         let mut all: Vec<(String, StreamId)> = self
             .store
             .streams()?
+            .at(self.epoch)
             .list()
             .into_iter()
             .filter(|s| readable(&plan, &s.name, s.kind))
@@ -1102,9 +1124,8 @@ impl Behinds<'_> {
 /// Whether a stream of `kind` named `name` can be read at an epoch whose
 /// plan is `plan`: a source stream always, and a derived stream only while
 /// the plan has an instance that outputs it (section 6 of
-/// `docs/evaluator-design.md`). A removed instance's output is not
-/// retracted; it stops being readable at the epoch that removed it, and is
-/// readable again, with its old readings, if a later plan outputs it.
+/// `docs/evaluator-design.md`). Resolve the lifetime first so a later
+/// plan reusing the name cannot expose readings from its former owner.
 fn readable(plan: &crate::plan::Active, name: &str, kind: StreamKind) -> bool {
     match kind {
         StreamKind::Source => true,

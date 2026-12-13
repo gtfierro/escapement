@@ -866,11 +866,11 @@ pub(crate) fn live_on(
     plan.digests();
     // How the plan at `H` differs from the plan at each cut: kept in
     // `memory` until the next activation.
-    let comparisons = memory.comparisons(store, cursor, &plan)?;
+    let comparisons = memory.comparisons(store, cursor, pass.through, &plan)?;
     let base_plan = memory.plan(store, cursor, &plan)?;
     // Looked up, never listed: a pass touches the streams its changes and
     // candidates name, however many the store holds.
-    let known = store.streams()?;
+    let known = store.streams()?.at(through);
     // Derived streams change only in passes; their changes after `G` reach
     // readers through the overlay of the pass that made them.
     let summary: BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)> = store
@@ -1069,9 +1069,9 @@ impl Build {
         // Digested here, in parallel, rather than on the first turn that
         // asks (`Active::digests`).
         plan.digests();
-        let comparisons = memory.comparisons(store, cursor, &plan)?;
+        let comparisons = memory.comparisons(store, cursor, pass.through, &plan)?;
         let base_plan = memory.plan(store, cursor, &plan)?;
-        let known = store.streams()?;
+        let known = store.streams()?.at(cursor);
         // Sizing reads counts and extents, no rows: nothing to charge.
         let unlimited = Budget::unlimited();
         let reads =
@@ -1252,11 +1252,17 @@ pub fn reconcile(
     let published = store.published()?;
     let cursor = store.evaluated()?;
     let pass = &evaluated.pass;
-    if published == pass.derived && cursor == pass.after {
+    if published == pass.derived && cursor == pass.after && !store.retires_outputs() {
         return Ok(true);
     }
     let now = store.active(published)?;
-    if !Arc::ptr_eq(&now, &build.plan) && *now != *build.plan {
+    if !Arc::ptr_eq(&now, &build.plan)
+        && (*now != *build.plan
+            || compare_at(store, pass.through, &build.plan, published, &now)?
+                .instances
+                .values()
+                .any(|c| *c != Class::Unchanged))
+    {
         let all: BTreeSet<InstanceId> = evaluated
             .changed
             .iter()
@@ -1394,17 +1400,50 @@ fn read_since(
     })
 }
 
+/// Plan text alone cannot distinguish two lifetimes of the same output.
+/// Rebuild both a new owner and any reader whose binding changed identity.
+/// The pass caches this comparison across all turns sharing a pair of plans.
+pub(crate) fn compare_at(
+    store: &dyn Store,
+    from: Number,
+    then: &Active,
+    through: Number,
+    now: &Active,
+) -> crate::series::Result<Comparison> {
+    let mut comparison = crate::plan::compare_active(then, now);
+    if store.retires_outputs() && from < through {
+        let catalog = store.streams()?;
+        let before = catalog.at(from);
+        let after = catalog.at(through);
+        for (name, _, _) in then.outputs() {
+            if before.id(name) == after.id(name) {
+                continue;
+            }
+            for binding in now.bound(name) {
+                if let Some(class) = comparison.instances.get_mut(&binding.instance)
+                    && *class != Class::New
+                {
+                    *class = Class::Redefined;
+                }
+            }
+        }
+        for (name, id, _) in now.outputs() {
+            if comparison.instances[id] != Class::New && before.id(name) != after.id(name) {
+                comparison.instances.insert(id.clone(), Class::Redefined);
+            }
+        }
+    }
+    Ok(comparison)
+}
+
 /// Publishes `evaluated` as the next epoch, and returns it: its derived
 /// changes and records, the cursor moved to the pass's read point, and its
 /// [`Evaluated::note`]. The caller holds the engine's `stepping` turn, so
 /// that no other epoch publishes between the steps below.
 ///
-/// 1. A plan activated after the read point may have removed instances the
-///    pass visited: their changes and record changes are dropped, since
-///    their streams stop being readable and the store refuses a record for
-///    an instance the plan lacks. Every other result stands: it is the
-///    definition at the read point applied to its inputs there, which is
-///    what the cursor claims.
+/// 1. Drop results for removed instances. On stores that retire output
+///    IDs, also discard results from superseded definitions and lifetimes.
+///    The activation pass will rebuild those instances from the start.
 /// 2. The changes move from the read point onto the published epoch.
 ///    Nothing but the evaluator writes a derived stream, so every value
 ///    they replace is still the one they read.
@@ -1435,16 +1474,23 @@ pub fn commit_noting(
     let read = store.active(pass.through)?;
     let now = store.active(published)?;
     if !Arc::ptr_eq(&read, &now) {
-        let removed: Vec<&InstanceId> = read
+        let comparison = compare_at(store, pass.through, &read, published, &now)?;
+        let removed: BTreeSet<_> = comparison
             .instances
-            .keys()
-            .filter(|id| !now.instances.contains_key(*id))
+            .iter()
+            .filter(|(_, class)| {
+                **class == Class::Removed
+                    || (store.retires_outputs() && **class == Class::Redefined)
+            })
+            .map(|(id, _)| id.clone())
             .collect();
         if !removed.is_empty() {
-            let known = store.streams()?;
+            // The worker wrote IDs from its read point. The same name
+            // may now resolve to a new output or even a source.
+            let known = store.streams()?.at(pass.through);
             let dropped: BTreeSet<StreamId> = removed
                 .iter()
-                .flat_map(|id| read.instances[*id].outputs.values())
+                .flat_map(|id| read.instances[id].outputs.values())
                 .filter_map(|s| known.id(s))
                 .collect();
             let kept = evaluated
@@ -1454,12 +1500,8 @@ pub fn commit_noting(
                 .copied()
                 .collect();
             evaluated.changes = evaluated.changes.restrict(&kept);
-            evaluated
-                .records
-                .retain(|id, _| now.instances.contains_key(id));
-            evaluated
-                .changed
-                .retain(|id| now.instances.contains_key(id));
+            evaluated.records.retain(|id, _| !removed.contains(id));
+            evaluated.changed.retain(|id| !removed.contains(id));
         }
     }
     evaluated.changes.rebase(published)?;

@@ -136,22 +136,27 @@ fn cycle(shared: &Shared, flush: bool) -> Result<()> {
         (cut(&state), state.status.eligible, state.status.published)
     };
     let result = (|| -> Result<()> {
+        let mut checked_age = false;
         loop {
             if shared.state().closing == Some(false) {
                 return if flush { Err(Error::Closed) } else { Ok(()) };
             }
             let progress = advance(shared, writer, target, flush)?;
-            if !progress {
-                break;
+            if progress {
+                continue;
             }
-        }
-        // Manual epoch retention remains available. Duration-based
-        // pruning always stops at S, G and every outstanding logical lease.
-        let retention = shared.state().status.retention;
-        if let Some(before) = writer.expired()?
-            && before > retention
-        {
-            shared.prune_settled(before)?;
+            // Check age once per cycle. When R moves, drain the newly
+            // eligible retirements before returning from this same flush.
+            let retention = shared.state().status.retention;
+            if !checked_age
+                && let Some(before) = writer.expired()?
+                && before > retention
+                && shared.prune_settled(before)? > retention
+            {
+                checked_age = true;
+                continue;
+            }
+            break;
         }
         Ok(())
     })();

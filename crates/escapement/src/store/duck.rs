@@ -10,6 +10,7 @@ mod generation;
 mod hybrid_tests;
 mod index;
 mod read;
+mod retire;
 mod segments;
 mod settle;
 mod upkeep;
@@ -517,6 +518,7 @@ impl DuckStore {
             "CREATE TEMP TABLE keys (stream INTEGER, event_time BIGINT);
              CREATE TEMP TABLE began (stream INTEGER, event_time BIGINT, value DOUBLE,
                                       text VARCHAR);
+             CREATE TEMP TABLE ended_streams (id INTEGER);
              CREATE TEMP TABLE ended_templates (id VARCHAR);
              CREATE TEMP TABLE ended_instances (template VARCHAR, key VARCHAR);
              CREATE TEMP TABLE ended_bindings (template VARCHAR, instance VARCHAR,
@@ -723,10 +725,13 @@ impl DuckStore {
         }
         let tx = self.generations.snapshot(&conn, &self.hooks)?;
         apply_requests(&tx, epoch, publication)?;
-        add_streams(&tx, streams, epoch)?;
-        if let Some(plan) = publication.plan {
-            write_plan(&tx, epoch, plan, &self.current)?;
+        if !streams.is_empty() {
+            add_streams(&tx, self.streams()?.as_ref(), streams, epoch)?;
         }
+        let retired = match publication.plan {
+            Some(plan) => write_plan(&tx, epoch, plan, &self.current)?,
+            None => Vec::new(),
+        };
         if !publication.records.is_empty() {
             // Checked against the plan after the epoch: the one activated,
             // or the active one, which the store keeps.
@@ -746,7 +751,7 @@ impl DuckStore {
         if !altered.is_empty() {
             let mut found = tx
                 .prepare(&format!(
-                    "SELECT id FROM streams WHERE {}",
+                    "SELECT id FROM streams WHERE until IS NULL AND {}",
                     sql::streams_in("id", altered.iter().copied())
                 ))
                 .map_err(Error::backend)?;
@@ -829,7 +834,7 @@ impl DuckStore {
         // A crash here must recover the new epoch even before the caches
         // see it. A returned hook error cannot turn a commit into a retry.
         let _ = self.hooks.at("publish.committed");
-        self.current.published(epoch, publication);
+        self.current.published(epoch, publication, Some(&retired));
         // This precedes the evaluator's eligibility update. A cut can
         // never subtract an epoch whose rows we have yet to count.
         self.log_rows
@@ -960,31 +965,39 @@ fn identities_in(conn: &Connection, ids: &[RequestId]) -> Result<Vec<Option<(Seq
         .collect()
 }
 
-/// Every stream, by name and id.
+/// Only live names may be encoded. Old plan rows can still be decoded
+/// by ID, including across a concurrent retirement cleanup transaction.
 fn names(conn: &Connection) -> Result<Names> {
-    let mut statement = conn
-        .prepare("SELECT id, name, kind FROM streams")
-        .map_err(Error::backend)?;
-    let rows = statement
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, u32>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(Error::backend)?;
-    let streams = rows
-        .map(|row| {
-            let (id, name, kind) = row.map_err(Error::backend)?;
-            Ok(StreamInfo {
-                id: StreamId(id),
-                name,
-                kind: StreamKind::parse(&kind)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Names::new(streams))
+    load_names(
+        conn,
+        "SELECT id, name, CASE WHEN until IS NULL THEN kind END FROM streams
+         UNION ALL SELECT id, name, NULL FROM retired_names",
+    )
+}
+
+/// The two plans involved in an activation both use the live name map.
+fn live_names(conn: &Connection) -> Result<Names> {
+    load_names(
+        conn,
+        "SELECT id, name, kind FROM streams WHERE until IS NULL",
+    )
+}
+
+fn load_names(conn: &Connection, query: &str) -> Result<Names> {
+    let mut statement = conn.prepare(query).map_err(Error::backend)?;
+    let mut rows = statement.query([]).map_err(Error::backend)?;
+    let mut result = Names::new([]);
+    while let Some(row) = rows.next().map_err(Error::backend)? {
+        let id = StreamId(row.get(0).map_err(Error::backend)?);
+        let name: String = row.get(1).map_err(Error::backend)?;
+        if let Some(kind) = row.get::<_, Option<String>>(2).map_err(Error::backend)? {
+            result
+                .ids
+                .insert(name.clone(), (id, StreamKind::parse(&kind)?));
+        }
+        result.names.insert(id, name);
+    }
+    Ok(result)
 }
 
 /// The plan active at `epoch`, read from the plan tables.
@@ -1070,8 +1083,15 @@ fn load_history(
 /// keys are appended to a temporary table and one `UPDATE ... FROM` per
 /// plan table ends them, 0.01 s for the same rows. Each ended row must be
 /// exactly one active row, so the count ended must be the count asked.
-fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan, current: &Current) -> Result<()> {
-    let names = names(tx)?;
+fn write_plan(
+    tx: &Connection,
+    epoch: Epoch,
+    plan: &Plan,
+    current: &Current,
+) -> Result<Vec<StreamId>> {
+    // An activation encodes only the current and incoming plans.
+    // Historical IDs are needed only when decoding old plan rows.
+    let names = live_names(tx)?;
     let active = current.plan(epoch - 1, || load_plan(tx, epoch - 1, &names))?;
     let (ended, added) = plan_changes(&active, plan, &names)?;
     let e = bigint(epoch)?;
@@ -1174,7 +1194,39 @@ fn write_plan(tx: &Connection, epoch: Epoch, plan: &Plan, current: &Current) -> 
     add.flush().map_err(Error::backend)?;
     tx.execute(&sql::end_removed_records(epoch), [])
         .map_err(Error::backend)?;
-    Ok(())
+
+    // Ownership can move to another instance without ending the stream.
+    // Close only names absent from the entire new plan. No output key is
+    // read or tombstoned, even if the old values span many sealed files.
+    let live: BTreeSet<_> = plan.outputs().map(|(name, _, _)| name).collect();
+    let retired = active
+        .outputs()
+        .filter(|(name, _, _)| !live.contains(name))
+        .map(|(name, _, _)| names.id(name).map(|id| StreamId(id as u32)))
+        .collect::<Result<Vec<_>>>()?;
+    if !retired.is_empty() {
+        tx.execute_batch("DELETE FROM ended_streams")
+            .map_err(Error::backend)?;
+        let mut ids = tx
+            .appender_to_catalog_and_db("ended_streams", "temp", "main")
+            .map_err(Error::backend)?;
+        for id in &retired {
+            ids.append_row(params![id.0]).map_err(Error::backend)?;
+        }
+        ids.flush().map_err(Error::backend)?;
+        drop(ids);
+        let count = tx
+            .execute(
+                "UPDATE streams SET until = ? FROM ended_streams e
+            WHERE streams.id=e.id AND streams.kind='derived' AND streams.until IS NULL",
+                [e],
+            )
+            .map_err(Error::backend)?;
+        if count != retired.len() {
+            return Err(plan_moved("streams"));
+        }
+    }
+    Ok(retired)
 }
 
 /// The records active at `epoch`.
@@ -1281,11 +1333,27 @@ fn write_records(
 }
 
 /// Adds `streams`, refusing an id or name already taken.
-fn add_streams(tx: &Connection, streams: &[NewStream], epoch: Epoch) -> Result<()> {
-    if streams.is_empty() {
-        return Ok(());
+fn add_streams(
+    tx: &Connection,
+    known: &Streams,
+    streams: &[NewStream],
+    epoch: Epoch,
+) -> Result<()> {
+    // The driver allocates from the high-water mark. Check just the
+    // incoming names on that path, even if there are millions of old
+    // IDs in plan history. Raw imports may also fill never-used gaps.
+    let next_id = known.next();
+    if streams.iter().any(|s| s.id.0 > i32::MAX as u32) {
+        return Err(Error::Invalid("stream ids are exhausted".into()));
     }
-    names(tx)?.check_new(streams)?;
+    if streams.iter().any(|s| s.id < next_id) {
+        names(tx)?.check_new(streams)?;
+    } else if let Some(s) = streams.iter().find(|s| known.id(&s.name).is_some()) {
+        return Err(Error::StreamExists {
+            id: s.id,
+            name: s.name.clone(),
+        });
+    }
     let mut add = tx.appender("streams").map_err(Error::backend)?;
     for s in streams {
         add.append_row(params![s.id.0, s.name, s.kind.as_str(), epoch, None::<i64>])
@@ -1303,10 +1371,13 @@ fn add_streams(tx: &Connection, streams: &[NewStream], epoch: Epoch) -> Result<(
 }
 
 impl DuckStore {
-    fn load_streams(&self) -> Result<Vec<StreamInfo>> {
+    fn load_streams(&self) -> Result<Streams> {
         let conn = self.reader()?;
+        let next = conn
+            .query_row("SELECT next_id FROM stream_state", [], |r| r.get(0))
+            .map_err(Error::backend)?;
         let mut statement = conn
-            .prepare("SELECT id, name, kind FROM streams ORDER BY id")
+            .prepare("SELECT id, name, kind, since, until FROM streams ORDER BY since, id")
             .map_err(Error::backend)?;
         let rows = statement
             .query_map([], |r| {
@@ -1314,22 +1385,34 @@ impl DuckStore {
                     r.get::<_, u32>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Epoch>(3)?,
+                    r.get::<_, Option<Epoch>>(4)?,
                 ))
             })
             .map_err(Error::backend)?;
-        rows.map(|row| {
-            let (id, name, kind) = row.map_err(Error::backend)?;
-            Ok(StreamInfo {
-                id: StreamId(id),
-                name,
-                kind: StreamKind::parse(&kind)?,
+        let lifetimes = rows
+            .map(|row| {
+                let (id, name, kind, since, until) = row.map_err(Error::backend)?;
+                Ok((
+                    StreamInfo {
+                        id: StreamId(id),
+                        name,
+                        kind: StreamKind::parse(&kind)?,
+                    },
+                    since,
+                    until,
+                ))
             })
-        })
-        .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Streams::from_lifetimes(lifetimes, next))
     }
 }
 
 impl Store for DuckStore {
+    fn retires_outputs(&self) -> bool {
+        true
+    }
+
     fn upkeep(&self) -> Option<&dyn crate::store::Upkeep> {
         Some(self)
     }

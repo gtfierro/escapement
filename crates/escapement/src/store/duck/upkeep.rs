@@ -81,6 +81,10 @@ impl Upkeep for DuckStore {
             self.settle_counted(&mut directory, target)?;
             return Ok(true);
         }
+        let floor = settled.min(self.retention.load(Ordering::Acquire));
+        if directory.reclaim(floor, &self.current)? {
+            return Ok(true);
+        }
         if directory.policy.seal_after.is_some() {
             // All native spans use the same age policy. If the earliest
             // end is too recent, every later end must also wait.

@@ -680,30 +680,28 @@ it back (findings 2.4, gap 4, last bullet).
 
 ### Ending removed streams without moving readings
 
-Step 4 gives `streams` a `since` and `until`. Until then, step 3 uses a rule that
-needs no new column:
+In the layout 10 DuckDB store an activation closes the lifetime of each
+derived name absent from the next plan. The new plan and the exclusive
+`until` epoch become visible together. A source write accepted behind
+that activation can claim the released name. A later plan can also
+establish a fresh derived stream there. Either gets a new ID. When the
+name continues across an activation its ID stays the same and a rebuild
+can still show the previous readings beyond the frontier.
 
-> A derived stream is readable at epoch `E` only while the plan at `E` has an
-> instance that outputs it.
+A snapshot resolves the ID valid at its own epoch. During a gap a read
+returns no rows and `describe` reports a missing name. `changed_since`
+invalidates the full time range when the starting ID has ended, even
+if the two plans have identical text. The versions feed carries only
+the lifetime visible at its endpoint. A follower must also process
+ownership changes to invalidate a local copy.
 
-Every read on a snapshot resolves names through `Snapshot::known`
-(`query.rs:474-483`) and `Snapshot::all`; both filter derived streams by the outputs
-of the plan at the snapshot's epoch, from `Store::active`, which is cached for the
-current plan. A read at an earlier epoch loads the plan at that epoch once; `Current`
-keeps the last few plans by activation epoch (`store/current.rs`).
-
-The rule gives the same answers as today at every epoch already published: today a
-removed instance's output was retracted in the epoch that removed it, so it read as
-empty from then on, and before that the instance was in the plan. The readings
-themselves stay in `readings` until step 4's retention reclaims ended streams. At
-Eichler that is the 1.57 billion cleaner outputs that the December 8 activation tried
-to move into `history` in one epoch.
-
-A name that a later plan outputs again is readable again, with the old readings, and
-its new instance builds over them from the start, writing only what differs. Before
-its frontier it holds new values; after it, the old instance's. That is the same as a
-redefinition, and `describe` reports it as building. Step 4 gives a re-added name a
-new id, which makes the stale side empty instead.
+The driver closes IDs in one set-based catalog update. This avoids
+moving the 1.57 billion cleaner outputs involved in the December 8
+activation into history. Once settlement and retention cover the
+ending, the directory writer can delete native rows, retire whole files
+and atomically replace mixed derived files. Old plan rows still decode
+through the ID-to-name dictionary. See the
+[layout 10 ledger](layout-10/integration.md) for verification and limits.
 
 ### Why the publication took 28 s, and the fix
 

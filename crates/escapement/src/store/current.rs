@@ -16,11 +16,11 @@
 //! tables without changing the cache.
 //!
 //! The streams are read from the tables once, on first use, and kept as
-//! one [`Streams`] that each publication then adds its new streams to:
-//! streams are only ever added, so the store never reads them again.
+//! one shared index. Each committed publication installs its additions
+//! and endings before the store announces its new epoch.
 
 use crate::plan::{Active, Plan};
-use crate::series::{Epoch, Publication, Result, StreamInfo, Streams};
+use crate::series::{Epoch, Publication, Result, StreamId, Streams};
 use crate::store::lock;
 use std::sync::{Arc, Mutex};
 
@@ -74,21 +74,25 @@ impl Current {
         Ok(plan)
     }
 
+    /// Called after the catalog transaction removes expired lifetimes.
+    pub(crate) fn forget(&self, expired: &[StreamId]) {
+        if let Some(streams) = &*lock(&self.streams) {
+            streams.forget(expired);
+        }
+    }
+
     /// The store's streams, shared; `load` reads them from the tables the
     /// first time.
-    pub(crate) fn streams(
-        &self,
-        load: impl FnOnce() -> Result<Vec<StreamInfo>>,
-    ) -> Result<Arc<Streams>> {
+    pub(crate) fn streams(&self, load: impl FnOnce() -> Result<Streams>) -> Result<Arc<Streams>> {
         // Held across the first load, so that a publication committing
         // meanwhile waits in `published` and then adds its streams to what
         // the load found. The load may already have seen them;
-        // `Streams::add` skips those.
+        // `Streams::publish` skips those.
         let mut kept = lock(&self.streams);
         if let Some(streams) = &*kept {
             return Ok(Arc::clone(streams));
         }
-        let streams = Arc::new(Streams::new(load()?));
+        let streams = Arc::new(load()?);
         *kept = Some(Arc::clone(&streams));
         Ok(streams)
     }
@@ -96,7 +100,12 @@ impl Current {
     /// Takes in what `publication`, just committed as `epoch`, changed.
     /// Called before the store reports `epoch` published, so that no read
     /// at `epoch` finds the plan it replaced or misses a stream it added.
-    pub(crate) fn published(&self, epoch: Epoch, publication: &Publication) {
+    pub(crate) fn published(
+        &self,
+        epoch: Epoch,
+        publication: &Publication,
+        ended: Option<&[StreamId]>,
+    ) {
         if publication.plan.is_some() {
             let mut plans = lock(&self.plan);
             plans.activated = epoch;
@@ -104,7 +113,13 @@ impl Current {
         }
         // Not loaded yet: the first load reads them from the tables.
         if let Some(streams) = &*lock(&self.streams) {
-            streams.add(publication.streams);
+            // A backend without persisted lifetimes loads all names
+            // from epoch zero on reopen. Give its additions the same
+            // visibility while it stays open.
+            match ended {
+                Some(ids) => streams.publish(epoch, publication.streams, ids),
+                None => streams.add(publication.streams),
+            }
         }
     }
 }

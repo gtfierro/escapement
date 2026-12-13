@@ -530,19 +530,18 @@ fn limits_fail_only_their_instance() {
     }
 }
 
-/// A removed instance is reported removed by the pass after its
-/// activation. The activation itself ends its record; its output is not
-/// retracted, and stays stored for the read rule to hide
-/// (`a_removed_instances_stream_reads_empty_from_its_removal`).
+/// The activation ends the maintenance record and output lifetime.
+/// An earlier snapshot retains the readings under the old ID.
 #[test]
-fn a_removed_instance_keeps_its_output_and_loses_its_record() {
+fn a_removed_instance_ends_its_output_and_record() {
     let (plan, avg, alarm) = chain();
     let mut case = Case::new(plan.clone(), &every_five(&[0]));
     let failing = with(&plan, &avg, "raise_in", Some(Json::from(vec![0, 100])));
     case.activate(failing.clone(), &[Write::Put(0, 15, Value::Number(3.0))]);
     let n = case.store.published().unwrap();
     assert!(case.store.maintenance(n).unwrap().contains_key(&alarm));
-    let kept = stored(&case.store, n, &out(&alarm));
+    let before = n;
+    let kept = stored(&case.store, before, &out(&alarm));
     assert!(!kept.is_empty());
     let mut without = failing.clone();
     without.instances.remove(&alarm);
@@ -553,7 +552,8 @@ fn a_removed_instance_keeps_its_output_and_loses_its_record() {
     let n = case.store.published().unwrap();
     // Ended by the activation, the epoch before the pass.
     assert!(!case.store.maintenance(n - 1).unwrap().contains_key(&alarm));
-    assert_eq!(stored(&case.store, n, &out(&alarm)), kept);
+    assert!(stored(&case.store, n, &out(&alarm)).is_empty());
+    assert_eq!(stored(&case.store, before, &out(&alarm)), kept);
 }
 
 /// `avg/a`, `avg/b` and `avg/c` read `src:0`, `src:1` and `src:2`, and

@@ -23,7 +23,7 @@ use escapement::series::{
 use escapement::store::Options;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 fn op() -> impl Strategy<Value = Op> {
     let value = prop_oneof![
@@ -142,13 +142,9 @@ fn plan_history(
     instances: Vec<(String, String, String, String, String, i64, Option<i64>)>,
     bindings: Vec<(BindingRow, i64, Option<i64>)>,
 ) -> PlanHistory {
-    let names: BTreeMap<i64, String> = store
-        .streams()
-        .unwrap()
-        .list()
-        .into_iter()
-        .map(|s| (i64::from(s.id.0), s.name))
-        .collect();
+    // The current name may designate a newer lifetime. Decode each
+    // historical instance by its immutable output ID.
+    let names = store.streams().unwrap();
     let dated = |since: i64, until: Option<i64>| (since as u64, until.map(|u| u as u64));
     let json = |text: &str| Canonical::parse(text).unwrap();
     PlanHistory {
@@ -182,7 +178,15 @@ fn plan_history(
                             parameters: json(&parameters),
                             outputs: outputs
                                 .into_iter()
-                                .map(|(port, id)| (port, names[&id.as_i64().unwrap()].clone()))
+                                .map(|(port, id)| {
+                                    (
+                                        port,
+                                        names
+                                            .name(StreamId(id.as_u64().unwrap() as u32))
+                                            .unwrap()
+                                            .to_string(),
+                                    )
+                                })
                                 .collect(),
                             annotations: json(&annotations),
                         },

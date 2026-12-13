@@ -211,6 +211,12 @@ pub trait Store: Send + Sync {
         None
     }
 
+    /// Whether an activation releases the names of outputs it removes.
+    /// Admission projects the same rule across pending requests.
+    fn retires_outputs(&self) -> bool {
+        false
+    }
+
     /// The latest published epoch. 0 for an empty store.
     fn published(&self) -> Result<Epoch>;
 
@@ -223,9 +229,7 @@ pub trait Store: Send + Sync {
     /// ([`Publication::evaluated`]).
     fn evaluated(&self) -> Result<Epoch>;
 
-    /// Every stream the store holds, by name and by id: the store's own
-    /// [`Streams`], shared rather than copied, which the store's later
-    /// publications add to.
+    /// Shared catalog. Use [`Streams::at`] to resolve names for a snapshot.
     fn streams(&self) -> Result<Arc<Streams>>;
 
     /// The readings of each stream in its intervals matching `values`, as of
@@ -335,7 +339,9 @@ pub trait Store: Send + Sync {
     /// touched keys in equal buckets between the first and the last
     /// ([`changed_buckets`]). Either way the set covers what
     /// [`Store::changed`] returns for the stream. Source and derived
-    /// streams alike are returned.
+    /// streams alike are returned. A metadata-only lifetime ending
+    /// contributes no key transitions. Name-based callers separately
+    /// invalidate names whose IDs changed between the two epochs.
     fn changed_since(
         &self,
         after: Epoch,

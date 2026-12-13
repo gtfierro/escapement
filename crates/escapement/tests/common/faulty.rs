@@ -78,6 +78,10 @@ impl Faulty {
 }
 
 impl Store for Faulty {
+    fn retires_outputs(&self) -> bool {
+        self.inner.retires_outputs()
+    }
+
     fn published(&self) -> Result<Epoch> {
         self.inner.published()
     }
