@@ -35,7 +35,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000, build_workers=None)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, max_request_bytes=4194304)
 ```
 
 Open the store at `target` and start the epoch driver and the
@@ -81,6 +81,19 @@ evaluator.
   starts on demand. A build evaluates every window of what it
   builds, so it can benefit from more workers than live passes.
   The pools share the machine's cores.
+- `partition_interval` sets the span width in seconds at creation.
+  Reopen with the same width. The default is 56 days.
+- `stream_groups` sets the target number of contiguous stream ID
+  groups per span, independently for sources and derived readings.
+- `seal_after` sets the delay in seconds after a span ends before it
+  can move to Parquet. Use `None` for native storage or zero to
+  include the current span on explicit flush.
+- `retention` sets the age in seconds of historical commits to
+  keep. The default is 30 days. Use `None` to disable age-based
+  pruning. Explicit pruning and `history_epochs` still apply.
+- `change_log_rows` triggers settlement at this many net changes.
+  Small batches settle on an idle timer. Epochs remain whole.
+- `max_request_bytes` limits each encoded request to 4 MiB by default.
 
 ### `Engine.write`
 
@@ -236,6 +249,13 @@ What the engine is doing, as a dictionary.
   and the last one a published epoch applied;
 - `evaluated`: the cursor, the epoch whose source readings the
   derived values reflect;
+- `eligible` is the last epoch before the next unevaluated source.
+- `oldest_evaluator_pin` and `evaluator_pins` describe in-flight passes.
+- `settled` is the last epoch incorporated into native or sealed spans.
+- `generation` is the physical layout revision.
+- `change_log` counts pending key transitions.
+- `sealed_files` and `retired_files` count active and superseded files.
+- `upkeep_fault` holds the last maintenance failure until a retry succeeds.
 - `pending`: requests accepted and not yet applied;
 - `admissions`: admission transactions committed since opening;
 - `fault`: why the epoch driver is paused, or `None`;
@@ -280,6 +300,18 @@ Engine.epochs_of(receipts)
 
 The epoch that applied each receipt's request, `None` for one not
 yet applied.
+
+### `Engine.flush`
+
+```python
+Engine.flush()
+```
+
+Settle published changes and seal eligible spans.
+
+Wait for write receipts first. If evaluator work blocks the cut,
+this drains the safe prefix and raises `Refused`. Existing readers
+can delay deletion of retired files.
 
 ### `Engine.prune`
 

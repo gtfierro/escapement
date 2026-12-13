@@ -86,6 +86,13 @@ fn plan(text: &str) -> PyResult<Plan> {
     engine::plan_from_text(text).map_err(|e| Refused::new_err(e.to_string()))
 }
 
+/// Convert public seconds once. Reject negative, nonfinite and overflowing
+/// values before a store directory is created.
+fn nanos(seconds: f64, name: &str) -> PyResult<i64> {
+    i64::try_from(duration(seconds, name)?.as_nanos())
+        .map_err(|_| Refused::new_err(format!("{name} exceeds the timestamp range")))
+}
+
 fn duration(seconds: f64, name: &str) -> PyResult<Duration> {
     Duration::try_from_secs_f64(seconds)
         .map_err(|_| Refused::new_err(format!("{name} must be a finite nonnegative duration")))
@@ -220,7 +227,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, history_epochs=None, memory_limit=None, pass_rows=None, build_workers=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, max_request_bytes, history_epochs=None, memory_limit=None, pass_rows=None, build_workers=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -232,6 +239,12 @@ impl NativeEngine {
         max_pending: u64,
         max_request_rows: usize,
         batch_rows: usize,
+        partition_interval: f64,
+        stream_groups: usize,
+        seal_after: Option<f64>,
+        retention: Option<f64>,
+        change_log_rows: u64,
+        max_request_bytes: usize,
         history_epochs: Option<u64>,
         memory_limit: Option<&Bound<'_, PyAny>>,
         pass_rows: Option<usize>,
@@ -242,6 +255,19 @@ impl NativeEngine {
                 "workers, build_workers, batch_rows and pass_rows must be positive",
             ));
         }
+        if max_request_bytes == 0 {
+            return Err(Refused::new_err("max_request_bytes must be positive"));
+        }
+        let storage = engine::store::StoragePolicy {
+            partition_interval: nanos(partition_interval, "partition_interval")?,
+            stream_groups,
+            change_log_rows,
+            seal_after: seal_after.map(|s| nanos(s, "seal_after")).transpose()?,
+        };
+        storage
+            .validate()
+            .map_err(|e| Refused::new_err(e.to_string()))?;
+        let retention = retention.map(|s| nanos(s, "retention")).transpose()?;
         let build_workers = build_workers.unwrap_or(workers);
         let memory_limit = match memory_limit {
             None => None,
@@ -271,6 +297,7 @@ impl NativeEngine {
             epoch_requests,
             max_pending,
             max_request_rows,
+            max_request_bytes,
             batch_rows,
             history_epochs,
             ..engine::Settings::default()
@@ -287,6 +314,8 @@ impl NativeEngine {
             settings.repair.pass_rows = rows;
         }
         let store = engine::StoreOptions {
+            storage,
+            retention,
             schema,
             memory_limit,
             ..engine::StoreOptions::default()
@@ -496,6 +525,15 @@ impl NativeEngine {
         result.set_item("accepted", status.accepted)?;
         result.set_item("applied", status.applied)?;
         result.set_item("evaluated", status.evaluated)?;
+        result.set_item("eligible", status.eligible)?;
+        result.set_item("oldest_evaluator_pin", status.oldest_evaluator_pin)?;
+        result.set_item("evaluator_pins", status.evaluator_pins)?;
+        result.set_item("settled", status.settled)?;
+        result.set_item("generation", status.generation)?;
+        result.set_item("change_log", status.change_log)?;
+        result.set_item("sealed_files", status.sealed_files)?;
+        result.set_item("retired_files", status.retired_files)?;
+        result.set_item("upkeep_fault", &status.upkeep_fault)?;
         result.set_item("pending", status.pending())?;
         result.set_item("admissions", status.admissions)?;
         result.set_item("fault", status.fault)?;
@@ -566,6 +604,12 @@ impl NativeEngine {
         let inner = self.engine()?;
         let receipts: Vec<_> = receipts.into_iter().map(Into::into).collect();
         py.detach(|| inner.epochs_of(&receipts)).map_err(error)
+    }
+
+    /// Release the GIL while the maintenance writer drains a fixed cut.
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        let inner = self.engine()?;
+        py.detach(|| inner.flush()).map_err(error)
     }
 
     fn prune(&self, py: Python<'_>, before: u64) -> PyResult<u64> {

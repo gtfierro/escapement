@@ -898,3 +898,44 @@ def test_pass_rows_option(tmp_path):
         assert report["pass"] == "live"
         assert report["rows"] == 0
         assert report["differences"] == 0
+
+
+def test_directory_upkeep_and_flush(tmp_path):
+    """A bulk import seals, accepts corrections, and keeps old snapshots."""
+    path = tmp_path / "plant"
+    options = dict(partition_interval=60, stream_groups=2, seal_after=0,
+                   change_log_rows=2, retention=None)
+    with Engine.open(path, **options) as engine:
+        receipt = engine.write("probe", "bulk", rows(("a", 1, 1.), ("a", 2, 2.), ("b", 1, 3.)))
+        first = engine.snapshot(after=receipt)
+        eventually(lambda: engine.status()["sealed_files"] == 2)
+        before = engine.status()
+        assert before["settled"] == before["eligible"] == before["published"]
+        assert before["change_log"] == 0
+        assert before["upkeep_fault"] is None
+        receipt = engine.write("probe", "correction", rows(("a", 1, 5.)))
+        second = engine.snapshot(after=receipt)
+        engine.flush()
+        after = engine.status()
+        assert after["settled"] == second.epoch
+        assert after["generation"] > before["generation"]
+        assert after["change_log"] == 0
+        assert table(first.read(["a"]))["number"].to_pylist() == [1., 2.]
+        assert table(second.read(["a"]))["number"].to_pylist() == [5., 2.]
+        assert len(list((path / "segments/sources").glob("*.parquet"))) == 2
+        del first, second
+    with Engine.open(path, **options) as engine:
+        assert engine.status()["settled"] == after["settled"]
+        assert table(engine.snapshot().read(["a"]))["number"].to_pylist() == [5., 2.]
+
+
+def test_directory_policy_validation(tmp_path):
+    """Reject impossible spans or durations before creating the directory."""
+    path = tmp_path / "invalid"
+    for key, value in [
+        ("partition_interval", 0), ("seal_after", -1), ("retention", float("inf")),
+        ("change_log_rows", 0), ("stream_groups", 0), ("max_request_bytes", 0),
+    ]:
+        with pytest.raises(Refused):
+            Engine.open(path, **{key: value})
+        assert not path.exists()

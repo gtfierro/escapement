@@ -4,7 +4,9 @@
 `escapement`), backed by DuckDB and immutable Parquet files.
 Requires CPython 3.11+. This development branch opens layout 10 directories.
 Use a fresh path for new data. Migrate existing single-file databases externally.
-Automatic sealing is still pending. The default wheel build excludes PostgreSQL.
+A background worker settles changes and seals eligible spans. History defaults
+to 30 days of commit age. Set `retention=None` for unlimited history.
+The default wheel build excludes PostgreSQL.
 
 ```sh
 pip install escapement-db
@@ -50,7 +52,7 @@ with Engine.open("plant.store", workers=4) as engine:
   `versions`, `plan_versions`, `catalog()`, `catalog_revision`, and `applied`.
 - Engine management: `preview`, `retry`, `status`, `epochs`, `epochs_of`,
   `prune`, `history_epochs=N` (automatic pruning on `Engine.open`),
-  `backup(path)` (DuckDB only; use `pg_dump` on PostgreSQL), and
+  `flush()`, `backup(path)` and
   `close(drain=True, timeout=None)`.
 
 ## Plans and catalogs
