@@ -1,7 +1,14 @@
 //! The storage interface on a DuckDB file.
 
+mod catalog;
+mod directory;
+mod generation;
+#[cfg(test)]
+mod hybrid_tests;
 mod index;
+mod read;
 mod segments;
+mod settle;
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, InstanceId, Plan};
@@ -30,12 +37,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
-const TABLES: &str = "
+const FLAT_TABLES: &str = "
 CREATE TABLE streams (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE,
                       kind VARCHAR NOT NULL);
 -- No key or index: DuckDB finds keys by the row groups' statistics.
 CREATE TABLE readings (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
                        value DOUBLE, text VARCHAR, since BIGINT NOT NULL);
+";
+
+const TABLES: &str = "
 CREATE TABLE history (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
                       value DOUBLE, text VARCHAR, since BIGINT NOT NULL,
                       until BIGINT NOT NULL);
@@ -456,6 +466,36 @@ fn query_versions(conn: &Connection, sql: &str) -> Result<Vec<Version>> {
     Ok(out)
 }
 
+/// Resolve configuration before opening the catalog, including invalid
+/// environment values that must leave the destination untouched.
+fn memory_limit(options: &Options) -> Result<Option<u64>> {
+    let memory_limit = match options.memory_limit {
+        Some(0) => return Err(Error::Invalid("memory_limit must be positive".into())),
+        Some(bytes) => Some(bytes),
+        None => match std::env::var("ESCAPEMENT_DUCKDB_MEMORY_LIMIT") {
+            Ok(raw) if !raw.trim().is_empty() => Some(crate::store::parse_memory_limit(&raw)?),
+            _ => None,
+        },
+    };
+    Ok(memory_limit)
+}
+
+/// The bundled extensions need no network or shared extension cache.
+fn configure(conn: &Connection, memory_limit: Option<u64>) -> Result<()> {
+    // The JSON extension is linked in. Nothing is ever downloaded.
+    conn.execute_batch(
+        "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+    )
+    .map_err(Error::backend)?;
+    if let Some(bytes) = memory_limit {
+        // Applies database-wide across the owner, logger, and cloned reader
+        // connections so DuckDB's buffer manager stays bounded on shared hosts.
+        conn.execute_batch(&format!("SET memory_limit = '{bytes}B';"))
+            .map_err(Error::backend)?;
+    }
+    Ok(())
+}
+
 impl DuckStore {
     /// Opens the store in the DuckDB file at `path`, creating the file and
     /// the tables if needed. Refuses unsupported layouts and unrelated
@@ -466,25 +506,7 @@ impl DuckStore {
         let file = (path != Path::new(":memory:"))
             .then(|| FileOwner::acquire(path))
             .transpose()?;
-        // The JSON extension is linked in. Nothing is ever downloaded.
-        conn.execute_batch(
-            "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
-        )
-        .map_err(Error::backend)?;
-        let memory_limit = match options.memory_limit {
-            Some(0) => return Err(Error::Invalid("memory_limit must be positive".into())),
-            Some(bytes) => Some(bytes),
-            None => match std::env::var("ESCAPEMENT_DUCKDB_MEMORY_LIMIT") {
-                Ok(raw) if !raw.trim().is_empty() => Some(crate::store::parse_memory_limit(&raw)?),
-                _ => None,
-            },
-        };
-        if let Some(bytes) = memory_limit {
-            // Applies database-wide across the owner, logger, and cloned reader
-            // connections so DuckDB's buffer manager stays bounded on shared hosts.
-            conn.execute_batch(&format!("SET memory_limit = '{bytes}B';"))
-                .map_err(Error::backend)?;
-        }
+        configure(&conn, memory_limit(options)?)?;
         let table = |name: &str| {
             count(
                 &conn,
@@ -503,7 +525,7 @@ impl DuckStore {
                 )));
             }
             conn.execute_batch(&format!(
-                "BEGIN; {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0, 0); \
+                "BEGIN; {FLAT_TABLES} {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0, 0); \
                  INSERT INTO log_state VALUES (0); COMMIT;"
             ))
             .map_err(Error::backend)?;

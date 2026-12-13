@@ -1,0 +1,298 @@
+//! Physical integration tests. Stage net changes at the publication
+//! boundary so these tests are independent of the driver and scheduler.
+
+use super::{directory::Directory, read};
+use crate::geometry::Interval;
+use crate::series::{StreamId, StreamKind};
+use crate::store::{Hooks, Options, StoragePolicy};
+use duckdb::{Connection, params_from_iter};
+use std::sync::{Arc, Mutex};
+
+fn options() -> Options {
+    Options {
+        storage: StoragePolicy {
+            partition_interval: 10,
+            seal_after: Some(1),
+            stream_groups: 2,
+            ..Default::default()
+        },
+        hooks: Hooks::new(Arc::new(|| 1), Arc::new(|_| Ok(()))),
+        ..Default::default()
+    }
+}
+
+/// These are the five net results in the acceptance hand trace. A change
+/// at t=0 belongs to the native span. Negative keys must read from files.
+fn append(db: &Connection, q: u64) {
+    let changes = match q {
+        1 => {
+            "INSERT INTO streams VALUES (0,'s','source',1,NULL),(1,'t','source',1,NULL);
+            UPDATE stream_state SET next_id=2;
+            INSERT INTO change_log VALUES (0,-1,90,NULL,1),(0,0,100,NULL,1),(1,-8,12,NULL,1);"
+        }
+        2 => "INSERT INTO change_log VALUES (0,-1,91,NULL,2),(0,0,NULL,'hot',2);",
+        3 => "INSERT INTO change_log VALUES (0,-1,NULL,NULL,3),(0,-5,50,NULL,3);",
+        4 => "INSERT INTO change_log VALUES (0,-1,92,NULL,4);",
+        5 => "",
+        _ => unreachable!(),
+    };
+    db.execute_batch(&format!(
+        "BEGIN; {changes} UPDATE store_state SET published={q}; COMMIT;"
+    ))
+    .unwrap();
+}
+
+type Row = (i64, Option<f64>, Option<String>, u64);
+
+fn rows(db: &Connection, plan: &read::Resolved) -> Vec<Row> {
+    let mut statement = db
+        .prepare(&format!(
+            "SELECT event_time,value,text,since FROM {} ORDER BY event_time",
+            plan.relation
+        ))
+        .unwrap();
+    statement
+        .query_map(params_from_iter(&plan.paths), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<duckdb::Result<Vec<_>>>()
+        .unwrap()
+}
+
+/// Read under a fresh pin, and verify version ends independently of
+/// the as-of query. A future replacement must never leak into an old Q.
+fn check(store: &Directory, q: u64) {
+    let mut conn = store.db.try_clone().unwrap();
+    let snapshot = store.generations.snapshot(&mut conn, &store.hooks).unwrap();
+    let streams = Some(&[StreamId(0)][..]);
+    let view = read::as_of(
+        &snapshot,
+        &store.root,
+        q,
+        Interval::ALL,
+        streams,
+        &store.hooks,
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    if q >= 3 {
+        expected.push((-5, Some(50.), None, 3));
+    }
+    if q != 3 {
+        let (value, since) = match q {
+            1 => (90., 1),
+            2 => (91., 2),
+            _ => (92., 4),
+        };
+        expected.push((-1, Some(value), None, since));
+    }
+    if q == 1 {
+        expected.push((0, Some(100.), None, 1));
+    } else {
+        expected.push((0, None, Some("hot".into()), 2));
+    }
+    assert_eq!(rows(&snapshot, &view), expected, "as-of Q{q}");
+    let versions = read::versions(
+        &snapshot,
+        &store.root,
+        q,
+        Interval::new(-1, 0),
+        streams,
+        None,
+        &store.hooks,
+    )
+    .unwrap();
+    let mut statement = snapshot
+        .prepare(&format!(
+            "SELECT since,until FROM {} ORDER BY since",
+            versions.relation
+        ))
+        .unwrap();
+    let actual = statement
+        .query_map(params_from_iter(&versions.paths), |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, Option<u64>>(1)?))
+        })
+        .unwrap()
+        .collect::<duckdb::Result<Vec<_>>>()
+        .unwrap();
+    let expected = match q {
+        1 => vec![(1, None)],
+        2 => vec![(1, Some(2)), (2, None)],
+        3 => vec![(1, Some(2)), (2, Some(3))],
+        _ => vec![(1, Some(2)), (2, Some(3)), (4, None)],
+    };
+    assert_eq!(actual, expected, "versions through Q{q}");
+}
+
+fn initial(path: &std::path::Path) -> Directory {
+    let mut store = Directory::open(path, &options()).unwrap();
+    append(&store.db, 1);
+    check(&store, 1);
+    store.settle(1).unwrap();
+    check(&store, 1);
+    assert!(
+        !store
+            .seal(StreamKind::Source, Interval::new(0, 10), false)
+            .unwrap()
+    );
+    assert!(
+        store
+            .seal(StreamKind::Source, Interval::new(-10, 0), false)
+            .unwrap()
+    );
+    check(&store, 1);
+    assert_eq!(
+        super::count(&store.db, "SELECT count(*) FROM segments").unwrap(),
+        2
+    );
+    assert_eq!(
+        super::count(
+            &store.db,
+            "SELECT count(*) FROM spans WHERE native_table IS NOT NULL"
+        )
+        .unwrap(),
+        1
+    );
+    store
+}
+
+#[test]
+fn held_reader_survives_two_replacements_and_reopen() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("crossing");
+    let mut store = initial(&path);
+    let mut reader = store.db.try_clone().unwrap();
+    let held = store
+        .generations
+        .snapshot(&mut reader, &store.hooks)
+        .unwrap();
+    let first = read::as_of(
+        &held,
+        &store.root,
+        1,
+        Interval::ALL,
+        Some(&[StreamId(0)]),
+        &store.hooks,
+    )
+    .unwrap();
+    assert_eq!(first.paths.len(), 1);
+    let old = std::path::Path::new(&first.paths[0]);
+    let unaffected: String = store
+        .db
+        .query_row(
+            "SELECT file_id FROM segments WHERE first_stream=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    append(&store.db, 2);
+    append(&store.db, 3);
+    for q in 1..=3 {
+        check(&store, q);
+    }
+    // A second connection commits after the maintenance cut and before
+    // its transaction publishes. This row must remain in the log.
+    let writer = Mutex::new(Some(store.db.try_clone().unwrap()));
+    store.hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |event| {
+            if event == "settle.cut" {
+                if let Some(db) = writer.lock().unwrap().take() {
+                    append(&db, 4);
+                }
+            }
+            Ok(())
+        }),
+    );
+    store.settle(3).unwrap();
+    assert_eq!(
+        super::count(&store.db, "SELECT since FROM change_log").unwrap(),
+        4
+    );
+    for q in 1..=4 {
+        check(&store, q);
+    }
+    store.settle(4).unwrap();
+    append(&store.db, 5);
+    store.settle(5).unwrap();
+    assert_eq!(
+        store
+            .generations
+            .collect(&store.db, &store.root, &store.hooks)
+            .unwrap(),
+        0
+    );
+    assert!(old.exists());
+    assert_eq!(
+        rows(&held, &first),
+        [(-1, Some(90.), None, 1), (0, Some(100.), None, 1)]
+    );
+    drop(held);
+    drop(reader);
+    assert_eq!(
+        store
+            .generations
+            .collect(&store.db, &store.root, &store.hooks)
+            .unwrap(),
+        2
+    );
+    assert!(!old.exists());
+    let same: String = store
+        .db
+        .query_row(
+            "SELECT file_id FROM segments WHERE first_stream=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(same, unaffected);
+    drop(store);
+    let reopened = Directory::open(&path, &options()).unwrap();
+    for q in 1..=5 {
+        check(&reopened, q);
+    }
+}
+
+#[test]
+fn failed_swap_keeps_old_manifest_and_complete_log() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut store = initial(parent.path());
+    append(&store.db, 2);
+    for at in [
+        "swap.index",
+        "swap.history",
+        "swap.log_deleted",
+        "swap.before_commit",
+    ] {
+        store.hooks = Hooks::new(
+            Arc::new(|| 1),
+            Arc::new(move |event| {
+                if event == at {
+                    Err(std::io::Error::other(at))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let failure = store.settle(2).unwrap_err();
+        assert!(failure.to_string().contains(at), "{failure}");
+        assert_eq!(
+            super::count(&store.db, "SELECT count(*) FROM change_log").unwrap(),
+            2
+        );
+        assert_eq!(
+            super::count(&store.db, "SELECT count(*) FROM retired_segments").unwrap(),
+            0
+        );
+        assert_eq!(
+            super::count(&store.db, "SELECT settled FROM upkeep_state").unwrap(),
+            1
+        );
+        check(&store, 1);
+        check(&store, 2);
+    }
+    store.hooks = options().hooks;
+    store.settle(2).unwrap();
+    check(&store, 2);
+}

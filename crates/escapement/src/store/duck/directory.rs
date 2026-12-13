@@ -1,0 +1,234 @@
+//! Ownership and physical maintenance of a DuckDB directory. One owner
+//! coordinates all connections, including those used by streaming readers.
+//! A manifest entry is authoritative only after its transaction commits.
+
+use super::{
+    catalog,
+    generation::Generations,
+    segments::{self, SegmentSpec},
+};
+use crate::geometry::Interval;
+use crate::series::{Error, Result, StreamId, StreamKind};
+use crate::store::{Hooks, Options, StoragePolicy};
+use duckdb::{Connection, params};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+/// Hold the file lock past the last connection and the last generation
+/// guard. Maintenance methods require exclusive access to the writer.
+pub(super) struct Directory {
+    pub db: Connection,
+    pub root: PathBuf,
+    pub generations: Generations,
+    pub hooks: Hooks,
+    pub policy: StoragePolicy,
+    _owner: File,
+}
+
+/// Never accept a symlink as a catalog, staging folder or ownership file.
+fn check_entry(path: &Path, directory: bool) -> Result<()> {
+    let kind = path.symlink_metadata().map_err(Error::backend)?.file_type();
+    if (directory && kind.is_dir()) || (!directory && kind.is_file()) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "unexpected store entry {}",
+            path.display()
+        )))
+    }
+}
+
+/// Verify committed files before considering any retirement or orphan work.
+/// An unrelated file in a store never participates in the query.
+fn verify(db: &Connection, root: &Path) -> Result<()> {
+    let mut query = db
+        .prepare("SELECT file_id,path,kind,bytes,digest FROM segments")
+        .map_err(Error::backend)?;
+    let rows = query
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(Error::backend)?;
+    for row in rows {
+        let (id, path, kind, size, digest) = row.map_err(Error::backend)?;
+        let full = segments::checked_path(root, &id, &path, StreamKind::parse(&kind)?)
+            .map_err(|e| Error::Invalid(format!("unusable segment {id} at {path}: {e}")))?;
+        if fs::metadata(&full).map_err(Error::backend)?.len() != size
+            || segments::digest(Path::new(&full))? != digest
+        {
+            return Err(Error::Invalid(format!("damaged segment {id} at {path}")));
+        }
+    }
+    Ok(())
+}
+
+impl Directory {
+    /// Refuse old files, unknown nonempty directories and missing store
+    /// components before DuckDB can create an empty catalog in their place.
+    pub fn open(path: &Path, options: &Options) -> Result<Self> {
+        options.storage.validate()?;
+        let memory_limit = super::memory_limit(options)?;
+        if path.try_exists().map_err(Error::backend)? && !path.is_dir() {
+            return Err(Error::Invalid(format!(
+                "{} is not a directory store. Migrate to a fresh directory",
+                path.display()
+            )));
+        }
+        fs::create_dir_all(path).map_err(Error::backend)?;
+        let root = path.canonicalize().map_err(Error::backend)?;
+        let fresh = fs::read_dir(&root)
+            .map_err(Error::backend)?
+            .next()
+            .is_none();
+        let lock = root.join("store.lock");
+        let catalog = root.join("catalog.duckdb");
+        if !fresh {
+            check_entry(&lock, false)?;
+            check_entry(&catalog, false)?;
+        }
+        // Exclusive creation closes the race between two initializers.
+        // Never unlink this file while the store exists, even on close.
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(fresh)
+            .open(&lock)
+            .map_err(Error::backend)?;
+        owner
+            .try_lock()
+            .map_err(|e| Error::Invalid(format!("cannot lock {}: {e}", root.display())))?;
+        for dir in [
+            "staging",
+            "segments",
+            "segments/sources",
+            "segments/derived",
+        ] {
+            let dir = root.join(dir);
+            if fresh {
+                fs::create_dir(&dir).map_err(Error::backend)?;
+            }
+            check_entry(&dir, true)?;
+        }
+        let wal = root.join("catalog.duckdb.wal");
+        match wal.symlink_metadata() {
+            Ok(_) => check_entry(&wal, false)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::backend(e)),
+        }
+        let mut db = Connection::open(&catalog).map_err(Error::backend)?;
+        super::configure(&db, memory_limit)?;
+        catalog::initialize(&mut db, &options.storage, fresh)?;
+        if fresh {
+            for path in [root.join("segments"), root.clone()] {
+                File::open(path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(Error::backend)?;
+            }
+            if let Some(parent) = root.parent() {
+                File::open(parent)
+                    .and_then(|f| f.sync_all())
+                    .map_err(Error::backend)?;
+            }
+        }
+        verify(&db, &root)?;
+        let generations = Generations::default();
+        generations.collect(&db, &root, &options.hooks)?;
+        Ok(Self {
+            db,
+            root,
+            generations,
+            hooks: options.hooks.clone(),
+            policy: options.storage.clone(),
+            _owner: owner,
+        })
+    }
+
+    /// Replace a native span with sorted immutable groups. A pure seal
+    /// preserves every logical stamp and leaves both S and the log alone.
+    pub fn seal(&mut self, kind: StreamKind, interval: Interval, flush: bool) -> Result<bool> {
+        if !self.policy.can_seal(interval, self.hooks.now(), flush) {
+            return Ok(false);
+        }
+        let tx = self.generations.snapshot(&mut self.db, &self.hooks)?;
+        let version = tx.generation();
+        let table: Option<String> = tx
+            .query_row(
+                "SELECT native_table FROM spans WHERE kind=? AND lo=? AND hi=?",
+                params![kind.as_str(), interval.start, interval.end],
+                |r| r.get(0),
+            )
+            .map_err(Error::backend)?;
+        let Some(name) = table else { return Ok(false) };
+        if !catalog::valid_native(&name) {
+            return Err(Error::Invalid(format!("invalid native table {name}")));
+        }
+        let spec = SegmentSpec {
+            kind,
+            interval,
+            first_stream: StreamId(0),
+            last_stream: StreamId(i32::MAX as u32),
+            groups: self.policy.stream_groups,
+        };
+        let prepared = segments::stage_sorted(
+            &tx,
+            &self.root,
+            spec,
+            &format!("SELECT * FROM {name}"),
+            &self.hooks,
+        )?;
+        tx.finish()?;
+        self.generations.swap(&mut self.db,version,&[],&prepared,&self.hooks,|db|{
+            let moved=db.execute("UPDATE spans SET native_table=NULL WHERE native_table=? AND kind=? AND lo=? AND hi=?",
+                params![name,kind.as_str(),interval.start,interval.end]).map_err(Error::backend)?;
+            if moved!=1{return Err(Error::Conflict("native span changed before seal".into()));}
+            db.execute_batch(&format!("DROP TABLE {name}")).map_err(Error::backend)
+        })?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_reopen_validates_catalog_and_policy() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("store");
+        let mut options = Options::default();
+        let store = Directory::open(&path, &options).unwrap();
+        assert!(Directory::open(&path.join("."), &options).is_err());
+        drop(store);
+        options.storage.partition_interval = 1;
+        assert!(Directory::open(&path, &options).is_err());
+        let mut store = Directory::open(&path, &Options::default()).unwrap();
+        let tx = store.db.transaction().unwrap();
+        catalog::create_native(&tx, StreamKind::Source, Interval::new(1, 3)).unwrap();
+        assert!(catalog::create_native(&tx, StreamKind::Source, Interval::new(2, 4)).is_err());
+        catalog::create_native(&tx, StreamKind::Derived, Interval::new(2, 4)).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        let store = Directory::open(&path, &Options::default()).unwrap();
+        store.db.execute_batch("DROP TABLE segments").unwrap();
+        drop(store);
+        assert!(Directory::open(&path, &Options::default()).is_err());
+    }
+
+    #[test]
+    fn unrelated_files_are_untouched() {
+        let parent = tempfile::tempdir().unwrap();
+        let file = parent.path().join("previous.duckdb");
+        fs::write(&file, b"legacy").unwrap();
+        for path in [&file, parent.path()] {
+            assert!(Directory::open(path, &Options::default()).is_err());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"legacy");
+        assert_eq!(parent.path().read_dir().unwrap().count(), 1);
+    }
+}
