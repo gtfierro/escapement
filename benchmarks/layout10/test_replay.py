@@ -13,6 +13,7 @@ import pyarrow as pa
 
 from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import Digests, archive_reader, archive_windows, rows, source_names, synthetic
+from progress import report, trace
 from replay import options
 
 
@@ -100,6 +101,56 @@ class Inputs(unittest.TestCase):
 
 class Measurement(unittest.TestCase):
     """Reject incomplete or inconsistent evidence rather than reporting timing success."""
+
+    def test_progress(self):
+        """Use deadlines to group reordered replies and exclude an incomplete final line."""
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out"
+            with closing(Evidence(path)) as out:
+                for i in range(4):
+                    out.log("offered", phase="bulk", request=str(i), due_ns=i, rows=100000)
+                    if i != 2:
+                        out.log("admitted", phase="bulk", request=str(i), sequence=i + 1, admit_ms=1)
+                for i in (3, 0):
+                    out.log("observed", phase="bulk", request=str(i), source_ms=4 - i)
+                out.log("failure", phase="bulk", request="2", at="admit", error="rejected")
+            events = path / "events.jsonl"
+            with events.open("ab") as stream:
+                stream.write(b'{"event":"reopened"')
+            partial = report(trace(events))
+            self.assertEqual(partial["state"], "incomplete")
+            self.assertEqual(len(partial["issues"]), 1)
+            bulk = partial["phases"]["bulk"]
+            self.assertEqual(bulk["admitted_rows"], 300000)
+            self.assertEqual(bulk["source_observed_rows"], 200000)
+            self.assertEqual(bulk["full_batch_rows_observed"], 200000)
+            self.assertEqual(bulk["missing_source"], 2)
+            self.assertEqual(bulk["missing_cursor"], 4)
+            self.assertEqual(bulk["source_ms_by_quarter"]["first"]["p50"], 4)
+            self.assertEqual(bulk["source_ms_by_quarter"]["last"]["p50"], 1)
+
+    def test_progress_backlog(self):
+        """Keep the peak and latest backlog distinct even on an aborted run."""
+        events = [
+            dict(event="sample", t_ns=i, disk_bytes=5, spill_bytes=0, parquet_bytes=0,
+                 rss_bytes=8, status=dict(change_log=n, pending=1, retired_files=0, sealed_files=1))
+            for i, n in enumerate([2, 8, 4])
+        ]
+        events[1]["status"]["upkeep_fault"] = "temporary"
+        events += [
+            dict(event="pruned", phase="prune", actual=0, t_ns=3),
+            dict(event="offered", phase="prune", request="i", due_ns=3, rows=20, t_ns=4),
+            dict(event="drain", phase="prune", catch_up_ms=1, t_ns=5),
+        ]
+        result = report(events + [dict(event="aborted", t_ns=6, error="fault")])
+        self.assertEqual(result["prune_results"]["prune"]["last_floor"], 0)
+        self.assertEqual(result["phases"]["prune"]["missing_confirmed"], 1)
+        self.assertEqual(result["phases"]["prune"]["missing_built"], 1)
+        self.assertEqual(result["state"], "aborted")
+        self.assertEqual(result["first_sampled_faults"]["upkeep_fault"]["t_ns"], 1)
+        self.assertEqual(result["backlog"], [(0, 2), (1, 8), (2, 4)])
+        self.assertEqual(result["sampled_peaks"]["change_log"], 8)
+        self.assertEqual(result["last_sample"]["change_log"], 4)
 
     def test_existing_directory(self):
         """Pre-existing stores and reports remain untouched."""

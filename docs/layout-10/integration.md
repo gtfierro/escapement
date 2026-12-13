@@ -2,6 +2,9 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+See the [scale validation report](validation-2026-12-13.md) for the first
+release-wheel replay on archived sources and the randomized disk run.
+
 ## Directory-store integration · 2026-12-13 · Neutra
 
 **Current scope.** The public DuckDB store uses layout 10 in this worktree.

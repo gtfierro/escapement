@@ -66,6 +66,25 @@ file with the candidate or change the original. The SQL extractor uses
 `max_request_bytes=67108864` and `max_request_rows=100001` for real stream
 names and a 100k-row replace with one range delete.
 
+## Check a running replay
+
+Use the candidate interpreter to read the trace without connecting to the
+store or acquiring the benchmark lock. Omit the cutoff for the latest view.
+The optional CSV path must be new.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/progress.py "$SCRATCH/full-hybrid" --through-seconds 300 --backlog "$SCRATCH/300s.csv"
+```
+
+A cutoff includes complete events through that many seconds after the trace
+origin. Check the reported elapsed time. Missing observations may still be
+in flight. `source_observed_rows` counts request rows associated with a
+published receipt. Only the later per-shard comparison checks archive values.
+The report retains the first sampled fault of each kind, including a fault
+that clears before the last status. The two quarters use scheduled arrival
+order so a slow reply cannot move into a later group. Check the actual
+retention floor for pruning trials. A successful call can leave it unchanged.
+
 ## Interpret the evidence
 
 - `events.jsonl` records monotonic deadlines, receipts, observations,
