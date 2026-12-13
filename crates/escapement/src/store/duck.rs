@@ -457,6 +457,7 @@ impl DuckStore {
     /// the tables if needed. Refuses unsupported layouts and unrelated
     /// `readings` tables.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
+        options.storage.validate()?;
         let conn = Connection::open(path).map_err(Error::backend)?;
         let file = (path != Path::new(":memory:"))
             .then(|| FileOwner::acquire(path))
