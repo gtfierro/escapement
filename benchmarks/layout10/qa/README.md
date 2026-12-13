@@ -7,6 +7,28 @@ harness only. H1–H3 need the named events in the actual store.
 
 ## Running the checks
 
+### Offline disk reclamation
+
+Use a Python environment with the rebuilt Escapement extension and PyArrow.
+The following check creates two disposable stores, each with 30,000 text
+readings. It checkpoints, removes the first 29,000, prunes their history
+and repacks. It runs once with native spans and once with immediate
+sealing. It verifies both copies, including the exact Parquet filenames
+and digests, all surviving values and the filesystem allocation reported
+in bytes. Run on a POSIX filesystem with block accounting.
+
+```sh
+uv run --offline --no-project --python "$PY" python -B benchmarks/layout10/qa/repack.py
+```
+
+The two JSON records report independent results. Compare
+`before.on_disk_bytes` with `after.on_disk_bytes` for the effect of
+switching to the replacement. Both copies occupy disk until an operator
+retires the original. The fixture intentionally has high deletion volume
+and does not predict the savings of a real deployment.
+
+### Logical replay
+
 The standalone source oracle is independent of Escapement and DuckDB.
 It checks the five hand-derived checkpoints, 32 deterministic histories
 of 100 source batches, and reconstruction of each intervening state.

@@ -114,7 +114,7 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
             "SELECT string_agg(name, ', ' ORDER BY name)
          FROM (VALUES ('streams'), ('retired_names'), ('stream_state'), ('storage_policy'),
           ('upkeep_state'), ('spans'), ('change_log'), ('retired_segments'),
-          ('segments'), ('stream_ranges'), ('history'), ('templates'),
+          ('segments'), ('staged_segments'), ('stream_ranges'), ('history'), ('templates'),
           ('instances'), ('bindings'), ('maintenance'), ('store_state'),
           ('log'), ('log_state'), ('epochs'), ('modules'), ('catalogs')) AS required(name)
          WHERE name NOT IN (

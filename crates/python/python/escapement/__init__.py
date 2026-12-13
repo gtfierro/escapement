@@ -393,6 +393,32 @@ class Engine:
         """
         return self._inner.prune(before)
 
+    @staticmethod
+    def repack(source, destination, *, memory_limit=None):
+        """Compact a closed DuckDB store into a new, independent directory.
+
+        Close the engine and release its snapshots and readers first. The
+        destination must be absent and outside the source. Repack reads
+        the stored partition interval, copies the live database tables
+        and referenced Parquet files, then verifies the result before
+        publishing it. Allow space for the copy and DuckDB scratch files.
+        `memory_limit` has the same meaning as in `Engine.open`.
+
+        The result contains `epoch`, `before` and `after`. Both measurements
+        include DuckDB block counts in bytes (`used_bytes`, `reusable_bytes`),
+        the catalog length (`catalog_bytes`), active Parquet length
+        (`segment_bytes`), total regular file lengths (`file_bytes`) and
+        filesystem allocation (`on_disk_bytes`). The totals include stray
+        regular files in the store root, staging and segment directories.
+
+        Both directories remain. To switch, open the destination using
+        the original partition interval. Repack never prunes history or
+        removes the source. A small store may grow.
+        """
+        return NativeEngine.repack(
+            os.fspath(source), os.fspath(destination), memory_limit=memory_limit,
+        )
+
     def backup(self, path):
         """Copy the store into a new DuckDB directory at `path`, and return the
         epoch the copy holds.

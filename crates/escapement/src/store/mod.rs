@@ -33,7 +33,7 @@ mod pg;
 mod policy;
 mod sql;
 
-pub use duck::DuckStore;
+pub use duck::{DiskUsage, DuckStore, RepackReport};
 #[cfg(feature = "postgres")]
 pub use pg::PostgresStore;
 pub use policy::{Hooks, PARTITION_ORIGIN, StoragePolicy};

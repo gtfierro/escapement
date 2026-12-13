@@ -348,7 +348,15 @@ fn replacement_crash_recovers_one_complete_generation() {
         panic!("did not reach the requested swap phase");
     }
     let trace = hand_trace(0);
-    for phase in ["stage.renamed", "swap.before_commit", "swap.committed"] {
+    for phase in [
+        "stage.before",
+        "stage.written",
+        "stage.synced",
+        "stage.renamed",
+        "stage.dir_synced",
+        "swap.before_commit",
+        "swap.committed",
+    ] {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("source");
         let mut model = Oracle::default();
@@ -376,6 +384,26 @@ fn replacement_crash_recovers_one_complete_generation() {
         );
         let store = DuckStore::open(&path, &options).unwrap();
         let (active, settled, rows) = physical(&store);
+        assert_eq!(
+            path.join("staging").read_dir().unwrap().count(),
+            0,
+            "{phase}"
+        );
+        assert_eq!(
+            path.join("segments/sources").read_dir().unwrap().count(),
+            1,
+            "{phase}"
+        );
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM staged_segments", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0,
+            "{phase}"
+        );
         if phase == "swap.committed" {
             assert_ne!(active, old);
             assert_eq!((settled, rows), (2, 0));

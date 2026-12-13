@@ -10,6 +10,9 @@ mod generation;
 mod hybrid_tests;
 mod index;
 mod read;
+mod recovery;
+mod repack;
+pub use repack::{DiskUsage, RepackReport};
 mod retire;
 mod segments;
 mod settle;
@@ -503,6 +506,17 @@ impl DuckStore {
             .map(Arc::new);
         let directory =
             directory::Directory::open(temporary.as_ref().map_or(path, |d| d.path()), options)?;
+        Self::from_directory(path, directory, options, temporary)
+    }
+
+    /// Construct all connections under an already acquired owner. Repack
+    /// keeps that same lock from source validation through publication.
+    fn from_directory(
+        path: &Path,
+        directory: directory::Directory,
+        options: &Options,
+        temporary: Option<Arc<tempfile::TempDir>>,
+    ) -> Result<Self> {
         let conn = directory.db.try_clone().map_err(Error::backend)?;
         let (published, retention): (i64, i64) = conn
             .query_row("SELECT published, retention FROM store_state", [], |r| {
@@ -850,7 +864,7 @@ impl DuckStore {
         path: &Path,
         pinned: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Epoch> {
-        backup::copy(self, path, pinned)
+        backup::copy(self, path, pinned, |_| Ok(())).map(|(epoch, ())| epoch)
     }
 }
 

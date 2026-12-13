@@ -15,8 +15,12 @@ use std::fs::File;
 use std::path::Path;
 
 /// Empty sealed spans live in the span catalog. These tables contain
-/// only occupied files and their runs, published together under one V.
+/// the unpublished file journal and the occupied groups and their runs.
+/// Only the latter two participate in query routing.
 pub(super) const TABLES: &str = "
+CREATE TABLE staged_segments (
+    file_id VARCHAR PRIMARY KEY, kind VARCHAR NOT NULL, identity VARCHAR NOT NULL
+);
 CREATE TABLE segments (
     file_id VARCHAR PRIMARY KEY, path VARCHAR NOT NULL UNIQUE, kind VARCHAR NOT NULL,
     lo BIGINT NOT NULL, hi BIGINT NOT NULL,
@@ -96,7 +100,7 @@ impl PreparedSet {
 }
 
 /// Return the storage directory for each independent retirement domain.
-fn directory(kind: StreamKind) -> &'static str {
+pub(super) fn directory(kind: StreamKind) -> &'static str {
     match kind {
         StreamKind::Source => "segments/sources",
         StreamKind::Derived => "segments/derived",
@@ -105,7 +109,7 @@ fn directory(kind: StreamKind) -> &'static str {
 
 /// Refuse links in store-owned directories and files. The caller owns the
 /// root exclusively and checks that it is the same store for the whole run.
-fn checked_entry(path: &Path, directory: bool) -> Result<()> {
+pub(super) fn checked_entry(path: &Path, directory: bool) -> Result<()> {
     let metadata = path.symlink_metadata().map_err(Error::backend)?;
     let valid = if directory {
         metadata.is_dir()
@@ -135,7 +139,12 @@ fn path_text(path: &Path) -> Result<&str> {
 
 /// Validate the generated name and every parent even when a previous
 /// collection attempt already removed the final component.
-fn segment_path(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<std::path::PathBuf> {
+pub(super) fn segment_path(
+    root: &Path,
+    id: &str,
+    path: &str,
+    kind: StreamKind,
+) -> Result<std::path::PathBuf> {
     if id.len() != 32
         || !id
             .bytes()
@@ -290,11 +299,13 @@ fn stage_file(
     let path = format!("{}/{id}.parquet", directory(spec.kind));
     hooks.at("stage.before").map_err(Error::backend)?;
     let temp = tempfile::Builder::new()
-        .prefix("segment-")
-        .suffix(".parquet")
+        .prefix(&id)
+        .rand_bytes(0)
+        .suffix(".part")
         .tempfile_in(&staging)
-        .map_err(Error::backend)?
-        .into_temp_path();
+        .map_err(Error::backend)?;
+    let token = super::recovery::register(db, &id, spec.kind, temp.as_file())?;
+    let temp = temp.into_temp_path();
     let name = path_text(&temp)?;
     db.execute(
         &format!(
@@ -309,6 +320,9 @@ fn stage_file(
     )
     .map_err(Error::backend)?;
     hooks.at("stage.written").map_err(Error::backend)?;
+    if !super::recovery::same_file(&temp, &token)? {
+        return Err(Error::Invalid(format!("staged file changed for {id}")));
+    }
     let file = File::open(&temp).map_err(Error::backend)?;
     file.sync_all().map_err(Error::backend)?;
     hooks.at("stage.synced").map_err(Error::backend)?;
@@ -387,6 +401,9 @@ pub(super) fn install(
             .map_err(Error::backend)?;
         }
     }
+    // Transfer journal ownership in the manifest transaction. A
+    // rollback leaves every ID eligible for the next recovery turn.
+    super::recovery::forget(db, prepared.files().iter().map(|file| file.id.as_str()))?;
     for file in prepared.files() {
         let spec = file.spec;
         let conflict: bool = db

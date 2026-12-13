@@ -83,11 +83,21 @@ impl Directory {
     /// Refuse old files, unknown nonempty directories and missing store
     /// components before DuckDB can create an empty catalog in their place.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
+        Self::acquire(path, options, false)
+    }
+
+    /// Repack must never initialize a missing store, prune the source
+    /// or guess its routing interval. Read the interval under ownership.
+    pub(super) fn offline(path: &Path, options: &Options) -> Result<Self> {
+        Self::acquire(path, options, true)
+    }
+
+    fn acquire(path: &Path, options: &Options, offline: bool) -> Result<Self> {
         options.storage.validate()?;
         let memory_limit = super::memory_limit(options)?;
         // A misspelled or unmounted parent must not silently create a
         // new store hierarchy. Only the store directory belongs to us.
-        if !path.try_exists().map_err(Error::backend)? {
+        if !offline && !path.try_exists().map_err(Error::backend)? {
             fs::create_dir(path).map_err(Error::backend)?;
         } else if !path.is_dir() {
             return Err(Error::Invalid(format!(
@@ -96,10 +106,11 @@ impl Directory {
             )));
         }
         let root = path.canonicalize().map_err(Error::backend)?;
-        let fresh = fs::read_dir(&root)
-            .map_err(Error::backend)?
-            .next()
-            .is_none();
+        let fresh = !offline
+            && fs::read_dir(&root)
+                .map_err(Error::backend)?
+                .next()
+                .is_none();
         let lock = root.join("store.lock");
         let catalog = root.join("catalog.duckdb");
         if !fresh {
@@ -137,7 +148,17 @@ impl Directory {
         }
         let mut db = Connection::open(&catalog).map_err(Error::backend)?;
         super::configure(&db, memory_limit)?;
-        catalog::initialize(&mut db, &options.storage, fresh)?;
+        let mut policy = options.storage.clone();
+        if offline {
+            policy.partition_interval = db
+                .query_row("SELECT partition_interval FROM storage_policy", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| {
+                    Error::Invalid(format!("cannot read stored partition interval: {e}"))
+                })?;
+        }
+        catalog::initialize(&mut db, &policy, fresh)?;
         if fresh {
             for path in [root.join("segments"), root.clone()] {
                 File::open(path)
@@ -152,13 +173,16 @@ impl Directory {
         }
         verify(&db, &root)?;
         let generations = Generations::default();
-        generations.collect(&db, &root, &options.hooks)?;
+        if !offline {
+            super::recovery::collect(&db, &root, &options.hooks)?;
+            generations.collect(&db, &root, &options.hooks)?;
+        }
         Ok(Self {
             db,
             root,
             generations,
             hooks: options.hooks.clone(),
-            policy: options.storage.clone(),
+            policy,
             _owner: Ownership(owner),
         })
     }

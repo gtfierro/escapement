@@ -959,3 +959,37 @@ def test_directory_policy_validation(tmp_path):
         with pytest.raises(Refused):
             Engine.open(path, **{key: value})
         assert not path.exists()
+
+
+def test_offline_repack_preserves_retained_snapshots_and_measures_files(tmp_path):
+    """Repack discovers the interval under the owner lock and never cuts over."""
+    source = tmp_path / "original"
+    target = tmp_path / "copy"
+    policy = dict(partition_interval=60, seal_after=0, retention=None)
+    with Engine.open(source, **policy) as engine:
+        old = engine.snapshot(after=engine.write("s", "first", rows(("a", 1, 7.0))))
+        engine.flush()
+        new = engine.snapshot(after=engine.write("s", "change", rows(("a", 1, 9.0))))
+        engine.flush()
+        with pytest.raises(Refused):
+            Engine.repack(source, target)
+        before, after = old.epoch, new.epoch
+        del new
+    with pytest.raises(Refused):
+        Engine.repack(source, target)
+    assert not target.exists()
+    del old
+    with pytest.raises(Refused):
+        Engine.repack(source, target, memory_limit=-1)
+    report = Engine.repack(source, target, memory_limit="512MiB")
+    assert report["epoch"] == after
+    for key, directory in (("before", source), ("after", target)):
+        size = report[key]
+        assert size["catalog_bytes"] == (directory / "catalog.duckdb").stat().st_size
+        assert size["segment_bytes"] > 0
+        assert size["file_bytes"] == sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
+        assert size["on_disk_bytes"] > 0
+        assert size["used_bytes"] > 0 and size["reusable_bytes"] >= 0
+        with Engine.open(directory, **policy) as engine:
+            assert value(engine.snapshot(before), "a") == 7.0
+            assert value(engine.snapshot(after), "a") == 9.0

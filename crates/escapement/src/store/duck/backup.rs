@@ -75,7 +75,8 @@ fn populate(
     tx.execute_batch(&format!(
         "COPY FROM DATABASE {source} TO {alias} (SCHEMA);
         COPY FROM DATABASE {source} TO {alias} (DATA);
-        DELETE FROM {alias}.main.retired_segments;"
+        DELETE FROM {alias}.main.retired_segments;
+        DELETE FROM {alias}.main.staged_segments;"
     ))
     .map_err(Error::backend)?;
     tx.finish()?;
@@ -85,11 +86,12 @@ fn populate(
 }
 
 /// Keep the final name absent until an independent reopen succeeds.
-pub(super) fn copy(
+pub(super) fn copy<T>(
     store: &DuckStore,
     path: &Path,
     pinned: &mut dyn FnMut() -> Result<()>,
-) -> Result<Epoch> {
+    verify: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(Epoch, T)> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -156,6 +158,9 @@ pub(super) fn copy(
             return Err(Error::Invalid("backup epoch mismatch".into()));
         }
     }
+    // Offline verification may reattach the detached catalog read-only.
+    // No fallible data check belongs after the final rename.
+    let verified = verify(stage)?;
     for entry in folders.into_iter().chain(["catalog.duckdb", ""]) {
         File::open(stage.join(entry))
             .and_then(|f| f.sync_all())
@@ -173,5 +178,5 @@ pub(super) fn copy(
         .and_then(|f| f.sync_all())
         .map_err(Error::backend)?;
     let _ = store.hooks.at("backup.published");
-    Ok(epoch)
+    Ok((epoch, verified))
 }

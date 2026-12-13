@@ -351,6 +351,7 @@ fn damaged_manifest_file_blocks_collection() {
             r.get(0)
         })
         .unwrap();
+    let (stage, orphan) = unfinished(&store, &"e".repeat(32));
     drop(store);
     let mut bytes = std::fs::read(path.join(&live)).unwrap();
     bytes[0] ^= 1;
@@ -360,6 +361,7 @@ fn damaged_manifest_file_blocks_collection() {
         .expect("accepted damaged file");
     assert!(error.to_string().contains(&live));
     assert!(path.join(retired).is_file());
+    assert!(stage.is_file() && orphan.is_file());
 }
 
 /// Deleting the last derived key leaves a sealed route with no file.
@@ -471,4 +473,98 @@ fn missing_index_range_fails_closed() {
         .err()
         .expect("accepted incomplete index");
     assert!(error.to_string().contains(&id), "{error}");
+}
+
+/// Simulate an interrupted no-clobber rename where both links survived.
+fn unfinished(store: &Directory, id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let staging = store.root.join(format!("staging/{id}.part"));
+    let final_path = store.root.join(format!("segments/sources/{id}.parquet"));
+    let file = std::fs::File::create_new(&staging).unwrap();
+    super::recovery::register(&store.db, id, StreamKind::Source, &file).unwrap();
+    std::fs::hard_link(&staging, &final_path).unwrap();
+    (staging, final_path)
+}
+
+#[test]
+fn interrupted_orphan_collection_retries_without_touching_other_files() {
+    use std::fs;
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("orphans");
+    let store = initial(&path);
+    let (stage, final_path) = unfinished(&store, &"a".repeat(32));
+    let (replaced, other) = unfinished(&store, &"b".repeat(32));
+    // The old inode still has another link. Replacing one path with an
+    // unrelated regular file must not give us permission to delete it.
+    fs::remove_file(&replaced).unwrap();
+    fs::write(&replaced, b"unrelated").unwrap();
+    let decoy = path.join(format!("segments/derived/{}.parquet", "c".repeat(32)));
+    fs::write(&decoy, b"mine").unwrap();
+    #[cfg(unix)]
+    let (link, outside) = {
+        let (_, link) = unfinished(&store, &"d".repeat(32));
+        let outside = parent.path().join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        (link, outside)
+    };
+    drop(store);
+    for phase in ["orphan.before_unlink", "orphan.unlinked"] {
+        let mut broken = options();
+        broken.hooks = Hooks::new(
+            Arc::new(|| 1),
+            Arc::new(move |event| {
+                if event == phase {
+                    Err(std::io::Error::other(phase))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let err = Directory::open(&path, &broken).err().expect("GC skipped");
+        assert!(err.to_string().contains(phase), "{err}");
+    }
+    for _ in 0..2 {
+        let recovered = Directory::open(&path, &options()).unwrap();
+        assert_eq!(
+            super::count(&recovered.db, "SELECT count(*) FROM staged_segments").unwrap(),
+            0
+        );
+        assert!(!stage.exists() && !final_path.exists() && !other.exists());
+        assert_eq!(fs::read(&replaced).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&decoy).unwrap(), b"mine");
+        #[cfg(unix)]
+        {
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        }
+        check(&recovered, 1);
+    }
+}
+
+/// If a file is replaced after selection, the final check must protect
+/// its new owner even when the relative path still looks valid.
+#[test]
+fn replacing_a_staging_path_during_cleanup_preserves_the_replacement() {
+    use std::fs;
+    let parent = tempfile::tempdir().unwrap();
+    let store = initial(parent.path());
+    let (staging, final_path) = unfinished(&store, &"f".repeat(32));
+    let replace = staging.clone();
+    let hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |phase| {
+            if phase == "orphan.before_unlink" && replace.metadata()?.len() == 0 {
+                fs::remove_file(&replace)?;
+                fs::write(&replace, b"replacement")?;
+            }
+            Ok(())
+        }),
+    );
+    assert_eq!(
+        super::recovery::collect(&store.db, &store.root, &hooks).unwrap(),
+        1
+    );
+    assert_eq!(fs::read(staging).unwrap(), b"replacement");
+    assert!(!final_path.exists());
 }

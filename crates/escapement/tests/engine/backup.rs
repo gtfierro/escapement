@@ -254,3 +254,176 @@ fn a_store_without_a_file_refuses_a_backup() {
     ));
     assert!(!path.exists());
 }
+
+/// Offline compaction must preserve native spans, immutable files,
+/// history, unmerged changes and yet-to-be-applied requests together.
+#[test]
+fn repack_preserves_the_queue_and_reopens_without_the_source() {
+    let parent = tempfile::tempdir().unwrap();
+    let source = parent.path().join("source");
+    let target = parent.path().join("it's compact");
+    let mut options = Options::default();
+    options.storage.partition_interval = 10;
+    options.storage.seal_after = None;
+    let mut online = options.clone();
+    online.storage.seal_after = Some(0);
+    let store = Arc::new(DuckStore::open(&source, &online).unwrap());
+    let engine = Engine::open(
+        store.clone(),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
+    write(&engine, "start", vec![put("src", 1, 12.)]);
+    activate(&engine, "plan", sums());
+    engine.step().unwrap();
+    engine.flush().unwrap();
+    let old = engine.snapshot().epoch();
+    engine.close(false).unwrap();
+    assert!(DuckStore::repack(&source, &target, &Options::default()).is_err());
+    assert!(!target.exists());
+    drop(store);
+    let store = Arc::new(DuckStore::open(&source, &options).unwrap());
+    let engine = Engine::open(
+        store.clone(),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
+    write(
+        &engine,
+        "correction",
+        vec![put("src", 1, 13.), put("src", 11, 55.)],
+    );
+    engine.step().unwrap();
+    engine.flush().unwrap();
+    write(&engine, "suffix", vec![put("src", 12, 3.)]);
+    engine.step().unwrap();
+    let queued = write(&engine, "pending", vec![put("src", 21, 7.)]);
+    let epoch = engine.status().published;
+    engine.close(false).unwrap();
+    drop(store);
+    let report = DuckStore::repack(&source, &target, &Options::default()).unwrap();
+    assert_eq!(report.epoch, epoch);
+    assert!(report.before.segment_bytes > 0);
+    assert_eq!(report.before.segment_bytes, report.after.segment_bytes);
+    assert_eq!(
+        report.after.catalog_bytes,
+        target.join("catalog.duckdb").metadata().unwrap().len()
+    );
+    assert!(report.after.on_disk_bytes > 0 && report.after.used_bytes > 0);
+    assert!(DuckStore::repack(&source, &target, &options).is_err());
+    let original = DuckStore::open(&source, &options).unwrap();
+    let copy = Arc::new(DuckStore::open(&target, &options).unwrap());
+    same_at(&original, &*copy, epoch);
+    assert_eq!(everything(&original, old), everything(&*copy, old));
+    assert_eq!(
+        original.streams().unwrap().list(),
+        copy.streams().unwrap().list()
+    );
+    assert_eq!(original.evaluated().unwrap(), copy.evaluated().unwrap());
+    assert_eq!(copy.pending(0, 10).unwrap()[0].0, queued.sequence);
+    drop(original);
+    drop(copy);
+    std::fs::rename(&source, parent.path().join("unavailable")).unwrap();
+    let copy = Arc::new(DuckStore::open(&target, &options).unwrap());
+    let resumed =
+        Engine::open(copy.clone(), executors(&Raising::default()), settings(true)).unwrap();
+    resumed.step().unwrap();
+    assert_eq!(copy.applied().unwrap(), queued.sequence);
+    assert_eq!(
+        everything(&*copy, copy.published().unwrap())["out"][&20],
+        Value::Number(7.)
+    );
+    resumed.close(false).unwrap();
+}
+
+#[test]
+fn repack_refuses_missing_nested_and_unverified_destinations() {
+    use super::layout10_crash::fail_once;
+    use escapement::store::Hooks;
+    let parent = tempfile::tempdir().unwrap();
+    let source = parent.path().join("missing");
+    let target = parent.path().join("target");
+    let mut options = Options::default();
+    assert!(DuckStore::repack(&source, &target, &options).is_err());
+    assert!(!source.exists());
+    std::fs::create_dir(&source).unwrap();
+    assert!(DuckStore::repack(&source, &target, &options).is_err());
+    assert_eq!(source.read_dir().unwrap().count(), 0);
+    drop(DuckStore::open(&source, &options).unwrap());
+    assert!(DuckStore::repack(&source, &source.join("nested"), &options).is_err());
+    for phase in ["backup.copied", "repack.verified", "backup.before_publish"] {
+        options.hooks = Hooks::new(
+            Arc::new(|| 1),
+            fail_once(phase, std::io::ErrorKind::StorageFull),
+        );
+        let result = DuckStore::repack(&source, &target, &options);
+        assert!(result.unwrap_err().to_string().contains(phase));
+        assert!(!target.exists());
+        assert_eq!(
+            DuckStore::open(&source, &options)
+                .unwrap()
+                .published()
+                .unwrap(),
+            0
+        );
+    }
+}
+
+/// A valid epoch and intact Parquet files cannot prove that every durable
+/// row made it across. Change a non-key payload after the writer detached.
+#[test]
+fn repack_rejects_a_copy_with_a_changed_request() {
+    use escapement::store::Hooks;
+    let parent = tempfile::tempdir().unwrap();
+    let source = parent.path().join("original");
+    let destination = parent.path().join("copy");
+    let store = Arc::new(DuckStore::open(&source, &Options::default()).unwrap());
+    let engine = Engine::open(
+        store.clone(),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
+    let receipt = write(&engine, "pending", vec![put("src", 1, 2.)]);
+    engine.close(false).unwrap();
+    drop(store);
+    let root = parent.path().to_owned();
+    let hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |phase| {
+            if phase == "backup.copied" {
+                let stage = root
+                    .read_dir()?
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".escapement-copy-")
+                    })
+                    .expect("private backup directory");
+                let db = duckdb::Connection::open(stage.join("catalog.duckdb")).unwrap();
+                assert_eq!(
+                    db.execute("UPDATE log SET request_id='different'", [])
+                        .unwrap(),
+                    1
+                );
+            }
+            Ok(())
+        }),
+    );
+    let options = Options {
+        hooks,
+        ..Options::default()
+    };
+    let err = DuckStore::repack(&source, &destination, &options).unwrap_err();
+    assert!(
+        err.to_string().contains("verification failed for log"),
+        "{err}"
+    );
+    assert!(!destination.exists());
+    let original = DuckStore::open(&source, &Options::default()).unwrap();
+    assert_eq!(original.pending(0, 10).unwrap()[0].0, receipt.sequence);
+}

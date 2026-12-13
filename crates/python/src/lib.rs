@@ -86,6 +86,43 @@ fn plan(text: &str) -> PyResult<Plan> {
     engine::plan_from_text(text).map_err(|e| Refused::new_err(e.to_string()))
 }
 
+/// Both normal open and offline repack use the same DuckDB byte limit.
+fn buffer_limit(memory_limit: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    Ok(match memory_limit {
+        None => None,
+        Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
+            let bytes: u64 = value
+                .extract()
+                .map_err(|_| Refused::new_err("memory_limit must be a positive integer"))?;
+            if bytes == 0 {
+                return Err(Refused::new_err("memory_limit must be positive"));
+            }
+            Some(bytes)
+        }
+        Some(value) => {
+            let text: String = value.extract().map_err(|_| {
+                Refused::new_err("memory_limit must be a positive byte integer or size string")
+            })?;
+            Some(
+                engine::store::parse_memory_limit(&text)
+                    .map_err(|e| Refused::new_err(e.to_string()))?,
+            )
+        }
+    })
+}
+
+/// Keep byte counts as Python integers, including for very large stores.
+fn disk_usage(py: Python<'_>, size: engine::store::DiskUsage) -> PyResult<Bound<'_, PyDict>> {
+    let row = PyDict::new(py);
+    row.set_item("used_bytes", size.used_bytes)?;
+    row.set_item("reusable_bytes", size.reusable_bytes)?;
+    row.set_item("catalog_bytes", size.catalog_bytes)?;
+    row.set_item("segment_bytes", size.segment_bytes)?;
+    row.set_item("file_bytes", size.file_bytes)?;
+    row.set_item("on_disk_bytes", size.on_disk_bytes)?;
+    Ok(row)
+}
+
 /// Convert public seconds once. Reject negative, nonfinite and overflowing
 /// values before a store directory is created.
 fn nanos(seconds: f64, name: &str) -> PyResult<i64> {
@@ -269,27 +306,7 @@ impl NativeEngine {
             .map_err(|e| Refused::new_err(e.to_string()))?;
         let retention = retention.map(|s| nanos(s, "retention")).transpose()?;
         let build_workers = build_workers.unwrap_or(workers);
-        let memory_limit = match memory_limit {
-            None => None,
-            Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
-                let bytes: u64 = value
-                    .extract()
-                    .map_err(|_| Refused::new_err("memory_limit must be a positive integer"))?;
-                if bytes == 0 {
-                    return Err(Refused::new_err("memory_limit must be positive"));
-                }
-                Some(bytes)
-            }
-            Some(value) => {
-                let text: String = value.extract().map_err(|_| {
-                    Refused::new_err("memory_limit must be a positive byte integer or size string")
-                })?;
-                Some(
-                    engine::store::parse_memory_limit(&text)
-                        .map_err(|e| Refused::new_err(e.to_string()))?,
-                )
-            }
-        };
+        let memory_limit = buffer_limit(memory_limit)?;
         let mut pool = engine::PythonSettings::new(python);
         pool.path = paths;
         pool.workers = workers;
@@ -615,6 +632,29 @@ impl NativeEngine {
     fn prune(&self, py: Python<'_>, before: u64) -> PyResult<u64> {
         let inner = self.engine()?;
         py.detach(|| inner.prune(before)).map_err(error)
+    }
+
+    /// Acquire an offline owner and release the GIL through verification.
+    #[staticmethod]
+    #[pyo3(signature = (source, destination, *, memory_limit=None))]
+    fn repack<'py>(
+        py: Python<'py>,
+        source: PathBuf,
+        destination: PathBuf,
+        memory_limit: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let options = engine::StoreOptions {
+            memory_limit: buffer_limit(memory_limit)?,
+            ..Default::default()
+        };
+        let report = py
+            .detach(|| engine::store::DuckStore::repack(&source, &destination, &options))
+            .map_err(|e| error(Error::Store(e)))?;
+        let result = PyDict::new(py);
+        result.set_item("epoch", report.epoch)?;
+        result.set_item("before", disk_usage(py, report.before)?)?;
+        result.set_item("after", disk_usage(py, report.after)?)?;
+        Ok(result)
     }
 
     /// Copies the store to a new DuckDB directory. See `Engine.backup`.

@@ -67,6 +67,11 @@ impl Upkeep for DuckStore {
 
     fn maintain_once(&self, through: Epoch, flush: bool) -> Result<bool> {
         let mut directory = lock(&self.directory);
+        // Previous staging failures can leave bytes before a swap.
+        // No staging operation can still be in flight under this lock.
+        if super::recovery::collect(&directory.db, &self.root, &self.hooks)? != 0 {
+            return Ok(true);
+        }
         let settled: u64 = directory
             .db
             .query_row("SELECT settled FROM upkeep_state", [], |r| r.get(0))

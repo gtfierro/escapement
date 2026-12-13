@@ -110,8 +110,8 @@ one native derived span or removes up to 4,096 expired catalog entries.
 These batch sizes are initial choices. The sparse index identifies mixed
 groups that need a rewrite and wholly retired files that need no decode.
 The usual generation pins protect superseded files. Native DELETE frees
-space for database reuse. Returning that space to the filesystem by
-repacking the database remains separate work.
+space for database reuse. Offline repack can then produce a smaller
+replacement directory.
 
 The new `retired_names` table preserves the ID and name needed by plan
 history below R. Reopen checks the allocator against both dictionaries.
@@ -137,15 +137,75 @@ file, the new value and all 12 historical instance rows. The script and
 | `retire-final-bind.log`, `retire-final-py.log` | 30 Python tests passed with the rebuilt local extension. Polars issued one FutureWarning |
 | `retire-final-clippy.log`, `retire-final-pg.log` | Clippy passed with warnings denied. PostgreSQL feature compilation passed without a runtime trial |
 
+### Orphan recovery and offline repack · 2026-12-13 · Neutra
+
+A separate DuckDB connection commits a `staged_segments` entry before
+COPY can write data. The manifest swap removes that entry atomically.
+After WAL recovery and validation of all committed files, startup collects
+unpublished files identified by the journal. The physical writer also
+retries cleanup between turns. Collection checks both possible names,
+the file identity, the active manifest and the retirement queue. It
+syncs the directories before forgetting the entries. Backup and repack
+copy neither pending file cleanup queue into the finished store.
+
+Unjournaled files and replaced paths are left alone. This includes files
+from older experiments and any empty staging file left by a crash before
+registration. An interrupted backup may leave an unpublished temporary
+directory beside its destination. The store does not scan arbitrary
+backup parents. Earlier experimental layout 10 stores without this new
+journal require a fresh migration.
+
+With the engine stopped and all snapshots and readers released, run
+`Engine.repack(source, destination)` in Python or
+`DuckStore::repack(source, destination, &options)` in Rust. Repack takes
+exclusive ownership, reads the saved span width, checkpoints the source
+and builds a separate directory using the backup machinery. The source
+retains its logical data, pending requests and identity. After an
+independent reopen and segment verification, a read-only attachment
+allows exact comparisons in both directions with `EXCEPT ALL`, one table
+at a time, including native spans. Allow space for both copies and any
+DuckDB spill files. Only a verified copy gets the requested final name.
+Switching the service and retiring the original are operator decisions.
+
+The crash test exits at seven boundaries from before COPY through
+swap commit. It checks both the manifest and the files after restart.
+Recovery tests exercise failed unlinks, a replacement during collection,
+unrelated files, a symlink and a damaged active file. Repack tests cover
+ownership, missing and nested paths, collisions, verification failure
+after changing a pending request, and resumption after moving the source.
+
+[The disk fixture](../../benchmarks/layout10/qa/repack.py) loaded 30,000
+seeded text readings, closed and reopened the store, deleted 29,000
+and pruned their history. Both policies preserved all 1,000 surviving
+values at epoch 22. The check summed allocated file blocks independently
+of the API and verified Parquet filenames and digests. The final run
+in `repack-measure.log` produced the following byte counts.
+
+| Policy | Source on disk | Source reusable DuckDB blocks in bytes | Replacement on disk | Reduction |
+|---|---:|---:|---:|---:|
+| Native | 15,216,640 | 9,699,328 | 2,633,728 | 82.7% |
+| Immediate sealing | 12,607,488 | 9,437,184 | 3,170,304 | 74.9% |
+
+The sealed case retained the same 272,732 bytes of live Parquet data.
+The replacement had zero free DuckDB blocks in both cases. These are
+measurements of a small fixture with heavy deletion. Checkpoint timing
+can change the source allocation. An earlier native run measured
+16,003,072 bytes before and 2,633,728 after. While retaining the original,
+budget for the sum of both directories plus temporary verification space.
+
+| Final run | Evidence |
+|---|---|
+| `repack-final.log` | 57 unit, 358 integration, 1 Parquet and 4 policy tests passed. The 14.5-million-reading Benicia fixture remained ignored |
+| `repack-final-bind.log`, `repack-final-py.log` | 31 Python tests passed against the rebuilt local extension. One Polars FutureWarning |
+| `repack-final-clippy.log`, `repack-final-pg.log` | Clippy with warnings denied and the PostgreSQL feature compile check passed. No PostgreSQL runtime trial |
+
 **Remaining gates.** H0 still needs the final schema and interface review.
 H2 remains open for bounded staging of very large epochs, deeper
 observability, the full randomized matrix and the full automatic crossing
 trace with a held reader.
-Keep H3–H5 open.
-Unreferenced files left by interrupted staging still need safe reclamation.
-Recovery testing, repack, the packaged wheel, consumer migration and full
-bulk and mixed replay evidence remain incomplete. The test run gives no
-throughput or storage savings estimate.
+H3–H5 remain open for the rest of the crash matrix, the packaged wheel,
+consumer migration and full bulk and mixed replay evidence. These
+fixtures establish no deployment-scale performance estimate.
 
 ## Earlier work
 
