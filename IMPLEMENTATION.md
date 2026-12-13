@@ -18,6 +18,7 @@ user's latest instructions, AGENTS.md and this packet govern the work.
 |---|---|
 | [Contract](docs/layout-10/contract.md) | Shared decisions, transactions, locks, lifecycle and public behavior |
 | [Assignments](docs/layout-10/agents.md) | One owner per interface or file, deliverables and handoffs |
+| [Integration ledger](docs/layout-10/integration.md) | First dispatch, frozen names, test evidence and remaining dependencies |
 | [Acceptance](docs/layout-10/acceptance.md) | Reproducible fixtures, crash matrix, commands and release gates |
 | [Measured baseline](docs/tiered-storage.md) | SQL experiments, controls, limitations and archive location |
 | [Design detail](docs/change-log-design.md) | SQL sketches and open questions from the earlier design. Use the contract where these differ |
@@ -129,10 +130,11 @@ restart checks to meet a clock.
    [gate ledger](docs/layout-10/acceptance.md#gate-ledger) or the local
    run report. Check git status before integrating. No blanket staging,
    reset, checkout over user changes, push, PR or release.
-5. Use one shared Cargo target directory per compatible build profile and
-   host, outside the working trees, to reuse bundled C++ builds. Cargo
-   serializes access. Coordinate one heavy build at a time on Neutra and
-   keep separate Python environments per worktree. Limit total CPU and
+5. Use a separate Cargo target directory and Python environment per
+   worktree. Cross-worktree reuse produced a stale test binary even with
+   Cargo's build lock. Coordinate one heavy build at a time on Neutra.
+   LEAD can run integrated tests centrally to avoid duplicate C++ builds.
+   Limit total CPU and
    memory. On Neutra, budget at most 40 GB for DuckDB, preferably 32 GB.
    Do not overlap resource-heavy builds with timed runs on that host.
 6. New work stops at the DuckDB plus Parquet release boundary. Keep the
