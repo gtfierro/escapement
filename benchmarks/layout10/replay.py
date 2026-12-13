@@ -17,17 +17,22 @@ from time import monotonic_ns, sleep
 from evidence import (Evidence, Requests, asset_inventory, benchmark_lock, check_full_run,
                       check_status, check_wheel, file_hash, footprint, sampled, summarize)
 from inputs import (ANCHOR, ARCHIVE_ROWS, BASELINE, BATCH, DATABASE, DAY, PLANS, Digests,
-                    archive_reader, archive_windows, live, require, rows, snapshot_digest,
+                    archive_bounds, archive_reader, archive_windows, live, require, rows, snapshot_digest,
                     source_names, synthetic)
 
 
 def options(args):
     """Match production settings except for intentionally scaled smoke limits."""
     full = args.profile == "full"
+    budget = args.settlement_rows
+    if budget is None:
+        budget = 1_000_000 if full else 500
+    require(0 < budget < 1 << 63, "settlement rows must fit a positive BIGINT")
     values = dict(
         partition_interval=args.width_days * 86400, stream_groups=args.groups,
         seal_after=None if args.policy == "native" else args.seal_days * 86400,
         retention=30 * 86400, change_log_rows=1_000_000 if full else 500,
+        settlement_rows=budget,
         workers=2, build_workers=8 if full else 2,
         memory_limit="32GB" if full else "1GB",
     )
@@ -79,7 +84,7 @@ def flush(engine, out, phase, idle=True):
         require(status["change_log"] == 0, f"{phase} left log rows")
 
 
-def ingest(requests, windows, full):
+def ingest(requests, windows, full, mode, end):
     """Admit bounded batches, saving the independent source digest per time shard."""
     total = large = writes = 0
     expected = []
@@ -98,14 +103,21 @@ def ingest(requests, windows, full):
             # Bound inflight receipts and avoid unbounded evaluator debt.
             if writes % 16 == 0:
                 requests.drain()
+        # Keep the observation barrier identical across policies. A shard
+        # can end inside a span. The store releases only complete spans.
+        requests.drain()
         summary = digest.finish()
         expected.append((low, high, summary))
         requests.evidence.log("expected", kind="source", low=low, high=high, streams=summary)
-    requests.drain()
-    requests.evidence.log("import", rows=total, full_batches_rows=large, writes=writes)
+        # Keep the final span protected until the input checks succeed.
+        if mode == "progressive" and high < end:
+            requests.engine.advance_import("source", high)
+            requests.evidence.log("advance_import", through=high)
+    require(expected and expected[-1][1] == end, "incomplete archive range")
     if full:
         require(total == ARCHIVE_ROWS, f"source row count changed to {total}")
         require(large >= 1_000_000_000, "fewer than 1B source rows in 100k requests")
+    requests.evidence.log("import", rows=total, full_batches_rows=large, writes=writes)
     return expected
 
 
@@ -282,16 +294,22 @@ def rebuild(requests, args, modules):
         flush(requests.engine, out, name)
 
 
-def mixed_import(engine, out, args, windows):
+def mixed_import(engine, out, args, windows, start, end):
     """Use independent receipt queues for live and bulk traffic in a shared store."""
     full = args.profile == "full"
+    if args.import_mode != "automatic":
+        engine.begin_import("source", start, end)
     with closing(Requests(engine, out, args.timeout)) as bulk, \
             closing(Requests(engine, out, args.timeout)) as stream, \
             ThreadPoolExecutor(1) as pool:
-        task = pool.submit(ingest, bulk, windows, full)
+        task = pool.submit(ingest, bulk, windows, full, args.import_mode, end)
         if not args.bulk_only:
             scheduled(stream, "mixed", args.seed, 0, 1000 if full else 5, 10)
         expected = task.result()
+    if args.import_mode != "automatic":
+        engine.advance_import("source", end)
+        out.log("advance_import", through=end)
+    require(engine.pending_import("source") is None, "incomplete import")
     flush(engine, out, "import")
     if args.bulk_only:
         # Keep later phases identical, including the source names used by the
@@ -354,9 +372,12 @@ def exercise(engine, out, args):
             modules = db.execute(
                 "SELECT module, digest, file, package, bytes FROM legacy.modules"
             ).fetchall()
-            expected = mixed_import(engine, out, args, archive_windows(db, names))
+            bounds = archive_bounds(db, args.width_days if args.align_shards else None)
+            windows = archive_windows(db, names, bounds)
+            expected = mixed_import(engine, out, args, windows, bounds[0], bounds[-1])
     else:
-        expected = mixed_import(engine, out, args, synthetic(args.seed))
+        windows = list(synthetic(args.seed))
+        expected = mixed_import(engine, out, args, windows, windows[0][0], windows[-1][1])
     verify_sources(engine.snapshot(), expected, out)
     read_trials(engine.snapshot(), out, names)
     with closing(Requests(engine, out, args.timeout)) as requests:
@@ -386,7 +407,8 @@ def run(args):
     with benchmark_lock(), closing(Evidence(args.output)) as out:
         store = out.root / "store"
         out.log("environment", settings=settings, seed=args.seed, profile=args.profile,
-                policy=args.policy, bulk_only=args.bulk_only, **info, **provenance)
+                policy=args.policy, bulk_only=args.bulk_only, import_mode=args.import_mode,
+                align_shards=args.align_shards, **info, **provenance)
         try:
             with Engine.open(store, **settings) as engine, sampled(engine, out):
                 expected = exercise(engine, out, args)
@@ -416,14 +438,22 @@ def main():
     parser.add_argument("--wheel", type=Path, help="exact release wheel already installed")
     parser.add_argument("--profile", choices=["small", "full"], default="small")
     parser.add_argument("--policy", choices=["hybrid", "native"], default="hybrid")
+    parser.add_argument("--import-mode", choices=["automatic", "deferred", "progressive"],
+                        default="automatic", help="first-seal policy during archive admission")
+    parser.add_argument("--align-shards", action="store_true",
+                        help="align regular full-archive input shards to the persisted span grid")
     parser.add_argument("--width-days", type=int, choices=[28, 56], default=56)
     parser.add_argument("--groups", type=int, default=8)
     parser.add_argument("--seal-days", type=int, default=56)
+    parser.add_argument("--settlement-rows", type=int,
+                        help="target rows per cut, keeping the profile's wake threshold fixed")
     parser.add_argument("--seed", type=int, default=1213)
     parser.add_argument("--workspace-gb", type=int, help="measured disk headroom needed for full replay")
     parser.add_argument("--expected-derived", type=Path, help="independent active and candidate JSON digests")
     parser.add_argument("--timeout", type=float, help="maximum seconds per receipt wait")
     args = parser.parse_args()
+    if args.align_shards and args.profile != "full":
+        parser.error("--align-shards requires the full profile")
     if args.preflight:
         info = asset_inventory(args.output.parent if args.output else Path.cwd())
         info["options"] = options(args)

@@ -13,9 +13,9 @@ import pyarrow as pa
 
 from amplification import measure
 from evidence import Evidence, Requests, check_status, distribution, summarize
-from inputs import Digests, archive_reader, archive_windows, rows, source_names, synthetic
+from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
 from progress import report, trace
-from replay import options
+from replay import ingest, options
 
 
 def digest(*batches):
@@ -84,18 +84,51 @@ class Inputs(unittest.TestCase):
                     db.execute("DELETE FROM legacy.readings")
             self.assertEqual(path.read_bytes(), before)
 
+    def test_aligned_archive(self):
+        """Preserve coverage while aligning only interior boundaries."""
+        with duckdb.connect() as db:
+            db.execute("CREATE SCHEMA legacy")
+            db.execute("CREATE TABLE legacy.readings AS SELECT unnest(?) AS event_time",
+                       [[19000 * DAY, 20500 * DAY]])
+            for days in (28, 56):
+                bounds = archive_bounds(db, days)
+                self.assertEqual((bounds[0], bounds[-1]), (19000 * DAY, 20500 * DAY + 1))
+                self.assertEqual(sorted(set(bounds)), bounds)
+                self.assertGreater(len(bounds), 2)
+                self.assertTrue(all((t - 4 * DAY) % (days * DAY) == 0 for t in bounds[1:-1]))
+
+    def test_progressive_failure(self):
+        """Release earlier complete shards but keep a failing final shard native."""
+        released = []
+        requests = SimpleNamespace(
+            drain=lambda: None, evidence=SimpleNamespace(log=lambda *a, **kw: None),
+            engine=SimpleNamespace(advance_import=lambda kind, t: released.append((kind, t))),
+        )
+        with self.assertRaisesRegex(ValueError, "source row count changed"):
+            ingest(requests, [(0, 10, ()), (10, 20, ())], True, "progressive", 20)
+        self.assertEqual(released, [("source", 10)])
+
     def test_settings(self):
         """Use the same inputs with independent width, seal age and memory limits."""
         args = SimpleNamespace(profile="small", policy="hybrid", width_days=28,
-                               groups=4, seal_days=0)
+                               groups=4, seal_days=0, settlement_rows=None)
         small = options(args)
         self.assertEqual(small["partition_interval"], 28 * 86400)
         self.assertEqual(small["seal_after"], 0)
+        self.assertEqual(small["settlement_rows"], 500)
         self.assertNotIn("max_request_bytes", small)
         args.profile = "full"
         args.policy = "native"
         full = options(args)
         self.assertIsNone(full["seal_after"])
+        self.assertEqual(full["settlement_rows"], 1_000_000)
+        args.settlement_rows = 4_000_000
+        larger = options(args)
+        self.assertEqual(larger["settlement_rows"], 4_000_000)
+        self.assertEqual(larger["change_log_rows"], 1_000_000)
+        args.settlement_rows = 0
+        with self.assertRaisesRegex(ValueError, "settlement rows"):
+            options(args)
         self.assertEqual(full["max_request_rows"], 100001)
         self.assertEqual(full["max_request_bytes"], 64 << 20)
 
@@ -129,6 +162,20 @@ class Measurement(unittest.TestCase):
                 measure(events, bad, 0, 2)
         with self.assertRaises(ValueError):
             measure(events[:2] + events[3:], files, 0, 2)
+
+    def test_upkeep_output(self):
+        """Use the import flush before later corrections and reopened counters."""
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out"
+            with closing(Evidence(path)) as out:
+                stats = dict(settled_rows=4, cut_ns=100, settle_ns=900,
+                             parquet_rows=12, parquet_bytes=80)
+                out.log("flush", phase="import", after=dict(upkeep=stats))
+                out.log("flush", phase="corrections", after=dict(upkeep={}))
+            result = summarize(path / "events.jsonl")["import_upkeep"]
+            self.assertEqual(result["parquet_rows_per_change"], 3)
+            self.assertEqual(result["parquet_bytes_per_change"], 20)
+            self.assertEqual(result["settled_rows_per_busy_s"], 4_000_000)
 
     def test_progress(self):
         """Use deadlines to group reordered replies and exclude an incomplete final line."""

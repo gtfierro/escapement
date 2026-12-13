@@ -50,6 +50,25 @@ Repeat the small replays with `--bulk-only` to finish the initial import and flu
 starting the same live writes. Use `--width-days 28 --groups 4` for the
 narrower comparison, and `--seal-days 0` for immediate sealing. Keep
 `--seed` constant across policies. The default is 1213.
+Use `--settlement-rows 4000000` to test larger settlement transactions
+while keeping the wake threshold fixed. By default the small profile
+uses 500 rows for each setting and the full profile uses 1,000,000.
+
+Use `--import-mode progressive` to release the completed source prefix
+after each shard. `--import-mode deferred` holds the whole interval until
+the load succeeds. The default `automatic` uses age and the pending-log
+check alone. Each policy waits for the same source and cursor observations
+at shard boundaries. For a full run, `--align-shards` aligns the regular
+input boundaries to the store's UTC grid. Keep this off for the initial
+comparison. The `import_upkeep` section of `summary.json` covers startup
+through the import flush, including any concurrent probes. Busy time
+includes cut selection and settlement, excluding pure seals and cleanup.
+
+The smaller [automatic engine trial](../../crates/escapement/examples/import_lifecycle.rs)
+uses synthetic data, interleaved recent writes, deliberate mid-span flushes
+and full reopened value checks. Run it alone on a benchmark host with
+`cargo run --locked --release -p escapement --features bench --example import_lifecycle`.
+See the [first comparison](../../docs/layout-10/lifecycle-2026-12-13.md).
 
 Full runs require the lead's go-ahead after integration, a prior small
 run, a checked disk budget and a single large scratch store at a time.

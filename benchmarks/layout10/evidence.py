@@ -274,13 +274,33 @@ def distribution(values):
             **{f"p{p}": ordered[math.ceil(len(ordered) * p / 100) - 1] for p in (50, 90, 99)}}
 
 
+def upkeep_summary(stats, elapsed_ns):
+    """Measure through the import flush, including live probes in the denominator.
+
+    These process-lifetime counters cover committed output. Changes include
+    native writes and deletes. A low ratio can reflect still-native data.
+    """
+    changes = stats["settled_rows"]
+    busy_ns = stats["cut_ns"] + stats["settle_ns"]
+    return {
+        **stats, "elapsed_s": elapsed_ns / 1e9,
+        "settled_rows_per_elapsed_s": changes * 1e9 / elapsed_ns if elapsed_ns else None,
+        "settled_rows_per_busy_s": changes * 1e9 / busy_ns if busy_ns else None,
+        "parquet_rows_per_change": stats["parquet_rows"] / changes if changes else None,
+        "parquet_bytes_per_change": stats["parquet_bytes"] / changes if changes else None,
+    }
+
+
 def summarize(path):
     """Report per-phase observations, including failed or censored requests."""
     phases = {}
     peaks = {}
+    imported = None
     with path.open() as events:
         for line in events:
             row = json.loads(line)
+            if row["event"] == "flush" and row["phase"] == "import" and "upkeep" in row["after"]:
+                imported = upkeep_summary(row["after"]["upkeep"], row["t_ns"])
             if row["event"] == "sample":
                 for name in ("rss_bytes", "disk_bytes", "spill_bytes", "parquet_bytes"):
                     peaks[name] = max(peaks.get(name, 0), row[name])
@@ -298,5 +318,5 @@ def summarize(path):
         phase["missing_source"] = phase["offered"] - len(metrics.get("source_ms", []))
         phase["missing_cursor"] = phase["offered"] - len(metrics.get("cursor_ms", []))
         phase["metrics"] = {name: distribution(values) for name, values in metrics.items()}
-    return {"phases": phases, "peaks": peaks,
+    return {"phases": phases, "peaks": peaks, "import_upkeep": imported,
             "commit_gate": "OPEN, source_ms is post-publication observation, not commit time"}

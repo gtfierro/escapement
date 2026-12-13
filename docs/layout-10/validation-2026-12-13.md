@@ -36,6 +36,20 @@ with the new interpreter and wheel. Run the [installed rewrite check](../../benc
 before the replays. The regression logs are in `../layout10-logs/validation-*.log`
 relative to the Step 4 worktree.
 
+### Corrected hybrid replay through source verification
+
+The baseline completed its import flush at 6,108.4 seconds, including
+1,448.7 seconds in the flush. The store reported zero unsettled changes,
+282 sealed files and zero retired files. The first verification compared
+all 14 source shards with the input digests. All **1,673,230,934** archive
+readings matched. The last shard read completed at 6,286.8 seconds and
+the replay continued through the correction controls into the derived
+rebuild. Reopened equality and full rebuild checks are still outstanding.
+This is the original `59cd657` run. The [new maintenance trial](lifecycle-2026-12-13.md)
+uses fresh stores with a different catalog. Low-priority builds and
+correctness tests overlapped part of the baseline drain on Neutra, so
+this elapsed time is unsuitable for a paired latency comparison.
+
 ### Corrected hybrid replay through source publication
 
 The importer reported **1,673,230,934 archive rows** in 27,237 requests
@@ -91,8 +105,9 @@ Peaks occurred at different times. See `300s.json` and `300s.csv`.
 
 **H4 OPEN for the corrected wheel.** The [backlog investigation](backlog-2026-12-13.md)
 matched 78 successive settlement steps with the input and measured the
-effect of first-seal timing on an isolated fixture. Full source equality,
-eventual drain, restart and the full native control remain open.
+effect of first-seal timing on an isolated fixture. The first source
+verification and drain have since passed. The remaining checks include
+both rebuilds, restart and the full native control.
 
 ### Mixed live traffic on the corrected wheel
 

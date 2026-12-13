@@ -91,20 +91,28 @@ def source_names(connection):
     return names
 
 
-def archive_windows(connection, names):
-    """Bound sort memory by event time, returning one stream of batches per shard.
-
-    The sparse historical prefix is kept together. Sort by integer ID and
-    map names only after sorting to avoid copying long names through spill.
-    The caller must consume a shard before requesting the next one.
-    """
+def archive_bounds(connection, aligned_days=None):
+    """Plan the full import before admission, preserving the sparse prefix."""
     first, last = connection.execute(
         "SELECT min(event_time), max(event_time) FROM legacy.readings"
     ).fetchall()[0]
     require(first is not None and last < 2**63 - 1, "empty or invalid archive")
     width = 56 * DAY
     start = max((first // width + 1) * width, (2869 * 7 + 4) * DAY)
-    bounds = [first, *range(start, last + 1, width), last + 1]
+    if aligned_days is not None:
+        # Round the regular shard boundaries up to the store's UTC grid.
+        width = aligned_days * DAY
+        start += (4 * DAY - start) % width
+    return [first, *range(start, last + 1, width), last + 1]
+
+
+def archive_windows(connection, names, bounds=None):
+    """Sort by integer ID within a shard and map names only after sorting.
+
+    The caller must consume a shard before requesting the next one.
+    """
+    if bounds is None:
+        bounds = archive_bounds(connection)
     for low, high in zip(bounds, bounds[1:]):
         reader = connection.sql("""
             SELECT stream, event_time, value, text FROM legacy.readings AS r
