@@ -64,6 +64,7 @@ macro_rules! store_contract {
             equal_writes_make_no_version,
             changed_is_sound_and_tight,
             changed_since_covers_changed,
+            changed_since_counts_key_transitions,
             versions_rebuild_the_store,
             view_equals_the_next_epoch,
             publication_is_atomic,
@@ -1153,7 +1154,7 @@ pub fn changed_is_sound_and_tight(fresh: &Fresh) {
 }
 
 /// `changed_since` finds every stream `changed` reports a change for and
-/// covers its answer, is exact for a stream with few touched versions, and
+/// covers its answer, is exact for a stream with few key transitions, and
 /// agrees with the reference on every count and set. Many touched keys are
 /// grouped into at most `CHANGED_POINTS` intervals that still hold them.
 pub fn changed_since_covers_changed(fresh: &Fresh) {
@@ -1180,13 +1181,13 @@ pub fn changed_since_covers_changed(fresh: &Fresh) {
                     );
                     let changed = store.changed(&streams, after, through).map_err(fail)?;
                     for (stream, set) in streams.iter().zip(&changed) {
-                        let Some((versions, since)) = got.get(stream) else {
+                        let Some((transitions, since)) = got.get(stream) else {
                             prop_assert!(set.is_empty(), "{:?} is missing", stream);
                             continue;
                         };
-                        prop_assert!(*versions > 0);
+                        prop_assert!(*transitions > 0);
                         prop_assert!(set.subtract(since).is_empty(), "{:?}", stream);
-                        if *versions <= CHANGED_POINTS as u64 {
+                        if *transitions <= CHANGED_POINTS as u64 {
                             prop_assert_eq!(since, set);
                         }
                     }
@@ -1233,6 +1234,44 @@ pub fn changed_since_covers_changed(fresh: &Fresh) {
         );
         assert_eq!(got.len(), 2);
     }
+}
+
+/// One count per (key, change epoch), independent of the number of
+/// history rows covering the interval or how many times a key was touched.
+pub fn changed_since_counts_key_transitions(fresh: &Fresh) {
+    let Some(fixture) = fresh() else {
+        return;
+    };
+    let store = fixture.store();
+    let stream = StreamId(0);
+    let time = -1;
+    let put = |n| Op::Put {
+        stream,
+        time,
+        value: Value::Number(n),
+    };
+    let deleted = Op::Delete {
+        stream,
+        interval: Interval::point(time),
+    };
+    apply_and_publish(store, &new_streams(0), &[put(90.0)]).unwrap();
+    apply_and_publish(store, &[], &[put(91.0)]).unwrap();
+    apply_and_publish(store, &[], &[deleted]).unwrap();
+    apply_and_publish(store, &[], &[put(90.0)]).unwrap();
+    apply_and_publish(store, &[], &[put(91.0), put(90.0)]).unwrap();
+
+    // Through 5 the original value has been restored. The intervening
+    // replacement, deletion and reinsertion must remain discoverable.
+    for (after, through, count) in [(0, 5, 4), (1, 2, 1), (1, 3, 2), (1, 4, 3), (2, 4, 2)] {
+        let expected =
+            BTreeMap::from([(stream, (count, IntervalSet::from(Interval::point(time))))]);
+        assert_eq!(
+            store.changed_since(after, through).unwrap(),
+            expected,
+            "({after}, {through}]"
+        );
+    }
+    assert!(store.changed_since(4, 5).unwrap().is_empty());
 }
 
 /// A copy that pulls `versions` after its cursor at random intervals ends
