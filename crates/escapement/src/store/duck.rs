@@ -13,10 +13,10 @@ use crate::series::{
 use crate::store::current::Current;
 use crate::store::sql;
 use crate::store::{
-    Gate, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
-    changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten,
-    instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
-    seen_through, stored_plan, template_row, wrong_layout,
+    Gate, Hooks, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint,
+    binding_row, changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row,
+    forgotten, instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
+    record_row, seen_through, stored_plan, template_row, wrong_layout,
 };
 use duckdb::arrow::array::{Array, AsArray, Float64Array, StringArray};
 use duckdb::arrow::datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type};
@@ -84,6 +84,7 @@ CREATE TABLE catalogs (digest VARCHAR NOT NULL, bytes BLOB NOT NULL);
 /// keeps every other process out, even readers.
 pub struct DuckStore {
     path: PathBuf,
+    hooks: Hooks,
     /// The connection that publishes.
     owner: Mutex<Connection>,
     /// The connection that appends to the log, so that appends never wait
@@ -534,6 +535,7 @@ impl DuckStore {
         .map_err(Error::backend)?;
         Ok(Self {
             path: path.to_owned(),
+            hooks: options.hooks.clone(),
             source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             logger: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             owner: Mutex::new(conn),
@@ -763,7 +765,13 @@ impl DuckStore {
                 .map_err(Error::backend)?;
         }
         before_commit()?;
+        self.hooks
+            .at("publish.before_commit")
+            .map_err(Error::backend)?;
         tx.commit().map_err(Error::backend)?;
+        // A crash here must recover the new epoch even before the caches
+        // see it. A returned hook error cannot turn a commit into a retry.
+        let _ = self.hooks.at("publish.committed");
         self.widen_times(changes);
         self.current.published(epoch, publication);
         self.published.store(epoch, Ordering::Release);
