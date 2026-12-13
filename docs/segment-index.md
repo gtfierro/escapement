@@ -9,6 +9,11 @@ the number of readings a query returns.
 The [prototype](../benchmarks/segment_index/segment_index.py) extends
 the [hybrid experiment](hybrid-storage.md). No engine code changed.
 
+The [stream grouping follow-up](stream-groups.md) varies the layout
+beneath this index. Longer spans and contiguous stream ID ranges brought
+the Parquet build sweep close to weekly native performance. Native
+DuckDB benefited from longer sort intervals too.
+
 ## What the index does
 
 One row per file and stream records the first and last event time, row
