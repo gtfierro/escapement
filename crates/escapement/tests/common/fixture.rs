@@ -556,6 +556,63 @@ pub(crate) mod layout10 {
         engine.close(false).unwrap();
     }
 
+    /// Exercise real driver receipts and evaluator epochs. Manual step
+    /// returns with no pass in flight, so its durable G is a safe cut.
+    /// Future automatic upkeep must protect the same boundary with pins.
+    #[test]
+    fn manual_driver_crosses_sealed_and_native_spans() {
+        use escapement::series::{Store, StreamKind};
+        use escapement::store::Hooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("driver");
+        let options = Options {
+            storage: StoragePolicy {
+                partition_interval: 8,
+                seal_after: Some(1),
+                ..Default::default()
+            },
+            hooks: Hooks::new(Arc::new(|| 1), Arc::new(|_| Ok(()))),
+            ..Default::default()
+        };
+        let store = Arc::new(DuckStore::open(&path, &options).unwrap());
+        let engine = Engine::open(store.clone(), reference(), settings(true)).unwrap();
+        let mut model = Oracle::default();
+        let mut checkpoints = Vec::new();
+        for writes in hand_trace(0) {
+            let q = publish(&engine, &mut model, &writes);
+            let previous = checkpoints.last().copied().unwrap_or(0);
+            checkpoints.push(q);
+            check(&engine, &model, previous, q);
+            let evaluated = store.evaluated().unwrap();
+            assert!(evaluated >= q);
+            store.settle(evaluated).unwrap();
+            if checkpoints.len() == 1 {
+                assert!(
+                    store
+                        .seal(StreamKind::Source, Interval::new(-8, 0), false)
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .seal(StreamKind::Source, Interval::new(0, 8), false)
+                        .unwrap()
+                );
+            }
+            store.collect_retired().unwrap();
+            check(&engine, &model, previous, q);
+            check(&engine, &model, 0, engine.status().published);
+        }
+        engine.close(false).unwrap();
+        drop(store);
+        let reopened = DuckStore::open(&path, &options).unwrap();
+        let engine = Engine::open(Arc::new(reopened), reference(), settings(true)).unwrap();
+        for q in checkpoints {
+            check(&engine, &model, 0, q);
+        }
+        engine.close(false).unwrap();
+    }
+
     #[test]
     fn disk_history_matches_hand_and_seeded_traces() {
         // This checks logical behavior only. H1 separately asserts actual
