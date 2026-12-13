@@ -14,9 +14,9 @@ authors.workspace = true
 arrow-array = "=60.1.0"
 arrow-ipc = "=60.1.0"
 arrow-schema = "=60.1.0"
-# `json`: the plan tables' JSON columns. Linked in, so DuckDB never
+# Bundle plan JSON and segment Parquet support so DuckDB never
 # downloads the extension.
-duckdb = { version = "=1.20000.2", features = ["bundled", "json"] }
+duckdb = { version = "=1.20000.2", features = ["bundled", "json", "parquet"] }
 postgres = { version = "0.19", optional = true }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -30,7 +30,7 @@ thiserror = "2"
 libc = "0.2"
 
 [features]
-default = ["postgres"]
+default = []
 # A PostgreSQL store, opened with a postgres:// URL.
 postgres = ["dep:postgres"]
 # Enables the in-process Rust reference executor used by `escapement-repair-bench`
@@ -39,7 +39,7 @@ bench = []
 
 [dev-dependencies]
 proptest = "1"
-escapement = { path = ".", features = ["bench"] }
+escapement = { path = ".", default-features = false, features = ["bench"] }
 # Starts a throwaway PostgreSQL server when ESCAPEMENT_TEST_POSTGRES does not
 # name one.
 postgres = "0.19"
