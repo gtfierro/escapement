@@ -32,11 +32,13 @@ mod current;
 mod duck;
 #[cfg(feature = "postgres")]
 mod pg;
+mod policy;
 mod sql;
 
 pub use duck::DuckStore;
 #[cfg(feature = "postgres")]
 pub use pg::PostgresStore;
+pub use policy::{Hooks, PARTITION_ORIGIN, StoragePolicy};
 
 use crate::geometry::{IntervalSet, Time};
 use crate::plan::{Active, BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow};
@@ -54,6 +56,10 @@ pub const LAYOUT: i32 = 9;
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// DuckDB span routing, sealing and settlement configuration.
+    pub storage: StoragePolicy,
+    /// Per-store clock and phase controls for deterministic tests.
+    pub hooks: Hooks,
     /// PostgreSQL only: the schema that holds the tables, created if
     /// missing. `None` uses the connection's current schema.
     pub schema: Option<String>,
@@ -82,6 +88,8 @@ pub const DAY: i64 = 86_400_000_000_000;
 impl Default for Options {
     fn default() -> Self {
         Self {
+            storage: StoragePolicy::default(),
+            hooks: Hooks::default(),
             schema: None,
             chunk_interval: 7 * DAY,
             compress_after: Some(7 * DAY),
