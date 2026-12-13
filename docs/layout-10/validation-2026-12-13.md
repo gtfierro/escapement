@@ -22,8 +22,9 @@ the same full hybrid settings as the larger run, no live traffic and a
 temporary store. It checked the half-open input window in one scan. The
 first and reopened digest reads took 712 and 707 ms. This trial verifies
 only those input batches. The 32-seed Eichler trial on the earlier executable
-cannot validate the correction. A second job verified the new executable
-by SHA-256 and queued the same trial behind the first in private scratch.
+cannot validate the correction. The rerun on the SHA-256 checked corrected
+executable passed on Eichler at 20:02:01 UTC. It covered the hand case
+and 32 seeds × 100 steps × three sealing policies. See `eichler-oracle.log`.
 
 The exact revision is `59cd65732624277d151780d97d9106e5ff972cbc` and the
 wheel SHA-256 is
@@ -34,6 +35,24 @@ See `rewrite.log`, `prefix.py`, `prefix.log`, `prefix/events.jsonl` and
 with the new interpreter and wheel. Run the [installed rewrite check](../../benchmarks/layout10/README.md)
 before the replays. The regression logs are in `../layout10-logs/validation-*.log`
 relative to the Step 4 worktree.
+
+### Corrected hybrid replay through source publication
+
+The importer reported **1,673,230,934 archive rows** in 27,237 requests
+at 4,659.6 seconds. Of those, 1,361,300,000 rows arrived in 100,000-row
+requests. All bulk source and cursor observations were accounted for by
+4,706.1 seconds. No sampled fault or trace issue was reported.
+
+| Elapsed seconds | Bulk rows observed | Pending requests | Unsettled changes |
+|---:|---:|---:|---:|
+| 4,499.5 | 1,618,398,138 | 12 | 608,535,846 |
+| 4,706.1 | 1,673,230,934 | 0 | 610,653,122 |
+
+The latter sample had S = 8466 and P = 12879. The sampled peaks through
+this point were 622,173,030 unsettled changes and 91.51 GB of workspace.
+See `4500s.json` and `4707s.json`. Publication alone establishes neither
+a drained store nor source equality. The [design review](sealing-review.md)
+uses this gap to evaluate when a span should first become immutable.
 
 ### Corrected hybrid replay through 300 seconds
 
