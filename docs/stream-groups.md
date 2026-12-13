@@ -223,6 +223,10 @@ crash recovery implementation.
 
 ## What to test in the engine
 
+The [native tail comparison](tiered-storage.md) follows up on this
+question with two mutable spans, stepwise sealing, corrections, storage
+reuse and live read-back measurements during compaction.
+
 Trace the actual stream sets and time bounds in the evaluator before
 choosing a default. Measure the fraction of requests confined to one
 ID range, including multi-pass cleaners, and how many files corrections
