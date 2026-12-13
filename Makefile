@@ -14,7 +14,7 @@ test:
 # The store benchmark on the full fixture. Name the servers with
 # BENCH_TIMESCALE and BENCH_POSTGRES (a database without the extension).
 bench-store:
-	cargo run --locked --release -p escapement --bin escapement-store-bench -- --duckdb \
+	cargo run --locked --release -p escapement $(if $(or $(BENCH_POSTGRES),$(BENCH_TIMESCALE)),--features postgres) --bin escapement-store-bench -- --duckdb \
 		$(if $(BENCH_TIMESCALE),--timescale $(BENCH_TIMESCALE)) \
 		$(if $(BENCH_POSTGRES),--postgres $(BENCH_POSTGRES))
 
@@ -26,7 +26,7 @@ bench-repair:
 
 # The Python-facing benchmarks reuse the store's Benicia-scale fixture.
 bench-engine:
-	uv run $(PACKAGE) cargo run --locked --release -p escapement --bin escapement-engine-bench -- --duckdb $(if $(BENCH_POSTGRES),--postgres $(BENCH_POSTGRES))
+	uv run $(PACKAGE) cargo run --locked --release -p escapement $(if $(BENCH_POSTGRES),--features postgres) --bin escapement-engine-bench -- --duckdb $(if $(BENCH_POSTGRES),--postgres $(BENCH_POSTGRES))
 
 # The CI lint job.
 lint:
