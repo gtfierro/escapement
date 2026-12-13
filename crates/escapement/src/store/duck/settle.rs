@@ -25,6 +25,7 @@ struct Work {
     retired: Vec<String>,
     prepared: PreparedSet,
     native: Vec<Native>,
+    ended: Vec<String>,
 }
 
 /// Keys that changed twice or more can yield intermediate history rows
@@ -49,12 +50,27 @@ fn prepare_delta(db: &Connection, start: Epoch, through: Epoch) -> Result<()> {
 
 /// The old settled version ends at the first change even if the final
 /// change was a deletion. Unchanged rows keep their original since.
-fn end_previous(db: &Connection, source: &str) -> Result<()> {
+/// Return the number of old keys consumed, including outright deletes.
+fn end_previous(db: &Connection, source: &str, work: &mut Work) -> Result<usize> {
+    // DuckDB 2.0 can omit a large second INSERT following an empty
+    // INSERT in the same transaction. Build each input exactly once,
+    // then publish all history with one INSERT in the swap transaction.
+    let name = format!("ended_{}", work.ended.len());
     db.execute_batch(&format!(
-        "INSERT INTO past
-        SELECT old.*, d.first_change FROM {source} old JOIN delta d USING(stream,event_time)"
+        "CREATE TEMP TABLE {name} AS
+         SELECT old.*, d.first_change AS until FROM {source} old JOIN delta d USING(stream,event_time)"
     ))
-    .map_err(Error::backend)
+    .map_err(Error::backend)?;
+    let count = db
+        .query_row(&format!("SELECT count(*) FROM {name}"), [], |r| r.get(0))
+        .map_err(Error::backend)?;
+    if count == 0 {
+        db.execute_batch(&format!("DROP TABLE temp.{name}"))
+            .map_err(Error::backend)?;
+    } else {
+        work.ended.push(name);
+    }
+    Ok(count)
 }
 
 /// Select routed spans first. Use Euclidean alignment only for times
@@ -96,7 +112,7 @@ fn prepare_spans(store: &Directory, db: &Connection) -> Result<Work> {
                 table: None,
             }),
             (Some(lo), Some(hi), Some(name)) if catalog::valid_native(&name) => {
-                end_previous(db, &name)?;
+                end_previous(db, &name, &mut work)?;
                 work.native.push(Native {
                     kind,
                     interval: Interval::new(lo, hi),
@@ -125,7 +141,7 @@ fn prepare_sealed(
     let (lo, hi) = (interval.start, interval.end);
     let mut query = db
         .prepare(
-            "SELECT file_id,path,first_stream,last_stream FROM segments
+            "SELECT file_id,path,first_stream,last_stream,n FROM segments
         WHERE kind=? AND lo=? AND hi=? ORDER BY first_stream",
         )
         .map_err(Error::backend)?;
@@ -136,22 +152,24 @@ fn prepare_sealed(
                 r.get::<_, String>(1)?,
                 r.get::<_, u32>(2)?,
                 r.get::<_, u32>(3)?,
+                r.get::<_, usize>(4)?,
             ))
         })
         .map_err(Error::backend)?
         .collect::<duckdb::Result<Vec<_>>>()
         .map_err(Error::backend)?;
     let mut next = 0;
-    let mut route = |first: u32, last: u32, file: Option<(String, String)>| -> Result<()> {
+    let mut route = |first: u32, last: u32, file: Option<(String, String, usize)>| -> Result<()> {
         let filter = format!(
             "kind='{}' AND event_time >= {lo} AND event_time < {hi} AND stream BETWEEN {first} AND {last}",
             kind.as_str()
         );
-        let touched: bool = db
+        let (touched, inserted): (bool, usize) = db
             .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM delta WHERE {filter})"),
+                &format!("SELECT count(*) > 0, count(*) FILTER (WHERE value IS NOT NULL OR text IS NOT NULL)
+                    FROM delta WHERE {filter}"),
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(Error::backend)?;
         if !touched {
@@ -161,17 +179,23 @@ fn prepare_sealed(
             "SELECT stream,event_time,value,text,since FROM delta
              WHERE {filter} AND (value IS NOT NULL OR text IS NOT NULL)"
         );
-        if let Some((id, path)) = file {
+        let mut expected = inserted;
+        if let Some((id, path, prior)) = file {
             let checked = segments::checked_path(&store.root, &id, &path, kind)?;
-            db.execute_batch("CREATE TEMP TABLE old_group AS SELECT * FROM change_log LIMIT 0")
-                .map_err(Error::backend)?;
+            // Materialize in one statement. With DuckDB 2.0 an INSERT
+            // into a freshly created empty temp table can report a full
+            // row group yet hide it from scans until commit. Both joins
+            // below must see the entire old file inside this snapshot.
             db.execute(
-                "INSERT INTO old_group SELECT stream,event_time,value,text,since
+                "CREATE TEMP TABLE old_group AS SELECT stream,event_time,value,text,since
                FROM read_parquet(?,hive_partitioning=false)",
                 [checked],
             )
             .map_err(Error::backend)?;
-            end_previous(db, "old_group")?;
+            let ended = end_previous(db, "old_group", work)?;
+            expected += prior
+                .checked_sub(ended)
+                .ok_or_else(|| Error::Invalid(format!("too many previous keys in segment {id}")))?;
             rows.push_str(" UNION ALL SELECT old_group.* FROM old_group ANTI JOIN delta USING(stream,event_time)");
             work.retired.push(id);
         }
@@ -182,25 +206,29 @@ fn prepare_sealed(
             last_stream: StreamId(last),
             groups: 1,
         };
-        work.prepared.extend(segments::stage_sorted(
-            db,
-            &store.root,
-            spec,
-            &rows,
-            &store.hooks,
-        )?);
+        let prepared = segments::stage_sorted(db, &store.root, spec, &rows, &store.hooks)?;
+        // The footer and the writer's weights both come from the same
+        // SELECT. Check them against the manifest and net change counts
+        // before allowing the swap to retire the only copy of old keys.
+        let actual: i64 = prepared.files().iter().map(|file| file.n).sum();
+        if usize::try_from(actual).ok() != Some(expected) {
+            return Err(Error::Invalid(format!(
+                "sealed rewrite of {spec:?} produced {actual} rows, expected {expected}"
+            )));
+        }
+        work.prepared.extend(prepared);
         db.execute_batch("DROP TABLE IF EXISTS temp.old_group")
             .map_err(Error::backend)?;
         Ok(())
     };
-    for (id, path, first, last) in groups {
+    for (id, path, first, last, n) in groups {
         if first < next || last < first || last > i32::MAX as u32 {
             return Err(Error::Invalid(format!("invalid stream coverage of {id}")));
         }
         if first > next {
             route(next, first - 1, None)?;
         }
-        route(first, last, Some((id, path)))?;
+        route(first, last, Some((id, path, n)))?;
         next = last + 1;
     }
     if next <= i32::MAX as u32 {
@@ -237,6 +265,10 @@ impl Directory {
         self.hooks.at("settle.cut").map_err(Error::backend)?;
         prepare_delta(&tx, start, through)?;
         let work = prepare_spans(self, &tx)?;
+        let mut history = String::from("SELECT * FROM past");
+        for table in &work.ended {
+            history.push_str(&format!(" UNION ALL SELECT * FROM {table}"));
+        }
         tx.finish()?;
         let mut removed = 0;
         let generation = self.generations.swap(
@@ -255,7 +287,9 @@ impl Directory {
                 if changed != 1 {
                     return Err(Error::Conflict("settled prefix changed".into()));
                 }
-                db.execute_batch("INSERT INTO history SELECT * FROM past WHERE until > (SELECT retention FROM store_state)")
+                db.execute_batch(&format!(
+                    "INSERT INTO history SELECT * FROM ({history}) WHERE until > (SELECT retention FROM store_state)"
+                ))
                     .map_err(Error::backend)?;
                 self.hooks.at("swap.history").map_err(Error::backend)?;
                 for span in &work.native {

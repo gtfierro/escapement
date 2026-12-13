@@ -568,3 +568,102 @@ fn replacing_a_staging_path_during_cleanup_preserves_the_replacement() {
     assert_eq!(fs::read(staging).unwrap(), b"replacement");
     assert!(!final_path.exists());
 }
+
+/// The existing file crosses DuckDB's row group size. Both the untouched
+/// keys and the prior versions of replaced keys must survive the rewrite.
+#[test]
+fn large_sealed_rewrite_preserves_unmodified_rows_and_history() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("large-rewrite");
+    let mut options = options();
+    options.storage.partition_interval = 1_000_000;
+    options.storage.stream_groups = 1;
+    let mut store = Directory::open(&path, &options).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO streams VALUES (0,'s','source',1,NULL);
+         UPDATE stream_state SET next_id=1;
+         INSERT INTO change_log SELECT 0,i-500000,i,NULL,1 FROM range(300000) t(i);
+         UPDATE store_state SET published=1;",
+        )
+        .unwrap();
+    store.settle(1).unwrap();
+    assert!(
+        store
+            .seal(StreamKind::Source, Interval::new(-1_000_000, 0), false)
+            .unwrap()
+    );
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO change_log SELECT 0,i-500000,i+1,NULL,2 FROM range(150000) t(i);
+         INSERT INTO change_log VALUES (0,-200001,NULL,NULL,2),(0,-1,NULL,'added',2);
+         UPDATE store_state SET published=2;",
+        )
+        .unwrap();
+    store.settle(2).unwrap();
+    drop(store);
+    let store = Directory::open(&path, &options).unwrap();
+    assert_eq!(
+        super::count(&store.db, "SELECT sum(n) FROM segments").unwrap(),
+        300000
+    );
+    assert_eq!(
+        super::count(&store.db, "SELECT count(*) FROM history WHERE until=2").unwrap(),
+        150001
+    );
+    for epoch in [1, 2] {
+        let plan = read::as_of(
+            &store.db,
+            &store.root,
+            epoch,
+            Interval::ALL,
+            None,
+            &store.hooks,
+        )
+        .unwrap();
+        let actual = rows(&store.db, &plan);
+        assert_eq!(actual.len(), 300000);
+        for (i, row) in actual.into_iter().enumerate() {
+            if epoch == 2 && i == 299999 {
+                assert_eq!(row, (-1, None, Some("added".to_owned()), 2));
+            } else {
+                let changed = u64::from(epoch == 2 && i < 150000);
+                assert_eq!(
+                    row,
+                    (
+                        i as i64 - 500000,
+                        Some((i as u64 + changed) as f64),
+                        None,
+                        1 + changed
+                    )
+                );
+            }
+        }
+    }
+}
+
+/// A discrepancy with the committed manifest must leave the original
+/// segment and the unsettled correction available for diagnosis and retry.
+#[test]
+fn sealed_rewrite_rejects_inconsistent_input_count() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut store = initial(&parent.path().join("count"));
+    append(&store.db, 2);
+    store.db.execute_batch("UPDATE segments SET n=n+1").unwrap();
+    let err = store.settle(2).unwrap_err();
+    assert!(err.to_string().contains("sealed rewrite"), "{err}");
+    assert_eq!(
+        super::count(&store.db, "SELECT settled FROM upkeep_state").unwrap(),
+        1
+    );
+    assert_eq!(
+        super::count(&store.db, "SELECT count(*) FROM change_log").unwrap(),
+        2
+    );
+    store.db.execute_batch("UPDATE segments SET n=n-1").unwrap();
+    check(&store, 1);
+    store.settle(2).unwrap();
+    check(&store, 2);
+}

@@ -36,11 +36,17 @@ heavy builds on that host before timing. Avoid an outer flock.
 
 ```sh
 uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --preflight --wheel "$WHEEL"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/check_rewrite.py --wheel "$WHEEL"
 uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --wheel "$WHEEL" --output "$SCRATCH/small-hybrid"
 uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --wheel "$WHEEL" --output "$SCRATCH/small-native" --policy native
 ```
 
-Repeat with `--bulk-only` to finish the initial import and flush before
+The rewrite check verifies three 100,000-key writes and a 250,000-key
+delete against all four retained snapshots before and after reopening.
+It covers both policies and crosses the DuckDB row group boundary that
+exposed the [first scale failure](../../docs/layout-10/validation-2026-12-13.md).
+
+Repeat the small replays with `--bulk-only` to finish the initial import and flush before
 starting the same live writes. Use `--width-days 28 --groups 4` for the
 narrower comparison, and `--seal-days 0` for immediate sealing. Keep
 `--seed` constant across policies. The default is 1213.

@@ -2,14 +2,39 @@
 
 [Acceptance gates](acceptance.md) · [Replay procedure](../../benchmarks/layout10/README.md)
 
-## First five minutes of the hybrid replay
+## Failed first candidate · d33e79b
 
-**H4 stays open.** The first 1,000 live writes completed during an actual
+**H4 FAIL. Discard all performance numbers for this candidate.** The
+operator stopped the disposable run at 1,347 s when immutable file counts
+diverged from publication. The recovered read-only catalog reported
+737,202,318 net new keys in the epoch notes. It held 11,637,887 rows in
+201 sealed files, 20,000 live probe rows in one native table, 983,040 rows
+in the suffix and zero history rows. No corrections, deletions or
+retirements had started. See `stopped-catalog.log`. The original archive
+and its WAL remained read-only.
+
+Three disjoint writes of 100,000 keys into one sealed group returned
+only the last 100,000. The 300,000-row Rust correction test returned
+150,001 rows. A separate native test lost earlier versions after a
+250,000-key delete. Smaller traces missed both failures.
+
+In the bundled DuckDB 2.0.0 path, creating an empty temporary table and
+then inserting a large file could report all rows inserted but return
+zero rows to the next scan. An independent SQL probe reproduced this with
+200,000 rows. An empty history insert followed by a large insert could
+also leave the latter invisible to the swap. Settlement now materializes
+each input in one statement and combines all history parts in one insert.
+It checks the replacement file count in rows against the old manifest
+plus new values less the number of previous keys ended. On mismatch the
+old generation and change log remain intact.
+
+## First five minutes of the failed replay
+
+The first 1,000 live writes completed during an actual
 archive import with automatic sealing enabled. The settlement backlog
 grew to 33.1 million rows and then dropped below the million-row trigger
 while admission continued. The p99 for observing source publication was
-1.49 s. Investigate the cost of sharing the publication queue with large
-requests before tuning the partition interval.
+1.49 s. These observations describe the failing trace only.
 
 The full run started at 18:27:17 UTC. The primary checkpoint includes
 complete events up to 300 s from the trace origin. At that point 2,474
@@ -82,7 +107,7 @@ requests and zero retired files.
 | H1 | OPEN | See [integration](integration.md) for the manual crossing. Automatic crossing with a paused reader remains open |
 | H2 | OPEN | Eichler started the release Rust disk oracle with 32 seeds × 100 checkpoints × three policies at 18:30:41 UTC. The extended profile is separate |
 | H3 | OPEN | Installed wheel passed the external smoke. All four small controls reopened. Consumer migration, crash matrix and independent review remain open |
-| H4 | OPEN | Hybrid run in progress at cutoff. Full source and derived equality, native control, live trials and reclamation require separate evidence |
+| H4 | FAIL | Hybrid run subsequently stopped for row loss. Full source and derived equality, native control, live trials and reclamation require separate evidence |
 | H5 | OPEN | Hold deployment. No production state changed |
 
 Each small control imported 5,129 synthetic source rows, verified 37 live
