@@ -1,0 +1,695 @@
+//! Immutable groups of settled readings. Preparing a replacement writes,
+//! checks and syncs unique files without holding the publication gate.
+//! Installing it changes only the caller's transaction. A failed or
+//! ambiguous commit may leave unreferenced bytes for recovery to collect.
+//! Never unlink a file here, even when dropping a prepared replacement.
+
+use super::index::{Run, inspect};
+use crate::geometry::{Interval, UNBOUNDED_START};
+use crate::series::{Error, Result, StreamId, StreamKind};
+use crate::store::Hooks;
+use duckdb::{Connection, params, params_from_iter};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::Path;
+
+/// Empty sealed spans live in the span catalog. These tables contain
+/// only occupied files and their runs, published together under one V.
+pub(super) const TABLES: &str = "
+CREATE TABLE segments (
+    file_id VARCHAR PRIMARY KEY, path VARCHAR NOT NULL UNIQUE, kind VARCHAR NOT NULL,
+    lo BIGINT NOT NULL, hi BIGINT NOT NULL,
+    first_stream INTEGER NOT NULL, last_stream INTEGER NOT NULL,
+    generation BIGINT NOT NULL, format VARCHAR NOT NULL, n BIGINT NOT NULL,
+    row_groups BIGINT NOT NULL, bytes BIGINT NOT NULL, digest VARCHAR NOT NULL
+);
+CREATE TABLE stream_ranges (
+    file_id VARCHAR NOT NULL, stream INTEGER NOT NULL,
+    first_time BIGINT NOT NULL, last_time BIGINT NOT NULL, n BIGINT NOT NULL,
+    first_group BIGINT NOT NULL, last_group BIGINT NOT NULL
+);
+";
+
+/// A replacement covers one kind, a half-open time span and an inclusive
+/// range of stream IDs. The number of output files can be below the target.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SegmentSpec {
+    pub kind: StreamKind,
+    pub interval: Interval,
+    pub first_stream: StreamId,
+    pub last_stream: StreamId,
+    pub groups: usize,
+}
+
+impl SegmentSpec {
+    /// DuckDB stores stream IDs as signed INTEGER even though Rust uses u32.
+    fn validate(self) -> Result<()> {
+        if self.interval.is_empty()
+            || self.groups == 0
+            || self.first_stream > self.last_stream
+            || self.last_stream.0 > i32::MAX as u32
+        {
+            return Err(Error::Invalid(format!("invalid segment coverage {self:?}")));
+        }
+        Ok(())
+    }
+
+    /// Two physical owners for any possible key would make a late insertion
+    /// ambiguous, even if their existing keys happen to be disjoint.
+    fn overlaps(self, other: Self) -> bool {
+        self.kind == other.kind
+            && self.interval.meets(&other.interval)
+            && self.first_stream <= other.last_stream
+            && other.first_stream <= self.last_stream
+    }
+}
+
+/// A synced immutable file and the catalog rows prepared from its footer.
+#[derive(Debug)]
+pub(super) struct PreparedFile {
+    pub id: String,
+    pub path: String,
+    pub spec: SegmentSpec,
+    pub n: i64,
+    pub bytes: i64,
+    pub digest: String,
+    row_groups: i64,
+    runs: Vec<Run>,
+}
+
+/// All outputs of one atomic swap. Empty is a valid replacement when a
+/// range was completely deleted. There is no automatic cleanup on drop.
+#[derive(Debug, Default)]
+pub(super) struct PreparedSet(Vec<PreparedFile>);
+
+impl PreparedSet {
+    /// Combine separately prepared groups or spans for one publication.
+    pub fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    /// Inspect the files whose references will become visible together.
+    pub fn files(&self) -> &[PreparedFile] {
+        &self.0
+    }
+}
+
+/// Return the storage directory for each independent retirement domain.
+fn directory(kind: StreamKind) -> &'static str {
+    match kind {
+        StreamKind::Source => "segments/sources",
+        StreamKind::Derived => "segments/derived",
+    }
+}
+
+/// Refuse links in store-owned directories and files. The caller owns the
+/// root exclusively and checks that it is the same store for the whole run.
+fn checked_entry(path: &Path, directory: bool) -> Result<()> {
+    let metadata = path.symlink_metadata().map_err(Error::backend)?;
+    let valid = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !valid {
+        return Err(Error::Invalid(format!(
+            "invalid segment entry {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// DuckDB treats patterns in a bound path as globs. Such a scan could
+/// include files the manifest never selected.
+fn path_text(path: &Path) -> Result<&str> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| Error::Invalid(format!("non-UTF8 path {}", path.display())))?;
+    if text.contains(['*', '?', '[', ']', '{', '}']) {
+        return Err(Error::Invalid(format!("wildcard in segment path {text}")));
+    }
+    Ok(text)
+}
+
+/// Confirm the manifest path exactly matches a generated name. Verify
+/// parents before looking at the final component to avoid following links.
+pub(super) fn checked_path(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<String> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || path != format!("{}/{id}.parquet", directory(kind))
+    {
+        return Err(Error::Invalid(format!(
+            "invalid segment path for {id}: {path}"
+        )));
+    }
+    checked_entry(&root.join("segments"), true)?;
+    checked_entry(&root.join(directory(kind)), true)?;
+    let full = root.join(path);
+    checked_entry(&full, false)?;
+    Ok(path_text(&full)?.to_owned())
+}
+
+/// Compute a digest in bounded memory, shared with recovery and backup.
+pub(super) fn digest(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(Error::backend)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(Error::backend)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Establish a measured weight per occupied stream before cutting groups.
+/// `rows` is an internal SELECT with no parameters, fixed by a pinned
+/// snapshot or an immutable staging relation for both this count and COPY.
+fn weights(db: &Connection, spec: SegmentSpec, rows: &str) -> Result<Vec<(StreamId, i64)>> {
+    let sql = format!(
+        "SELECT stream, count(*), bool_and(
+            event_time IS NOT NULL AND event_time > {UNBOUNDED_START}
+            AND event_time >= {} AND event_time < {}
+            AND since IS NOT NULL AND since > 0
+            AND (value IS NULL) <> (text IS NULL)
+            AND (value IS NULL OR isfinite(value)))
+         FROM ({rows}) GROUP BY stream ORDER BY stream",
+        spec.interval.start, spec.interval.end
+    );
+    let mut statement = db.prepare(&sql).map_err(Error::backend)?;
+    let counts = statement
+        .query_map([], |row| {
+            Ok((
+                StreamId(row.get::<_, u32>(0)?),
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })
+        .map_err(Error::backend)?;
+    let mut weights = Vec::new();
+    for count in counts {
+        let (stream, n, valid) = count.map_err(Error::backend)?;
+        if !valid || stream < spec.first_stream || stream > spec.last_stream {
+            return Err(Error::Invalid(format!(
+                "invalid readings for stream {stream} in {spec:?}"
+            )));
+        }
+        weights.push((stream, n));
+    }
+    Ok(weights)
+}
+
+/// Assign each ordered stream to the bucket containing its midpoint in
+/// cumulative row counts. A large stream can jump entire buckets. Keep
+/// the intervening stream IDs routable by extending the preceding group.
+fn split(spec: SegmentSpec, counts: &[(StreamId, i64)]) -> Vec<(SegmentSpec, i64)> {
+    let total: i128 = counts.iter().map(|(_, n)| i128::from(*n)).sum();
+    let target = spec.groups.min(counts.len()) as i128;
+    let mut parts: Vec<(SegmentSpec, i64)> = Vec::new();
+    let mut consumed = 0_i128;
+    let mut previous = None;
+    for &(stream, n) in counts {
+        let bucket = (2 * consumed + i128::from(n)) * target / (2 * total);
+        if previous != Some(bucket) {
+            let first_stream = if let Some((last, _)) = parts.last_mut() {
+                last.last_stream = StreamId(stream.0 - 1);
+                stream
+            } else {
+                spec.first_stream
+            };
+            parts.push((
+                SegmentSpec {
+                    first_stream,
+                    groups: 1,
+                    ..spec
+                },
+                0,
+            ));
+            previous = Some(bucket);
+        }
+        parts.last_mut().unwrap().1 += n;
+        consumed += i128::from(n);
+    }
+    parts
+}
+
+/// Prepare one or more immutable files from an internal five-column SELECT.
+/// The caller holds the input snapshot through this call. No manifest rows
+/// are changed. An empty relation has no physical representation.
+pub(super) fn stage_sorted(
+    db: &Connection,
+    root: &Path,
+    spec: SegmentSpec,
+    rows: &str,
+    hooks: &Hooks,
+) -> Result<PreparedSet> {
+    spec.validate()?;
+    let counts = weights(db, spec, rows)?;
+    let mut set = PreparedSet::default();
+    for (part, n) in split(spec, &counts) {
+        set.0.push(stage_file(db, root, part, rows, n, hooks)?);
+    }
+    Ok(set)
+}
+
+/// Write privately, verify the actual physical row order, then give the
+/// bytes a permanent unique name. A crash before catalog commit can only
+/// leave an unreferenced artifact. Never replace a previous generation.
+fn stage_file(
+    db: &Connection,
+    root: &Path,
+    spec: SegmentSpec,
+    rows: &str,
+    n: i64,
+    hooks: &Hooks,
+) -> Result<PreparedFile> {
+    let staging = root.join("staging");
+    let dest = root.join(directory(spec.kind));
+    checked_entry(&staging, true)?;
+    checked_entry(&root.join("segments"), true)?;
+    checked_entry(&dest, true)?;
+    let id: String = db
+        .query_row("SELECT replace(uuid()::VARCHAR, '-', '')", [], |r| r.get(0))
+        .map_err(Error::backend)?;
+    let path = format!("{}/{id}.parquet", directory(spec.kind));
+    hooks.at("stage.before").map_err(Error::backend)?;
+    let temp = tempfile::Builder::new()
+        .prefix("segment-")
+        .suffix(".parquet")
+        .tempfile_in(&staging)
+        .map_err(Error::backend)?
+        .into_temp_path();
+    let name = path_text(&temp)?;
+    db.execute(
+        &format!(
+            "COPY (SELECT stream::INTEGER AS stream, event_time::BIGINT AS event_time,
+                      value::DOUBLE AS value, text::VARCHAR AS text, since::BIGINT AS since
+               FROM ({rows}) WHERE stream BETWEEN {} AND {}
+               ORDER BY stream, event_time)
+         TO ? (FORMAT PARQUET, COMPRESSION ZSTD, USE_TMP_FILE false)",
+            spec.first_stream, spec.last_stream
+        ),
+        [name],
+    )
+    .map_err(Error::backend)?;
+    hooks.at("stage.written").map_err(Error::backend)?;
+    let file = File::open(&temp).map_err(Error::backend)?;
+    file.sync_all().map_err(Error::backend)?;
+    hooks.at("stage.synced").map_err(Error::backend)?;
+    let bytes =
+        i64::try_from(file.metadata().map_err(Error::backend)?.len()).map_err(Error::backend)?;
+    drop(file);
+    let (runs, row_groups) = inspect(db, name, spec, n)?;
+    let digest = digest(&temp)?;
+    temp.persist_noclobber(root.join(&path))
+        .map_err(|e| Error::backend(e.error))?;
+    hooks.at("stage.renamed").map_err(Error::backend)?;
+    for dir in [&dest, &staging] {
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(Error::backend)?;
+    }
+    hooks.at("stage.dir_synced").map_err(Error::backend)?;
+    Ok(PreparedFile {
+        id,
+        path,
+        spec,
+        n,
+        bytes,
+        digest,
+        row_groups,
+        runs,
+    })
+}
+
+/// Switch the manifest and sparse index inside the caller's transaction.
+/// The caller validates S and V, records retirements and commits or rolls
+/// back. In particular it must roll back on any error from this function.
+pub(super) fn install(
+    db: &Connection,
+    expected: &[String],
+    prepared: &PreparedSet,
+    generation: u64,
+) -> Result<()> {
+    let generation = i64::try_from(generation).map_err(Error::backend)?;
+    let ids: HashSet<_> = expected.iter().collect();
+    if ids.len() != expected.len() {
+        return Err(Error::Conflict("duplicate segment to retire".into()));
+    }
+    for (i, file) in prepared.files().iter().enumerate() {
+        if ids.contains(&file.id)
+            || prepared.files()[..i]
+                .iter()
+                .any(|other| file.spec.overlaps(other.spec))
+        {
+            return Err(Error::Conflict(format!(
+                "reused or overlapping segment {}",
+                file.id
+            )));
+        }
+    }
+    if !expected.is_empty() {
+        let marks = vec!["?"; expected.len()].join(",");
+        let count: usize = db
+            .query_row(
+                &format!("SELECT count(*) FROM segments WHERE file_id IN ({marks})"),
+                params_from_iter(expected),
+                |row| row.get(0),
+            )
+            .map_err(Error::backend)?;
+        if count != expected.len() {
+            return Err(Error::Conflict("stale segment replacement".into()));
+        }
+        for table in ["stream_ranges", "segments"] {
+            db.execute(
+                &format!("DELETE FROM {table} WHERE file_id IN ({marks})"),
+                params_from_iter(expected),
+            )
+            .map_err(Error::backend)?;
+        }
+    }
+    for file in prepared.files() {
+        let spec = file.spec;
+        let conflict: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM segments WHERE kind=? AND lo<? AND hi>?
+                            AND first_stream<=? AND last_stream>=?)",
+                params![
+                    spec.kind.as_str(),
+                    spec.interval.end,
+                    spec.interval.start,
+                    spec.last_stream.0,
+                    spec.first_stream.0
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Error::backend)?;
+        if conflict {
+            return Err(Error::Conflict(format!(
+                "occupied segment coverage {spec:?}"
+            )));
+        }
+        db.execute(
+            "INSERT INTO segments VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'parquet', ?, ?, ?, ?)",
+            params![
+                file.id,
+                file.path,
+                spec.kind.as_str(),
+                spec.interval.start,
+                spec.interval.end,
+                spec.first_stream.0,
+                spec.last_stream.0,
+                generation,
+                file.n,
+                file.row_groups,
+                file.bytes,
+                file.digest
+            ],
+        )
+        .map_err(Error::backend)?;
+    }
+    if !prepared.files().is_empty() {
+        let mut index = db.appender("stream_ranges").map_err(Error::backend)?;
+        for file in prepared.files() {
+            for run in &file.runs {
+                index
+                    .append_row(params![
+                        file.id,
+                        run.stream,
+                        run.first_time,
+                        run.last_time,
+                        run.n,
+                        run.first_group,
+                        run.last_group
+                    ])
+                    .map_err(Error::backend)?;
+            }
+        }
+        index.flush().map_err(Error::backend)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::index::plan_scan;
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// The quote in the directory catches accidental string interpolation.
+    fn fixture() -> (Connection, TempDir, SegmentSpec) {
+        let root = tempfile::Builder::new()
+            .prefix("store's data ")
+            .tempdir()
+            .unwrap();
+        for path in ["staging", "segments/sources", "segments/derived"] {
+            fs::create_dir_all(root.path().join(path)).unwrap();
+        }
+        let db = Connection::open(root.path().join("catalog.duckdb")).unwrap();
+        db.execute_batch(TABLES).unwrap();
+        let spec = SegmentSpec {
+            kind: StreamKind::Source,
+            interval: Interval::new(-1_000_000, 1_000_000),
+            first_stream: StreamId(0),
+            last_stream: StreamId(i32::MAX as u32),
+            groups: 2,
+        };
+        (db, root, spec)
+    }
+
+    const ROWS: &str = "SELECT * FROM (VALUES
+        (100, 0::BIGINT, NULL::DOUBLE, 'hot'::VARCHAR, 2::BIGINT),
+        (2, -1, 1.0, NULL, 1),
+        (2, -3, 3.0, NULL, 1)
+    ) AS readings(stream,event_time,value,text,since)";
+
+    /// Return the entire scan to check exact predicates and physical stamps.
+    fn scan(
+        db: &Connection,
+        root: &Path,
+        interval: Interval,
+        streams: Option<&[StreamId]>,
+    ) -> Vec<(u32, i64, i64)> {
+        let plan = plan_scan(db, root, None, interval, streams).unwrap();
+        let sql = format!(
+            "SELECT stream,event_time,since FROM {} ORDER BY stream,event_time",
+            plan.relation
+        );
+        db.prepare(&sql)
+            .unwrap()
+            .query_map(params_from_iter(&plan.paths), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .collect::<duckdb::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn stream_membership_prunes_files_and_filters_rows() {
+        let (mut db, root, spec) = fixture();
+        let hooks = Hooks::default();
+        let root = root.path();
+        let prepared = stage_sorted(&db, root, spec, ROWS, &hooks).unwrap();
+        let files = prepared.files();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].spec.last_stream, StreamId(99));
+        assert_eq!(files[1].spec.first_stream, StreamId(100));
+        assert!(scan(&db, root, Interval::ALL, None).is_empty());
+        let tx = db.transaction().unwrap();
+        install(&tx, &[], &prepared, 1).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            scan(&db, root, Interval::ALL, None),
+            [(2, -3, 1), (2, -1, 1), (100, 0, 2)]
+        );
+        let ids = [StreamId(2), StreamId(2), StreamId(51)];
+        let plan = plan_scan(&db, root, Some(spec.kind), Interval::ALL, Some(&ids)).unwrap();
+        assert_eq!(plan.paths.len(), 1);
+        assert_eq!(plan.candidate_groups, 1);
+        assert_eq!(plan.bytes, files[0].bytes as u64);
+        assert_eq!(
+            scan(&db, root, Interval::new(-1, 0), Some(&ids)),
+            [(2, -1, 1)]
+        );
+        assert!(scan(&db, root, Interval::ALL, Some(&[])).is_empty());
+        assert!(scan(&db, root, Interval::EMPTY, None).is_empty());
+        for id in [0, 51, 101] {
+            let absent = plan_scan(&db, root, None, Interval::ALL, Some(&[StreamId(id)])).unwrap();
+            assert!(absent.paths.is_empty());
+        }
+        let old = plan_scan(&db, root, None, Interval::new(-5, -3), None).unwrap();
+        assert!(old.paths.len() == 2);
+        assert!(
+            plan_scan(&db, root, None, Interval::new(-5, -3), Some(&ids))
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+        assert!(
+            plan_scan(&db, root, Some(StreamKind::Derived), Interval::ALL, None)
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn many_to_one_replacement_validates_expected_files_and_rolls_back() {
+        let (mut db, root, spec) = fixture();
+        let hooks = Hooks::default();
+        let root = root.path();
+        let staged = stage_sorted(&db, root, spec, ROWS, &hooks).unwrap();
+        let ids = staged
+            .files()
+            .iter()
+            .map(|f| f.id.clone())
+            .collect::<Vec<_>>();
+        let tx = db.transaction().unwrap();
+        install(&tx, &[], &staged, 1).unwrap();
+        tx.commit().unwrap();
+        let mut changed = PreparedSet::default();
+        let merged = SegmentSpec { groups: 1, ..spec };
+        changed.extend(stage_sorted(&db, root, merged, ROWS, &hooks).unwrap());
+        assert_eq!(changed.files().len(), 1);
+        let tx = db.transaction().unwrap();
+        assert!(matches!(
+            install(&tx, &ids[..1], &changed, 2),
+            Err(Error::Conflict(_))
+        ));
+        tx.rollback().unwrap();
+        let tx = db.transaction().unwrap();
+        install(&tx, &ids, &changed, 2).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(
+            plan_scan(&db, root, None, Interval::ALL, None)
+                .unwrap()
+                .paths
+                .len(),
+            2
+        );
+        let tx = db.transaction().unwrap();
+        install(&tx, &ids, &changed, 2).unwrap();
+        tx.commit().unwrap();
+        assert!(staged.files().iter().all(|f| root.join(&f.path).exists()));
+        let tx = db.transaction().unwrap();
+        assert!(matches!(
+            install(&tx, &ids, &changed, 3),
+            Err(Error::Conflict(_))
+        ));
+        tx.rollback().unwrap();
+        let grouped = plan_scan(
+            &db,
+            root,
+            None,
+            Interval::ALL,
+            Some(&[StreamId(2), StreamId(100)]),
+        )
+        .unwrap();
+        assert_eq!(grouped.candidate_groups, 1);
+        assert_eq!(grouped.paths.len(), 1);
+        let empty = stage_sorted(&db, root, spec, &format!("{ROWS} WHERE false"), &hooks).unwrap();
+        let tx = db.transaction().unwrap();
+        install(&tx, std::slice::from_ref(&changed.files()[0].id), &empty, 3).unwrap();
+        tx.commit().unwrap();
+        assert!(scan(&db, root, Interval::ALL, None).is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM stream_ranges", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn inspect_uses_actual_footer_and_rejects_invalid_rows() {
+        let (db, root, spec) = fixture();
+        let file = root.path().join("tiny-groups.parquet");
+        let path = file.to_str().unwrap();
+        db.execute(
+            "COPY (SELECT (i >= 4097)::INTEGER AS stream, i::BIGINT AS event_time
+                   FROM range(5000) t(i) ORDER BY i)
+             TO ? (FORMAT PARQUET, ROW_GROUP_SIZE 2048)",
+            [path],
+        )
+        .unwrap();
+        let (runs, groups) = inspect(&db, path, spec, 5000).unwrap();
+        assert_eq!(groups, 3);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            (runs[0].first_group, runs[0].last_group, runs[0].n),
+            (0, 2, 4097)
+        );
+        assert_eq!(
+            (runs[1].first_group, runs[1].last_group, runs[1].n),
+            (2, 2, 903)
+        );
+        assert!(inspect(&db, path, spec, 5001).is_err());
+        fs::write(&file, b"damaged").unwrap();
+        assert!(inspect(&db, path, spec, 5000).is_err());
+        let hooks = Hooks::default();
+        for rows in [
+            format!("{ROWS} UNION ALL {ROWS}"),
+            ROWS.replace("100, 0", "100, 1000000"),
+            ROWS.replace("'hot'", "NULL"),
+            ROWS.replace("1.0,", "'Infinity'::DOUBLE,"),
+        ] {
+            assert!(
+                stage_sorted(&db, root.path(), spec, &rows, &hooks).is_err(),
+                "{rows}"
+            );
+        }
+        let invalid = SegmentSpec {
+            first_stream: StreamId(5),
+            ..spec
+        };
+        assert!(stage_sorted(&db, root.path(), invalid, ROWS, &hooks).is_err());
+    }
+
+    #[test]
+    fn split_never_divides_a_hot_stream_or_leaves_id_gaps() {
+        let (_, _, mut spec) = fixture();
+        spec.groups = 8;
+        let groups = split(
+            spec,
+            &[
+                (StreamId(3), 1),
+                (StreamId(42), 1000000),
+                (StreamId(65000), 1),
+            ],
+        );
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[1].1, 1000000);
+        assert_eq!(groups[1].0.first_stream, StreamId(42));
+        assert_eq!(groups[1].0.last_stream, StreamId(64999));
+        assert!(split(spec, &[]).is_empty());
+        assert_eq!(split(spec, &[(StreamId(9000), 1)]).len(), 1);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn injected_stage_faults_never_publish_references() {
+        use std::sync::Arc;
+        let (db, root, spec) = fixture();
+        for fail in [
+            "stage.before",
+            "stage.written",
+            "stage.synced",
+            "stage.renamed",
+            "stage.dir_synced",
+        ] {
+            let hooks = Hooks::new(
+                Arc::new(|| 0),
+                Arc::new(move |phase| {
+                    if phase == fail {
+                        return Err(std::io::Error::other(fail));
+                    }
+                    Ok(())
+                }),
+            );
+            let error = stage_sorted(&db, root.path(), spec, ROWS, &hooks).unwrap_err();
+            assert!(error.to_string().contains(fail), "{error}");
+            assert!(scan(&db, root.path(), Interval::ALL, None).is_empty());
+        }
+    }
+}
