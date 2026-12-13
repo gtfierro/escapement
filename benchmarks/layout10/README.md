@@ -117,3 +117,35 @@ retention floor for pruning trials. A successful call can leave it unchanged.
   inbox, real cleaner inputs under live change, indexed scan counters,
   pin-blocked GC and offline repack require separate evidence. Never
   infer exact archival equivalence from a successful smoke run.
+
+## Investigating a settlement backlog
+
+During an append-only portion of the full hybrid import, collect immutable
+source file footers in a separate trace outside the sampled store. Use
+the installed candidate interpreter. The sampler holds a descriptor only
+while reading a footer. It leaves the catalog and the replay lock alone.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/amplification.py "$SCRATCH/full-hybrid" "$SCRATCH/footers.jsonl" --capture-seconds 600
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/amplification.py "$SCRATCH/full-hybrid" "$SCRATCH/footers.jsonl" --generations 135 213
+```
+
+Choose a baseline and end generation from the actual trace. The example
+uses [the December 13 replay](../../docs/layout-10/backlog-2026-12-13.md).
+The capture may include older retired files. A directory listing alone
+cannot identify active versions. Use only a sequence of growing groups
+with stable minimum stream IDs and version starts, one replacement per
+group in each cut, and every generation sampled. Missing captures,
+regrouping, corrections, partial inputs or another writer can invalidate
+the inference. The analyzer checks each cut against the source observer.
+It measures replacement file lengths and rows. WAL, native writes,
+temporary data and physical device I/O are separate costs.
+
+Run the synthetic comparison in private scratch on an isolated worker.
+On Neutra serialize the timed executable with the shared benchmark lock.
+The example creates temporary stores and verifies all results on reopen.
+
+```sh
+cargo build --locked --offline --release -p escapement --no-default-features --features bench --example settlement
+flock -n /home/gabe/data/escapement-bench.lock "${CARGO_TARGET_DIR:-target}/release/examples/settlement"
+```

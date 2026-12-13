@@ -11,6 +11,7 @@ import unittest
 import duckdb
 import pyarrow as pa
 
+from amplification import measure
 from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import Digests, archive_reader, archive_windows, rows, source_names, synthetic
 from progress import report, trace
@@ -101,6 +102,33 @@ class Inputs(unittest.TestCase):
 
 class Measurement(unittest.TestCase):
     """Reject incomplete or inconsistent evidence rather than reporting timing success."""
+
+    def test_amplification(self):
+        """Cross-check two group histories and reject incomplete or ambiguous cuts."""
+        events = [dict(event="environment", settings=dict(partition_interval=86400))]
+        for i in range(3):
+            events.append(dict(event="sample", status=dict(generation=i, settled=i + 1),
+                               t_ns=i * 1_000_000_000))
+            if i:
+                events.extend([dict(event="offered", request=str(i), rows=3),
+                               dict(event="observed", request=str(i), source_ms=10, epoch=i + 1)])
+        files = [
+            dict(id=[stream, stream], epoch=[1, q], time=[0, 100], rows=stream * q, size=10 * q)
+            for stream in (1, 2) for q in (1, 2, 3)
+        ]
+        result = measure(events, reversed(files), 0, 2)
+        self.assertEqual(result["groups"], 2)
+        self.assertEqual(result["added"], 6)
+        self.assertEqual(result["file_rows"], 15)
+        self.assertEqual(result["file_bytes"], 100)
+        self.assertEqual(result["net_file_bytes"], 40)
+        self.assertEqual(result["seconds"], 2)
+        for bad in (files[:-1], files[1:], files + [files[-1]],
+                    files[:-1] + [dict(files[-1], rows=20)]):
+            with self.assertRaises(ValueError):
+                measure(events, bad, 0, 2)
+        with self.assertRaises(ValueError):
+            measure(events[:2] + events[3:], files, 0, 2)
 
     def test_progress(self):
         """Use deadlines to group reordered replies and exclude an incomplete final line."""

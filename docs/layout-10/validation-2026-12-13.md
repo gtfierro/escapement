@@ -70,12 +70,10 @@ The samples peaked at 24 pending requests, 202 sealed files, 513 retired
 files, 11.94 GB process-tree RSS, 5.67 GB disk and 1.20 GB spill.
 Peaks occurred at different times. See `300s.json` and `300s.csv`.
 
-**H4 OPEN for the corrected wheel.** Verify the full digest, eventual
-drain and restart. Compare the native control on the same inputs before
-changing grouping. If the hybrid backlog persists, measure how often
-bulk writes reopen historical groups and how many bytes each rewrite
-copies. A useful next experiment would delay sealing until a backfilled
-span stops receiving new batches.
+**H4 OPEN for the corrected wheel.** The [backlog investigation](backlog-2026-12-13.md)
+matched 78 successive settlement steps with the input and measured the
+effect of first-seal timing on an isolated fixture. Full source equality,
+eventual drain, restart and the full native control remain open.
 
 ### Mixed live traffic on the corrected wheel
 
