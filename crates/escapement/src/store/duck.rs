@@ -1,5 +1,8 @@
 //! The storage interface on a DuckDB file.
 
+mod index;
+mod segments;
+
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, InstanceId, Plan};
 use crate::series::batch::{EdgeRow, Extent, Reading, Version};
