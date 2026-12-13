@@ -23,10 +23,38 @@ and can be set independently. At sealing, each kind gets up to eight
 contiguous stream ID groups by default. The groups balance observed row
 counts and keep each stream together within a span.
 
-In this development build, Rust callers explicitly run `DuckStore::settle`,
-`seal` and `collect_retired`. Automatic upkeep and the Python maintenance
-controls are pending. Ordinary engine writes accumulate in the change log
-until maintenance runs.
+## Automatic maintenance
+
+The DuckDB engine runs a maintenance worker on a separate connection.
+It settles eligible changes when the log reaches `change_log_rows`
+(default 1,000,000) or after a one-second batching interval. A large
+epoch can exceed this soft limit and still commits as a unit. An idle
+store periodically checks for aging spans and pending file deletions.
+
+The driver publishes source readings immediately. The evaluator advances
+the source cursor `evaluated` when a pass commits. Maintenance can also
+incorporate subsequent pass-only epochs up to `eligible`. Each live pass
+and each independent build protects the change history it needs. The
+worker stops at the oldest such boundary. `settled` records how far the
+worker has committed, even if an epoch changed no keys.
+
+For bulk imports, use the last write's `receipt` to wait for evaluation
+and any required builds before flushing.
+
+```python
+snapshot = engine.snapshot(after=receipt, built=True, timeout=120)
+engine.flush()
+status = engine.status()
+print(status["settled"], status["change_log"], status["sealed_files"])
+```
+
+The flush works toward a fixed published epoch. If an evaluator pass or
+build prevents full settlement, the call drains the safe prefix and raises
+`Refused`. Check `oldest_evaluator_pin` and `upkeep_fault` in status.
+Earlier readers may still hold retired files. A flush at `seal_after=0`
+can also seal the current partial span. Use `seal_after=None` to keep
+settled data native. A manual Rust engine performs maintenance on explicit
+`flush` or as needed for synchronous pruning.
 
 ## Tables
 
@@ -148,7 +176,14 @@ caller's dataframe library, reusable calculations in a template.
 
 ## Retention
 
-By default nothing is deleted and every epoch stays readable.
+DuckDB keeps 30 days of historical commits by default. The Python
+`retention` setting is in seconds. Use `retention=None` to disable automatic
+age-based pruning. This controls the availability of earlier snapshots.
+The event time of a current reading never makes it expire. A 20-year-old
+measurement loaded today is part of today's commit.
+
+Automatic pruning stops at the settled epoch and the evaluator cursor.
+An explicit prune can first settle a safe prefix to make progress.
 `engine.prune(before)` advances the **retention point** $H$ and deletes
 `history` rows with `until <= H` (versions that ended at or before $H$):
 

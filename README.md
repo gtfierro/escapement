@@ -11,18 +11,23 @@ redefined calculations build in the background without holding up writes.
 Readers pin an epoch and never wait.
 
 ```text
-  writers ──► log (admission) ──► epoch driver ──► source epoch ──► readings / history
-                                                        │                   ▲      ▲
-                                                        ▼                   │      │
-                         evaluator: changed intervals → dirty windows ──────┘  snapshots
-                                    → Python workers → diff & cascade        (lock-free)
-                                    (live passes; build passes beside them)
+  writers --> request log --> driver --> source epoch
+                                               |
+                             evaluator <-------+--> change log <-- snapshots
+                                 |                      |              |
+                                 +--> derived epoch ----+              |
+                                                        v              |
+                                               native DuckDB spans <---+
+                                                        |              |
+                                                        v              |
+                                              immutable Parquet <------+
 ```
 
 Escapement is a Rust library with Python bindings (`escapement-db`, imported
 as `escapement`). The DuckDB backend opens a [layout 10 directory](docs/storage.md)
-containing the catalog and immutable Parquet segments. Settlement and sealing
-currently require explicit Rust calls. PostgreSQL retains its own schema.
+containing the catalog and immutable Parquet segments. A background worker settles
+changes, seals spans and reclaims replaced files. Use `engine.flush()` after
+a bulk load to finish eligible work. PostgreSQL retains its own schema.
 
 ## Try it
 

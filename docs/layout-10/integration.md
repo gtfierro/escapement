@@ -62,13 +62,38 @@ cp "${CARGO_TARGET_DIR:-target}/release/lib_native.so" "$PYTHONPATH/escapement/_
 uv run --no-cache --offline --no-project --python "$ESCAPEMENT_PYTHON" python -m pytest -q crates/python/tests
 ```
 
-**Remaining gates.** H0 still needs the final engine interfaces and schema
-review. Repeat H1 through automatic upkeep in H2. The manual store calls
-require the caller to protect in-flight build cursors. An ordinary engine
-currently accumulates changes without automatically settling them. Next,
-register both build passes before choosing a cut, run upkeep on a separate
-connection and test `flush` with a delayed evaluator and a pinned build.
-Then implement stream retirement and duration retention. Keep H3–H5 open.
+### Automatic maintenance · 2026-12-13 · Neutra
+
+The engine now chooses a whole-epoch prefix under independent pass pins.
+The background worker drains eligible changes, seals native spans,
+collects retired files and advances duration retention. Explicit flush
+and synchronous pruning use the same writer. On restart, epoch notes
+distinguish a pass-only suffix from an unevaluated source publication,
+even when that publication wrote no keys. Python exposes the
+physical settings and progress counters. See [storage](../storage.md).
+
+The Rust implementation is `25f2b4b` and the Python controls are at
+`84cf86c`. The commands in the preceding section reproduce the main
+checks. The results below supersede the manual-only test totals.
+
+| Run | Result |
+|---|---|
+| `h2b.log` | 54 unit, 351 integration, 1 codec and 4 policy tests passed. One ignored 14.5-million-reading fixture |
+| `h2-schedule-{1..5}.log` | Six scheduler tests passed five additional times with three test threads. Includes concurrent correction, paused live pass, two builds, failed seal retry, age retention and synchronous pruning |
+| `h2bindb.log`, `h2pythonb.log` | 29 Python tests passed against the locally built extension, with one Polars FutureWarning |
+| `h2clippyb.log`, `h2-finalcheck.log`, `h2-production-check.log` | Clippy with warnings denied, workspace test check and release library check without bench features passed |
+
+The row trigger is configurable. The one-second batching interval and
+30-second idle wake are initial implementation choices. The tests establish
+correctness on these fixtures and do not establish optimal timing. The
+30-day default history window uses commit timestamps. Set `retention=None`
+in Python when the application needs unlimited history.
+
+**Remaining gates.** H0 still needs the final schema and interface review.
+H2 remains open for stream lifetime handling, retirement of removed outputs,
+bounded staging of very large epochs, deeper observability, the full
+randomized matrix and the full automatic crossing trace with a held reader.
+Keep H3–H5 open.
 Unreferenced files left by interrupted staging still need safe reclamation.
 Recovery testing, repack, the packaged wheel, consumer migration and full
 bulk and mixed replay evidence remain incomplete. The test run gives no
