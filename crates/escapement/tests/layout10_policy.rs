@@ -63,6 +63,14 @@ fn invalid_settings_cannot_create_a_store() {
             change_log_rows: 0,
             ..Default::default()
         },
+        StoragePolicy {
+            settlement_rows: 0,
+            ..Default::default()
+        },
+        StoragePolicy {
+            settlement_rows: 1 << 63,
+            ..Default::default()
+        },
     ] {
         let options = Options {
             storage,

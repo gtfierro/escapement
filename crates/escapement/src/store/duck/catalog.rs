@@ -31,6 +31,12 @@ CREATE TABLE upkeep_state (
     settled BIGINT NOT NULL CHECK (settled >= 0),
     generation BIGINT NOT NULL CHECK (generation >= 0)
 );
+-- At most one coordinated loader per kind. A row protects the time
+-- still being supplied, including spans that have no native table yet.
+CREATE TABLE pending_imports (
+    kind VARCHAR PRIMARY KEY CHECK (kind IN ('source', 'derived')),
+    lo BIGINT NOT NULL, hi BIGINT NOT NULL, CHECK (lo < hi)
+);
 CREATE TABLE spans (
     kind VARCHAR NOT NULL CHECK (kind IN ('source', 'derived')),
     lo BIGINT NOT NULL, hi BIGINT NOT NULL, native_table VARCHAR UNIQUE,
@@ -113,7 +119,7 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
         .query_row(
             "SELECT string_agg(name, ', ' ORDER BY name)
          FROM (VALUES ('streams'), ('retired_names'), ('stream_state'), ('storage_policy'),
-          ('upkeep_state'), ('spans'), ('change_log'), ('retired_segments'),
+          ('upkeep_state'), ('pending_imports'), ('spans'), ('change_log'), ('retired_segments'),
           ('segments'), ('staged_segments'), ('stream_ranges'), ('history'), ('templates'),
           ('instances'), ('bindings'), ('maintenance'), ('store_state'),
           ('log'), ('log_state'), ('epochs'), ('modules'), ('catalogs')) AS required(name)

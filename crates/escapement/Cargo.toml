@@ -65,3 +65,7 @@ required-features = ["bench"]
 [[bin]]
 name = "escapement-engine-bench"
 path = "src/bin/engine_bench.rs"
+
+[[example]]
+name = "import_lifecycle"
+required-features = ["bench"]

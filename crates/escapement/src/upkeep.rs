@@ -3,7 +3,8 @@
 //! the cut share the state lock. Once sampled, a cut stays safe because any
 //! new evaluator pin starts at or beyond it. No state lock spans staging.
 
-use crate::{Engine, Epoch, Error, Result, Shared, State, Store, repair::Pass};
+use crate::series::StreamKind;
+use crate::{Engine, Epoch, Error, Interval, Result, Shared, State, Store, repair::Pass};
 use std::time::{Duration, Instant};
 
 /// An empty change log does not imply an empty source epoch has run.
@@ -87,14 +88,20 @@ fn advance(
     target: Epoch,
     flush: bool,
 ) -> Result<bool> {
-    let progress = writer.maintain_once(target, flush)?;
-    let physical = writer.physical()?;
+    let progress = writer.maintain_once(target, flush).map_err(Error::from);
+    // A cleanup error can follow a committed settlement. Report its new
+    // boundary even on failure, preserving the original error on retry.
+    let physical = match writer.physical() {
+        Ok(physical) => physical,
+        Err(error) => return progress.and(Err(error.into())),
+    };
     let mut state = shared.state();
     state.status.settled = physical.settled;
     state.status.generation = physical.generation;
     state.status.sealed_files = physical.sealed_files;
     state.status.retired_files = physical.retired_files;
-    Ok(progress)
+    state.status.upkeep = physical.upkeep;
+    progress
 }
 
 /// Manual pruning and history_epochs promise synchronous progress. Settle
@@ -180,12 +187,14 @@ pub(super) fn run(shared: &Shared) {
     let mut deadline = Instant::now();
     let mut batching = false;
     loop {
-        let (state, ready) = shared.wait_until(Some(deadline), |s| {
+        let (mut state, ready) = shared.wait_until(Some(deadline), |s| {
             if s.closing.is_some() {
                 return true;
             }
             let (rows, trigger) = writer.backlog();
-            pause.is_zero() && cut(s) > s.status.settled && (rows >= trigger || !batching)
+            pause.is_zero()
+                && (s.import_advanced
+                    || (cut(s) > s.status.settled && (rows >= trigger || !batching)))
         });
         if state.closing.is_some() {
             drop(state);
@@ -201,8 +210,11 @@ pub(super) fn run(shared: &Shared) {
             return;
         }
         let (rows, trigger) = writer.backlog();
+        // Consume only notifications observed under this lock. A second
+        // release during the cycle remains visible for the next iteration.
+        let released = std::mem::take(&mut state.import_advanced);
         drop(state);
-        if ready && rows < trigger {
+        if ready && !released && rows < trigger {
             // The first eligible write starts a short timer. Later small
             // writes cannot postpone it, and a large batch wakes us early.
             batching = true;
@@ -226,7 +238,54 @@ pub(super) fn run(shared: &Shared) {
 }
 
 impl Engine {
+    /// An import changes maintenance policy, never the publication path.
+    /// The directory lock serializes it with a single physical step. Do
+    /// not wait behind a full upkeep cycle while the loader is running.
+    fn import_writer(&self) -> Result<&dyn crate::store::Upkeep> {
+        if self.shared.state().closing.is_some() {
+            return Err(Error::Closed);
+        }
+        self.shared
+            .store
+            .upkeep()
+            .ok_or_else(|| Error::Refused("this store does not support import deferral".into()))
+    }
+
+    /// Before writing a bulk load, defer first seals overlapping its
+    /// half-open time range for one stream kind. Existing sealed groups
+    /// continue to use atomic replacements. One loader coordinates all
+    /// streams of that kind. A second registration is refused.
+    ///
+    /// Closing or failing does not release a registration. On restart
+    /// use [Self::pending_import] to resume the unfinished range.
+    pub fn begin_import(&self, kind: StreamKind, interval: Interval) -> Result<()> {
+        self.import_writer()?.begin_import(kind, interval)?;
+        Ok(())
+    }
+
+    /// Report that all input strictly before `through` is complete. Wait
+    /// for the covering receipts and their evaluation first. For unordered
+    /// input report only the final boundary when the entire load succeeds.
+    /// Passing the original exclusive end clears the registration.
+    ///
+    /// This schedules work without waiting for file creation. A span
+    /// intersecting the remainder or any unsettled changes stays native.
+    /// In manual mode call [Self::flush] to perform the work.
+    pub fn advance_import(&self, kind: StreamKind, through: i64) -> Result<()> {
+        self.import_writer()?.advance_import(kind, through)?;
+        self.shared.state().import_advanced = true;
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// The remaining time range protected by a loader of this stream
+    /// kind, or `None` if there is no unfinished registration.
+    pub fn pending_import(&self, kind: StreamKind) -> Result<Option<Interval>> {
+        Ok(self.import_writer()?.pending_import(kind)?)
+    }
+
     /// Settle the currently eligible prefix and seal eligible native spans.
+    /// Unfinished imports continue to defer first seals across a flush.
     /// Wait for write receipts before calling. A blocked evaluator boundary
     /// returns an error after draining whatever is safe. A reader may still
     /// hold old files, reported separately in Status::retired_files.

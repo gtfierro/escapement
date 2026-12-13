@@ -5,8 +5,9 @@ use super::epochs::gated;
 use super::layout10_crash::{fail_once, pause};
 use crate::common::fixture::{Builder, activate, numbers_of, put, sums, write};
 use crate::common::{eventually, reference, settings};
+use escapement::series::StreamKind::{Derived, Source};
 use escapement::store::{DuckStore, Hooks, Options, StoragePolicy};
-use escapement::{Engine, Error};
+use escapement::{Engine, Error, Interval};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ fn options() -> Options {
             stream_groups: 2,
             seal_after: Some(1),
             change_log_rows: 1,
+            settlement_rows: 1,
         },
         hooks: Hooks::new(Arc::new(|| 1), Arc::new(|_| Ok(()))),
         retention: None,
@@ -50,13 +52,18 @@ fn idle_tail_and_concurrent_correction_settle_without_another_write() {
     assert!(
         eventually(20, || {
             let status = engine.status();
-            status.settled == new.epoch() && status.change_log == 0 && status.retired_files == 0
+            status.settled == new.epoch()
+                && status.change_log == 0
+                && status.retired_files == 0
+                && status.sealed_files == 1
         }),
         "{:?}",
         engine.status()
     );
     let status = engine.status();
-    assert_eq!(status.sealed_files, 1);
+    // The second publication happened after cut selection. Its log
+    // entry must prevent an early two-row seal and immediate rewrite.
+    assert_eq!(status.upkeep.parquet_rows, 2);
     assert!(status.eligible > status.evaluated);
     assert_eq!(numbers_of(&old, "s"), [(-2, 8.), (-1, 9.), (0, 10.)]);
     assert_eq!(numbers_of(&new, "s"), [(-2, 8.), (-1, 11.), (0, 10.)]);
@@ -67,6 +74,82 @@ fn idle_tail_and_concurrent_correction_settle_without_another_write() {
     assert_eq!(engine.status().eligible, status.published);
     assert_eq!(engine.status().settled, status.published);
     engine.close(false).unwrap();
+}
+
+/// An input shard ending partway through a span releases only the
+/// preceding complete spans. The protected remainder survives a drain,
+/// a backup, and a restart even when the change log is empty.
+#[test]
+fn import_advances_by_complete_span_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let backup = dir.path().join("backup");
+    let open = |path: &std::path::Path| {
+        let store = DuckStore::open(path, &options()).unwrap();
+        Engine::open(Arc::new(store), reference(), settings(true)).unwrap()
+    };
+    let engine = open(&path);
+    let range = Interval::new(-30, -10);
+    assert!(engine.begin_import(Source, Interval::EMPTY).is_err());
+    engine.begin_import(Source, range).unwrap();
+    assert!(engine.begin_import(Source, range).is_err());
+    engine.begin_import(Derived, Interval::ALL).unwrap();
+    write(
+        &engine,
+        "bulk",
+        vec![put("s", -21, 1.), put("s", -11, 2.), put("s", -1, 3.)],
+    );
+    engine.step().unwrap();
+    engine.flush().unwrap();
+    assert_eq!(engine.status().change_log, 0);
+    // The later, unrelated span falls outside the deferral.
+    assert_eq!(engine.status().sealed_files, 1);
+    engine.advance_import(Source, -15).unwrap();
+    assert!(engine.advance_import(Source, -16).is_err());
+    assert!(engine.advance_import(Source, 0).is_err());
+    engine.flush().unwrap();
+    assert_eq!(engine.status().sealed_files, 2);
+    engine.backup(&backup).unwrap();
+    engine.close(true).unwrap();
+
+    for path in [&path, &backup] {
+        let engine = open(path);
+        assert_eq!(
+            engine.pending_import(Source).unwrap(),
+            Some(Interval::new(-15, -10))
+        );
+        assert_eq!(engine.pending_import(Derived).unwrap(), Some(Interval::ALL));
+        engine.flush().unwrap();
+        assert_eq!(engine.status().sealed_files, 2);
+        engine.advance_import(Source, -10).unwrap();
+        assert_eq!(engine.pending_import(Source).unwrap(), None);
+        assert!(engine.advance_import(Source, -10).is_err());
+        engine.flush().unwrap();
+        assert_eq!(engine.status().sealed_files, 3);
+        engine.advance_import(Derived, i64::MAX).unwrap();
+        assert_eq!(engine.pending_import(Derived).unwrap(), None);
+        assert_eq!(
+            numbers_of(&engine.snapshot(), "s"),
+            [(-21, 1.), (-11, 2.), (-1, 3.)]
+        );
+        engine.close(false).unwrap();
+    }
+}
+
+/// A final completion with no new log entries must wake the worker.
+#[test]
+fn import_release_wakes_an_idle_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DuckStore::open(&dir.path().join("store"), &options()).unwrap();
+    let engine = Engine::open(Arc::new(store), reference(), settings(false)).unwrap();
+    engine.begin_import(Source, Interval::ALL).unwrap();
+    let receipt = write(&engine, "bulk", vec![put("s", -1, 1.)]);
+    engine.snapshot_after(receipt, WAIT).unwrap();
+    engine.flush().unwrap();
+    assert_eq!(engine.status().sealed_files, 0);
+    engine.advance_import(Source, i64::MAX).unwrap();
+    assert!(eventually(10, || engine.status().sealed_files == 1));
+    engine.close(true).unwrap();
 }
 
 #[test]
@@ -117,6 +200,11 @@ fn failed_seal_can_retry_without_republishing() {
     let p = engine.step().unwrap().unwrap();
     assert!(engine.flush().is_err());
     assert!(engine.status().upkeep_fault.is_some());
+    let work = engine.status().upkeep;
+    assert_eq!(
+        (work.settled_rows, work.parquet_rows, work.parquet_bytes),
+        (1, 0, 0)
+    );
     assert_eq!(numbers_of(&engine.snapshot(), "s"), [(-1, 1.)]);
     engine.flush().unwrap();
     let status = engine.status();
@@ -125,6 +213,53 @@ fn failed_seal_can_retry_without_republishing() {
         (p, p, 1)
     );
     assert!(status.upkeep_fault.is_none());
+    assert_eq!(
+        (status.upkeep.settled_rows, status.upkeep.parquet_rows),
+        (1, 1)
+    );
+    engine.close(false).unwrap();
+}
+
+/// Interrupt collection after the first of two corrections. A failure
+/// here must expose the committed cut and its pending retirement, while
+/// the second correction is still readable from the change log.
+#[test]
+fn collection_between_cuts_reports_progress_and_retries_without_republication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = options();
+    options.hooks = Hooks::new(
+        Arc::new(|| 1),
+        fail_once("gc.unlinked", std::io::ErrorKind::Interrupted),
+    );
+    let store = DuckStore::open(&dir.path().join("store"), &options).unwrap();
+    let engine = Engine::open(Arc::new(store), reference(), settings(true)).unwrap();
+    write(&engine, "initial", vec![put("s", -1, 1.)]);
+    engine.step().unwrap();
+    engine.flush().unwrap();
+    assert_eq!(engine.status().sealed_files, 1);
+    write(&engine, "first", vec![put("s", -1, 2.)]);
+    let first = engine.step().unwrap().unwrap();
+    let old = engine.snapshot();
+    write(&engine, "second", vec![put("s", -1, 3.)]);
+    let second = engine.step().unwrap().unwrap();
+
+    let fault = engine.flush().unwrap_err().to_string();
+    assert!(fault.contains("gc.unlinked"), "{fault}");
+    let status = engine.status();
+    assert!(status.upkeep_fault.is_some());
+    assert_eq!((status.settled, status.published), (first, second));
+    assert_eq!((status.retired_files, status.change_log), (1, 1));
+    assert_eq!(numbers_of(&old, "s"), [(-1, 2.)]);
+    assert_eq!(numbers_of(&engine.snapshot(), "s"), [(-1, 3.)]);
+
+    engine.flush().unwrap();
+    let status = engine.status();
+    assert!(status.upkeep_fault.is_none());
+    assert_eq!((status.settled, status.published), (second, second));
+    assert_eq!((status.retired_files, status.change_log), (0, 0));
+    assert_eq!(numbers_of(&old, "s"), [(-1, 2.)]);
+    assert_eq!(numbers_of(&engine.snapshot(), "s"), [(-1, 3.)]);
+    drop(old);
     engine.close(false).unwrap();
 }
 

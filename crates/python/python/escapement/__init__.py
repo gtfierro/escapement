@@ -107,6 +107,7 @@ class Engine:
         seal_after=56 * 86400,
         retention=30 * 86400,
         change_log_rows=1_000_000,
+        settlement_rows=1_000_000,
         max_request_bytes=4 << 20,
     ):
         """Open the store at `target` and start the epoch driver and the
@@ -162,8 +163,10 @@ class Engine:
         - `retention` sets the age in seconds of historical commits to
           keep. The default is 30 days. Use `None` to disable age-based
           pruning. Explicit pruning and `history_epochs` still apply.
-        - `change_log_rows` triggers settlement at this many net changes.
-          Small batches settle on an idle timer. Epochs remain whole.
+        - `change_log_rows` wakes the maintenance worker at this many net
+          changes. Smaller batches settle on an idle timer.
+        - `settlement_rows` sets the target number of changed rows per
+          settlement transaction. A single larger epoch settles whole.
         - `max_request_bytes` limits each encoded request to 4 MiB by default.
         """
         paths = [os.path.abspath(path or ".") for path in (
@@ -178,7 +181,8 @@ class Engine:
             pass_rows=pass_rows, build_workers=build_workers,
             partition_interval=partition_interval, stream_groups=stream_groups,
             seal_after=seal_after, retention=retention,
-            change_log_rows=change_log_rows, max_request_bytes=max_request_bytes,
+            change_log_rows=change_log_rows, settlement_rows=settlement_rows,
+            max_request_bytes=max_request_bytes,
         )
         return cls(inner, paths)
 
@@ -332,6 +336,14 @@ class Engine:
         - `generation` is the physical layout revision.
         - `change_log` counts pending key transitions.
         - `sealed_files` and `retired_files` count active and superseded files.
+        - `upkeep` counts work since open. `cuts` consume `settled_rows`
+          changes. `cut_ns` measures boundary selection and `settle_ns`
+          measures applying those cuts, including swaps. For all committed
+          `swaps`, `swap_wait_ns` and `swap_hold_ns` measure cumulative
+          time waiting for and holding the exclusive generation gate.
+          `max_swap_hold_ns` is the longest hold. `parquet_rows` and
+          `parquet_bytes` count published output including replacements.
+          `max_group_rows` is the largest such file in rows.
         - `upkeep_fault` holds the last maintenance failure until a retry succeeds.
         - `pending`: requests accepted and not yet applied;
         - `admissions`: admission transactions committed since opening;
@@ -373,12 +385,44 @@ class Engine:
         yet applied."""
         return self._inner.epochs_of(receipts)
 
+    def begin_import(self, kind, start, end):
+        """Defer first seals for a DuckDB import over `[start, end)` in UTC ns.
+
+        Call before the first write. Each kind (`"source"` or `"derived"`)
+        can have one unfinished import. Settlement and reads continue.
+        Existing sealed groups still receive corrections by atomic replacement.
+        The deferral survives flush, close and restart. Use `advance_import`
+        to release completed ranges.
+        """
+        return self._inner.begin_import(kind, start, end)
+
+    def advance_import(self, kind, through):
+        """Declare every stream of this import complete before `through` (UTC ns).
+
+        Wait for the covering receipts and their evaluation first. Advance
+        only over complete input, even when the loader pauses or retries.
+        Passing the original exclusive end finishes the import. A span
+        overlapping the remaining interval stays native. Call `flush` to
+        wait for eligible maintenance.
+        """
+        return self._inner.advance_import(kind, through)
+
+    def pending_import(self, kind):
+        """Return the remaining `(start, end)` in UTC ns, or `None`.
+
+        After interruption, use this to resume the import. This range
+        controls first sealing only. Keep the loader's own receipt and
+        input checkpoints for replay.
+        """
+        return self._inner.pending_import(kind)
+
     def flush(self):
         """Settle published changes and seal eligible spans.
 
         Wait for write receipts first. If evaluator work blocks the cut,
         this drains the safe prefix and raises `Refused`. Existing readers
-        can delay deletion of retired files.
+        can delay deletion of retired files. An unfinished import keeps
+        overlapping spans native even after the log is drained.
         """
         return self._inner.flush()
 

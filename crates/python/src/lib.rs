@@ -264,7 +264,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, max_request_bytes, history_epochs=None, memory_limit=None, pass_rows=None, build_workers=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, settlement_rows, max_request_bytes, history_epochs=None, memory_limit=None, pass_rows=None, build_workers=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -281,6 +281,7 @@ impl NativeEngine {
         seal_after: Option<f64>,
         retention: Option<f64>,
         change_log_rows: u64,
+        settlement_rows: u64,
         max_request_bytes: usize,
         history_epochs: Option<u64>,
         memory_limit: Option<&Bound<'_, PyAny>>,
@@ -299,6 +300,7 @@ impl NativeEngine {
             partition_interval: nanos(partition_interval, "partition_interval")?,
             stream_groups,
             change_log_rows,
+            settlement_rows,
             seal_after: seal_after.map(|s| nanos(s, "seal_after")).transpose()?,
         };
         storage
@@ -550,6 +552,19 @@ impl NativeEngine {
         result.set_item("change_log", status.change_log)?;
         result.set_item("sealed_files", status.sealed_files)?;
         result.set_item("retired_files", status.retired_files)?;
+        let upkeep = PyDict::new(py);
+        upkeep.set_item("cuts", status.upkeep.cuts)?;
+        upkeep.set_item("settled_rows", status.upkeep.settled_rows)?;
+        upkeep.set_item("cut_ns", status.upkeep.cut_ns)?;
+        upkeep.set_item("settle_ns", status.upkeep.settle_ns)?;
+        upkeep.set_item("swaps", status.upkeep.swaps)?;
+        upkeep.set_item("swap_wait_ns", status.upkeep.swap_wait_ns)?;
+        upkeep.set_item("swap_hold_ns", status.upkeep.swap_hold_ns)?;
+        upkeep.set_item("max_swap_hold_ns", status.upkeep.max_swap_hold_ns)?;
+        upkeep.set_item("parquet_rows", status.upkeep.parquet_rows)?;
+        upkeep.set_item("parquet_bytes", status.upkeep.parquet_bytes)?;
+        upkeep.set_item("max_group_rows", status.upkeep.max_group_rows)?;
+        result.set_item("upkeep", upkeep)?;
         result.set_item("upkeep_fault", &status.upkeep_fault)?;
         result.set_item("pending", status.pending())?;
         result.set_item("admissions", status.admissions)?;
@@ -621,6 +636,32 @@ impl NativeEngine {
         let inner = self.engine()?;
         let receipts: Vec<_> = receipts.into_iter().map(Into::into).collect();
         py.detach(|| inner.epochs_of(&receipts)).map_err(error)
+    }
+
+    /// The import policy shares the maintenance connection with settlement.
+    /// Release the GIL before waiting on it so other producers can proceed.
+    fn begin_import(&self, py: Python<'_>, kind: &str, start: i64, end: i64) -> PyResult<()> {
+        let inner = self.engine()?;
+        let kind = engine::series::StreamKind::parse(kind).map_err(|e| error(e.into()))?;
+        py.detach(|| inner.begin_import(kind, engine::Interval::new(start, end)))
+            .map_err(error)
+    }
+
+    /// Release the completed prefix without waiting for a Parquet write.
+    fn advance_import(&self, py: Python<'_>, kind: &str, through: i64) -> PyResult<()> {
+        let inner = self.engine()?;
+        let kind = engine::series::StreamKind::parse(kind).map_err(|e| error(e.into()))?;
+        py.detach(|| inner.advance_import(kind, through))
+            .map_err(error)
+    }
+
+    /// Return the durable unfinished interval after a restart.
+    fn pending_import(&self, py: Python<'_>, kind: &str) -> PyResult<Option<(i64, i64)>> {
+        let inner = self.engine()?;
+        let kind = engine::series::StreamKind::parse(kind).map_err(|e| error(e.into()))?;
+        py.detach(|| inner.pending_import(kind))
+            .map(|interval| interval.map(|span| (span.start, span.end)))
+            .map_err(error)
     }
 
     /// Release the GIL while the maintenance writer drains a fixed cut.

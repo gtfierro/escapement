@@ -294,6 +294,56 @@ fn failed_swap_keeps_old_manifest_and_complete_log() {
     check(&store, 2);
 }
 
+/// Simulate the queue left after a long reader released its pin. Use
+/// both directories and reverse ID order relative to retirement order.
+#[test]
+fn one_collection_turn_limits_unlinks_and_drains_oldest_first() {
+    let parent = tempfile::tempdir().unwrap();
+    let store = Directory::open(parent.path(), &options()).unwrap();
+    let limit = super::generation::Generations::GC_BATCH;
+    let total = 2 * limit + 1;
+    let mut paths = Vec::new();
+    let tx = store.db.unchecked_transaction().unwrap();
+    for generation in 1..=total {
+        let kind = if generation.is_multiple_of(2) {
+            StreamKind::Source
+        } else {
+            StreamKind::Derived
+        };
+        let id = format!("{:032x}", total - generation);
+        let path = format!("{}/{id}.parquet", super::segments::directory(kind));
+        let full = store.root.join(&path);
+        std::fs::write(&full, id.as_bytes()).unwrap();
+        paths.push(full);
+        tx.execute(
+            "INSERT INTO retired_segments VALUES (?, ?, ?, ?)",
+            duckdb::params![id, path, kind.as_str(), generation as u64],
+        )
+        .unwrap();
+    }
+    tx.execute("UPDATE upkeep_state SET generation=?", [total as u64])
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        store
+            .generations
+            .collect_batch(&store.db, &store.root, &store.hooks)
+            .unwrap(),
+        limit
+    );
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(path.exists(), i >= limit);
+    }
+    assert_eq!(
+        store
+            .generations
+            .collect(&store.db, &store.root, &store.hooks)
+            .unwrap(),
+        total - limit
+    );
+    assert!(paths.iter().all(|path| !path.exists()));
+}
+
 /// Fail after unlink but before removing the durable retirement record.
 /// Reopening must finish the interrupted collection without a second unlink.
 #[test]
@@ -362,6 +412,49 @@ fn damaged_manifest_file_blocks_collection() {
     assert!(error.to_string().contains(&live));
     assert!(path.join(retired).is_file());
     assert!(stage.is_file() && orphan.is_file());
+}
+
+/// Even a delete from an unevaluated epoch blocks first seal. Skip
+/// that owner without preventing a later span or the other kind at the
+/// same timestamp from sealing in the same cycle.
+#[test]
+fn pending_delete_defers_only_its_native_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Directory::open(&dir.path().join("store"), &options()).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO streams VALUES (0,'s','source',1,NULL),(1,'d','derived',1,NULL);
+         UPDATE stream_state SET next_id=2;
+         INSERT INTO change_log VALUES (0,-11,1,NULL,1),(1,-11,2,NULL,1),(0,-1,3,NULL,1);
+         UPDATE store_state SET published=1;",
+        )
+        .unwrap();
+    store.settle(1).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO change_log VALUES (0,-11,NULL,NULL,2);
+         UPDATE store_state SET published=2;",
+        )
+        .unwrap();
+    assert!(store.seal_next(None, true).unwrap());
+    assert!(store.seal_next(None, true).unwrap());
+    assert!(!store.seal_next(None, true).unwrap());
+    assert_eq!(
+        super::count(
+            &store.db,
+            "SELECT count(*) FROM spans WHERE native_table IS NOT NULL AND kind='source' AND lo=-20"
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        super::count(&store.db, "SELECT count(*) FROM change_log").unwrap(),
+        1
+    );
+    store.settle(2).unwrap();
+    assert!(store.seal_next(None, true).unwrap());
 }
 
 /// Deleting the last derived key leaves a sealed route with no file.

@@ -10,7 +10,7 @@ use escapement::series::{
     Changes, Edge, End, Op, Publication, Store, StreamId, StreamKind, Value, Values,
     changed_from_touched, view,
 };
-use escapement::store::{DuckStore, Hooks, Options, StoragePolicy};
+use escapement::store::{DuckStore, Hooks, Options, StoragePolicy, Upkeep};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -92,6 +92,48 @@ fn check(store: &DuckStore, model: &Oracle, q: u64) {
             .map(|(t, x, s, u)| (t, value(x), s, u))
             .collect::<Vec<_>>()
     );
+}
+
+/// The five epochs change 2, 2, 2, 1 and 0 keys. A one-row cut keeps
+/// oversized epochs whole. A four-row cut can combine two epochs even
+/// with a one-row wake threshold. The last cut includes the no-op.
+#[test]
+fn settlement_budget_is_independent_of_the_wake_threshold() {
+    for (trigger, budget, cuts) in [
+        (100, 1, vec![(1, 5), (2, 3), (3, 1), (5, 0)]),
+        (1, 4, vec![(2, 3), (5, 0)]),
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let options = Options {
+            storage: StoragePolicy {
+                change_log_rows: trigger,
+                settlement_rows: budget,
+                seal_after: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = DuckStore::open(&parent.path().join("store"), &options).unwrap();
+        let mut model = Oracle::default();
+        for (i, writes) in hand_trace(0).iter().enumerate() {
+            publish(&store, &mut model, i as u64 + 1, writes);
+        }
+        assert_eq!(store.backlog(), (7, trigger));
+        for (settled, remaining) in cuts {
+            assert!(store.maintain_once(5, true).unwrap());
+            assert_eq!(store.physical().unwrap().settled, settled);
+            assert_eq!(store.backlog(), (remaining, trigger));
+            check(&store, &model, 5);
+        }
+        let work = store.physical().unwrap().upkeep;
+        assert_eq!(work.settled_rows, 7);
+        assert_eq!(work.cuts, if budget == 1 { 4 } else { 2 });
+        store.settle(5).unwrap();
+        assert_eq!(store.physical().unwrap().upkeep, work);
+        for q in 1..5 {
+            check(&store, &model, q);
+        }
+    }
 }
 
 #[test]

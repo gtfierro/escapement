@@ -26,10 +26,12 @@ counts and keep each stream together within a span.
 ## Automatic maintenance
 
 The DuckDB engine runs a maintenance worker on a separate connection.
-It settles eligible changes when the log reaches `change_log_rows`
-(default 1,000,000) or after a one-second batching interval. A large
-epoch can exceed this soft limit and still commits as a unit. An idle
-store periodically checks for aging spans and pending file deletions.
+It wakes when the log reaches `change_log_rows` or after a one-second
+batching interval. Each settlement transaction takes as many whole
+eligible epochs as fit in `settlement_rows`. A single oversized epoch
+settles in one transaction. Both settings default to 1,000,000 rows
+and can be tuned independently on reopen. An idle store periodically
+checks for aging spans and pending file deletions.
 
 The driver publishes source readings immediately. The evaluator advances
 the source cursor `evaluated` when a pass commits. Maintenance can also
@@ -38,15 +40,44 @@ and each independent build protects the change history it needs. The
 worker stops at the oldest such boundary. `settled` records how far the
 worker has committed, even if an epoch changed no keys.
 
-For bulk imports, use the last write's `receipt` to wait for evaluation
-and any required builds before flushing.
+### Historical imports
+
+Use one coordinated loader per kind. Before admitting a known import,
+register the remaining half-open range of UTC nanoseconds. This keeps
+overlapping native spans mutable through pauses and flushes. It does
+not change the write path, block settlement, or unseal existing groups.
+The source and derived ranges are independent.
+
+For ordered input, assume each shard covers **all streams** before its
+exclusive end. Advance only after all covering receipts and required
+evaluation have succeeded. A loader that supplies one stream at a time
+can wait until the whole load succeeds and advance once to the end.
 
 ```python
-snapshot = engine.snapshot(after=receipt, built=True, timeout=120)
+engine.begin_import("source", first_ns, end_ns)
+for shard_end_ns, batches in ordered_shards:
+    for request_id, batch in batches:
+        receipt = engine.write("archive", request_id, batch)
+        engine.snapshot(after=receipt, built=True, timeout=120)
+    engine.advance_import("source", shard_end_ns)
 engine.flush()
-status = engine.status()
-print(status["settled"], status["change_log"], status["sealed_files"])
 ```
+
+The final shard ends at `end_ns`. A release within a span leaves the
+whole span mutable. A release at the end of the import clears the
+registration. An exception leaves the unfinished range registered.
+After reopening, check `engine.pending_import("source")` and resume
+from the loader's durable input checkpoint. Registration controls
+sealing only. It cannot recover the loader's position or deduplicate
+an import by itself.
+
+Even without registration, first sealing skips a span with published
+changes still waiting in the log, including deletes. A later correction
+after the seal decision uses normal atomic replacement. A loader that
+pauses after settlement can still trigger early sealing unless it
+registers the import.
+
+### Flushing and space reclamation
 
 The flush works toward a fixed published epoch. If an evaluator pass or
 build prevents full settlement, the call drains the safe prefix and raises
@@ -55,6 +86,20 @@ Earlier readers may still hold retired files. A flush at `seal_after=0`
 can also seal the current partial span. Use `seal_after=None` to keep
 settled data native. A manual Rust engine performs maintenance on explicit
 `flush` or as needed for synchronous pruning.
+
+After each settlement cut and on each cleanup turn, maintenance tries
+up to 32 eligible retired files, oldest first. It syncs each affected
+directory before removing the retirement records. An unlink or sync
+failure leaves those records for retry and preserves the committed
+settlement boundary. The batch limits file count. File size and long
+reader pins still affect peak space.
+
+`engine.status()["upkeep"]` reports cumulative work since open. Divide
+the increase in `parquet_rows` by the increase in `settled_rows` to
+measure output per change over a load, including its final flush.
+Native-only data and deletes can lower that ratio. Compare
+`swap_hold_ns` and `max_swap_hold_ns` with live latency. A lock hold
+shows potential blocking time, not how long a particular request waited.
 
 ## Tables
 
@@ -65,7 +110,7 @@ entry per occupied group and retains its routing boundaries even when empty.
 Data:    change_log (stream, event_time, value, text, since)
          history    (stream, event_time, value, text, since, until)
          streams    (id, name, kind, since, until)
-Storage: spans, segments, stream_ranges, retired_segments, upkeep_state
+Storage: spans, segments, stream_ranges, retired_segments, upkeep_state, pending_imports
 Plan:    templates, instances, bindings
 State:   maintenance
 Control: log, log_state, epochs, store_state

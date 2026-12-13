@@ -5,12 +5,13 @@
 
 use super::segments::{self, PreparedSet};
 use crate::series::{Error, Result, StreamKind};
-use crate::store::{Gate, Hooks, lock};
+use crate::store::{Gate, Hooks, UpkeepStats, lock};
 use duckdb::{Connection, Transaction, params_from_iter};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// All connections of one exclusively owned directory share this gate.
 #[derive(Clone, Default)]
@@ -19,6 +20,7 @@ pub(super) struct Generations(Arc<State>);
 #[derive(Default)]
 struct State {
     gate: Gate,
+    stats: Mutex<UpkeepStats>,
     readers: Mutex<BTreeMap<u64, usize>>,
 }
 
@@ -79,6 +81,12 @@ impl Snapshot<'_> {
 }
 
 impl Generations {
+    /// Only the serialized maintenance writer updates these counters.
+    /// Keep the stats lock independent of the generation gate and file I/O.
+    pub(super) fn stats(&self) -> std::sync::MutexGuard<'_, UpkeepStats> {
+        lock(&self.0.stats)
+    }
+
     /// Hold the gate from before BEGIN until registration so even a
     /// connection that fixes its snapshot at BEGIN cannot miss a swap.
     pub(super) fn snapshot<'a>(&self, db: &'a Connection, hooks: &Hooks) -> Result<Snapshot<'a>> {
@@ -109,7 +117,9 @@ impl Generations {
         hooks: &Hooks,
         apply: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<u64> {
-        let _gate = self.0.gate.write();
+        let waiting = Instant::now();
+        let gate = self.0.gate.write();
+        let acquired = Instant::now();
         let tx = db.transaction().map_err(Error::backend)?;
         let version = current(&tx)?;
         if version != expected_v {
@@ -143,35 +153,90 @@ impl Generations {
         // On an ambiguous commit outcome neither set may be unlinked based
         // on our assumptions. Collection always rereads the durable queue.
         tx.commit().map_err(Error::backend)?;
-        drop(_gate);
+        drop(gate);
+        let held = acquired.elapsed().as_nanos() as u64;
+        // Count the footer metadata only once the manifest is durable.
+        // No extra scan or filesystem call is needed to measure rewrites.
+        {
+            let mut stats = self.stats();
+            stats.swaps += 1;
+            stats.swap_wait_ns += (acquired - waiting).as_nanos() as u64;
+            stats.swap_hold_ns += held;
+            stats.max_swap_hold_ns = stats.max_swap_hold_ns.max(held);
+            for file in prepared.files() {
+                stats.parquet_rows += file.n as u64;
+                stats.parquet_bytes += file.bytes as u64;
+                stats.max_group_rows = stats.max_group_rows.max(file.n as u64);
+            }
+        }
         let _ = hooks.at("swap.committed");
         Ok(next)
     }
 
-    /// Run on the maintenance writer, outside a transaction. A file retired
-    /// at V could still be referenced at V-2 or earlier. After taking this
-    /// snapshot of eligible paths, later readers can only pin newer views.
+    /// Enough to collect two spans of both kinds at the default grouping.
+    /// Each maintenance turn bounds its unlink count even after a long pin.
+    pub(super) const GC_BATCH: usize = 32;
+
+    /// Startup and explicit collection drain all eligible files. Automatic
+    /// maintenance yields between batches to check for shutdown and work.
     pub(super) fn collect(&self, db: &Connection, root: &Path, hooks: &Hooks) -> Result<usize> {
-        let candidates = {
+        let mut total = 0;
+        loop {
+            let removed = self.collect_batch(db, root, hooks)?;
+            total += removed;
+            if removed < Self::GC_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Run on the sole maintenance writer outside a transaction. The
+    /// generation and manifest cannot change here. Avoid the gate and
+    /// manifest lookup entirely on native-only cuts with no retirements.
+    pub(super) fn collect_batch(
+        &self,
+        db: &Connection,
+        root: &Path,
+        hooks: &Hooks,
+    ) -> Result<usize> {
+        let (current, first): (u64, Option<u64>) = db
+            .query_row(
+                "SELECT generation, (SELECT min(retired_at) FROM retired_segments) FROM upkeep_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Error::backend)?;
+        let Some(first) = first else {
+            return Ok(0);
+        };
+        // A file retired at V can still be used by any older reader.
+        // Finish in-flight registrations before sampling the oldest pin.
+        // Later readers can only pin the current view, so neither the
+        // manifest check nor file I/O needs to block their registration.
+        let cutoff = {
             let _gate = self.0.gate.write();
-            let current = current(db)?;
-            let cutoff = lock(&self.0.readers)
+            lock(&self.0.readers)
                 .keys()
                 .next()
                 .copied()
                 .unwrap_or(current)
-                .min(current);
+                .min(current)
+        };
+        if first > cutoff {
+            return Ok(0);
+        }
+        let candidates = {
             let mut statement = db
                 .prepare(
                     "SELECT r.file_id, r.path, r.kind FROM retired_segments r
                  WHERE r.retired_at > 0 AND r.retired_at <= ?
-                   AND NOT EXISTS (SELECT 1 FROM segments s
-                                   WHERE s.file_id=r.file_id OR s.path=r.path)
-                 ORDER BY r.retired_at, r.file_id",
+                   AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.file_id=r.file_id)
+                   AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.path=r.path)
+                 ORDER BY r.retired_at, r.file_id LIMIT ?",
                 )
                 .map_err(Error::backend)?;
             statement
-                .query_map([cutoff], |row| {
+                .query_map([cutoff, Self::GC_BATCH as u64], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -182,20 +247,35 @@ impl Generations {
                 .collect::<duckdb::Result<Vec<_>>>()
                 .map_err(Error::backend)?
         };
-        // The single maintenance writer and unique names keep this set
-        // retired while the gate is open. No engine lock spans file I/O.
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        // Sync each affected directory once before forgetting any tickets.
+        // Failed batches leave the complete queue intact. A retry accepts
+        // missing leaves and repeats the directory barriers for them too.
+        let mut parents = std::collections::BTreeSet::new();
         for (id, path, kind) in &candidates {
             let kind = StreamKind::parse(kind)?;
             hooks.at("gc.before_unlink").map_err(Error::backend)?;
             segments::unlink_retired(root, id, path, kind)?;
             hooks.at("gc.unlinked").map_err(Error::backend)?;
-            let full = root.join(path);
-            File::open(full.parent().expect("checked segment parent"))
+            parents.insert(segments::directory(kind));
+        }
+        for parent in parents {
+            File::open(root.join(parent))
                 .and_then(|dir| dir.sync_all())
                 .map_err(Error::backend)?;
-            db.execute("DELETE FROM retired_segments WHERE file_id=?", [id])
-                .map_err(Error::backend)?;
         }
-        Ok(candidates.len())
+        let marks = vec!["?"; candidates.len()].join(",");
+        let removed = db
+            .execute(
+                &format!("DELETE FROM retired_segments WHERE file_id IN ({marks})"),
+                params_from_iter(candidates.iter().map(|(id, _, _)| id)),
+            )
+            .map_err(Error::backend)?;
+        if removed != candidates.len() {
+            return Err(Error::Conflict("retired segment set changed".into()));
+        }
+        Ok(removed)
     }
 }

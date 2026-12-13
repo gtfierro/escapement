@@ -62,7 +62,7 @@ fn trial(label: &str, cut: u64, first_seal: Option<u64>) {
         memory_limit: Some(2_000_000_000),
         storage: StoragePolicy {
             seal_after: first_seal.map(|_| 0),
-            change_log_rows: cut * ROWS,
+            settlement_rows: cut * ROWS,
             ..Default::default()
         },
         ..Default::default()

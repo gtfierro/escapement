@@ -528,6 +528,7 @@ pub(crate) mod layout10 {
                 stream_groups: 2,
                 seal_after,
                 change_log_rows: 3,
+                settlement_rows: 3,
             },
             // At 8ns, age 8 seals the negative span only, while age
             // zero permits sealing the open span on flush.
@@ -547,7 +548,7 @@ pub(crate) mod layout10 {
             let q = publish(&engine, &mut model, writes);
             check(&engine, &model, *checkpoints.last().unwrap(), q);
             // Settle several complete epochs together, including a batch
-            // larger than the trigger, and compare the same logical view.
+            // larger than the cut budget, and compare the same logical view.
             if i % 3 == 0 || i + 1 == trace.len() {
                 engine.flush().unwrap();
                 let status = engine.status();

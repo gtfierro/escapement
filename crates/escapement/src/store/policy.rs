@@ -21,8 +21,10 @@ pub struct StoragePolicy {
     /// Age in nanoseconds after the end of a span at which it can seal.
     /// None keeps data native. Zero also allows flushing an open span.
     pub seal_after: Option<i64>,
-    /// Soft trigger for settlement. Large epochs remain indivisible.
+    /// Number of logged changes that wakes the maintenance worker early.
     pub change_log_rows: u64,
+    /// Target changed rows per settlement transaction. Never split an epoch.
+    pub settlement_rows: u64,
 }
 
 impl Default for StoragePolicy {
@@ -32,6 +34,7 @@ impl Default for StoragePolicy {
             stream_groups: 8,
             seal_after: Some(56 * DAY),
             change_log_rows: 1_000_000,
+            settlement_rows: 1_000_000,
         }
     }
 }
@@ -53,6 +56,11 @@ impl StoragePolicy {
         if self.change_log_rows == 0 || self.change_log_rows > i64::MAX as u64 {
             return Err(Error::Invalid(
                 "change_log_rows must fit a positive BIGINT".into(),
+            ));
+        }
+        if self.settlement_rows == 0 || self.settlement_rows > i64::MAX as u64 {
+            return Err(Error::Invalid(
+                "settlement_rows must fit a positive BIGINT".into(),
             ));
         }
         Ok(())

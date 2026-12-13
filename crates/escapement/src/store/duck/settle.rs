@@ -11,6 +11,7 @@ use crate::geometry::Interval;
 use crate::series::{Epoch, Error, Result, StreamId, StreamKind};
 use crate::store::PARTITION_ORIGIN;
 use duckdb::{Connection, params};
+use std::time::Instant;
 
 /// An existing native table or an uncovered interval to create on commit.
 struct Native {
@@ -242,6 +243,7 @@ impl Directory {
     /// evaluator pin. The new generation, history, S and exact prefix
     /// removal commit together. A stale plan leaves the old log intact.
     pub fn settle(&mut self, through: Epoch) -> Result<(u64, u64)> {
+        let started = Instant::now();
         // Discard the private connection on every exit, including a failed
         // install. Retrying cannot accidentally reuse a previous delta.
         let mut connection = self.db.try_clone().map_err(Error::backend)?;
@@ -322,6 +324,12 @@ impl Directory {
                 Ok(())
             },
         )?;
+        // Only successful prefix advances count. A manual request to
+        // settle through the current epoch returns before staging.
+        let mut stats = self.generations.stats();
+        stats.cuts += 1;
+        stats.settled_rows += removed as u64;
+        stats.settle_ns += started.elapsed().as_nanos() as u64;
         Ok((generation, removed as u64))
     }
 }

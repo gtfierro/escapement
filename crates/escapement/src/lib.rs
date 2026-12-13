@@ -330,6 +330,8 @@ pub struct Status {
     pub sealed_files: u64,
     /// Files waiting for a reader to finish or for an unlink retry.
     pub retired_files: u64,
+    /// Per-open settlement and file publication counters.
+    pub upkeep: store::UpkeepStats,
     /// Most recent maintenance error, cleared on a successful retry.
     pub upkeep_fault: Option<String>,
     /// The admission transactions committed since the engine opened.
@@ -440,6 +442,8 @@ pub(crate) struct State {
     pub status: Status,
     /// Registered under the same lock as E and cut selection.
     log_pins: std::collections::BTreeMap<Epoch, usize>,
+    /// A loader advanced its boundary. Revisit seals even if S is caught up.
+    import_advanced: bool,
     /// `Some(drain)` once the engine closes. A later close without drain
     /// turns a drain into a stop; nothing turns a stop back into a drain.
     pub closing: Option<bool>,
@@ -723,6 +727,7 @@ impl Engine {
                 generation: physical.generation,
                 sealed_files: physical.sealed_files,
                 retired_files: physical.retired_files,
+                upkeep: physical.upkeep,
                 backfilling: backfilling(records.values().filter(|r| r.error.is_none()).count()),
                 ..Status::default()
             },

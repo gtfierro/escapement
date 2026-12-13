@@ -924,7 +924,7 @@ def test_directory_upkeep_and_flush(tmp_path):
     """A bulk import seals, accepts corrections, and keeps old snapshots."""
     path = tmp_path / "plant"
     options = dict(partition_interval=60, stream_groups=2, seal_after=0,
-                   change_log_rows=2, retention=None)
+                   change_log_rows=2, settlement_rows=1, retention=None)
     with Engine.open(path, **options) as engine:
         receipt = engine.write("probe", "bulk", rows(("a", 1, 1.), ("a", 2, 2.), ("b", 1, 3.)))
         first = engine.snapshot(after=receipt)
@@ -949,12 +949,55 @@ def test_directory_upkeep_and_flush(tmp_path):
         assert table(engine.snapshot().read(["a"]))["number"].to_pylist() == [5., 2.]
 
 
+def test_import_lifecycle_and_output_accounting(tmp_path):
+    """Flush during a pause, resume, then correct an already sealed group."""
+    path = tmp_path / "history"
+    minute = 60_000_000_000
+    options = dict(partition_interval=60, stream_groups=1, seal_after=0,
+                   settlement_rows=1, retention=None)
+    with Engine.open(path, **options) as engine:
+        with pytest.raises(Refused):
+            engine.begin_import("unknown", 0, minute)
+        engine.begin_import("source", 0, 2 * minute)
+        receipt = engine.write("sender", "first", rows(("a", 1, 1.), ("a", minute, 2.)))
+        engine.snapshot(after=receipt)
+        engine.flush()
+        status = engine.status()
+        assert status["change_log"] == status["sealed_files"] == 0
+        assert status["upkeep"]["settled_rows"] == 2
+        assert status["upkeep"]["parquet_rows"] == 0
+        engine.advance_import("source", minute)
+        engine.flush()
+        assert engine.status()["upkeep"]["parquet_rows"] == 1
+    with Engine.open(path, **options) as engine:
+        assert engine.pending_import("source") == (minute, 2 * minute)
+        assert engine.pending_import("derived") is None
+        assert engine.status()["upkeep"]["parquet_rows"] == 0
+        before = engine.snapshot()
+        engine.advance_import("source", 2 * minute)
+        engine.flush()
+        assert engine.pending_import("source") is None
+        receipt = engine.write("sender", "correct", rows(("a", 1, 3.)))
+        current = engine.snapshot(after=receipt)
+        engine.flush()
+        stats = engine.status()["upkeep"]
+        assert stats["settled_rows"] == stats["max_group_rows"] == 1
+        assert stats["parquet_rows"] == 2
+        assert stats["parquet_bytes"] > 0
+        assert stats["settle_ns"] > 0 and stats["cuts"] >= 1
+        assert stats["swap_hold_ns"] >= stats["max_swap_hold_ns"] > 0
+        assert stats["swaps"] >= 2
+        assert table(before.read(["a"]))["number"].to_pylist() == [1., 2.]
+        assert table(current.read(["a"]))["number"].to_pylist() == [3., 2.]
+
+
 def test_directory_policy_validation(tmp_path):
-    """Reject impossible spans or durations before creating the directory."""
+    """Reject invalid spans, durations and row budgets before creating the directory."""
     path = tmp_path / "invalid"
     for key, value in [
         ("partition_interval", 0), ("seal_after", -1), ("retention", float("inf")),
-        ("change_log_rows", 0), ("stream_groups", 0), ("max_request_bytes", 0),
+        ("change_log_rows", 0), ("settlement_rows", 0), ("settlement_rows", 1 << 63),
+        ("stream_groups", 0), ("max_request_bytes", 0),
     ]:
         with pytest.raises(Refused):
             Engine.open(path, **{key: value})

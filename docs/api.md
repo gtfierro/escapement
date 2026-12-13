@@ -35,7 +35,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, max_request_bytes=4194304)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, settlement_rows=1000000, max_request_bytes=4194304)
 ```
 
 Open the store at `target` and start the epoch driver and the
@@ -91,8 +91,10 @@ evaluator.
 - `retention` sets the age in seconds of historical commits to
   keep. The default is 30 days. Use `None` to disable age-based
   pruning. Explicit pruning and `history_epochs` still apply.
-- `change_log_rows` triggers settlement at this many net changes.
-  Small batches settle on an idle timer. Epochs remain whole.
+- `change_log_rows` wakes the maintenance worker at this many net
+  changes. Smaller batches settle on an idle timer.
+- `settlement_rows` sets the target number of changed rows per
+  settlement transaction. A single larger epoch settles whole.
 - `max_request_bytes` limits each encoded request to 4 MiB by default.
 
 ### `Engine.write`
@@ -260,6 +262,14 @@ What the engine is doing, as a dictionary.
 - `generation` is the physical layout revision.
 - `change_log` counts pending key transitions.
 - `sealed_files` and `retired_files` count active and superseded files.
+- `upkeep` counts work since open. `cuts` consume `settled_rows`
+  changes. `cut_ns` measures boundary selection and `settle_ns`
+  measures applying those cuts, including swaps. For all committed
+  `swaps`, `swap_wait_ns` and `swap_hold_ns` measure cumulative
+  time waiting for and holding the exclusive generation gate.
+  `max_swap_hold_ns` is the longest hold. `parquet_rows` and
+  `parquet_bytes` count published output including replacements.
+  `max_group_rows` is the largest such file in rows.
 - `upkeep_fault` holds the last maintenance failure until a retry succeeds.
 - `pending`: requests accepted and not yet applied;
 - `admissions`: admission transactions committed since opening;
@@ -306,6 +316,46 @@ Engine.epochs_of(receipts)
 The epoch that applied each receipt's request, `None` for one not
 yet applied.
 
+### `Engine.begin_import`
+
+```python
+Engine.begin_import(kind, start, end)
+```
+
+Defer first seals for a DuckDB import over `[start, end)` in UTC ns.
+
+Call before the first write. Each kind (`"source"` or `"derived"`)
+can have one unfinished import. Settlement and reads continue.
+Existing sealed groups still receive corrections by atomic replacement.
+The deferral survives flush, close and restart. Use `advance_import`
+to release completed ranges.
+
+### `Engine.advance_import`
+
+```python
+Engine.advance_import(kind, through)
+```
+
+Declare every stream of this import complete before `through` (UTC ns).
+
+Wait for the covering receipts and their evaluation first. Advance
+only over complete input, even when the loader pauses or retries.
+Passing the original exclusive end finishes the import. A span
+overlapping the remaining interval stays native. Call `flush` to
+wait for eligible maintenance.
+
+### `Engine.pending_import`
+
+```python
+Engine.pending_import(kind)
+```
+
+Return the remaining `(start, end)` in UTC ns, or `None`.
+
+After interruption, use this to resume the import. This range
+controls first sealing only. Keep the loader's own receipt and
+input checkpoints for replay.
+
 ### `Engine.flush`
 
 ```python
@@ -316,7 +366,8 @@ Settle published changes and seal eligible spans.
 
 Wait for write receipts first. If evaluator work blocks the cut,
 this drains the safe prefix and raises `Refused`. Existing readers
-can delay deletion of retired files.
+can delay deletion of retired files. An unfinished import keeps
+overlapping spans native even after the log is drained.
 
 ### `Engine.prune`
 

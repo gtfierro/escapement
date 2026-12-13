@@ -38,7 +38,7 @@ pub use duck::{DiskUsage, DuckStore, RepackReport};
 pub use pg::PostgresStore;
 pub use policy::{Hooks, PARTITION_ORIGIN, StoragePolicy};
 
-use crate::geometry::{IntervalSet, Time};
+use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::{Active, BindingRow, Canonical, InstanceRow, Json, Plan, Rows, TemplateRow};
 use crate::series::{
     Changes, Dated, Entry, Epoch, EpochNote, EpochRecord, Error, Record, RecordError, Request,
@@ -55,7 +55,37 @@ pub const LAYOUT: i32 = 10;
 #[cfg(feature = "postgres")]
 pub const POSTGRES_LAYOUT: i32 = 9;
 
-/// Durable layout counters sampled together by the maintenance writer.
+/// Work committed since opening this store. Timings are cumulative wall
+/// time in nanoseconds. A failed transaction and its orphaned files do
+/// not count as published output. Use differences between two samples
+/// from the same open store to compare phases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpkeepStats {
+    /// Complete settlement transactions, including empty prefixes.
+    pub cuts: u64,
+    /// Key transitions consumed across those transactions.
+    pub settled_rows: u64,
+    /// Time choosing whole-epoch boundaries for oversized prefixes.
+    pub cut_ns: u64,
+    /// Settlement time including staging and swap, excluding cut selection.
+    pub settle_ns: u64,
+    /// Committed generation swaps, including pure seals and rewrites.
+    pub swaps: u64,
+    /// Time waiting for exclusive access to publish swaps.
+    pub swap_wait_ns: u64,
+    /// Time holding the exclusive gate, including the commit.
+    pub swap_hold_ns: u64,
+    /// Longest single exclusive hold by a committed swap.
+    pub max_swap_hold_ns: u64,
+    /// Rows in published Parquet files, counting replacements each time.
+    pub parquet_rows: u64,
+    /// Compressed file lengths for those same outputs.
+    pub parquet_bytes: u64,
+    /// Largest published group in rows, even if subsequently retired.
+    pub max_group_rows: u64,
+}
+
+/// Durable layout counters and per-open work sampled by the maintenance writer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Physical {
     /// Last complete epoch incorporated into spans.
@@ -66,6 +96,8 @@ pub struct Physical {
     pub sealed_files: u64,
     /// Replaced files still awaiting collection.
     pub retired_files: u64,
+    /// Completed work through this sample.
+    pub upkeep: UpkeepStats,
 }
 
 /// Physical maintenance is mandatory for DuckDB. The engine owns the
@@ -78,6 +110,12 @@ pub trait Upkeep: Send + Sync {
     /// Advance one whole-epoch prefix or seal one span or collect old files.
     /// Only the engine may supply a cut beyond G, after checking all pins.
     fn maintain_once(&self, through: Epoch, flush: bool) -> Result<bool>;
+    /// Defer the first seal of overlapping spans until a loader releases them.
+    fn begin_import(&self, kind: StreamKind, interval: Interval) -> Result<()>;
+    /// Move the exclusive completion boundary forward, clearing it at the end.
+    fn advance_import(&self, kind: StreamKind, through: Time) -> Result<()>;
+    /// Durable remainder of the active import, including after a restart.
+    fn pending_import(&self, kind: StreamKind) -> Result<Option<Interval>>;
     /// Last settled epoch old enough to prune, subject to engine leases.
     fn expired(&self) -> Result<Option<Epoch>>;
     /// Deterministically pause after registering a pass in test builds.

@@ -11,6 +11,7 @@ use crate::geometry::Interval;
 use crate::series::{Error, Result, StreamId, StreamKind};
 use crate::store::{Hooks, Options, StoragePolicy};
 use duckdb::{Connection, params};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -77,6 +78,75 @@ fn verify(db: &Connection, root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Pick the oldest eligible owner in the staging snapshot. The loader
+/// protects even a partial overlap. A pending delete is as much work
+/// for a future settlement as a pending insert, including epochs that
+/// are still ineligible. Only changes published after this snapshot
+/// can turn into corrections to the newly sealed files.
+fn candidate(
+    db: &Connection,
+    policy: &StoragePolicy,
+    now: i64,
+    flush: bool,
+    requested: Option<(StreamKind, Interval)>,
+) -> Result<Option<(StreamKind, Interval, String)>> {
+    let mut query = db
+        .prepare(
+            "SELECT p.kind,p.lo,p.hi,p.native_table FROM spans p
+             ANTI JOIN pending_imports i ON p.kind=i.kind AND i.lo<p.hi AND i.hi>p.lo
+             WHERE p.native_table IS NOT NULL ORDER BY p.hi,p.kind",
+        )
+        .map_err(Error::backend)?;
+    let rows = query
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Interval::new(r.get(1)?, r.get(2)?),
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(Error::backend)?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let (kind, interval, name) = row.map_err(Error::backend)?;
+        let kind = StreamKind::parse(&kind)?;
+        if requested.is_none_or(|target| target == (kind, interval))
+            && policy.can_seal(interval, now, flush)
+        {
+            candidates.push((kind, interval, name));
+        }
+    }
+    // Avoid touching a large change log if the loader owns all old spans.
+    // Otherwise scan only the candidate time envelope, once for the round.
+    // The catalog routes by persisted spans, including any split boundaries.
+    let Some(lo) = candidates.iter().map(|(_, span, _)| span.start).min() else {
+        return Ok(None);
+    };
+    let hi = candidates.last().unwrap().1.end;
+    let mut query = db
+        .prepare(
+            "SELECT DISTINCT p.kind,p.lo
+             FROM change_log c JOIN streams s ON c.stream=s.id
+             JOIN spans p ON p.kind=s.kind AND c.event_time>=p.lo AND c.event_time<p.hi
+             WHERE p.native_table IS NOT NULL AND c.event_time>=? AND c.event_time<?
+               AND c.since>(SELECT settled FROM upkeep_state)",
+        )
+        .map_err(Error::backend)?;
+    let rows = query
+        .query_map(params![lo, hi], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(Error::backend)?;
+    let mut busy = HashSet::new();
+    for row in rows {
+        let (kind, start) = row.map_err(Error::backend)?;
+        busy.insert((StreamKind::parse(&kind)?, start));
+    }
+    Ok(candidates
+        .into_iter()
+        .find(|(kind, span, _)| !busy.contains(&(*kind, span.start))))
 }
 
 impl Directory {
@@ -187,22 +257,25 @@ impl Directory {
         })
     }
 
+    /// Explicit selection obeys the same first-seal policy as upkeep.
+    pub fn seal(&mut self, kind: StreamKind, interval: Interval, flush: bool) -> Result<bool> {
+        self.seal_next(Some((kind, interval)), flush)
+    }
+
     /// Replace a native span with sorted immutable groups. A pure seal
     /// preserves every logical stamp and leaves both S and the log alone.
-    pub fn seal(&mut self, kind: StreamKind, interval: Interval, flush: bool) -> Result<bool> {
-        if !self.policy.can_seal(interval, self.hooks.now(), flush) {
-            return Ok(false);
-        }
+    pub(super) fn seal_next(
+        &mut self,
+        requested: Option<(StreamKind, Interval)>,
+        flush: bool,
+    ) -> Result<bool> {
         let tx = self.generations.snapshot(&self.db, &self.hooks)?;
         let version = tx.generation();
-        let table: Option<String> = tx
-            .query_row(
-                "SELECT native_table FROM spans WHERE kind=? AND lo=? AND hi=?",
-                params![kind.as_str(), interval.start, interval.end],
-                |r| r.get(0),
-            )
-            .map_err(Error::backend)?;
-        let Some(name) = table else { return Ok(false) };
+        let Some((kind, interval, name)) =
+            candidate(&tx, &self.policy, self.hooks.now(), flush, requested)?
+        else {
+            return Ok(false);
+        };
         if !catalog::valid_native(&name) {
             return Err(Error::Invalid(format!("invalid native table {name}")));
         }
