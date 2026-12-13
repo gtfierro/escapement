@@ -1,0 +1,302 @@
+"""Capture replay evidence independently of engine internals.
+
+The producer submits at fixed monotonic deadlines. Source, cursor and
+build observations use separate queues so a delayed build never delays
+another admission. Their timings include observer queueing. None of
+these observations is an engine-internal commit timestamp.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import monotonic_ns
+from zipfile import ZipFile
+import fcntl
+import inspect
+import json
+import math
+import os
+import platform
+import shutil
+import subprocess
+import sys
+
+
+from inputs import ARCHIVE, BASELINE, DATABASE, LOCK, PLANS, TRACES, require
+
+
+def asset_inventory(scratch):
+    """Collect sizes and permissions without connecting to the original database."""
+    import psutil
+
+    sources = [
+        DATABASE, Path(str(DATABASE) + ".wal"), PLANS / "active.json", PLANS / "candidate.json",
+        BASELINE / "suite.json", BASELINE / "reference.jsonl", TRACES / "latency.jsonl",
+        TRACES / "rss.jsonl", TRACES / "notes.jsonl", LOCK,
+    ]
+    return {
+        "host": platform.node(),
+        "platform": platform.platform(),
+        "python": sys.version,
+        "interpreter": sys.executable,
+        "logical_cpus": os.cpu_count(),
+        "ram_bytes": psutil.virtual_memory().total,
+        "free_bytes": shutil.disk_usage(scratch).free,
+        "git_sha": subprocess.check_output(
+            ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], text=True
+        ).strip(),
+        "assets": {
+            str(path): ({"bytes": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns,
+                         "mode": oct(path.stat().st_mode & 0o777)}
+                        if path.is_file() else None)
+            for path in sources
+        },
+    }
+
+
+@contextmanager
+def benchmark_lock():
+    """Serialize timed runs. Keep the shared lock file and its inode intact."""
+    with LOCK.open("rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def check_full_run(info, headroom):
+    """Require a compatible interpreter, read-only source, and a disk budget."""
+    require(platform.python_implementation() == "CPython" and sys.version_info[:3] == (3, 12, 14),
+            "the full archive requires CPython 3.12.14")
+    require(all(info["assets"].values()), "missing local replay asset")
+    for path in [DATABASE, Path(str(DATABASE) + ".wal")]:
+        require(not path.stat().st_mode & 0o222, f"writable reference {path}")
+    require(headroom and headroom > 0, "supply the measured workspace budget in GB")
+    require(info["free_bytes"] >= max(65, headroom) * 10**9, "insufficient free space")
+
+
+def file_hash(path):
+    """Stream a SHA-256 digest without loading the wheel into memory."""
+    digest = sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_wheel(engine, wheel, options):
+    """Refuse stale wrappers, mismatched extensions and old feature sets before open."""
+    from escapement import _native
+
+    missing = options.keys() - inspect.signature(engine.open).parameters.keys()
+    require(not missing and callable(getattr(engine, "flush", None)),
+            f"wheel lacks layout 10 Engine.flush or these open options {sorted(missing)}")
+    wrapper = Path(inspect.getfile(engine))
+    native = Path(_native.__file__)
+    with ZipFile(wheel) as package:
+        for file in (wrapper, native):
+            member = f"escapement/{file.name}"
+            require(sha256(package.read(member)).hexdigest() == file_hash(file),
+                    f"stale installed wheel component {member}")
+    return {"wheel": str(wheel.resolve()), "wheel_sha256": file_hash(wheel),
+            "native": str(native), "native_sha256": file_hash(native)}
+
+
+def footprint(root):
+    """Report allocated blocks and visible files separately, tolerating active GC."""
+    total = parquet = count = spill = 0
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            size = path.stat().st_blocks * 512
+        except FileNotFoundError:
+            continue
+        total += size
+        if path.suffix == ".parquet":
+            count += 1
+            parquet += size
+        if "spill" in path.parts or ".tmp" in str(path):
+            spill += size
+    return {"disk_bytes": total, "parquet_bytes": parquet, "parquet_files": count,
+            "spill_bytes": spill}
+
+
+class Evidence:
+    """Collect append-only JSONL before summary generation or a possible process exit."""
+
+    def __init__(self, root):
+        """Create only a new output tree, always away from historical input files."""
+        root = root.resolve()
+        for archive in (ARCHIVE, BASELINE, TRACES):
+            require(not root.is_relative_to(archive), "refusing an archived output path")
+        root.mkdir()
+        self.root = root
+        self.origin = monotonic_ns()
+        self.lock = Lock()
+        self.sequences = set()
+        self.events = (root / "events.jsonl").open("x", buffering=1, encoding="utf-8")
+
+    def log(self, event, **data):
+        """Write one event as an indivisible line, including relative monotonic time."""
+        with self.lock:
+            if event == "admitted":
+                require(data["sequence"] not in self.sequences, "duplicate receipt")
+                self.sequences.add(data["sequence"])
+            entry = {"event": event, "t_ns": monotonic_ns() - self.origin, **data}
+            self.events.write(json.dumps(entry, allow_nan=False) + "\n")
+
+    def close(self):
+        """Release the event stream once all samplers and observers have joined."""
+        self.events.close()
+
+
+def check_status(status):
+    """Assert observable invariants and the minimum status contract on every sample."""
+    require(status["settled"] <= status["eligible"] <= status["published"], "invalid S, E or P")
+    require(status["evaluated"] <= status["eligible"], "G exceeds E")
+    require(status["retention"] <= status["settled"], "R exceeds S")
+    for field in ("generation", "change_log", "sealed_files", "pending"):
+        require(status[field] >= 0, f"negative {field}")
+    for field in ("fault", "evaluator_fault", "upkeep_fault"):
+        require(status[field] is None, f"{field} reported {status[field]}")
+
+
+@contextmanager
+def sampled(engine, evidence):
+    """Track the process tree and backlog. Never lose a background exception."""
+    import psutil
+
+    stop = Event()
+    failures = []
+    process = psutil.Process()
+
+    def sample():
+        """A child can retire during sampling. Other failures invalidate the run."""
+        try:
+            while not stop.is_set():
+                rss = 0
+                for proc in [process, *process.children(recursive=True)]:
+                    try:
+                        rss += proc.memory_info().rss
+                    except psutil.NoSuchProcess:
+                        pass
+                status = engine.status()
+                evidence.log("sample", status=status, rss_bytes=rss, **footprint(evidence.root))
+                check_status(status)
+                stop.wait(1)
+        except Exception as error:
+            failures.append(error)
+
+    check_status(engine.status())
+    thread = Thread(target=sample, name="resources")
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+    if failures:
+        raise failures[0]
+    check_status(engine.status())
+
+
+class Requests:
+    """Schedule independent receipt observers and keep bulk verification bounded."""
+
+    def __init__(self, engine, evidence, timeout):
+        """Use separate executors so waiting for a build cannot block a source probe."""
+        self.engine = engine
+        self.evidence = evidence
+        self.timeout = timeout
+        self.pools = {kind: ThreadPoolExecutor(2, thread_name_prefix=kind)
+                      for kind in ("source", "cursor", "built")}
+        self.pending = []
+
+    def submit(self, request, phase, admit, count=0, *, due=None, verify=None, built=False):
+        """Return on admission. Completion validation runs independently of the writer."""
+        if due is None:
+            due = monotonic_ns()
+        self.evidence.log("offered", request=request, phase=phase, rows=count,
+                          due_ns=due - self.evidence.origin)
+        try:
+            receipt = admit()
+            admitted = monotonic_ns()
+            self.evidence.log("admitted", request=request, phase=phase, sequence=receipt.sequence,
+                              admit_ms=(admitted - due) / 1e6)
+        except Exception as error:
+            self.evidence.log("failure", request=request, phase=phase, at="admit", error=repr(error))
+            raise
+
+        def observe(kind):
+            """Record an upper bound for each event and validate its receipt mapping."""
+            try:
+                snap = self.engine.snapshot(after=receipt, derived=kind != "source",
+                                            built=kind == "built", timeout=self.timeout)
+                elapsed = (monotonic_ns() - due) / 1e6
+                require(snap.applied >= receipt.sequence, "snapshot predates receipt")
+                details = {}
+                if kind == "source":
+                    require(self.engine.epochs_of([receipt]) == [snap.epoch], "receipt epoch mismatch")
+                    if verify is not None:
+                        verify(snap)
+                        details["confirmed_ms"] = (monotonic_ns() - due) / 1e6
+                self.evidence.log("observed", request=request, phase=phase, epoch=snap.epoch,
+                                  **{kind + "_ms": elapsed}, **details)
+            except Exception as error:
+                self.evidence.log("failure", request=request, phase=phase, at=kind, error=repr(error))
+                raise
+
+        for kind, pool in self.pools.items():
+            if kind != "built" or built:
+                self.pending.append(pool.submit(observe, kind))
+        return receipt
+
+    def drain(self):
+        """Wait for all observations and fail the trial for any missing result."""
+        futures, self.pending = self.pending, []
+        for future in futures:
+            future.result()
+
+    def close(self):
+        """Join every observer before allowing the engine to close."""
+        for pool in self.pools.values():
+            pool.shutdown()
+        self.drain()
+
+
+def distribution(values):
+    """Report nearest-rank percentiles, always including the population size."""
+    ordered = sorted(values)
+    if not ordered:
+        return {"n": 0}
+    return {"n": len(ordered), "max": ordered[-1],
+            **{f"p{p}": ordered[math.ceil(len(ordered) * p / 100) - 1] for p in (50, 90, 99)}}
+
+
+def summarize(path):
+    """Report per-phase observations, including failed or censored requests."""
+    phases = {}
+    peaks = {}
+    with path.open() as events:
+        for line in events:
+            row = json.loads(line)
+            if row["event"] == "sample":
+                for name in ("rss_bytes", "disk_bytes", "spill_bytes", "parquet_bytes"):
+                    peaks[name] = max(peaks.get(name, 0), row[name])
+                continue
+            if "request" not in row:
+                continue
+            phase = phases.setdefault(row["phase"], {"offered": 0, "errors": 0, "metrics": {}})
+            phase["offered"] += row["event"] == "offered"
+            phase["errors"] += row["event"] == "failure"
+            for key, value in row.items():
+                if key.endswith("_ms"):
+                    phase["metrics"].setdefault(key, []).append(value)
+    for phase in phases.values():
+        metrics = phase["metrics"]
+        phase["missing_source"] = phase["offered"] - len(metrics.get("source_ms", []))
+        phase["missing_cursor"] = phase["offered"] - len(metrics.get("cursor_ms", []))
+        phase["metrics"] = {name: distribution(values) for name, values in metrics.items()}
+    return {"phases": phases, "peaks": peaks,
+            "commit_gate": "OPEN, source_ms is post-publication observation, not commit time"}
