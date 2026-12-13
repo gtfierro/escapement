@@ -2,6 +2,103 @@
 
 [Acceptance gates](acceptance.md) · [Replay procedure](../../benchmarks/layout10/README.md)
 
+## Corrected candidate · 59cd657
+
+**Release decision on hold.** The failing rewrite cases now pass. The second
+full hybrid replay started at 18:58:05 UTC in a fresh directory. The
+original archive and WAL had unchanged sizes, permissions and modification
+times on the second preflight. The earlier disposable store is invalid
+and cannot be reused.
+
+| Check | Result |
+|---|---|
+| Rust release | 59 unit, 358 integration, 1 Parquet and 4 policy tests passed. One unrelated fixture ignored. Clippy and formatting clean |
+| Installed release | External smoke and 11 harness tests passed. Each of four small controls applied 55 receipts, verified 37 live payloads and reopened with zero unsettled changes |
+| Multi-row-group rewrite | Native and sealed each verified 100,000, 200,000, 300,000 and 50,000 rows by digest at four retained epochs before and after reopen |
+| Archived prefix | 80 requests, 4,915,200 real source readings across 2,402 streams. After flush, 184 sealed files and zero outstanding changes. The per-stream digests matched twice, including after reopen |
+
+The prefix trial used the first 80 Arrow batches of the first time shard,
+the same full hybrid settings as the larger run, no live traffic and a
+temporary store. It checked the half-open input window in one scan. The
+first and reopened digest reads took 712 and 707 ms. This trial verifies
+only those input batches. The 32-seed Eichler trial on the earlier executable
+cannot validate the correction. A second job verified the new executable
+by SHA-256 and queued the same trial behind the first in private scratch.
+
+The exact revision is `59cd65732624277d151780d97d9106e5ff972cbc` and the
+wheel SHA-256 is
+`8556d08ba61602537d159886431ace8a1f29fb7c9cda98efe9ad6b925aa1124d`.
+The evidence root is `.claude/layout10-validation/59cd657` on Neutra.
+See `rewrite.log`, `prefix.py`, `prefix.log`, `prefix/events.jsonl` and
+`full-hybrid/events.jsonl`. The same commands and environment below apply
+with the new interpreter and wheel. Run the [installed rewrite check](../../benchmarks/layout10/README.md)
+before the replays. The regression logs are in `../layout10-logs/validation-*.log`
+relative to the Step 4 worktree.
+
+### Corrected hybrid replay through 300 seconds
+
+The observer matched 2,241 bulk receipts covering **137,684,517 rows**
+(458,948 rows/s from startup). Of those, 112 million rows were in
+100,000-row requests. The producer had offered 2,250 bulk requests,
+and 2,249 covering 138,176,037 rows were admitted. Nine offers still
+awaited source observation and ten awaited the cursor. The trace showed
+no request failure or sampled fault. The full archive digest check runs
+after import. Publication rate alone cannot establish migration throughput.
+
+The sampled change log peaked at 52,324,000 rows at 295.62 s. Each bar
+below represents about two million rows. The trigger of one million
+rows governs settlement scheduling and normal cut size. It does not
+bound the backlog.
+
+```text
+elapsed    millions of unsettled rows
+   30 s     7.13   ####
+   60 s    14.16   #######
+   90 s    19.38   ##########
+  121 s    29.44   ###############
+  151 s    38.38   ###################
+  181 s    47.62   ########################
+  211 s    51.14   ##########################
+  241 s    48.15   ########################
+  271 s    49.15   #########################
+  300 s    52.08   ##########################
+```
+
+At 299.64 s P/G/E/S/R/V were 1525/1523/1525/1076/0/123. The queue
+had three pending requests while 52,078,240 rows awaited settlement.
+The samples peaked at 24 pending requests, 202 sealed files, 513 retired
+files, 11.94 GB process-tree RSS, 5.67 GB disk and 1.20 GB spill.
+Peaks occurred at different times. See `300s.json` and `300s.csv`.
+
+**H4 OPEN for the corrected wheel.** Verify the full digest, eventual
+drain and restart. Compare the native control on the same inputs before
+changing grouping. If the hybrid backlog persists, measure how often
+bulk writes reopen historical groups and how many bytes each rewrite
+copies. A useful next experiment would delay sealing until a backfilled
+span stops receiving new batches.
+
+### Mixed live traffic on the corrected wheel
+
+Neutra scheduled 1,000 writes of 20 keys at 10 Hz during the archive
+import. All 1,000 receipts had a source, payload, cursor and built
+observation. Live observers drained 1.11 seconds after the last submission.
+Latencies below are milliseconds from each scheduled arrival, including
+observer queueing. No cleaner plan had been activated at this point.
+
+| Event | n | p50 | p90 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| Admission | 1,000 | 22.0 | 106.2 | 686.2 | 1,032.0 |
+| Visible source snapshot | 1,000 | 672.1 | 1,121.9 | 1,507.5 | 1,768.2 |
+| Payload checked | 1,000 | 715.6 | 1,169.5 | 1,551.0 | 1,804.2 |
+| Evaluator cursor | 1,000 | 900.7 | 1,476.7 | 1,889.5 | 2,093.8 |
+| Built wait | 1,000 | 895.5 | 1,469.9 | 1,886.2 | 2,085.3 |
+
+The first and last 250 scheduled writes had median source observations
+of 655 and 626 ms. Their p99 went from 1,382 to 1,606 ms. This one trial
+cannot establish steady-state performance or the 2× commit target.
+That requires paired idle measurements, repetitions and a timestamp
+taken immediately after the durable commit.
+
 ## Failed first candidate · d33e79b
 
 **H4 FAIL. Discard all performance numbers for this candidate.** The
@@ -24,82 +121,11 @@ zero rows to the next scan. An independent SQL probe reproduced this with
 200,000 rows. An empty history insert followed by a large insert could
 also leave the latter invisible to the swap. Settlement now materializes
 each input in one statement and combines all history parts in one insert.
-It checks the replacement file count in rows against the old manifest
-plus new values less the number of previous keys ended. On mismatch the
+It checks the number of rows in the replacement files against the prior
+manifest count plus new values minus the number of previous keys ended. On mismatch the
 old generation and change log remain intact.
 
-## First five minutes of the failed replay
-
-The first 1,000 live writes completed during an actual
-archive import with automatic sealing enabled. The settlement backlog
-grew to 33.1 million rows and then dropped below the million-row trigger
-while admission continued. The p99 for observing source publication was
-1.49 s. These observations describe the failing trace only.
-
-The full run started at 18:27:17 UTC. The primary checkpoint includes
-complete events up to 300 s from the trace origin. At that point 2,474
-bulk requests covering 152,038,597 rows had been admitted. The source
-observer had matched 2,466 receipts covering 151,547,077 rows, including
-123.3 million in 100,000-row batches. This is **505,157 rows/s** including
-archive export and startup. There were nine bulk offers awaiting source
-observation and ten awaiting the evaluator cursor at the cutoff. No
-request failure or sampled fault had been recorded. Current-value
-comparison and reopen follow the full 1,673,230,934-row import.
-
-### Live traffic during bulk import
-
-The producer scheduled 1,000 writes of 20 keys at 10 Hz. The first 100 s
-also included source observations covering 42,575,397 bulk rows. Every live
-receipt had a source, payload, cursor and built observation. The live
-observers drained 693 ms after the last submission. Latencies below are
-milliseconds from each scheduled arrival, including observer queueing.
-
-| Event | n | p50 | p90 | p99 | Max |
-|---|---:|---:|---:|---:|---:|
-| Admission | 1,000 | 29.6 | 154.5 | 667.0 | 773.6 |
-| Visible source snapshot | 1,000 | 642.3 | 1,074.9 | 1,494.0 | 1,757.6 |
-| Payload checked | 1,000 | 685.7 | 1,129.2 | 1,539.0 | 1,798.0 |
-| Evaluator cursor | 1,000 | 897.5 | 1,483.9 | 1,936.3 | 2,175.8 |
-| Built wait | 1,000 | 890.9 | 1,477.0 | 1,919.9 | 2,171.3 |
-
-No cleaner plan had been activated. The cursor and built observers run
-independently. Their difference here does not measure rebuild cost.
-The first and last 250 scheduled writes had median source observations
-of 604 and 562 ms. This one trial cannot establish steady-state performance
-or the 2× commit target. That requires paired idle measurements, repetitions
-and a timestamp taken immediately after the durable commit.
-
-### Sampled unsettled rows
-
-Each bar represents approximately one million change-log rows. The peak
-occurred in the sparse historical import and its aftermath. At 90 s the
-extractor had already moved into the next shard. The first sample below a
-million after the peak came at 197 s. The trigger controls when maintenance
-starts and the size of its normal cuts. The log can grow past it.
-
-```text
-elapsed    millions
-   30 s     6.66   #######
-   60 s    11.43   ###########
-   90 s    18.19   ##################
-  120 s    22.43   ######################
-  151 s    31.52   ################################
-  157 s    33.09   #################################
-  181 s    12.78   #############
-  197 s     0.51   #
-  211 s     1.11   #
-  241 s     0.98   #
-  271 s     0.51   #
-  299 s     0.39   .
-```
-
-The one-second samples peaked at 23 pending requests, 161 sealed files,
-429 retired files, 8.48 GB process-tree RSS, 2.31 GB allocated disk and
-1.23 GB spill. These maxima can occur at different times. The last sample
-at 299.06 s had P/G/E/S/R/V of 1681/1678/1678/1676/0/195, nine pending
-requests and zero retired files.
-
-## Controls and remaining evidence
+## Controls and remaining evidence for the first candidate
 
 | Gate | Status at checkpoint | Evidence and limitations |
 |---|---|---|
