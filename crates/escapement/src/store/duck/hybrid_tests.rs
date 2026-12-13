@@ -63,8 +63,8 @@ fn rows(db: &Connection, plan: &read::Resolved) -> Vec<Row> {
 /// Read under a fresh pin, and verify version ends independently of
 /// the as-of query. A future replacement must never leak into an old Q.
 fn check(store: &Directory, q: u64) {
-    let mut conn = store.db.try_clone().unwrap();
-    let snapshot = store.generations.snapshot(&mut conn, &store.hooks).unwrap();
+    let conn = store.db.try_clone().unwrap();
+    let snapshot = store.generations.snapshot(&conn, &store.hooks).unwrap();
     let streams = Some(&[StreamId(0)][..]);
     let view = read::as_of(
         &snapshot,
@@ -162,11 +162,8 @@ fn held_reader_survives_two_replacements_and_reopen() {
     let parent = tempfile::tempdir().unwrap();
     let path = parent.path().join("crossing");
     let mut store = initial(&path);
-    let mut reader = store.db.try_clone().unwrap();
-    let held = store
-        .generations
-        .snapshot(&mut reader, &store.hooks)
-        .unwrap();
+    let reader = store.db.try_clone().unwrap();
+    let held = store.generations.snapshot(&reader, &store.hooks).unwrap();
     let first = read::as_of(
         &held,
         &store.root,
@@ -197,10 +194,10 @@ fn held_reader_survives_two_replacements_and_reopen() {
     store.hooks = Hooks::new(
         Arc::new(|| 1),
         Arc::new(move |event| {
-            if event == "settle.cut" {
-                if let Some(db) = writer.lock().unwrap().take() {
-                    append(&db, 4);
-                }
+            if event == "settle.cut"
+                && let Some(db) = writer.lock().unwrap().take()
+            {
+                append(&db, 4);
             }
             Ok(())
         }),
@@ -295,4 +292,183 @@ fn failed_swap_keeps_old_manifest_and_complete_log() {
     store.hooks = options().hooks;
     store.settle(2).unwrap();
     check(&store, 2);
+}
+
+/// Fail after unlink but before removing the durable retirement record.
+/// Reopening must finish the interrupted collection without a second unlink.
+#[test]
+fn reopen_completes_interrupted_collection() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("gc");
+    let mut store = initial(&path);
+    append(&store.db, 2);
+    store.settle(2).unwrap();
+    let hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(|phase| {
+            if phase == "gc.unlinked" {
+                return Err(std::io::Error::other("interrupted collection"));
+            }
+            Ok(())
+        }),
+    );
+    assert!(
+        store
+            .generations
+            .collect(&store.db, &store.root, &hooks)
+            .is_err()
+    );
+    assert_eq!(
+        super::count(&store.db, "SELECT count(*) FROM retired_segments").unwrap(),
+        1
+    );
+    drop(store);
+    let reopened = Directory::open(&path, &options()).unwrap();
+    assert_eq!(
+        super::count(&reopened.db, "SELECT count(*) FROM retired_segments").unwrap(),
+        0
+    );
+    check(&reopened, 1);
+    check(&reopened, 2);
+}
+
+/// A damaged active file must stop startup before it reclaims any old file.
+/// Altering one byte preserves the size and forces a digest comparison.
+#[test]
+fn damaged_manifest_file_blocks_collection() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("damaged");
+    let mut store = initial(&path);
+    append(&store.db, 2);
+    store.settle(2).unwrap();
+    let retired: String = store
+        .db
+        .query_row("SELECT path FROM retired_segments", [], |r| r.get(0))
+        .unwrap();
+    let live: String = store
+        .db
+        .query_row("SELECT path FROM segments WHERE first_stream=0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    drop(store);
+    let mut bytes = std::fs::read(path.join(&live)).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(path.join(&live), bytes).unwrap();
+    let error = Directory::open(&path, &options())
+        .err()
+        .expect("accepted damaged file");
+    assert!(error.to_string().contains(&live));
+    assert!(path.join(retired).is_file());
+}
+
+/// Deleting the last derived key leaves a sealed route with no file.
+/// Reinsertion must use that route and leave the source generation intact.
+#[test]
+fn empty_derived_span_remains_sealed_and_independent() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("empty");
+    let mut store = Directory::open(&path, &options()).unwrap();
+    let span = Interval::new(-10, 0);
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO streams VALUES (0,'s','source',1,NULL),(1,'d','derived',1,NULL);
+         UPDATE stream_state SET next_id=2;
+         INSERT INTO change_log VALUES (0,-1,1,NULL,1),(1,-1,2,NULL,1);
+         UPDATE store_state SET published=1;",
+        )
+        .unwrap();
+    store.settle(1).unwrap();
+    for kind in [StreamKind::Source, StreamKind::Derived] {
+        assert!(store.seal(kind, span, false).unwrap());
+    }
+    let source = |db: &Connection| -> String {
+        db.query_row(
+            "SELECT file_id FROM segments WHERE kind='source'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let original = source(&store.db);
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO change_log VALUES (1,-1,NULL,NULL,2);
+         UPDATE store_state SET published=2;",
+        )
+        .unwrap();
+    store.settle(2).unwrap();
+    assert_eq!(
+        super::count(
+            &store.db,
+            "SELECT count(*) FROM segments WHERE kind='derived'"
+        )
+        .unwrap(),
+        0
+    );
+    drop(store);
+    let mut store = Directory::open(&path, &options()).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO change_log VALUES (1,-2,4,NULL,3);
+         UPDATE store_state SET published=3;",
+        )
+        .unwrap();
+    store.settle(3).unwrap();
+    assert_eq!(source(&store.db), original);
+    assert_eq!(
+        super::count(
+            &store.db,
+            "SELECT count(*) FROM spans WHERE native_table IS NOT NULL"
+        )
+        .unwrap(),
+        0
+    );
+    let conn = store.db.try_clone().unwrap();
+    let tx = store.generations.snapshot(&conn, &store.hooks).unwrap();
+    for (q, expected) in [
+        (1, vec![(-1, Some(2.), None, 1)]),
+        (2, vec![]),
+        (3, vec![(-2, Some(4.), None, 3)]),
+    ] {
+        let plan = read::as_of(
+            &tx,
+            &store.root,
+            q,
+            span,
+            Some(&[StreamId(1)]),
+            &store.hooks,
+        )
+        .unwrap();
+        assert_eq!(rows(&tx, &plan), expected);
+    }
+}
+
+/// A missing sparse range would make a targeted read omit a file while
+/// an all-stream scan still found it. Reject this catalog on open.
+#[test]
+fn missing_index_range_fails_closed() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("index");
+    let store = initial(&path);
+    let id: String = store
+        .db
+        .query_row(
+            "SELECT file_id FROM stream_ranges WHERE stream=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .db
+        .execute("DELETE FROM stream_ranges WHERE stream=0", [])
+        .unwrap();
+    drop(store);
+    let error = Directory::open(&path, &options())
+        .err()
+        .expect("accepted incomplete index");
+    assert!(error.to_string().contains(&id), "{error}");
 }

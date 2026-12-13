@@ -131,15 +131,23 @@ const CHILD_PHASE: &str = "ESCAPEMENT_TEST_LAYOUT10_CRASH_PHASE";
 const CHILD_STORE: &str = "ESCAPEMENT_TEST_LAYOUT10_CRASH_STORE";
 const EXITED_AT_PHASE: i32 = 79;
 
-/// Run the child with one pending publication. Neither the engine nor
-/// the test may close the store cleanly once the selected phase is hit.
-fn crash_during_publication(path: &Path, phase: String) -> ! {
+/// Share the watchdog and hard exit across publication and maintenance
+/// tests. An unwinding panic would close DuckDB and hide WAL failures.
+pub(crate) fn crash_child() -> Option<(std::path::PathBuf, Hook)> {
+    let phase = std::env::var(CHILD_PHASE).ok()?;
+    let path = std::env::var_os(CHILD_STORE).expect("disposable store");
     let hook: Hook = Arc::new(move |event| {
         if event == phase {
             std::process::exit(EXITED_AT_PHASE);
         }
         Ok(())
     });
+    Some((path.into(), hook))
+}
+
+/// Run the child with one pending publication. Neither the engine nor
+/// the test may close the store cleanly once the selected phase is hit.
+fn crash_during_publication(path: &Path, hook: Hook) -> ! {
     let options = Options {
         hooks: Hooks::new(Arc::new(|| Hooks::default().now()), hook),
         ..Options::default()
@@ -152,7 +160,7 @@ fn crash_during_publication(path: &Path, phase: String) -> ! {
 
 /// Relaunch exactly one test, killing only the child we started on a
 /// watchdog expiry. A panic, empty filter or successful exit cannot pass.
-fn run_child(test: &str, path: &Path, phase: &str) {
+pub(crate) fn run_child(test: &str, path: &Path, phase: &str) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_STORE, path)
@@ -182,9 +190,8 @@ fn run_child(test: &str, path: &Path, phase: &str) {
 
 #[test]
 fn publication_crash_recovers_once() {
-    if let Ok(phase) = std::env::var(CHILD_PHASE) {
-        let path = std::env::var_os(CHILD_STORE).expect("disposable store");
-        crash_during_publication(Path::new(&path), phase);
+    if let Some((path, hook)) = crash_child() {
+        crash_during_publication(&path, hook);
     }
 
     for (phase, committed) in [

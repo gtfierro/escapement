@@ -22,7 +22,18 @@ pub(super) struct Directory {
     pub generations: Generations,
     pub hooks: Hooks,
     pub policy: StoragePolicy,
-    _owner: File,
+    _owner: Ownership,
+}
+
+/// A concurrently spawned worker may briefly inherit the same open file
+/// description between fork and exec. Release the lock explicitly when the
+/// last owner drops so a subsequent open need not wait for the child.
+struct Ownership(File);
+
+impl Drop for Ownership {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Never accept a symlink as a catalog, staging folder or ownership file.
@@ -74,13 +85,16 @@ impl Directory {
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
         options.storage.validate()?;
         let memory_limit = super::memory_limit(options)?;
-        if path.try_exists().map_err(Error::backend)? && !path.is_dir() {
+        // A misspelled or unmounted parent must not silently create a
+        // new store hierarchy. Only the store directory belongs to us.
+        if !path.try_exists().map_err(Error::backend)? {
+            fs::create_dir(path).map_err(Error::backend)?;
+        } else if !path.is_dir() {
             return Err(Error::Invalid(format!(
                 "{} is not a directory store. Migrate to a fresh directory",
                 path.display()
             )));
         }
-        fs::create_dir_all(path).map_err(Error::backend)?;
         let root = path.canonicalize().map_err(Error::backend)?;
         let fresh = fs::read_dir(&root)
             .map_err(Error::backend)?
@@ -145,7 +159,7 @@ impl Directory {
             generations,
             hooks: options.hooks.clone(),
             policy: options.storage.clone(),
-            _owner: owner,
+            _owner: Ownership(owner),
         })
     }
 
@@ -155,7 +169,7 @@ impl Directory {
         if !self.policy.can_seal(interval, self.hooks.now(), flush) {
             return Ok(false);
         }
-        let tx = self.generations.snapshot(&mut self.db, &self.hooks)?;
+        let tx = self.generations.snapshot(&self.db, &self.hooks)?;
         let version = tx.generation();
         let table: Option<String> = tx
             .query_row(
@@ -183,12 +197,21 @@ impl Directory {
             &self.hooks,
         )?;
         tx.finish()?;
-        self.generations.swap(&mut self.db,version,&[],&prepared,&self.hooks,|db|{
-            let moved=db.execute("UPDATE spans SET native_table=NULL WHERE native_table=? AND kind=? AND lo=? AND hi=?",
-                params![name,kind.as_str(),interval.start,interval.end]).map_err(Error::backend)?;
-            if moved!=1{return Err(Error::Conflict("native span changed before seal".into()));}
-            db.execute_batch(&format!("DROP TABLE {name}")).map_err(Error::backend)
-        })?;
+        self.generations
+            .swap(&mut self.db, version, &[], &prepared, &self.hooks, |db| {
+                let moved = db
+                    .execute(
+                        "UPDATE spans SET native_table=NULL
+                 WHERE native_table=? AND kind=? AND lo=? AND hi=?",
+                        params![name, kind.as_str(), interval.start, interval.end],
+                    )
+                    .map_err(Error::backend)?;
+                if moved != 1 {
+                    return Err(Error::Conflict("native span changed before seal".into()));
+                }
+                db.execute_batch(&format!("DROP TABLE {name}"))
+                    .map_err(Error::backend)
+            })?;
         Ok(true)
     }
 }

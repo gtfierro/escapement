@@ -125,7 +125,8 @@ pub(super) fn versions(
     let changed = after.map_or(String::new(), |a| {
         format!(" AND (v.since > {a} OR v.until > {a})")
     });
-    result.relation=format!("(WITH delta AS MATERIALIZED (
+    result.relation = format!(
+        "(WITH delta AS MATERIALIZED (
         SELECT *,lead(since) OVER (PARTITION BY stream,event_time ORDER BY since) AS until
         FROM change_log WHERE ({filter}) AND since <= {through}
     ), first_delta AS (
@@ -139,6 +140,38 @@ pub(super) fn versions(
     )
     SELECT v.* FROM timeline v SEMI JOIN streams s ON s.id=v.stream
       AND s.since <= {through} AND (s.until IS NULL OR s.until > {through})
-    WHERE true {changed})",result.relation);
+    WHERE (v.until IS NULL OR v.until > (SELECT retention FROM store_state)) {changed})",
+        result.relation
+    );
     Ok(result)
+}
+
+/// A pinned pass whose lower bound is at or past S needs only the log.
+/// Older callers also need all settled transition stamps. The two sources
+/// occupy disjoint epoch intervals, so UNION ALL across the cut is exact.
+pub(super) fn transitions(
+    db: &Connection,
+    root: &Path,
+    after: u64,
+    through: u64,
+    streams: Option<&[StreamId]>,
+    hooks: &Hooks,
+) -> Result<Resolved> {
+    let floor: u64 = db
+        .query_row("SELECT settled FROM upkeep_state", [], |r| r.get(0))
+        .map_err(Error::backend)?;
+    let filter = keys(Interval::ALL, streams);
+    let log = format!(
+        "SELECT stream,event_time FROM change_log WHERE ({filter}) AND since > {after} AND since <= {through}"
+    );
+    if after >= floor {
+        return Ok(Resolved {
+            relation: format!("({log})"),
+            paths: Vec::new(),
+        });
+    }
+    let mut plan = settled(db, root, Interval::ALL, streams, hooks)?;
+    let prior = crate::store::sql::transitions(&plan.relation, &filter, after, through.min(floor));
+    plan.relation = format!("({prior} UNION ALL {log})");
+    Ok(plan)
 }

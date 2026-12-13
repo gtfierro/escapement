@@ -1,12 +1,10 @@
 //! The Escapement storage interface on DuckDB and on PostgreSQL.
 //!
-//! Published readings live in two ordinary tables, `readings` (the current
-//! value of every key) and `history` (every version that has been replaced
-//! or deleted), with `streams` naming the integers in their `stream` column.
-//! Publishing an epoch is one transaction that moves the replaced rows from
-//! `readings` to `history` and inserts the new ones. Every read is one SQL
-//! query as of an epoch. Where TimescaleDB is installed, both tables are
-//! hypertables and closed chunks are compressed.
+//! DuckDB owns a directory whose catalog tracks the ordered change log,
+//! retained history, native spans and immutable Parquet groups. Publication
+//! writes one change per affected key. Maintenance replaces settled groups
+//! under generation leases. PostgreSQL keeps its separate layout with
+//! current and historical readings in ordinary or hypertable storage.
 //!
 //! The plan lives in `templates`, `instances` and `bindings`, each row with
 //! the epoch that added it (`since`) and the one that ended it (`until`).
@@ -50,8 +48,12 @@ use crate::series::{
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The layout version this store reads and writes.
-pub const LAYOUT: i32 = 9;
+/// The DuckDB directory layout read and written by this build.
+pub const LAYOUT: i32 = 10;
+
+/// The PostgreSQL schema remains independent of the directory layout.
+#[cfg(feature = "postgres")]
+pub const POSTGRES_LAYOUT: i32 = 9;
 
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
@@ -137,7 +139,7 @@ pub fn parse_memory_limit(text: &str) -> Result<u64> {
 }
 
 /// Opens a store: PostgreSQL for a `postgres://` or `postgresql://` URL,
-/// otherwise the DuckDB file at that path. Creates the tables in an empty
+/// otherwise the DuckDB directory at that path. Creates the tables in an empty
 /// database.
 pub fn open(target: &str, options: &Options) -> Result<Box<dyn Store>> {
     if target.starts_with("postgres://") || target.starts_with("postgresql://") {
@@ -427,9 +429,9 @@ fn record_row(
 }
 
 /// How a store of another layout is refused on open: `what` names it.
-fn wrong_layout(what: &str, layout: i32) -> Error {
+fn wrong_layout(what: &str, layout: i32, expected: i32) -> Error {
     Error::Invalid(format!(
-        "{what} is a store of layout {layout}; this build reads layout {LAYOUT} only and \
+        "{what} is a store of layout {layout}; this build reads layout {expected} only and \
          does not upgrade stores: copy the store's readings into a new store"
     ))
 }

@@ -156,11 +156,11 @@ const TO_LAYOUT_8: &str = "ALTER TABLE maintenance DROP COLUMN frontier;
 
 /// The refusal names the layout found and the layout read, and says the
 /// build does not upgrade.
-fn check_refusal(error: escapement::series::Error) {
+fn check_refusal(error: escapement::series::Error, expected: i32) {
     let message = error.to_string();
     for part in [
         "layout 8",
-        &format!("layout {LAYOUT} only"),
+        &format!("layout {expected} only"),
         "does not upgrade",
     ] {
         assert!(message.contains(part), "{message:?} does not say {part:?}");
@@ -172,15 +172,15 @@ fn duckdb_refuses_a_layout_8_store() {
     let mut fixture = Duck::new();
     apply_and_publish(fixture.store(), &[], &[]).unwrap();
     fixture.store = None;
-    let conn = duckdb::Connection::open(&fixture.path).unwrap();
+    let conn = duckdb::Connection::open(fixture.path.join("catalog.duckdb")).unwrap();
     conn.execute_batch(TO_LAYOUT_8).unwrap();
     drop(conn);
     match DuckStore::open(&fixture.path, &Options::default()) {
         Ok(_) => panic!("a layout-8 store was opened"),
-        Err(e) => check_refusal(e),
+        Err(e) => check_refusal(e, LAYOUT),
     }
     // Refused, not changed: still layout 8.
-    let conn = duckdb::Connection::open(&fixture.path).unwrap();
+    let conn = duckdb::Connection::open(fixture.path.join("catalog.duckdb")).unwrap();
     let layout: i32 = conn
         .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
         .unwrap();
@@ -197,7 +197,7 @@ fn postgres_refuses_a_layout_8_store() {
     client.batch_execute(TO_LAYOUT_8).unwrap();
     match PostgresStore::open(fixture.server.url(), &fixture.options) {
         Ok(_) => panic!("a layout-8 store was opened"),
-        Err(e) => check_refusal(e),
+        Err(e) => check_refusal(e, escapement::store::POSTGRES_LAYOUT),
     }
     let layout: i32 = client
         .query_one("SELECT layout FROM store_state", &[])
@@ -224,7 +224,7 @@ fn postgres_replays_pending_requests_after_restart() {
         conn.query_one("SELECT layout FROM store_state", &[])
             .unwrap()
             .get::<_, i32>(0),
-        LAYOUT
+        escapement::store::POSTGRES_LAYOUT
     );
     replay_and_clear(fixture.store());
 }

@@ -14,10 +14,10 @@ use crate::series::{
 use crate::store::current::Current;
 use crate::store::sql;
 use crate::store::{
-    Gate, LAYOUT, Names, Options, StoredBinding, active_at, bigint, binding_row, changed_sets,
-    check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten, instance_row,
-    lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row, seen_through,
-    stored_plan, template_row, wrong_layout,
+    Gate, Names, Options, POSTGRES_LAYOUT as LAYOUT, StoredBinding, active_at, bigint, binding_row,
+    changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten,
+    instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
+    seen_through, stored_plan, template_row, wrong_layout,
 };
 use postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter, BinaryCopyOutRow};
 use postgres::fallible_iterator::FallibleIterator;
@@ -279,7 +279,7 @@ impl PostgresStore {
             .map_err(Error::backend)?;
         let layout: i32 = row.get(0);
         if layout != LAYOUT {
-            return Err(wrong_layout(&format!("schema {schema:?}"), layout));
+            return Err(wrong_layout(&format!("schema {schema:?}"), layout, LAYOUT));
         }
         let (published, retention): (i64, i64) = (row.get(1), row.get(2));
         let activated: i64 = client

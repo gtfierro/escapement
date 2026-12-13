@@ -7,7 +7,9 @@
 //! literal in either dialect, and neither end is a valid reading time.
 
 use crate::geometry::{Interval, IntervalSet, UNBOUNDED_END, UNBOUNDED_START};
-use crate::series::{Edge, Epoch, Key, StreamId, Values, by_stream};
+#[cfg(any(test, feature = "postgres"))]
+use crate::series::Key;
+use crate::series::{Edge, Epoch, StreamId, Values, by_stream};
 use std::collections::BTreeMap;
 
 /// Beyond this many intervals a selection is no longer written as one
@@ -161,6 +163,7 @@ pub fn value_clause(values: Option<Values>) -> &'static str {
 /// current rows written by then, and the ended rows current then. A key
 /// appears once. Both halves are always read: a later epoch may publish while
 /// the query runs, and the rows it replaces are then only in `history`.
+#[cfg(feature = "postgres")]
 pub fn as_of(epoch: Epoch, columns: &str, predicate: &str, values: Option<Values>) -> String {
     let filter = value_clause(values);
     format!(
@@ -180,23 +183,32 @@ pub fn bucket(width: i64, divide: &str) -> String {
     format!("(event_time {divide} {w} - CASE WHEN event_time % {w} < 0 THEN 1 ELSE 0 END)")
 }
 
-/// The keys of `streams` that had a version begin or end in
-/// `(after, through]`.
-pub fn touched(streams: &str, after: Epoch, through: Epoch) -> String {
+/// Emit each settled key once per transition. UNION on the full triple
+/// merges an end and start at the same stamp without losing a delete gap.
+pub fn transitions(base: &str, streams: &str, after: Epoch, through: Epoch) -> String {
     format!(
-        "SELECT stream, event_time FROM readings \
-           WHERE {streams} AND since > {after} AND since <= {through} \
-         UNION ALL \
-         SELECT stream, event_time FROM history \
-           WHERE {streams} AND ((since > {after} AND since <= {through}) \
-                             OR (until > {after} AND until <= {through}))"
+        "SELECT stream,event_time FROM (
+        SELECT stream,event_time,since FROM {base} current_rows
+            WHERE ({streams}) AND since > {after} AND since <= {through}
+        UNION SELECT stream,event_time,since FROM history
+            WHERE ({streams}) AND since > {after} AND since <= {through}
+        UNION SELECT stream,event_time,until FROM history
+            WHERE ({streams}) AND until > {after} AND until <= {through}
+    ) transitions"
     )
+}
+
+/// PostgreSQL keeps the settled base in one table.
+#[cfg(feature = "postgres")]
+pub fn touched(streams: &str, after: Epoch, through: Epoch) -> String {
+    transitions("readings", streams, after, through)
 }
 
 /// Every version the snapshot at `through` can see, selected by
 /// `predicate`; with `after`, those that began or ended in
 /// `(after, through]`. Columns: stream, event_time, value, text, since,
 /// until.
+#[cfg(feature = "postgres")]
 pub fn versions(through: Epoch, predicate: &str, after: Option<Epoch>) -> String {
     let (current, ended) = match after {
         Some(a) => (
@@ -224,6 +236,7 @@ pub fn applied_at(epoch: Epoch) -> String {
 }
 
 /// The predicate selecting `streams` within `interval`.
+#[cfg(feature = "postgres")]
 pub fn streams_within(streams: Option<&[StreamId]>, interval: Interval) -> String {
     let mut parts = Vec::new();
     if let Some(streams) = streams {
@@ -243,6 +256,7 @@ pub fn streams_within(streams: Option<&[StreamId]>, interval: Interval) -> Strin
 
 /// Keys grouped into runs: keys of one stream closer than `gap` share a run.
 /// Each run is the interval from its first key to just after its last.
+#[cfg(any(test, feature = "postgres"))]
 pub fn runs<'a>(keys: impl IntoIterator<Item = &'a Key>, gap: i64) -> Vec<(StreamId, Interval)> {
     let mut out: Vec<(StreamId, Interval)> = Vec::new();
     for key in keys {
@@ -265,6 +279,7 @@ pub fn runs<'a>(keys: impl IntoIterator<Item = &'a Key>, gap: i64) -> Vec<(Strea
 /// time bounds are always constants, so that chunks outside them are
 /// excluded while planning. Columns are named with `prefix`, such as
 /// `readings.`.
+#[cfg(any(test, feature = "postgres"))]
 pub fn runs_predicate(runs: &[(StreamId, Interval)], prefix: &str) -> String {
     let term = |stream: StreamId, i: Interval| {
         format!(
@@ -346,6 +361,7 @@ pub fn end_records(epoch: Epoch) -> String {
 }
 
 /// Inserts the epoch's new versions, from the temporary table `began`.
+#[cfg(feature = "postgres")]
 pub fn insert_began(epoch: Epoch) -> String {
     format!("INSERT INTO readings SELECT stream, event_time, value, text, {epoch} FROM began")
 }

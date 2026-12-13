@@ -272,9 +272,16 @@ impl Store for MemoryStore {
         let touched = |e: Epoch| after < e && e <= through;
         let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
         for (key, held) in &inner.versions {
+            // Versions of this key are ordered by since. A replacement
+            // ends one version exactly when the next starts. Count that
+            // boundary once, but count both endpoints of a deletion gap.
+            let mut previous = None;
             for h in held {
-                if touched(h.since) || h.until.is_some_and(touched) {
-                    times.entry(key.stream).or_default().push(key.time);
+                for event in std::iter::once(h.since).chain(h.until) {
+                    if touched(event) && previous != Some(event) {
+                        times.entry(key.stream).or_default().push(key.time);
+                    }
+                    previous = Some(event);
                 }
             }
         }

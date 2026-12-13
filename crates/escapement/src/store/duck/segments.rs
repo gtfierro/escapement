@@ -133,9 +133,9 @@ fn path_text(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-/// Confirm the manifest path exactly matches a generated name. Verify
-/// parents before looking at the final component to avoid following links.
-pub(super) fn checked_path(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<String> {
+/// Validate the generated name and every parent even when a previous
+/// collection attempt already removed the final component.
+fn segment_path(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<std::path::PathBuf> {
     if id.len() != 32
         || !id
             .bytes()
@@ -148,7 +148,24 @@ pub(super) fn checked_path(root: &Path, id: &str, path: &str, kind: StreamKind) 
     }
     checked_entry(&root.join("segments"), true)?;
     checked_entry(&root.join(directory(kind)), true)?;
-    let full = root.join(path);
+    Ok(root.join(path))
+}
+
+/// Retry an interrupted unlink. Only a missing leaf counts as success.
+/// Match the I/O error here before the backend wraps it for display.
+pub(super) fn unlink_retired(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<()> {
+    let full = segment_path(root, id, path, kind)?;
+    match full.symlink_metadata() {
+        Ok(meta) if meta.is_file() => std::fs::remove_file(&full).map_err(Error::backend),
+        Ok(_) => Err(Error::Invalid(format!("invalid retired segment {path}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::backend(e)),
+    }
+}
+
+/// Active manifest entries require a present, regular file.
+pub(super) fn checked_path(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<String> {
+    let full = segment_path(root, id, path, kind)?;
     checked_entry(&full, false)?;
     Ok(path_text(&full)?.to_owned())
 }

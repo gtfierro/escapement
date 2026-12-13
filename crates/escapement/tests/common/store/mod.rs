@@ -118,3 +118,11 @@ impl Fixture for Duck {
         true
     }
 }
+
+/// Independent version reconstruction for fixtures that have not settled.
+/// Compute ends before dropping tombstones so a delete followed by a put
+/// does not extend the pre-delete version across the gap.
+pub const DUCK_LOG_VERSIONS: &str = "SELECT * FROM (
+    SELECT stream,event_time,value,text,since,
+        lead(since) OVER (PARTITION BY stream,event_time ORDER BY since) AS until
+    FROM change_log) WHERE value IS NOT NULL OR text IS NOT NULL";

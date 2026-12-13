@@ -8,7 +8,7 @@ use crate::series::{Error, Result, StreamKind};
 use crate::store::{Gate, Hooks, lock};
 use duckdb::{Connection, Transaction, params_from_iter};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -81,13 +81,9 @@ impl Snapshot<'_> {
 impl Generations {
     /// Hold the gate from before BEGIN until registration so even a
     /// connection that fixes its snapshot at BEGIN cannot miss a swap.
-    pub(super) fn snapshot<'a>(
-        &self,
-        db: &'a mut Connection,
-        hooks: &Hooks,
-    ) -> Result<Snapshot<'a>> {
+    pub(super) fn snapshot<'a>(&self, db: &'a Connection, hooks: &Hooks) -> Result<Snapshot<'a>> {
         let _gate = self.0.gate.read();
-        let tx = db.transaction().map_err(Error::backend)?;
+        let tx = db.unchecked_transaction().map_err(Error::backend)?;
         let generation = current(&tx)?;
         hooks.at("read.snapshot").map_err(Error::backend)?;
         *lock(&self.0.readers).entry(generation).or_default() += 1;
@@ -191,12 +187,7 @@ impl Generations {
         for (id, path, kind) in &candidates {
             let kind = StreamKind::parse(kind)?;
             hooks.at("gc.before_unlink").map_err(Error::backend)?;
-            match segments::checked_path(root, id, path, kind) {
-                Ok(checked) => fs::remove_file(checked).map_err(Error::backend)?,
-                // A crash can leave the queue entry in place after unlink.
-                Err(error) if missing(&error) => (),
-                Err(error) => return Err(error),
-            }
+            segments::unlink_retired(root, id, path, kind)?;
             hooks.at("gc.unlinked").map_err(Error::backend)?;
             let full = root.join(path);
             File::open(full.parent().expect("checked segment parent"))
@@ -207,17 +198,4 @@ impl Generations {
         }
         Ok(candidates.len())
     }
-}
-
-/// Follow backend wrappers to distinguish an already unlinked path from
-/// corruption, permissions errors or a malformed manifest entry.
-fn missing(error: &Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(cause) = source {
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            return io.kind() == std::io::ErrorKind::NotFound;
-        }
-        source = cause.source();
-    }
-    false
 }

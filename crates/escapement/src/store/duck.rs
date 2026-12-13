@@ -1,5 +1,8 @@
-//! The storage interface on a DuckDB file.
+//! DuckDB owns the catalog and change log. Settled rows live in native
+//! span tables and immutable Parquet files. Each logical read holds a
+//! DuckDB snapshot and a lease on the physical generation it observes.
 
+mod backup;
 mod catalog;
 mod directory;
 mod generation;
@@ -23,27 +26,19 @@ use crate::series::{
 use crate::store::current::Current;
 use crate::store::sql;
 use crate::store::{
-    Gate, Hooks, LAYOUT, Names, Options, StoredBinding, StoredEpoch, active_at, bigint,
-    binding_row, changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row,
-    forgotten, instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
-    record_row, seen_through, stored_plan, template_row, wrong_layout,
+    Gate, Hooks, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
+    changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten,
+    instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
+    seen_through, stored_plan, template_row,
 };
 use duckdb::arrow::array::{Array, AsArray, Float64Array, StringArray};
 use duckdb::arrow::datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type};
-use duckdb::{Connection, InterruptHandle, params};
+use duckdb::{Connection, InterruptHandle, params, params_from_iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-
-const FLAT_TABLES: &str = "
-CREATE TABLE streams (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE,
-                      kind VARCHAR NOT NULL);
--- No key or index: DuckDB finds keys by the row groups' statistics.
-CREATE TABLE readings (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
-                       value DOUBLE, text VARCHAR, since BIGINT NOT NULL);
-";
 
 const TABLES: &str = "
 CREATE TABLE history (stream INTEGER NOT NULL, event_time BIGINT NOT NULL,
@@ -90,11 +85,8 @@ CREATE TABLE modules (module VARCHAR NOT NULL, digest VARCHAR NOT NULL, file VAR
 CREATE TABLE catalogs (digest VARCHAR NOT NULL, bytes BLOB NOT NULL);
 ";
 
-/// A DuckDB file that holds an Escapement store.
-///
-/// One thread publishes at a time; any number read at once, each on its own
-/// connection, without waiting for a publication. DuckDB's lock on the file
-/// keeps every other process out, even readers.
+/// A directory store with one publisher and one maintenance writer.
+/// The directory lease outlives streaming workers and the last connection.
 pub struct DuckStore {
     path: PathBuf,
     hooks: Hooks,
@@ -117,40 +109,17 @@ pub struct DuckStore {
     /// The active plan and the streams, between the publications that
     /// change them.
     current: Current,
-    run_gap: i64,
-    /// Bounds on the times of every row `readings` and `history` hold,
+    root: PathBuf,
+    generations: generation::Generations,
+    options: Options,
+    /// Bounds on the times of all spans, history and pending changes,
     /// for edge searches from an unbounded end ([`DuckStore::times`]):
     /// `None` until the first such search, then the earliest and latest
     /// time, or `None` inside for no rows.
     times: Mutex<Option<Option<(i64, i64)>>>,
-    // Dropped after the connections, so a new owner opens after shutdown.
-    _file: Option<FileOwner>,
-}
-
-struct FileOwner(PathBuf);
-
-impl FileOwner {
-    fn paths() -> &'static Mutex<BTreeSet<PathBuf>> {
-        static PATHS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
-        PATHS.get_or_init(Mutex::default)
-    }
-
-    fn acquire(path: &Path) -> Result<Self> {
-        let canonical = path.canonicalize().map_err(Error::backend)?;
-        if !lock(Self::paths()).insert(canonical.clone()) {
-            return Err(Error::Invalid(format!(
-                "{} is owned by another engine",
-                path.display()
-            )));
-        }
-        Ok(Self(canonical))
-    }
-}
-
-impl Drop for FileOwner {
-    fn drop(&mut self) {
-        lock(Self::paths()).remove(&self.0);
-    }
+    // Kept last so every connection closes before we relinquish ownership.
+    directory: Arc<Mutex<directory::Directory>>,
+    _temporary: Option<Arc<tempfile::TempDir>>,
 }
 
 /// The first window an edge search tries, from the requested end: one hour.
@@ -240,12 +209,13 @@ const RANGE_TERMS: usize = 8;
 /// The first `limit` readings of each request from its requested end, in
 /// one query. Requests are numbered by their index in the call.
 fn edges_query(
+    store: &DuckStore,
     conn: &Connection,
     epoch: Epoch,
     asked: &[(usize, Edge)],
     values: Option<Values>,
 ) -> Result<Vec<EdgeRow>> {
-    if let Some(rows) = uniform_edges(conn, epoch, asked, values)? {
+    if let Some(rows) = uniform_edges(store, conn, epoch, asked, values)? {
         return Ok(rows);
     }
     let merged = sql::merge(
@@ -255,12 +225,8 @@ fn edges_query(
             .collect::<Vec<_>>(),
     );
     let selection = sql::select(&merged);
-    let inner = sql::as_of(
-        epoch,
-        "stream, event_time, value, text",
-        &selection.predicate,
-        values,
-    );
+    let plan = store.selection(conn, epoch, &selection, values)?;
+    let inner = &plan.relation;
     fill_requests(
         conn,
         asked.iter().map(|(i, e)| {
@@ -279,12 +245,13 @@ fn edges_query(
              AND s.event_time >= q.lo AND s.event_time < q.hi) x \
          WHERE rn <= lim ORDER BY request, rn"
     );
-    query_edges(conn, &query)
+    query_edges(conn, &query, &plan.paths)
 }
 
 /// A top-N aggregate can keep just N candidates per stream when all
 /// requests have the same bounds, direction and limit.
 fn uniform_edges(
+    store: &DuckStore,
     conn: &Connection,
     epoch: Epoch,
     asked: &[(usize, Edge)],
@@ -303,11 +270,20 @@ fn uniform_edges(
     {
         return Ok(None);
     }
-    let predicate = sql::streams_within(
-        Some(&asked.iter().map(|(_, e)| e.stream).collect::<Vec<_>>()),
+    let ids = asked.iter().map(|(_, e)| e.stream).collect::<Vec<_>>();
+    let plan = read::as_of(
+        conn,
+        &store.root,
+        epoch,
         first.interval,
+        Some(&ids),
+        &store.hooks,
+    )?;
+    let inner = format!(
+        "SELECT * FROM {} WHERE true{}",
+        plan.relation,
+        sql::value_clause(values)
     );
-    let inner = sql::as_of(epoch, "stream, event_time, value, text", &predicate, values);
     let (aggregate, order) = match first.end {
         End::Newest => ("arg_max", "DESC"),
         End::Oldest => ("arg_min", "ASC"),
@@ -330,7 +306,7 @@ fn uniform_edges(
          FROM picked p JOIN (VALUES {values}) q(request, stream) USING (stream) \
          ORDER BY q.request, p.r.t {order}"
     );
-    query_edges(conn, &query).map(Some)
+    query_edges(conn, &query, &plan.paths).map(Some)
 }
 
 /// Tightens a search that starts at an unbounded end to `times`, the
@@ -381,10 +357,13 @@ fn value_at(value: &Float64Array, text: &StringArray, i: usize) -> Result<Value>
     }
 }
 
-fn query_readings(conn: &Connection, sql: &str) -> Result<Vec<Reading>> {
+fn query_readings(conn: &Connection, sql: &str, paths: &[String]) -> Result<Vec<Reading>> {
     let mut statement = conn.prepare(sql).map_err(Error::backend)?;
     let mut out = Vec::new();
-    for b in statement.query_arrow([]).map_err(Error::backend)? {
+    for b in statement
+        .query_arrow(params_from_iter(paths))
+        .map_err(Error::backend)?
+    {
         let stream = b.column(0).as_primitive::<UInt32Type>();
         let time = b.column(1).as_primitive::<Int64Type>();
         let value = b.column(2).as_primitive::<Float64Type>();
@@ -400,10 +379,13 @@ fn query_readings(conn: &Connection, sql: &str) -> Result<Vec<Reading>> {
     Ok(out)
 }
 
-fn query_edges(conn: &Connection, sql: &str) -> Result<Vec<EdgeRow>> {
+fn query_edges(conn: &Connection, sql: &str, paths: &[String]) -> Result<Vec<EdgeRow>> {
     let mut statement = conn.prepare(sql).map_err(Error::backend)?;
     let mut out = Vec::new();
-    for b in statement.query_arrow([]).map_err(Error::backend)? {
+    for b in statement
+        .query_arrow(params_from_iter(paths))
+        .map_err(Error::backend)?
+    {
         let req = b.column(0).as_primitive::<UInt32Type>();
         let stream = b.column(1).as_primitive::<UInt32Type>();
         let time = b.column(2).as_primitive::<Int64Type>();
@@ -423,10 +405,13 @@ fn query_edges(conn: &Connection, sql: &str) -> Result<Vec<EdgeRow>> {
     Ok(out)
 }
 
-fn query_extents(conn: &Connection, sql: &str) -> Result<Vec<Extent>> {
+fn query_extents(conn: &Connection, sql: &str, paths: &[String]) -> Result<Vec<Extent>> {
     let mut statement = conn.prepare(sql).map_err(Error::backend)?;
     let mut out = Vec::new();
-    for b in statement.query_arrow([]).map_err(Error::backend)? {
+    for b in statement
+        .query_arrow(params_from_iter(paths))
+        .map_err(Error::backend)?
+    {
         let stream = b.column(0).as_primitive::<UInt32Type>();
         let count = b.column(1).as_primitive::<UInt64Type>();
         let first = b.column(2).as_primitive::<Int64Type>();
@@ -443,10 +428,13 @@ fn query_extents(conn: &Connection, sql: &str) -> Result<Vec<Extent>> {
     Ok(out)
 }
 
-fn query_versions(conn: &Connection, sql: &str) -> Result<Vec<Version>> {
+fn query_versions(conn: &Connection, sql: &str, paths: &[String]) -> Result<Vec<Version>> {
     let mut statement = conn.prepare(sql).map_err(Error::backend)?;
     let mut out = Vec::new();
-    for b in statement.query_arrow([]).map_err(Error::backend)? {
+    for b in statement
+        .query_arrow(params_from_iter(paths))
+        .map_err(Error::backend)?
+    {
         let stream = b.column(0).as_primitive::<UInt32Type>();
         let time = b.column(1).as_primitive::<Int64Type>();
         let value = b.column(2).as_primitive::<Float64Type>();
@@ -497,49 +485,23 @@ fn configure(conn: &Connection, memory_limit: Option<u64>) -> Result<()> {
 }
 
 impl DuckStore {
-    /// Opens the store in the DuckDB file at `path`, creating the file and
-    /// the tables if needed. Refuses unsupported layouts and unrelated
-    /// `readings` tables.
+    /// Open one layout 10 directory or create a store at an empty location.
+    /// In-memory fixtures get an isolated, automatically removed directory.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
         options.storage.validate()?;
-        let conn = Connection::open(path).map_err(Error::backend)?;
-        let file = (path != Path::new(":memory:"))
-            .then(|| FileOwner::acquire(path))
-            .transpose()?;
-        configure(&conn, memory_limit(options)?)?;
-        let table = |name: &str| {
-            count(
-                &conn,
-                &format!(
-                    "SELECT count(*) FROM information_schema.tables \
-                     WHERE table_catalog = current_database() AND table_schema = 'main' \
-                       AND table_name = '{name}'"
-                ),
-            )
-        };
-        if table("store_state")? == 0 {
-            if table("readings")? > 0 {
-                return Err(Error::Invalid(format!(
-                    "{} holds tables that are not an Escapement store of layout {LAYOUT}",
-                    path.display()
-                )));
-            }
-            conn.execute_batch(&format!(
-                "BEGIN; {FLAT_TABLES} {TABLES} INSERT INTO store_state VALUES ({LAYOUT}, 0, 0, 0, 0); \
-                 INSERT INTO log_state VALUES (0); COMMIT;"
-            ))
+        let temporary = (path == Path::new(":memory:"))
+            .then(tempfile::tempdir)
+            .transpose()
+            .map_err(Error::backend)?
+            .map(Arc::new);
+        let directory =
+            directory::Directory::open(temporary.as_ref().map_or(path, |d| d.path()), options)?;
+        let conn = directory.db.try_clone().map_err(Error::backend)?;
+        let (published, retention): (i64, i64) = conn
+            .query_row("SELECT published, retention FROM store_state", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .map_err(Error::backend)?;
-        }
-        let (layout, published, retention): (i32, i64, i64) = conn
-            .query_row(
-                "SELECT layout, published, retention FROM store_state",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(Error::backend)?;
-        if layout != LAYOUT {
-            return Err(wrong_layout(&path.display().to_string(), layout));
-        }
         let activated: i64 = conn
             .query_row(sql::LAST_ACTIVATION, [], |r| r.get(0))
             .map_err(Error::backend)?;
@@ -569,14 +531,17 @@ impl DuckStore {
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
             current: Current::new(activated as u64),
-            run_gap: options.run_gap,
+            root: directory.root.clone(),
+            generations: directory.generations.clone(),
+            options: options.clone(),
             times: Mutex::new(None),
-            _file: file,
+            directory: Arc::new(Mutex::new(directory)),
+            _temporary: temporary,
         })
     }
 
-    /// The earliest and latest time of any row in `readings` or `history`,
-    /// or a wider span; `None` when neither table has a row.
+    /// Conservative bounds across all spans, history and pending changes.
+    /// An empty catalog with no log or historical rows returns None.
     ///
     /// The first call asks the tables, which on a large store takes most
     /// of a second: DuckDB cannot answer `min` and `max` from its
@@ -584,47 +549,78 @@ impl DuckStore {
     /// publication then widens the span by the times it writes, and rows
     /// that a publication or pruning removes leave it wider than it must
     /// be, which an edge search only pays for in a wider first window.
-    /// The lock is held across the first query, so that a publication
-    /// that commits meanwhile widens what it finds rather than being
-    /// overwritten by it.
+    /// The snapshot predates this mutex. An older reader can discover
+    /// narrower bounds after a publication has already widened the cache.
+    /// Use those bounds locally, but only seed the cache at the current
+    /// publication. The same mutex protects the publisher's epoch update.
     fn times(&self, conn: &Connection) -> Result<Option<(i64, i64)>> {
         let mut times = lock(&self.times);
         if let Some(known) = *times {
             return Ok(known);
         }
-        let found: (Option<i64>, Option<i64>) = conn
+        let (epoch, lo, hi): (Epoch, Option<i64>, Option<i64>) = conn
             .query_row(
-                "SELECT min(lo), max(hi) FROM ( \
-                   SELECT min(event_time) lo, max(event_time) hi FROM readings \
+                "SELECT (SELECT published FROM store_state), min(lo), max(hi) FROM ( \
+                   SELECT min(lo) lo, max(hi-1) hi FROM spans \
+                   UNION ALL SELECT min(event_time),max(event_time) FROM change_log \
                    UNION ALL SELECT min(event_time), max(event_time) FROM history)",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(Error::backend)?;
-        let known = match found {
+        let known = match (lo, hi) {
             (Some(lo), Some(hi)) => Some((lo, hi)),
             _ => None,
         };
-        *times = Some(known);
+        if epoch == self.published.load(Ordering::Acquire) {
+            *times = Some(known);
+        }
         Ok(known)
     }
 
-    /// Widens [`DuckStore::times`], once known, by the times `changes`
-    /// writes. Called after the publication commits.
-    fn widen_times(&self, changes: &crate::series::Changes) {
+    /// Advance the visible epoch while holding the bounds lock. This also
+    /// covers the uninitialized case, where a stale reader could otherwise
+    /// populate the cache between the widening step and the epoch update.
+    fn publish_bounds(&self, epoch: Epoch, changes: &crate::series::Changes) {
         let mut times = lock(&self.times);
-        let Some(known) = times.as_mut() else {
-            return;
-        };
-        for (key, _) in changes.began() {
-            *known = Some(match *known {
-                Some((lo, hi)) => (lo.min(key.time), hi.max(key.time)),
-                None => (key.time, key.time),
-            });
+        if let Some(known) = times.as_mut() {
+            for (key, _) in changes.began() {
+                *known = Some(match *known {
+                    Some((lo, hi)) => (lo.min(key.time), hi.max(key.time)),
+                    None => (key.time, key.time),
+                });
+            }
         }
+        self.published.store(epoch, Ordering::Release);
     }
 
-    /// The file the store lives in.
+    /// Settle a complete prefix through the evaluated cursor or earlier.
+    /// Manual callers must exclude in-flight evaluator passes requiring an
+    /// earlier log boundary. Historical reads remain available after a swap.
+    pub fn settle(&self, through: Epoch) -> Result<u64> {
+        let mut directory = lock(&self.directory);
+        if through > self.evaluated()? {
+            return Err(Error::Invalid(
+                "cannot settle beyond the evaluated cursor".into(),
+            ));
+        }
+        directory.settle(through)
+    }
+
+    /// Seal one eligible native span. A flush at zero age includes the
+    /// current partial span. The return value reports physical progress.
+    pub fn seal(&self, kind: StreamKind, interval: Interval, flush: bool) -> Result<bool> {
+        lock(&self.directory).seal(kind, interval, flush)
+    }
+
+    /// Delete retired immutable files that no open snapshot can reference.
+    pub fn collect_retired(&self) -> Result<usize> {
+        let directory = lock(&self.directory);
+        self.generations
+            .collect(&directory.db, &self.root, &self.hooks)
+    }
+
+    /// The directory path passed to open, or the temporary store marker.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -658,6 +654,34 @@ impl DuckStore {
         })
     }
 
+    /// Push the coarse time and stream bounds down to the manifest.
+    /// Apply exact intervals and the type mask only to resolved rows.
+    fn selection(
+        &self,
+        db: &Connection,
+        epoch: Epoch,
+        selection: &sql::Selection,
+        values: Option<Values>,
+    ) -> Result<read::Resolved> {
+        let mut interval = Interval::new(i64::MAX, i64::MIN);
+        let mut ids = Vec::new();
+        for &(id, lo, hi) in &selection.intervals {
+            interval.start = interval.start.min(lo);
+            interval.end = interval.end.max(hi);
+            if ids.last() != Some(&StreamId(id)) {
+                ids.push(StreamId(id));
+            }
+        }
+        let mut plan = read::as_of(db, &self.root, epoch, interval, Some(&ids), &self.hooks)?;
+        plan.relation = format!(
+            "SELECT stream,event_time,value,text FROM {} WHERE ({}){}",
+            plan.relation,
+            selection.predicate,
+            sql::value_clause(values)
+        );
+        Ok(plan)
+    }
+
     /// Runs `f` on a reader connection once `check`, given the published
     /// epoch and the retention point, passes, holding off pruning until it
     /// returns.
@@ -671,7 +695,9 @@ impl DuckStore {
             self.published.load(Ordering::Acquire),
             self.retention.load(Ordering::Acquire),
         )?;
-        f(&*self.reader()?)
+        let conn = self.reader()?;
+        let snapshot = self.generations.snapshot(&conn, &self.hooks)?;
+        f(&snapshot)
     }
 
     /// [`Store::publish`], calling `before_commit` inside the transaction
@@ -682,15 +708,15 @@ impl DuckStore {
         publication: &Publication,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let mut conn = lock(&self.owner);
+        let conn = lock(&self.owner);
         check_publish(epoch, self.published.load(Ordering::Acquire), publication)?;
         let (streams, changes) = (publication.streams, publication.changes);
         if i64::try_from(epoch).is_err() {
             return Err(Error::Invalid("epoch exceeds BIGINT".to_owned()));
         }
-        let tx = conn.transaction().map_err(Error::backend)?;
+        let tx = self.generations.snapshot(&conn, &self.hooks)?;
         apply_requests(&tx, epoch, publication)?;
-        add_streams(&tx, streams)?;
+        add_streams(&tx, streams, epoch)?;
         if let Some(plan) = publication.plan {
             write_plan(&tx, epoch, plan, &self.current)?;
         }
@@ -727,9 +753,8 @@ impl DuckStore {
             }
         }
 
-        // Move every key the epoch alters out of `readings`. Only the keys it
-        // ends should be there; any other means the changes were worked out
-        // against another snapshot.
+        // Precomputed differences still have to agree with this snapshot.
+        // Append one row per key. Missing payloads represent deletions.
         let ended = changes.ended().count();
         if !changes.is_empty() {
             tx.execute_batch("DELETE FROM keys; DELETE FROM began;")
@@ -758,114 +783,58 @@ impl DuckStore {
                 }
                 began.flush().map_err(Error::backend)?;
             }
-            let runs = sql::runs(changes.iter().map(|(k, _)| k), self.run_gap);
-            let within = format!("AND ({})", sql::runs_predicate(&runs, "readings."));
-            let moved = tx
-                .execute(
+            let first = changes.iter().map(|(k, _)| k.time).min().unwrap();
+            let last = changes.iter().map(|(k, _)| k.time).max().unwrap();
+            let ids: Vec<_> = altered.iter().copied().collect();
+            let visible = read::as_of(
+                &tx,
+                &self.root,
+                epoch - 1,
+                Interval::new(first, last + 1),
+                Some(&ids),
+                &self.hooks,
+            )?;
+            let moved: usize = tx
+                .query_row(
                     &format!(
-                        "INSERT INTO history \
-                         SELECT readings.stream, readings.event_time, readings.value, \
-                                readings.text, readings.since, {epoch} \
-                         FROM readings SEMI JOIN keys k \
-                           ON readings.stream = k.stream AND readings.event_time = k.event_time \
-                         WHERE TRUE {within}"
+                        "SELECT count(*) FROM {} v SEMI JOIN keys k USING(stream,event_time)",
+                        visible.relation
                     ),
-                    [],
+                    params_from_iter(&visible.paths),
+                    |r| r.get(0),
                 )
                 .map_err(Error::backend)?;
-            let deleted = tx
-                .execute(
-                    &format!(
-                        "DELETE FROM readings USING keys k \
-                         WHERE readings.stream = k.stream AND readings.event_time = k.event_time \
-                         {within}"
-                    ),
-                    [],
-                )
-                .map_err(Error::backend)?;
-            if moved != ended || deleted != ended {
-                return Err(mismatched(deleted as u64, changes));
+            if moved != ended {
+                return Err(mismatched(moved as u64, changes));
             }
-            tx.execute(&sql::insert_began(epoch), [])
-                .map_err(Error::backend)?;
+            tx.execute(
+                "INSERT INTO change_log SELECT k.stream,k.event_time,b.value,b.text,?
+                         FROM keys k LEFT JOIN began b USING(stream,event_time)",
+                [epoch],
+            )
+            .map_err(Error::backend)?;
         }
         before_commit()?;
         self.hooks
             .at("publish.before_commit")
             .map_err(Error::backend)?;
-        tx.commit().map_err(Error::backend)?;
+        tx.finish()?;
         // A crash here must recover the new epoch even before the caches
         // see it. A returned hook error cannot turn a commit into a retry.
         let _ = self.hooks.at("publish.committed");
-        self.widen_times(changes);
         self.current.published(epoch, publication);
-        self.published.store(epoch, Ordering::Release);
+        self.publish_bounds(epoch, changes);
         Ok(())
     }
 
-    /// [`Store::backup`], calling `pinned` once the copy's epoch is fixed
-    /// and before any row is copied. Tests publish from it to show that the
-    /// copy keeps the epoch it started at.
-    ///
-    /// The copy is made on a connection of its own, never the owner's, so
-    /// the epoch driver, appends and reads all carry on while it runs:
-    ///
-    /// 1. `ATTACH` creates the new database file under a private name.
-    /// 2. One transaction reads `store_state` from the store, which fixes
-    ///    the snapshot every later statement in it reads, then runs
-    ///    `COPY FROM DATABASE ... (SCHEMA)` and `(DATA)` into the new file.
-    /// 3. `CHECKPOINT` writes the copy out in full and `DETACH` closes it,
-    ///    so the file needs no WAL to open.
-    ///
-    /// On failure the transaction is rolled back and the new file and its
-    /// WAL are removed, so a failed backup leaves nothing at `path`.
+    /// Copy one pinned catalog and its complete immutable file set.
+    /// The callback runs after pinning, before copying either component.
     pub fn backup_with(
         &self,
         path: &Path,
         pinned: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Epoch> {
-        // DuckDB would open an existing file as a database and replay a WAL
-        // left beside it into the copy, so both must be absent.
-        let wal = wal_path(path);
-        for taken in [path, wal.as_path()] {
-            if taken.try_exists().map_err(Error::backend)? {
-                return Err(Error::Invalid(format!(
-                    "{} already exists; a backup writes a new file",
-                    taken.display()
-                )));
-            }
-        }
-        let target = path
-            .to_str()
-            .ok_or_else(|| Error::Invalid(format!("{} is not a UTF-8 path", path.display())))?;
-        // Attached databases belong to the DuckDB instance, so every
-        // connection of this store sees the name while the copy runs. A
-        // counter keeps two concurrent backups apart.
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let alias = format!("escapement_backup_{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let conn = self.connection()?;
-        conn.execute_batch(&format!("ATTACH {} AS {alias}", sql_string(target)))
-            .map_err(Error::backend)?;
-        let copied = copy_database(&conn, &alias, pinned);
-        if copied.is_err() {
-            // An open transaction would make DETACH fail.
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        let detached = conn
-            .execute_batch(&format!("DETACH {alias}"))
-            .map_err(Error::backend);
-        match (copied, detached) {
-            (Ok(epoch), Ok(())) => Ok(epoch),
-            (Err(e), Ok(())) => {
-                // Detached, so the files are ours to remove.
-                let _ = std::fs::remove_file(path);
-                let _ = std::fs::remove_file(&wal);
-                Err(e)
-            }
-            // Still attached: removing the file under DuckDB would be worse
-            // than leaving it for the caller to delete.
-            (Err(e), Err(_)) | (Ok(_), Err(e)) => Err(e),
-        }
+        backup::copy(self, path, pinned)
     }
 }
 
@@ -884,59 +853,6 @@ fn sql_string(text: &str) -> String {
 /// `name` as an SQL identifier.
 fn sql_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Copies the connection's database into the attached database `alias` in
-/// one transaction, calling `pinned` once the snapshot is fixed, and returns
-/// the epoch the copy holds. Leaves the transaction open on failure.
-///
-/// Why the copy is one epoch: every publication commits `readings`,
-/// `history`, the plan tables, `maintenance`, `epochs` and `store_state` in
-/// one transaction ([`DuckStore::publish_with`]), and appends commit `log`
-/// and `log_state` in one transaction of their own. DuckDB gives each
-/// transaction a snapshot of the commits before it, fixed at its first read
-/// of a database and kept for its life, and readers never block writers.
-/// Reading `store_state` first therefore fixes the epoch, and the two `COPY`
-/// statements read every table as of that same snapshot: epochs published
-/// meanwhile are not in the copy, and none waits for it. The cost is that
-/// DuckDB keeps the versions those epochs replace until the copy commits.
-///
-/// DuckDB's thread count is a setting of the whole database instance, not
-/// of a connection, so the copy cannot be held to fewer threads without
-/// slowing the store's own queries too. It runs on the shared pool, and its
-/// tasks interleave with those of the epoch driver and readers.
-fn copy_database(
-    conn: &Connection,
-    alias: &str,
-    pinned: &mut dyn FnMut() -> Result<()>,
-) -> Result<Epoch> {
-    // Temporary tables live in the `temp` catalog, which is not copied.
-    let source: String = conn
-        .query_row("SELECT current_database()", [], |r| r.get(0))
-        .map_err(Error::backend)?;
-    let source = sql_identifier(&source);
-    conn.execute_batch("BEGIN TRANSACTION")
-        .map_err(Error::backend)?;
-    let published: i64 = conn
-        .query_row(
-            &format!("SELECT published FROM {source}.main.store_state"),
-            [],
-            |r| r.get(0),
-        )
-        .map_err(Error::backend)?;
-    pinned()?;
-    // Schema first: the tables, their keys and any index, then the rows.
-    // Written out as two statements because the bare form is a pragma
-    // that expands to the same two, each in a transaction of its own.
-    conn.execute_batch(&format!(
-        "COPY FROM DATABASE {source} TO {alias} (SCHEMA); \
-         COPY FROM DATABASE {source} TO {alias} (DATA);"
-    ))
-    .map_err(Error::backend)?;
-    conn.execute_batch("COMMIT").map_err(Error::backend)?;
-    conn.execute_batch(&format!("CHECKPOINT {alias}"))
-        .map_err(Error::backend)?;
-    epoch_of(published)
 }
 
 /// Publishes `epoch` in `store_state`, unless another publisher has, marks
@@ -1354,17 +1270,25 @@ fn write_records(
 }
 
 /// Adds `streams`, refusing an id or name already taken.
-fn add_streams(tx: &Connection, streams: &[NewStream]) -> Result<()> {
+fn add_streams(tx: &Connection, streams: &[NewStream], epoch: Epoch) -> Result<()> {
     if streams.is_empty() {
         return Ok(());
     }
     names(tx)?.check_new(streams)?;
     let mut add = tx.appender("streams").map_err(Error::backend)?;
     for s in streams {
-        add.append_row(params![s.id.0, s.name, s.kind.as_str()])
+        add.append_row(params![s.id.0, s.name, s.kind.as_str(), epoch, None::<i64>])
             .map_err(Error::backend)?;
     }
-    add.flush().map_err(Error::backend)
+    add.flush().map_err(Error::backend)?;
+    drop(add);
+    let next = streams.iter().map(|s| u64::from(s.id.0) + 1).max().unwrap();
+    tx.execute(
+        "UPDATE stream_state SET next_id=greatest(next_id,?)",
+        [next],
+    )
+    .map_err(Error::backend)?;
+    Ok(())
 }
 
 impl DuckStore {
@@ -1428,12 +1352,8 @@ impl Store for DuckStore {
                     return Ok(Vec::new());
                 }
                 let selection = sql::select_with(&merged, RANGE_TERMS);
-                let inner = sql::as_of(
-                    epoch,
-                    "stream, event_time, value, text",
-                    &selection.predicate,
-                    values,
-                );
+                let plan = self.selection(conn, epoch, &selection, values)?;
+                let inner = &plan.relation;
                 let query = if selection.exact {
                     format!(
                         "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
@@ -1458,7 +1378,7 @@ impl Store for DuckStore {
                      WHERE x.event_time < q.hi ORDER BY 1, 2"
                     )
                 };
-                query_readings(conn, &query)
+                query_readings(conn, &query, &plan.paths)
             },
         )
     }
@@ -1482,8 +1402,8 @@ impl Store for DuckStore {
             return Ok(Some(Box::new(std::iter::empty())));
         }
         let page_rows = page_rows.max(1);
-        let predicate = sql::streams_within(Some(streams), interval);
-        let inner = sql::as_of(epoch, "stream, event_time, value, text", &predicate, values);
+        // Build the SQL on the worker after pinning its own snapshot.
+        let inner = "{resolved}";
         let order = if newest_first { "DESC" } else { "ASC" };
         let sorted_ids = streams.windows(2).all(|w| w[0] < w[1]);
         let (query, temp_order) = if streams.len() == 1 {
@@ -1537,13 +1457,34 @@ impl Store for DuckStore {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let (batch_tx, batch_rx) = mpsc::sync_channel::<Result<Vec<Reading>>>(2);
         let worker_cancelled = Arc::clone(&cancelled);
+        let generations = self.generations.clone();
+        let hooks = self.hooks.clone();
+        let root = self.root.clone();
+        let directory = Arc::clone(&self.directory);
+        let temporary = self._temporary.clone();
+        let ids = streams.to_vec();
         let handle = std::thread::Builder::new()
             .name("escapement-duck-stream".into())
             .spawn(move || {
+                // A consumer may outlive its DuckStore. Keep both the root
+                // and lock until the connection and its pool are released.
+                let _temporary = temporary;
+                let _directory = directory;
                 stream_worker(
                     conn,
                     pool,
-                    query,
+                    generations,
+                    hooks,
+                    move |db, hooks| {
+                        let mut plan = read::as_of(db, &root, epoch, interval, Some(&ids), hooks)?;
+                        let inner = format!(
+                            "SELECT stream,event_time,value,text FROM {} WHERE true{}",
+                            plan.relation,
+                            sql::value_clause(values)
+                        );
+                        plan.relation = query.replace("{resolved}", &inner);
+                        Ok(plan)
+                    },
                     temp_order,
                     page_rows,
                     worker_cancelled,
@@ -1602,7 +1543,7 @@ impl Store for DuckStore {
                         .iter()
                         .map(|&i| (i, window(&requests[i], width)))
                         .collect();
-                    let rows = edges_query(conn, epoch, &narrowed, values)?;
+                    let rows = edges_query(self, conn, epoch, &narrowed, values)?;
                     let mut got: BTreeMap<u32, Vec<EdgeRow>> = BTreeMap::new();
                     for row in rows {
                         got.entry(row.request).or_default().push(row);
@@ -1638,13 +1579,17 @@ impl Store for DuckStore {
         self.read(
             |p, r| check_read(epoch, p, r),
             |conn| {
-                let predicate = sql::streams_within(streams, interval);
-                let inner = sql::as_of(epoch, "stream, event_time", &predicate, values);
+                let plan = read::as_of(conn, &self.root, epoch, interval, streams, &self.hooks)?;
+                let inner = format!(
+                    "SELECT stream,event_time FROM {} WHERE true{}",
+                    plan.relation,
+                    sql::value_clause(values)
+                );
                 let query = format!(
                     "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), max(event_time) \
                  FROM ({inner}) x GROUP BY stream ORDER BY stream"
                 );
-                query_extents(conn, &query)
+                query_extents(conn, &query, &plan.paths)
             },
         )
     }
@@ -1663,8 +1608,15 @@ impl Store for DuckStore {
                 if streams.is_empty() || interval.is_empty() {
                     return Ok(Vec::new());
                 }
-                let predicate = sql::streams_within(Some(streams), interval);
-                let inner = sql::as_of(epoch, "stream, event_time", &predicate, None);
+                let plan = read::as_of(
+                    conn,
+                    &self.root,
+                    epoch,
+                    interval,
+                    Some(streams),
+                    &self.hooks,
+                )?;
+                let inner = format!("SELECT stream,event_time FROM {}", plan.relation);
                 let bucket = sql::bucket(width, "//");
                 let query = format!(
                     "SELECT stream::UINTEGER, {bucket} AS bucket, count(*)::UBIGINT \
@@ -1672,7 +1624,10 @@ impl Store for DuckStore {
                 );
                 let mut statement = conn.prepare(&query).map_err(Error::backend)?;
                 let mut out = Vec::new();
-                for b in statement.query_arrow([]).map_err(Error::backend)? {
+                for b in statement
+                    .query_arrow(params_from_iter(&plan.paths))
+                    .map_err(Error::backend)?
+                {
                     let stream = b.column(0).as_primitive::<UInt32Type>();
                     let bucket = b.column(1).as_primitive::<Int64Type>();
                     let rows = b.column(2).as_primitive::<UInt64Type>();
@@ -1702,17 +1657,24 @@ impl Store for DuckStore {
                 if streams.is_empty() {
                     return Ok(Vec::new());
                 }
+                let plan = read::transitions(
+                    conn,
+                    &self.root,
+                    after,
+                    through,
+                    Some(streams),
+                    &self.hooks,
+                )?;
                 let query = format!(
-                    "SELECT DISTINCT stream::UINTEGER, event_time FROM ({}) x",
-                    sql::touched(
-                        &sql::streams_in("stream", streams.iter().copied()),
-                        after,
-                        through
-                    )
+                    "SELECT DISTINCT stream::UINTEGER,event_time FROM {}",
+                    plan.relation
                 );
                 let mut statement = conn.prepare(&query).map_err(Error::backend)?;
                 let mut times: BTreeMap<StreamId, Vec<i64>> = BTreeMap::new();
-                for b in statement.query_arrow([]).map_err(Error::backend)? {
+                for b in statement
+                    .query_arrow(params_from_iter(&plan.paths))
+                    .map_err(Error::backend)?
+                {
                     let stream = b.column(0).as_primitive::<UInt32Type>();
                     let time = b.column(1).as_primitive::<Int64Type>();
                     for i in 0..b.num_rows() {
@@ -1729,7 +1691,7 @@ impl Store for DuckStore {
 
     /// Two queries over the touched rows, which DuckDB finds by pruning row
     /// groups on `since` and `until`: they follow the order rows were
-    /// written in. The first counts each stream's versions and bounds their
+    /// written in. The first counts each stream's transitions and bounds their
     /// times; the second groups each stream's times into its buckets
     /// ([`changed_width`], 1 wide for exact times) through the reader's
     /// `requests` table, one row a stream: `lo` the first time and `lim`
@@ -1742,13 +1704,15 @@ impl Store for DuckStore {
         self.read(
             |p, r| check_span(after, through, p, r),
             |conn| {
-                let touched = sql::touched("TRUE", after, through);
+                let plan = read::transitions(conn, &self.root, after, through, None, &self.hooks)?;
+                let touched = format!("SELECT stream,event_time FROM {}", plan.relation);
                 let summary = query_extents(
                     conn,
                     &format!(
                         "SELECT stream::UINTEGER, count(*)::UBIGINT, min(event_time), \
                            max(event_time) FROM ({touched}) x GROUP BY stream"
                     ),
+                    &plan.paths,
                 )?;
                 if summary.is_empty() {
                     return Ok(BTreeMap::new());
@@ -1771,7 +1735,10 @@ impl Store for DuckStore {
                     .iter()
                     .map(|e| (e.stream, (e.count, IntervalSet::new())))
                     .collect();
-                for b in statement.query_arrow([]).map_err(Error::backend)? {
+                for b in statement
+                    .query_arrow(params_from_iter(&plan.paths))
+                    .map_err(Error::backend)?
+                {
                     let stream = b.column(0).as_primitive::<UInt32Type>();
                     let lo = b.column(1).as_primitive::<Int64Type>();
                     let hi = b.column(2).as_primitive::<Int64Type>();
@@ -1796,13 +1763,22 @@ impl Store for DuckStore {
         self.read(
             |p, r| check_versions(through, after, p, r),
             |conn| {
-                let inner = sql::versions(through, &sql::streams_within(streams, interval), after);
+                let plan = read::versions(
+                    conn,
+                    &self.root,
+                    through,
+                    interval,
+                    streams,
+                    after,
+                    &self.hooks,
+                )?;
+                let inner = format!("SELECT * FROM {}", plan.relation);
                 let query = format!(
                     "SELECT stream::UINTEGER, event_time, value, text, since::UBIGINT, \
                         until::UBIGINT \
                  FROM ({inner}) x ORDER BY stream, event_time, since"
                 );
-                query_versions(conn, &query)
+                query_versions(conn, &query, &plan.paths)
             },
         )
     }
@@ -2052,6 +2028,9 @@ impl Store for DuckStore {
     }
 
     fn prune(&self, before: Epoch) -> Result<()> {
+        // Settlement also inserts history. Serialize the floor move so a
+        // prepared prefix cannot restore versions that pruning just removed.
+        let _maintenance = lock(&self.directory);
         let mut conn = lock(&self.owner);
         let _gate = self.gate.write();
         let moves = check_prune(
@@ -2124,7 +2103,9 @@ impl Drop for DuckStream {
 fn stream_worker(
     conn: Connection,
     pool: Arc<Mutex<Vec<Connection>>>,
-    query: String,
+    generations: generation::Generations,
+    hooks: Hooks,
+    resolve: impl FnOnce(&Connection, &Hooks) -> Result<read::Resolved>,
     temp_order: Option<Vec<StreamId>>,
     page_rows: usize,
     cancelled: Arc<AtomicBool>,
@@ -2143,20 +2124,21 @@ fn stream_worker(
         let _ = ready_tx.send(Err(e));
         return;
     }
-    // DuckDB defers allocating a transaction's MVCC snapshot until the first
-    // table read inside the transaction. Reading the one-row `store_state`
-    // table before signalling `ready_tx` guarantees the snapshot is pinned
-    // while the caller still holds `gate.read()`, so a subsequent `prune`
-    // cannot hide `history` rows before the streaming query starts.
-    if let Err(e) = conn
-        .execute_batch("BEGIN TRANSACTION; SELECT 1 FROM store_state;")
-        .map_err(Error::backend)
-    {
-        let _ = ready_tx.send(Err(e));
-        return;
-    }
+    let snapshot = match generations.snapshot(&conn, &hooks) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+    };
+    let plan = match resolve(&snapshot, &hooks) {
+        Ok(plan) => plan,
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+    };
     if ready_tx.send(Ok(())).is_err() {
-        let _ = conn.execute_batch("ROLLBACK");
         return;
     }
 
@@ -2164,11 +2146,13 @@ fn stream_worker(
         if cancelled.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let mut statement = conn.prepare(&query).map_err(Error::backend)?;
+        let mut statement = snapshot.prepare(&plan.relation).map_err(Error::backend)?;
         if cancelled.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let stream = statement.stream_arrow([]).map_err(Error::backend)?;
+        let stream = statement
+            .stream_arrow(params_from_iter(&plan.paths))
+            .map_err(Error::backend)?;
         let mut buf = Vec::with_capacity(page_rows);
         for batch in stream {
             if cancelled.load(Ordering::Acquire) {
@@ -2207,7 +2191,8 @@ fn stream_worker(
     };
     // Only reuse connections that finished cleanly without interruption;
     // dropping an interrupted connection rolls back and clears its state.
-    if clean && conn.execute_batch("ROLLBACK").is_ok() {
+    drop(snapshot);
+    if clean {
         lock(&pool).push(conn);
     }
 }

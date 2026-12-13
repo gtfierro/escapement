@@ -37,6 +37,10 @@ postgres = ["dep:postgres"]
 # and the integration test suite.
 bench = []
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Publish an entire backup without overwriting a destination created by a racer.
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 proptest = "1"
 escapement = { path = ".", default-features = false, features = ["bench"] }

@@ -633,7 +633,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Opens a DuckDB file or PostgreSQL database with two Python pools
+    /// Opens a DuckDB directory or PostgreSQL database with two Python pools
     /// ([`Executors::python`]): `python` for live passes, and one of
     /// `build_workers` workers, otherwise the same, for build passes.
     pub fn open_python(
@@ -1029,7 +1029,7 @@ impl Engine {
         self.shared.prune(before)
     }
 
-    /// Copies the store into a new DuckDB file at `path` and returns the
+    /// Copies the store into a new DuckDB directory at `path` and returns the
     /// epoch the copy holds: one published epoch, whole, with the requests
     /// pending then still pending. Opening an engine on the copy resumes
     /// at that epoch. The driver keeps publishing while the copy is made,

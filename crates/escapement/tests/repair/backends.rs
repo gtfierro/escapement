@@ -2,7 +2,7 @@
 //! ESCAPEMENT_TEST_TIMESCALE names a database: each history runs on the
 //! backend and on the memory store in step, with the backend reopened
 //! between random epochs. After each epoch both build the same epoch, the
-//! backend's `readings`, `history` and `maintenance` tables, read with SQL,
+//! backend's version and maintenance tables, read with SQL,
 //! hold what the memory store does, and the maintenance law holds.
 
 use crate::common::store::{Duck, all_versions};
@@ -30,6 +30,7 @@ fn settings(row_budget: usize) -> Settings {
 }
 
 /// Every version, from `readings` and `history`.
+#[cfg(feature = "postgres")]
 const TABLES_SQL: &str = "SELECT stream, event_time, value, text, since, until FROM history
      UNION ALL SELECT stream, event_time, value, text, since, NULL FROM readings";
 
@@ -95,7 +96,9 @@ fn sorted(mut rows: Vec<Version>) -> Vec<Version> {
 impl Tables for Duck {
     fn versions(&self) -> Vec<Version> {
         let conn = self.duck().connection().unwrap();
-        let mut statement = conn.prepare(TABLES_SQL).unwrap();
+        let mut statement = conn
+            .prepare(crate::common::store::DUCK_LOG_VERSIONS)
+            .unwrap();
         let rows = statement
             .query_map([], |r| {
                 Ok(version(

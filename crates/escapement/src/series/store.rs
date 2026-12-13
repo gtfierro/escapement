@@ -318,15 +318,13 @@ pub trait Store: Send + Sync {
         through: Epoch,
     ) -> Result<Vec<IntervalSet>>;
 
-    /// Every stream that changed in `(after, through]`, each with how many
-    /// of its versions began or ended in those epochs (a version that did
-    /// both counts once) and a set of times that holds every key whose
-    /// value differs between epochs `after` and `through`.
+    /// Every stream that changed in `(after, through]`, with one count
+    /// per touched key and epoch. A replacement closes one version and
+    /// opens another at the same epoch, so contributes one transition.
+    /// A deletion and a later reinsertion contribute two.
     ///
-    /// Unlike [`Store::changed`] it names no streams: it finds them, in one
-    /// query that stores answer from the `since` and `until` columns alone,
-    /// which follow the order rows were written in. A stream with at most
-    /// [`CHANGED_POINTS`] such versions gets the exact times of its touched
+    /// A stream with at most [`CHANGED_POINTS`] such transitions gets
+    /// the exact times of its touched
     /// keys; a larger one gets at most that many intervals, the hulls of its
     /// touched keys in equal buckets between the first and the last
     /// ([`changed_buckets`]). Either way the set covers what

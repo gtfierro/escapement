@@ -1,5 +1,5 @@
-//! The tables are the snapshot: after each epoch, `readings` and `history`
-//! read with plain SQL on a separate connection hold exactly the reference
+//! After each epoch, reconstruct DuckDB log versions or PostgreSQL
+//! table versions with independent SQL. They must match the reference
 //! store's versions, and the plan tables exactly its plan rows, with their
 //! epochs. Activating the active plan again writes no row, and the design's
 //! join of `bindings`, `instances` and `streams` gives each instance's
@@ -216,6 +216,7 @@ fn sorted(mut rows: Vec<Version>) -> Vec<Version> {
     rows
 }
 
+#[cfg(feature = "postgres")]
 const TABLES_SQL: &str = "SELECT stream, event_time, value, text, since, until FROM history
      UNION ALL SELECT stream, event_time, value, text, since, NULL FROM readings";
 
@@ -357,7 +358,9 @@ fn pg_join(fixture: &Pg) -> BTreeSet<Joined> {
 
 fn duck_tables(fixture: &Duck) -> Vec<Version> {
     let conn = fixture.duck().connection().unwrap();
-    let mut statement = conn.prepare(TABLES_SQL).unwrap();
+    let mut statement = conn
+        .prepare(crate::common::store::DUCK_LOG_VERSIONS)
+        .unwrap();
     let rows = statement
         .query_map([], |r| {
             Ok(Version {

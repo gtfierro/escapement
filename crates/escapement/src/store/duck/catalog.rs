@@ -9,8 +9,7 @@ use crate::series::{Error, Result, StreamKind};
 use crate::store::{PARTITION_ORIGIN, StoragePolicy};
 use duckdb::{Connection, params};
 
-/// This version is specific to the DuckDB directory store.
-pub(super) const LAYOUT: i32 = 10;
+use crate::store::LAYOUT;
 
 const TABLES: &str = "
 CREATE TABLE streams (
@@ -103,9 +102,7 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
         .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
         .map_err(|e| Error::Invalid(format!("missing or invalid DuckDB store_state: {e}")))?;
     if layout != LAYOUT {
-        return Err(Error::Invalid(format!(
-            "DuckDB store is layout {layout}, expected layout {LAYOUT}. Migrate into a new directory"
-        )));
+        return Err(crate::store::wrong_layout("DuckDB catalog", layout, LAYOUT));
     }
     // Do not silently recreate an absent table. In particular a missing
     // manifest would make recovery consider every sealed file unreferenced.
@@ -173,6 +170,43 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
     )",
         "overlapping DuckDB spans",
     )?;
+    // The sparse index is used to *exclude* files from a read. A lost
+    // range would silently hide live readings even if the file itself
+    // still matched its digest. Check totals and bounds before any GC.
+    let invalid: Option<String> = db
+        .query_row(
+            "WITH coverage AS (
+            SELECT file_id, sum(n) AS total, min(n) AS smallest,
+                   min(stream) AS first_id, max(stream) AS last_id,
+                   min(first_time) AS earliest, max(last_time) AS latest,
+                   min(first_group) AS first_rg, max(last_group) AS last_rg,
+                   bool_and(first_time <= last_time AND first_group <= last_group) AS ordered
+            FROM stream_ranges GROUP BY file_id
+         ), manifest AS (
+            SELECT *, lag(last_stream) OVER
+              (PARTITION BY kind,lo,hi ORDER BY first_stream) AS previous_id
+            FROM segments
+         )
+         SELECT min(coalesce(m.file_id, c.file_id)) FROM manifest m
+         FULL JOIN coverage c ON m.file_id=c.file_id
+         LEFT JOIN spans s ON m.kind=s.kind AND m.lo=s.lo AND m.hi=s.hi
+         WHERE m.file_id IS NULL OR c.file_id IS NULL OR s.kind IS NULL
+            OR s.native_table IS NOT NULL OR m.format <> 'parquet'
+            OR m.generation NOT BETWEEN 1 AND (SELECT generation FROM upkeep_state)
+            OR m.first_stream < 0 OR m.previous_id >= m.first_stream
+            OR c.total <> m.n OR c.smallest <= 0 OR NOT c.ordered
+            OR c.first_id < m.first_stream OR c.last_id > m.last_stream
+            OR c.earliest < m.lo OR c.latest >= m.hi
+            OR c.first_rg <> 0 OR c.last_rg <> m.row_groups - 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::backend)?;
+    if let Some(id) = invalid {
+        return Err(Error::Invalid(format!(
+            "invalid segment coverage or stream index for {id}"
+        )));
+    }
     let mut select = db
         .prepare(
             "SELECT s.native_table, t.table_name IS NOT NULL FROM spans s

@@ -217,7 +217,7 @@ impl Directory {
         // Discard the private connection on every exit, including a failed
         // install. Retrying cannot accidentally reuse a previous delta.
         let mut connection = self.db.try_clone().map_err(Error::backend)?;
-        let tx = self.generations.snapshot(&mut connection, &self.hooks)?;
+        let tx = self.generations.snapshot(&connection, &self.hooks)?;
         let version = tx.generation();
         let (start, published): (u64, u64) = tx
             .query_row(
@@ -254,7 +254,7 @@ impl Directory {
                 if changed != 1 {
                     return Err(Error::Conflict("settled prefix changed".into()));
                 }
-                db.execute_batch("INSERT INTO history SELECT * FROM past")
+                db.execute_batch("INSERT INTO history SELECT * FROM past WHERE until > (SELECT retention FROM store_state)")
                     .map_err(Error::backend)?;
                 self.hooks.at("swap.history").map_err(Error::backend)?;
                 for span in &work.native {
