@@ -1,0 +1,236 @@
+//! Coordinate the engine's change-log boundary with physical maintenance.
+//! E advances only on the publication turn. Pass registration and sampling
+//! the cut share the state lock. Once sampled, a cut stays safe because any
+//! new evaluator pin starts at or beyond it. No state lock spans staging.
+
+use crate::{Engine, Epoch, Error, Result, Shared, State, Store, repair::Pass};
+use std::time::{Duration, Instant};
+
+/// An empty change log does not imply an empty source epoch has run.
+/// On the common caught-up path Pass::next already ruled out any source.
+pub(super) fn recover(
+    store: &dyn Store,
+    evaluated: Epoch,
+    published: Epoch,
+    last_source: Epoch,
+) -> Result<Epoch> {
+    if last_source <= evaluated {
+        return Ok(published);
+    }
+    let mut eligible = evaluated;
+    for record in store.epochs(evaluated, usize::MAX)? {
+        if record
+            .note
+            .as_ref()
+            .and_then(|n| n.report.get("pass"))
+            .is_none()
+        {
+            break;
+        }
+        eligible = record.epoch;
+    }
+    Ok(eligible)
+}
+
+/// One per flight, even when several passes share an epoch.
+pub(super) struct Pin<'a> {
+    shared: &'a Shared,
+    epoch: Epoch,
+}
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.state();
+        let count = state
+            .log_pins
+            .get_mut(&self.epoch)
+            .expect("registered pass");
+        *count -= 1;
+        if *count == 0 {
+            state.log_pins.remove(&self.epoch);
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+}
+
+/// The evaluator is the only writer of G. Between reading the epoch
+/// notes and pinning, a driver publication cannot move E.
+pub(super) fn pin<'a>(shared: &'a Shared, pass: &mut Pass) -> Result<Pin<'a>> {
+    let mut state = shared.state();
+    let epoch = state.status.eligible;
+    *state.log_pins.entry(epoch).or_default() += 1;
+    drop(state);
+    let guard = Pin { shared, epoch };
+    pass.source_after = epoch;
+    if let Some(writer) = shared.store.upkeep() {
+        writer.pinned(pass.build)?;
+    }
+    Ok(guard)
+}
+
+/// Reader leases protect historical rows independently of this boundary.
+fn cut(state: &State) -> Epoch {
+    state
+        .log_pins
+        .keys()
+        .next()
+        .copied()
+        .unwrap_or(state.status.eligible)
+}
+
+/// Sample progress after each transaction. A retry after a crash or a
+/// failed unlink begins from the catalog, even if this cache is stale.
+fn advance(
+    shared: &Shared,
+    writer: &dyn crate::store::Upkeep,
+    target: Epoch,
+    flush: bool,
+) -> Result<bool> {
+    let progress = writer.maintain_once(target, flush)?;
+    let physical = writer.physical()?;
+    let mut state = shared.state();
+    state.status.settled = physical.settled;
+    state.status.generation = physical.generation;
+    state.status.sealed_files = physical.sealed_files;
+    state.status.retired_files = physical.retired_files;
+    Ok(progress)
+}
+
+/// Manual pruning and history_epochs promise synchronous progress. Settle
+/// the requested prefix before taking the lease lock, then recheck the
+/// retention constraints at commit. Only the age worker already owns the
+/// maintenance turn and calls prune_settled directly.
+pub(super) fn prepare_prune(shared: &Shared, before: Epoch) -> Result<()> {
+    let Some(writer) = shared.store.upkeep() else {
+        return Ok(());
+    };
+    let goal = |state: &State| before.min(state.status.evaluated).min(cut(state));
+    {
+        let state = shared.state();
+        if goal(&state) <= state.status.settled {
+            return Ok(());
+        }
+    }
+    let _single = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+    let target = goal(&shared.state());
+    while shared.state().status.settled < target {
+        if !advance(shared, writer, target, false)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Work toward one fixed target. A stream of newer writes must not keep
+/// a flush waiting indefinitely. A stopped engine finishes its current
+/// transaction and leaves the remaining work for the next owner.
+fn cycle(shared: &Shared, flush: bool) -> Result<()> {
+    let writer = shared.store.upkeep().expect("maintenance backend");
+    let _single = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+    let (target, eligible, published) = {
+        let state = shared.state();
+        if flush && state.closing.is_some() {
+            return Err(Error::Closed);
+        }
+        (cut(&state), state.status.eligible, state.status.published)
+    };
+    let result = (|| -> Result<()> {
+        loop {
+            if shared.state().closing == Some(false) {
+                return if flush { Err(Error::Closed) } else { Ok(()) };
+            }
+            let progress = advance(shared, writer, target, flush)?;
+            if !progress {
+                break;
+            }
+        }
+        // Manual epoch retention remains available. Duration-based
+        // pruning always stops at S, G and every outstanding logical lease.
+        let retention = shared.state().status.retention;
+        if let Some(before) = writer.expired()?
+            && before > retention
+        {
+            shared.prune_settled(before)?;
+        }
+        Ok(())
+    })();
+    shared.state().status.upkeep_fault = result.as_ref().err().map(ToString::to_string);
+    shared.changed.notify_all();
+    result?;
+    if flush && target < published {
+        return Err(Error::Refused(format!(
+            "flush reached {target}, eligible {eligible}, published {published}: evaluator work is outstanding"
+        )));
+    }
+    Ok(())
+}
+
+/// Drain leftovers on an idle timer. Recheck seal age and deferred GC
+/// even on a permanently idle store. Back off on failure independently
+/// of the driver so a failed file write never stalls admission.
+pub(super) fn run(shared: &Shared) {
+    let writer = shared.store.upkeep().expect("maintenance backend");
+    let mut pause = Duration::ZERO;
+    let mut deadline = Instant::now();
+    let mut batching = false;
+    loop {
+        let (state, ready) = shared.wait_until(Some(deadline), |s| {
+            if s.closing.is_some() {
+                return true;
+            }
+            let (rows, trigger) = writer.backlog();
+            pause.is_zero() && cut(s) > s.status.settled && (rows >= trigger || !batching)
+        });
+        if state.closing.is_some() {
+            drop(state);
+            // Wait for both publishers to leave. Shutdown can still turn
+            // a drain into an immediate stop while a pass finishes.
+            let (state, _) =
+                shared.wait_until(None, |s| s.closing == Some(false) || s.workers == 1);
+            let drain = state.closing == Some(true);
+            drop(state);
+            if drain {
+                let _ = cycle(shared, false);
+            }
+            return;
+        }
+        let (rows, trigger) = writer.backlog();
+        drop(state);
+        if ready && rows < trigger {
+            // The first eligible write starts a short timer. Later small
+            // writes cannot postpone it, and a large batch wakes us early.
+            batching = true;
+            deadline = Instant::now() + Duration::from_secs(1);
+            continue;
+        }
+        batching = false;
+        if cycle(shared, false).is_err() {
+            pause = (pause * 2).max(Duration::from_millis(50)).min(
+                shared
+                    .settings
+                    .fault_backoff
+                    .clamp(Duration::from_millis(50), Duration::from_secs(30)),
+            );
+            deadline = Instant::now() + pause;
+        } else {
+            pause = Duration::ZERO;
+            deadline = Instant::now() + Duration::from_secs(30);
+        }
+    }
+}
+
+impl Engine {
+    /// Settle the currently eligible prefix and seal eligible native spans.
+    /// Wait for write receipts before calling. A blocked evaluator boundary
+    /// returns an error after draining whatever is safe. A reader may still
+    /// hold old files, reported separately in Status::retired_files.
+    pub fn flush(&self) -> Result<()> {
+        if self.shared.store.upkeep().is_none() {
+            return Err(Error::Refused(
+                "this store does not support physical maintenance".into(),
+            ));
+        }
+        cycle(&self.shared, true)
+    }
+}

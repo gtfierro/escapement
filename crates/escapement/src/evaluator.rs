@@ -230,6 +230,9 @@ fn register<'a>(
 
 /// Runs and commits the live pass `pass`.
 fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Option<Committed>> {
+    let mut planned = pass.clone();
+    let pin = crate::upkeep::pin(shared, &mut planned)?;
+    let pass = &planned;
     let progress = Arc::new(repair::Progress::default());
     let publishing = Arc::new(AtomicBool::new(false));
     let _clear = register(shared, pass, &progress, &publishing);
@@ -242,7 +245,7 @@ fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Opt
         &repair::Clock::default(),
         Some(&progress),
     )?;
-    commit(shared, memory, evaluated, &publishing, None)
+    commit(shared, memory, evaluated, &publishing, None, pin)
 }
 
 /// How many build passes the evaluator has in flight at once: one whose
@@ -268,6 +271,8 @@ struct Flight<'s, 'a> {
     clear: Option<ClearBuild<'a>>,
     /// Keeps retention behind what it reads.
     _pinned: Arc<crate::leases::Lease>,
+    /// Independent of retention. Each flight can start at a different E.
+    log: crate::upkeep::Pin<'a>,
 }
 
 /// Plans, runs and commits build passes from `pass` on: one in a manual
@@ -288,6 +293,9 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
     // build pass in flight.
     let gate = repair::Gate::new(executor.parallelism());
     let clock = repair::Clock::default();
+    let mut planned = pass.clone();
+    let first_pin = crate::upkeep::pin(shared, &mut planned)?;
+    let pass = &planned;
     let Some(build) =
         repair::Build::plan(store, executor, settings, pass, memory, &Default::default())?
     else {
@@ -302,12 +310,19 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
         let publishing = Arc::new(AtomicBool::new(false));
         let _clear = register(shared, pass, &progress, &publishing);
         let evaluated = build.run(store, executor, settings, &gate, &clock, Some(&progress))?;
-        return commit(shared, memory, evaluated, &publishing, Some(&build));
+        return commit(
+            shared,
+            memory,
+            evaluated,
+            &publishing,
+            Some(&build),
+            first_pin,
+        );
     }
     let mut fault: Option<crate::Error> = None;
     let mut last = None;
     std::thread::scope(|scope| -> Result<()> {
-        let start = |build: repair::Build| {
+        let start = |build: repair::Build, log| {
             let pass = build.pass().clone();
             // The build reads sources at its cursor and derived streams at
             // its published epoch while live passes move the cursor and let
@@ -346,9 +361,10 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
                 publishing,
                 clear,
                 _pinned: pinned,
+                log,
             }
         };
-        let mut flights = vec![start(build)];
+        let mut flights = vec![start(build, first_pin)];
         // Whether planning beside the passes in flight found nothing to
         // take: tried again once one of them has committed.
         let mut blocked = false;
@@ -370,10 +386,11 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
                     .iter()
                     .flat_map(|f| f.build.reach().iter().cloned())
                     .collect();
-                let next = Pass::build(store)?;
+                let mut next = Pass::build(store)?;
+                let pin = crate::upkeep::pin(shared, &mut next)?;
                 match repair::Build::plan(store, executor, settings, &next, memory, &beside)? {
                     Some(build) if shared.state().closing.is_none() => {
-                        flights.push(start(build));
+                        flights.push(start(build, pin));
                     }
                     _ => blocked = true,
                 }
@@ -406,6 +423,7 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
                     evaluated,
                     &flight.publishing,
                     Some(&flight.build),
+                    flight.log,
                 );
                 drop(flight.clear);
                 let committed = match committed {
@@ -459,6 +477,7 @@ fn commit(
     mut evaluated: repair::Evaluated,
     publishing: &AtomicBool,
     build: Option<&repair::Build>,
+    log: crate::upkeep::Pin<'_>,
 ) -> Result<Option<Committed>> {
     let store = &*shared.store;
     // The commit publishes between two of the driver's epochs, and the
@@ -498,6 +517,10 @@ fn commit(
         // none would find the same roots again.
         memory.stuck();
     }
+    // Reconciliation and publication are over. Release before exposing
+    // the new cursor so a just-awakened flush cannot see a stale blocker.
+    // Until then the old E still bounds any concurrent settlement.
+    drop(log);
     let through = evaluated.pass.through;
     {
         // The cursor and the oldest `reflects` move together, so that a
@@ -509,6 +532,13 @@ fn commit(
         let mut state = shared.state();
         state.status.published = epoch;
         state.status.evaluated = through;
+        // No source publication can slip past last_source while we own
+        // the turn. A caught-up pass makes its own derived rows eligible.
+        state.status.eligible = if through >= state.last_source {
+            epoch
+        } else {
+            state.status.eligible.max(through)
+        };
         state.status.backfilling = crate::backfilling(memory.unfailed());
         state.oldest_reflects = memory.oldest_reflects();
         state.oldest_building = memory.oldest_building();

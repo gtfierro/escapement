@@ -55,11 +55,44 @@ pub const LAYOUT: i32 = 10;
 #[cfg(feature = "postgres")]
 pub const POSTGRES_LAYOUT: i32 = 9;
 
+/// Durable layout counters sampled together by the maintenance writer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Physical {
+    /// Last complete epoch incorporated into spans.
+    pub settled: Epoch,
+    /// File and span manifest revision.
+    pub generation: u64,
+    /// Active immutable files, excluding pending retirement.
+    pub sealed_files: u64,
+    /// Replaced files still awaiting collection.
+    pub retired_files: u64,
+}
+
+/// Physical maintenance is mandatory for DuckDB. The engine owns the
+/// evaluation boundary, while the backend owns transactions and files.
+pub trait Upkeep: Send + Sync {
+    /// Recover physical progress without inferring it from an empty log.
+    fn physical(&self) -> Result<Physical>;
+    /// Pending key transitions and the soft trigger, without running SQL.
+    fn backlog(&self) -> (u64, u64);
+    /// Advance one whole-epoch prefix or seal one span or collect old files.
+    /// Only the engine may supply a cut beyond G, after checking all pins.
+    fn maintain_once(&self, through: Epoch, flush: bool) -> Result<bool>;
+    /// Last settled epoch old enough to prune, subject to engine leases.
+    fn expired(&self) -> Result<Option<Epoch>>;
+    /// Deterministically pause after registering a pass in test builds.
+    fn pinned(&self, _build: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Settings for opening a store.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// DuckDB span routing, sealing and settlement configuration.
     pub storage: StoragePolicy,
+    /// Age of committed epochs to keep in nanoseconds. None retains all.
+    pub retention: Option<i64>,
     /// Per-store clock and phase controls for deterministic tests.
     pub hooks: Hooks,
     /// PostgreSQL only: the schema that holds the tables, created if
@@ -91,6 +124,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             storage: StoragePolicy::default(),
+            retention: Some(30 * DAY),
             hooks: Hooks::default(),
             schema: None,
             chunk_interval: 7 * DAY,

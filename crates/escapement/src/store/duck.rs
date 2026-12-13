@@ -12,6 +12,7 @@ mod index;
 mod read;
 mod segments;
 mod settle;
+mod upkeep;
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, InstanceId, Plan};
@@ -102,6 +103,8 @@ pub struct DuckStore {
     /// streaming workers so clean completions return connections to the pool.
     pool: Arc<Mutex<Vec<Connection>>>,
     published: AtomicU64,
+    /// Only a trigger. The writer chooses the actual cut from durable rows.
+    log_rows: AtomicU64,
     retention: AtomicU64,
     /// Reads share it; pruning takes it alone, so that no read can pass the
     /// retention check and then lose the rows it reads.
@@ -489,6 +492,9 @@ impl DuckStore {
     /// In-memory fixtures get an isolated, automatically removed directory.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
         options.storage.validate()?;
+        if options.retention.is_some_and(|age| age < 0) {
+            return Err(Error::Invalid("retention cannot be negative".into()));
+        }
         let temporary = (path == Path::new(":memory:"))
             .then(tempfile::tempdir)
             .transpose()
@@ -525,6 +531,7 @@ impl DuckStore {
             hooks: options.hooks.clone(),
             source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             logger: Mutex::new(conn.try_clone().map_err(Error::backend)?),
+            log_rows: AtomicU64::new(count(&conn, "SELECT count(*) FROM change_log")? as u64),
             owner: Mutex::new(conn),
             pool: Arc::new(Mutex::new(Vec::new())),
             published: AtomicU64::new(published as u64),
@@ -604,7 +611,7 @@ impl DuckStore {
                 "cannot settle beyond the evaluated cursor".into(),
             ));
         }
-        directory.settle(through)
+        self.settle_counted(&mut directory, through)
     }
 
     /// Seal one eligible native span. A flush at zero age includes the
@@ -823,6 +830,10 @@ impl DuckStore {
         // see it. A returned hook error cannot turn a commit into a retry.
         let _ = self.hooks.at("publish.committed");
         self.current.published(epoch, publication);
+        // This precedes the evaluator's eligibility update. A cut can
+        // never subtract an epoch whose rows we have yet to count.
+        self.log_rows
+            .fetch_add(changes.len() as u64, Ordering::Release);
         self.publish_bounds(epoch, changes);
         Ok(())
     }
@@ -1319,6 +1330,10 @@ impl DuckStore {
 }
 
 impl Store for DuckStore {
+    fn upkeep(&self) -> Option<&dyn crate::store::Upkeep> {
+        Some(self)
+    }
+
     fn published(&self) -> Result<Epoch> {
         Ok(self.published.load(Ordering::Acquire))
     }

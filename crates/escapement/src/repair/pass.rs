@@ -50,6 +50,9 @@ use std::sync::Arc;
 pub struct Pass {
     /// The cursor `G` before the pass.
     pub after: Epoch,
+    /// Lower bound for source change summaries. Pass-only epochs between
+    /// G and this pinned boundary cannot have changed a source.
+    pub(crate) source_after: Epoch,
     /// The read point `H`: the source epoch the pass brings every instance
     /// to, and the cursor once it commits.
     pub through: Epoch,
@@ -90,6 +93,7 @@ impl Pass {
         let derived = store.published()?;
         let mut pass = Pass {
             after,
+            source_after: after,
             through: after,
             derived,
             retry: BTreeSet::new(),
@@ -142,6 +146,7 @@ impl Pass {
         let after = store.evaluated()?;
         Ok(Pass {
             after,
+            source_after: after,
             through: after,
             derived: store.published()?,
             retry: BTreeSet::new(),

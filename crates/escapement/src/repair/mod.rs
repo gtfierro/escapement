@@ -874,7 +874,7 @@ pub(crate) fn live_on(
     // Derived streams change only in passes; their changes after `G` reach
     // readers through the overlay of the pass that made them.
     let summary: BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)> = store
-        .changed_since(cursor, through)?
+        .changed_since(pass.source_after, through)?
         .into_iter()
         .filter(|(s, _)| known.kind(*s) == Some(StreamKind::Source))
         .collect();
@@ -1269,8 +1269,8 @@ pub fn reconcile(
     let known = &*build.known;
     let mut changed = store.changed_since(pass.derived, published)?;
     changed.retain(|s, _| known.kind(*s) == Some(StreamKind::Derived));
-    if cursor > pass.after {
-        let sources = store.changed_since(pass.after, cursor)?;
+    if cursor > pass.source_after {
+        let sources = store.changed_since(pass.source_after, cursor)?;
         changed.extend(
             sources
                 .into_iter()

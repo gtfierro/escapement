@@ -205,6 +205,12 @@ pub type ReadingPages = Box<dyn Iterator<Item = Result<Vec<Reading>>> + Send>;
 ///
 /// One caller publishes; any number read at once.
 pub trait Store: Send + Sync {
+    /// Directory stores supply a single physical maintenance writer.
+    /// Stores without a separate settled representation need no worker.
+    fn upkeep(&self) -> Option<&dyn crate::store::Upkeep> {
+        None
+    }
+
     /// The latest published epoch. 0 for an empty store.
     fn published(&self) -> Result<Epoch>;
 

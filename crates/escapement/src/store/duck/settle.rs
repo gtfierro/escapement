@@ -213,7 +213,7 @@ impl Directory {
     /// The caller supplies a complete prefix no later than the oldest
     /// evaluator pin. The new generation, history, S and exact prefix
     /// removal commit together. A stale plan leaves the old log intact.
-    pub fn settle(&mut self, through: Epoch) -> Result<u64> {
+    pub fn settle(&mut self, through: Epoch) -> Result<(u64, u64)> {
         // Discard the private connection on every exit, including a failed
         // install. Retrying cannot accidentally reuse a previous delta.
         let mut connection = self.db.try_clone().map_err(Error::backend)?;
@@ -232,13 +232,14 @@ impl Directory {
             )));
         }
         if through == start {
-            return Ok(version);
+            return Ok((version, 0));
         }
         self.hooks.at("settle.cut").map_err(Error::backend)?;
         prepare_delta(&tx, start, through)?;
         let work = prepare_spans(self, &tx)?;
         tx.finish()?;
-        self.generations.swap(
+        let mut removed = 0;
+        let generation = self.generations.swap(
             &mut connection,
             version,
             &work.retired,
@@ -278,7 +279,7 @@ impl Directory {
                     )
                     .map_err(Error::backend)?;
                 }
-                db.execute(
+                removed = db.execute(
                     "DELETE FROM change_log WHERE since>? AND since<=?",
                     params![start, through],
                 )
@@ -286,6 +287,7 @@ impl Directory {
                 self.hooks.at("swap.log_deleted").map_err(Error::backend)?;
                 Ok(())
             },
-        )
+        )?;
+        Ok((generation, removed as u64))
     }
 }

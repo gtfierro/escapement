@@ -42,6 +42,7 @@ mod error;
 mod evaluator;
 mod leases;
 mod query;
+mod upkeep;
 
 pub use crate::exec::Settings as PythonSettings;
 pub use crate::geometry::Interval;
@@ -313,6 +314,24 @@ pub struct Status {
     /// The cursor `G`: the source epoch the derived values reflect. Every
     /// instance with no record is current at it.
     pub evaluated: Epoch,
+    /// No unprocessed source publication at or before this boundary.
+    pub eligible: Epoch,
+    /// Oldest change-log lower bound held by a live or build pass.
+    pub oldest_evaluator_pin: Option<Epoch>,
+    /// Number of live and build passes protecting change summaries.
+    pub evaluator_pins: usize,
+    /// Complete epochs materialized into native or sealed spans.
+    pub settled: Epoch,
+    /// Revision of the physical layout.
+    pub generation: u64,
+    /// Changes still in the log, including any ineligible suffix.
+    pub change_log: u64,
+    /// Immutable files in the current manifest.
+    pub sealed_files: u64,
+    /// Files waiting for a reader to finish or for an unlink retry.
+    pub retired_files: u64,
+    /// Most recent maintenance error, cleared on a successful retry.
+    pub upkeep_fault: Option<String>,
     /// The admission transactions committed since the engine opened.
     /// Concurrent callers share them.
     pub admissions: u64,
@@ -410,6 +429,8 @@ pub(crate) struct Shared {
     /// Held while a pass runs: the records, plans and comparisons passes
     /// keep from one to the next.
     pub memory: Mutex<crate::repair::Memory>,
+    /// One owner across a background cycle or an explicit flush.
+    upkeep: Mutex<()>,
     leases: Arc<Mutex<Leases>>,
 }
 
@@ -417,6 +438,8 @@ pub(crate) struct Shared {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub status: Status,
+    /// Registered under the same lock as E and cut selection.
+    log_pins: std::collections::BTreeMap<Epoch, usize>,
     /// `Some(drain)` once the engine closes. A later close without drain
     /// turns a drain into a stop; nothing turns a stop back into a drain.
     pub closing: Option<bool>,
@@ -543,6 +566,13 @@ impl Shared {
     /// reflects, or an epoch a reader has leased. Returns the retention
     /// point once committed.
     pub(crate) fn prune(&self, before: Epoch) -> Result<Epoch> {
+        upkeep::prepare_prune(self, before)?;
+        self.prune_settled(before)
+    }
+
+    /// Final admission check after settlement, including any leases that
+    /// arrived during physical work. A pinned build can hold S below G.
+    fn prune_settled(&self, before: Epoch) -> Result<Epoch> {
         let store = &*self.store;
         // Hold state and the lease registry through the commit so no
         // reader can pin earlier history once chosen for pruning.
@@ -550,6 +580,9 @@ impl Shared {
         let oldest = state.oldest_reflects;
         let status = &mut state.status;
         let mut point = before.min(status.published).min(status.evaluated);
+        if store.upkeep().is_some() {
+            point = point.min(status.settled);
+        }
         // Kept by the evaluator with the cursor, rather than read: loading
         // 30,000 records in every epoch's prune would cost more than the
         // epoch.
@@ -665,6 +698,17 @@ impl Engine {
         let published = store.published()?;
         let evaluated = store.evaluated()?;
         let last_source = crate::repair::Pass::next(&*store)?.map_or(evaluated, |p| p.through);
+        let eligible = upkeep::recover(&*store, evaluated, published, last_source)?;
+        let physical = store
+            .upkeep()
+            .map(|u| u.physical())
+            .transpose()?
+            .unwrap_or_default();
+        if physical.settled > eligible {
+            return Err(Error::Fault(
+                "settlement passed an unevaluated source epoch".into(),
+            ));
+        }
         let records = store.maintenance(published)?;
         let state = State {
             catalog: catalog_revision(&*store, published)?,
@@ -674,6 +718,11 @@ impl Engine {
                 accepted: store.accepted()?,
                 applied: store.applied()?,
                 evaluated,
+                eligible,
+                settled: physical.settled,
+                generation: physical.generation,
+                sealed_files: physical.sealed_files,
+                retired_files: physical.retired_files,
                 backfilling: backfilling(records.values().filter(|r| r.error.is_none()).count()),
                 ..Status::default()
             },
@@ -698,6 +747,7 @@ impl Engine {
             state: Mutex::new(state),
             changed: Condvar::new(),
             memory: Mutex::default(),
+            upkeep: Mutex::new(()),
             leases: Arc::default(),
         });
         // A store opened with less history kept than it holds is pruned at
@@ -711,10 +761,13 @@ impl Engine {
             let threads = engine.threads.get_mut().expect("new engine");
             /// A thread's entry point.
             type Run = fn(&Shared);
-            let runs: [(&str, Run); 2] = [
+            let mut runs: Vec<(&str, Run)> = vec![
                 ("escapement-epochs", driver::run),
                 ("escapement-evaluator", evaluator::run),
             ];
+            if engine.shared.store.upkeep().is_some() {
+                runs.push(("escapement-upkeep", upkeep::run));
+            }
             for (name, run) in runs {
                 // Counted before it starts, so a close that follows at once
                 // waits for it.
@@ -1007,6 +1060,11 @@ impl Engine {
         let state = self.shared.state();
         let mut status = state.status.clone();
         status.evaluating = state.active_build.as_ref().map(ActiveBuild::snapshot);
+        status.oldest_evaluator_pin = state.log_pins.keys().next().copied();
+        status.evaluator_pins = state.log_pins.values().sum();
+        if let Some(writer) = self.shared.store.upkeep() {
+            status.change_log = writer.backlog().0;
+        }
         status
     }
 
@@ -1154,7 +1212,12 @@ impl Engine {
             return Ok(false);
         }
         state.closed = true;
-        let fault = (state.status.fault.clone()).or(state.status.evaluator_fault.clone());
+        let fault = state
+            .status
+            .fault
+            .clone()
+            .or(state.status.evaluator_fault.clone())
+            .or(state.status.upkeep_fault.clone());
         let drained = state.closing == Some(true);
         drop(state);
         self.shared.changed.notify_all();

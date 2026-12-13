@@ -529,6 +529,9 @@ pub(crate) mod layout10 {
                 seal_after,
                 change_log_rows: 3,
             },
+            // At 8ns, age 8 seals the negative span only, while age
+            // zero permits sealing the open span on flush.
+            hooks: escapement::store::Hooks::new(Arc::new(|| 8), Arc::new(|_| Ok(()))),
             ..Options::default()
         };
         let open = || {
@@ -543,6 +546,17 @@ pub(crate) mod layout10 {
         for (i, writes) in trace.iter().enumerate() {
             let q = publish(&engine, &mut model, writes);
             check(&engine, &model, *checkpoints.last().unwrap(), q);
+            // Settle several complete epochs together, including a batch
+            // larger than the trigger, and compare the same logical view.
+            if i % 3 == 0 || i + 1 == trace.len() {
+                engine.flush().unwrap();
+                let status = engine.status();
+                assert_eq!((status.settled, status.change_log), (status.published, 0));
+                if seal_after.is_none() {
+                    assert_eq!(status.sealed_files, 0);
+                }
+                check(&engine, &model, *checkpoints.last().unwrap(), q);
+            }
             checkpoints.push(q);
             if i + 1 == trace.len() / 2 || i + 1 == trace.len() {
                 engine.close(false).unwrap();
@@ -558,7 +572,7 @@ pub(crate) mod layout10 {
 
     /// Exercise real driver receipts and evaluator epochs. Manual step
     /// returns with no pass in flight, so its durable G is a safe cut.
-    /// Future automatic upkeep must protect the same boundary with pins.
+    /// This fixture also covers the lower-level explicit store methods.
     #[test]
     fn manual_driver_crosses_sealed_and_native_spans() {
         use escapement::series::{Store, StreamKind};
@@ -615,8 +629,8 @@ pub(crate) mod layout10 {
 
     #[test]
     fn disk_history_matches_hand_and_seeded_traces() {
-        // This checks logical behavior only. H1 separately asserts actual
-        // native rows, sealed files, reader pins and generation changes.
+        // Exercise a mixed layout and all three sealing policies through
+        // engine flush, in addition to the raw-store crossing tests.
         replay(&hand_trace(0), Some(8));
         let (seeds, steps) = match std::env::var("ESCAPEMENT_LAYOUT10_PROFILE").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("smoke") => (1, 8),
