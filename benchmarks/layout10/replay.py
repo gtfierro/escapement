@@ -11,6 +11,7 @@ from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
+from threading import Event
 from time import monotonic_ns, sleep
 
 from evidence import (Evidence, Requests, asset_inventory, benchmark_lock, check_full_run,
@@ -288,9 +289,15 @@ def mixed_import(engine, out, args, windows):
             closing(Requests(engine, out, args.timeout)) as stream, \
             ThreadPoolExecutor(1) as pool:
         task = pool.submit(ingest, bulk, windows, full)
-        scheduled(stream, "mixed", args.seed, 0, 1000 if full else 5, 10)
+        if not args.bulk_only:
+            scheduled(stream, "mixed", args.seed, 0, 1000 if full else 5, 10)
         expected = task.result()
     flush(engine, out, "import")
+    if args.bulk_only:
+        # Keep later phases identical, including the source names used by the
+        # evaluator retry case. Log the import boundary before admitting live rows.
+        with closing(Requests(engine, out, args.timeout)) as stream:
+            scheduled(stream, "after-bulk", args.seed, 0, 1000 if full else 5, 10)
     status = engine.status()
     if args.policy == "hybrid":
         require(status["sealed_files"] > 0 and footprint(out.root)["parquet_files"] > 0,
@@ -299,6 +306,20 @@ def mixed_import(engine, out, args, windows):
         require(status["sealed_files"] == 0 and footprint(out.root)["parquet_files"] == 0,
                 "native policy created segments")
     return expected
+
+
+def maintenance(engine, out, phase, prune, stop):
+    """Repeat explicit work until the live trial ends, logging each observed interval."""
+    while not stop.is_set():
+        if prune:
+            floor = engine.status()["evaluated"]
+            start = monotonic_ns()
+            actual = engine.prune(floor)
+            out.log("pruned", phase=phase, requested=floor, actual=actual,
+                    ms=(monotonic_ns() - start) / 1e6, **footprint(out.root))
+        else:
+            flush(engine, out, phase, idle=False)
+        stop.wait(1)
 
 
 def stream_trials(engine, out, args):
@@ -310,15 +331,16 @@ def stream_trials(engine, out, args):
         for i in range(3 if full else 1):
             offset = 100_000 * (i + 1)
             scheduled(requests, f"idle-{i}", args.seed, offset, 1000 if full else 5, 10)
-            with ThreadPoolExecutor(1) as pool:
-                work = pool.submit(flush, engine, out, f"settle-{i}", False)
-                scheduled(requests, f"settle-{i}", args.seed, offset + 2000, 1000 if full else 5, 10)
-                work.result()
-            floor = engine.status()["evaluated"]
-            with ThreadPoolExecutor(1) as pool:
-                work = pool.submit(engine.prune, floor)
-                scheduled(requests, f"prune-{i}", args.seed, offset + 4000, 1000 if full else 5, 10)
-                out.log("pruned", requested=floor, actual=work.result(), **footprint(out.root))
+            for label, shift in (("settle", 2000), ("prune", 4000)):
+                stop = Event()
+                phase = f"{label}-{i}"
+                with ThreadPoolExecutor(1) as pool:
+                    work = pool.submit(maintenance, engine, out, phase, label == "prune", stop)
+                    try:
+                        scheduled(requests, phase, args.seed, offset + shift, 1000 if full else 5, 10)
+                    finally:
+                        stop.set()
+                    work.result()
     flush(engine, out, "reclaim")
 
 
@@ -364,7 +386,7 @@ def run(args):
     with benchmark_lock(), closing(Evidence(args.output)) as out:
         store = out.root / "store"
         out.log("environment", settings=settings, seed=args.seed, profile=args.profile,
-                policy=args.policy, **info, **provenance)
+                policy=args.policy, bulk_only=args.bulk_only, **info, **provenance)
         try:
             with Engine.open(store, **settings) as engine, sampled(engine, out):
                 expected = exercise(engine, out, args)
@@ -388,6 +410,8 @@ def main():
     """Run a metadata-only preflight or exactly one candidate policy and workload."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--bulk-only", action="store_true",
+                        help="finish initial import and flush before starting live traffic")
     parser.add_argument("--output", type=Path, help="new, absent directory below an existing root")
     parser.add_argument("--wheel", type=Path, help="exact release wheel already installed")
     parser.add_argument("--profile", choices=["small", "full"], default="small")

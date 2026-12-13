@@ -1,0 +1,94 @@
+# Layout 10 workload replay
+
+Use [the acceptance ledger](../../docs/layout-10/acceptance.md) to sign
+off. These scripts collect evidence. A zero exit status alone cannot
+clear an implementation gate.
+
+## Check the harness first
+
+From the Escapement repository root on Neutra, use the existing CPython
+environment read-only for the harness tests and metadata inventory.
+The tests create a tiny legacy-shaped fixture. They never open the
+actual archive. The preflight only stats host assets and reports settings.
+
+```sh
+PY=/home/gabe/data/escapement-exp-2026-12-10/venv312/bin/python
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/test_replay.py -v
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --preflight --profile full
+```
+
+This environment has an older engine. Never install a new wheel there.
+For a candidate run use a separate environment with PyArrow 23.0.1,
+psutil 7.2.2, the candidate release wheel and its dependencies. Full
+runs also need DuckDB 2.0.0 for archive export, CPython 3.12.14 and
+the exact recorded dependencies for the stored Acquirium functions.
+Keep runtime checks enabled. The runner checks the imported wrapper
+and native extension against the named wheel before opening a store.
+Record the clean candidate SHA that produced that wheel independently.
+
+## Run a candidate
+
+Set PY to the separate interpreter, WHEEL to the installed release
+artifact, and SCRATCH to an existing scratch parent with enough room.
+Use one new output name for each run. The runner itself takes the
+shared Neutra benchmark lock. Coordinate with the lead and stop other
+heavy builds on that host before timing. Avoid an outer flock.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --preflight --wheel "$WHEEL"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --wheel "$WHEEL" --output "$SCRATCH/small-hybrid"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --wheel "$WHEEL" --output "$SCRATCH/small-native" --policy native
+```
+
+Repeat with `--bulk-only` to finish the initial import and flush before
+starting the same live writes. Use `--width-days 28 --groups 4` for the
+narrower comparison, and `--seal-days 0` for immediate sealing. Keep
+`--seed` constant across policies. The default is 1213.
+
+Full runs require the lead's go-ahead after integration, a prior small
+run, a checked disk budget and a single large scratch store at a time.
+Check `df -h` before each run. Set BUDGET to the measured space needed
+in decimal GB including store, sort spill, WAL, staged files and margin.
+The runner enforces a minimum of 65 GB. Supply REFERENCE containing
+independent `active.json` and `candidate.json` stream digests, or omit
+`--expected-derived` and keep that comparison explicitly open.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --profile full --wheel "$WHEEL" --output "$SCRATCH/full-hybrid" --workspace-gb "$BUDGET" --expected-derived "$REFERENCE"
+```
+
+Run the native control separately after preserving all hybrid evidence
+and freeing its scratch capacity. No automatic cleanup runs. The full
+profile streams only current source readings from a read-only attachment
+including WAL recovery. If this fails, stop the run. Never open the old
+file with the candidate or change the original. The SQL extractor uses
+6 GB alongside a 32 GB engine budget. Admission requires explicit
+`max_request_bytes=67108864` and `max_request_rows=100001` for real stream
+names and a 100k-row replace with one range delete.
+
+## Interpret the evidence
+
+- `events.jsonl` records monotonic deadlines, receipts, observations,
+  failures, engine status, process-tree RSS, storage, import digests,
+  reads, rewrites and reopen. Treat names and plan data as local.
+- `summary.json` reports counts, missing observations, nearest-rank
+  p50/p90/p99 and maxima by phase, plus sampled resource peaks. Raw
+  deadlines and the one-second status trace enable queue drift analysis.
+  Review whether maintenance actually overlapped arrivals. A nominal
+  phase name alone cannot establish that.
+- Each stream digest is a count and SHA-256 of four concatenated binary
+  SHA-256 digests. Columns are little-endian int64 UTC nanoseconds,
+  little-endian float64 with either zero sign and text slots normalized
+  to +0, little-endian int32 UTF-8 lengths (-1 for numeric), then text
+  bytes. Empty strings are significant. Compare source digests per
+  half-open time shard, derived digests over whole named streams.
+- `source_ms` ends at the first observed published snapshot. `confirmed_ms`
+  includes payload readback. `cursor_ms` and `built_ms` include observer
+  queueing. The seed's epoch note timestamp precedes the commit. Keep
+  the 2× commit gate open until actual post-commit instrumentation,
+  maintenance overlap and idle controls are verified independently.
+- The synthetic live probe writes distinct sources while the archived
+  plans build. This isolates driver interference. The archived incident
+  inbox, real cleaner inputs under live change, indexed scan counters,
+  pin-blocked GC and offline repack require separate evidence. Never
+  infer exact archival equivalence from a successful smoke run.
