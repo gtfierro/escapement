@@ -303,6 +303,9 @@ fn stage_file(
     temp.persist_noclobber(root.join(&path))
         .map_err(|e| Error::backend(e.error))?;
     hooks.at("stage.renamed").map_err(Error::backend)?;
+    // This directory barrier is POSIX-specific. Before enabling Windows
+    // stores, use the shared durability layer's write-through rename.
+    // A directory that cannot be synced blocks manifest publication.
     for dir in [&dest, &staging] {
         File::open(dir)
             .and_then(|f| f.sync_all())
@@ -519,7 +522,7 @@ mod tests {
             assert!(absent.paths.is_empty());
         }
         let old = plan_scan(&db, root, None, Interval::new(-5, -3), None).unwrap();
-        assert!(old.paths.len() == 2);
+        assert_eq!(old.paths.len(), 2);
         assert!(
             plan_scan(&db, root, None, Interval::new(-5, -3), Some(&ids))
                 .unwrap()
@@ -690,6 +693,87 @@ mod tests {
             let error = stage_sorted(&db, root.path(), spec, ROWS, &hooks).unwrap_err();
             assert!(error.to_string().contains(fail), "{error}");
             assert!(scan(&db, root.path(), Interval::ALL, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn sparse_scan_matches_the_input_across_large_and_shared_groups_after_reopen() {
+        let (mut db, root, spec) = fixture();
+        let root = root.path();
+        let hooks = Hooks::default();
+        // Reverse the physical input order. The dominant stream crosses
+        // several full row groups, and the tiny neighbors share a group.
+        db.execute_batch(
+            "CREATE TABLE shuffled AS
+            SELECT CASE WHEN i < 11 THEN 1 WHEN i < 21 THEN 7
+                        WHEN i < 500021 THEN 40 ELSE 99 END AS stream,
+                   250000-i AS event_time, i::DOUBLE AS value, NULL::VARCHAR AS text,
+                   3::BIGINT AS since FROM range(500031) t(i)",
+        )
+        .unwrap();
+        let set = stage_sorted(
+            &db,
+            root,
+            SegmentSpec { groups: 3, ..spec },
+            "SELECT * FROM shuffled",
+            &hooks,
+        )
+        .unwrap();
+        assert_eq!(set.files().len(), 3);
+        assert!(set.files()[1].row_groups > 1);
+        assert_eq!(set.files()[0].runs.len(), 2);
+        for file in set.files() {
+            assert_eq!(digest(&root.join(&file.path)).unwrap(), file.digest);
+        }
+        let tx = db.transaction().unwrap();
+        install(&tx, &[], &set, 1).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let db = Connection::open(root.join("catalog.duckdb")).unwrap();
+        let ids = [StreamId(7), StreamId(40), StreamId(76)];
+        let bounds = Interval::new(-130000, 249985);
+        let plan = plan_scan(&db, root, None, bounds, Some(&ids)).unwrap();
+        assert_eq!(plan.paths.len(), 2);
+        let diff: i64 = db
+            .query_row(
+                &format!(
+                    "WITH expected AS (
+                SELECT * FROM shuffled WHERE stream IN (7,40,76)
+                AND event_time>=-130000 AND event_time<249985
+            ), actual AS (SELECT * FROM {})
+             SELECT count(*) FROM (
+                (FROM expected EXCEPT ALL FROM actual)
+                UNION ALL (FROM actual EXCEPT ALL FROM expected)
+             )",
+                    plan.relation
+                ),
+                params_from_iter(&plan.paths),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(diff, 0);
+    }
+
+    #[test]
+    fn checked_paths_resist_manifest_escape_and_symlinks() {
+        let (_, root, spec) = fixture();
+        let root = root.path();
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = format!("segments/sources/{id}.parquet");
+        let full = root.join(&path);
+        fs::write(&full, b"owned").unwrap();
+        assert!(checked_path(root, id, &path, spec.kind).is_ok());
+        assert!(checked_path(root, id, &path, StreamKind::Derived).is_err());
+        assert!(checked_path(root, "..", &path, spec.kind).is_err());
+        assert!(checked_path(root, id, "../outside.parquet", spec.kind).is_err());
+        assert!(checked_path(root, id, full.to_str().unwrap(), spec.kind).is_err());
+        assert!(path_text(Path::new("data/*/file")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = "11111111111111111111111111111111";
+            let alias_path = format!("segments/sources/{alias}.parquet");
+            std::os::unix::fs::symlink(full, root.join(&alias_path)).unwrap();
+            assert!(checked_path(root, alias, &alias_path, spec.kind).is_err());
         }
     }
 }
