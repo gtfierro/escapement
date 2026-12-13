@@ -5,8 +5,8 @@ mod driver;
 mod epochs;
 mod evaluator;
 mod isolation;
-pub(crate) mod layout10_crash;
 mod laws;
+pub(crate) mod layout10_crash;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod python;

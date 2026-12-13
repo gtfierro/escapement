@@ -23,6 +23,7 @@ use escapement::series::{
 use escapement::store::PostgresStore;
 use escapement::store::{DuckStore, Options};
 use std::process::Command;
+#[cfg(feature = "postgres")]
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "ESCAPEMENT_STOP_CHILD";
