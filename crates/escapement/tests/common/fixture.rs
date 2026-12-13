@@ -406,3 +406,173 @@ pub fn numbers_of(snapshot: &Snapshot, stream: &str) -> Vec<(Time, f64)> {
         })
         .collect()
 }
+
+/// The source oracle's public API adapter. Its manual engine has no plan.
+/// Driver and pass epochs may alternate, so only receipts identify Q1–Q5.
+pub(crate) mod layout10 {
+    use crate::common::{decode, reference, settings, versions};
+    use crate::store::layout10_oracle::{Datum, Oracle, Write, hand_trace, seeded_trace};
+    use escapement::geometry::IntervalSet;
+    use escapement::store::{DuckStore, Options, StoragePolicy};
+    use escapement::{Engine, Interval, Range, Read, RequestId, Row, Value, Values};
+    use std::sync::Arc;
+
+    fn value(datum: Datum) -> Value {
+        match datum {
+            Datum::Number(n) => Value::Number(n),
+            Datum::Text(s) => Value::text(s),
+        }
+    }
+
+    /// Submit a nonempty checkpoint on a manual engine with no pending
+    /// requests. One request per operation keeps each range deletion in
+    /// position, even after a put. The driver must publish them together.
+    pub(crate) fn publish(engine: &Engine, model: &mut Oracle, writes: &[Write]) -> u64 {
+        let start = engine.status();
+        assert_eq!(start.pending(), 0);
+        assert!(!writes.is_empty());
+        let mut receipts = Vec::new();
+        for (i, &write) in writes.iter().enumerate() {
+            let (deletes, rows) = match write {
+                Write::Put(time, datum) => (
+                    vec![],
+                    vec![Row {
+                        stream: "s".into(),
+                        time,
+                        value: Some(value(datum)),
+                    }],
+                ),
+                Write::Delete(a, b) => (vec![("s".into(), Interval::new(a, b))], vec![]),
+            };
+            let id = RequestId::new("layout10", format!("{}-{i}", start.accepted));
+            receipts.push(engine.write(id, deletes, rows).unwrap());
+        }
+        engine.step().unwrap().expect("source publication");
+        let applied = engine.epochs_of(&receipts).unwrap();
+        let q = applied[0].expect("durable receipt");
+        assert_eq!(applied, vec![Some(q); writes.len()]);
+        let net = model.apply(q, writes);
+        let notes = engine.epochs(q - 1, 1).unwrap();
+        assert_eq!(notes[0].epoch, q);
+        let report = &notes[0].note.as_ref().unwrap().report;
+        assert_eq!(
+            report["keys"].as_u64(),
+            Some(net as u64),
+            "Q={q} {writes:?}"
+        );
+        q
+    }
+
+    /// Compare logical answers at one retained checkpoint, independent
+    /// of any settlement, file movement or reopen in the meantime.
+    pub(crate) fn check(engine: &Engine, model: &Oracle, after: u64, through: u64) {
+        let snapshot = engine.snapshot_at(through).unwrap();
+        let rows: Vec<_> = model
+            .rows(through)
+            .into_iter()
+            .map(|(t, v)| (t, value(v)))
+            .collect();
+        assert_eq!(super::series(&snapshot, "s"), rows, "rows at Q={through}");
+        let last_number: Vec<_> = rows
+            .iter()
+            .rev()
+            .find(|(_, v)| matches!(v, Value::Number(_)))
+            .cloned()
+            .into_iter()
+            .collect();
+        let found: Vec<_> = snapshot
+            .read(&Read {
+                streams: &["s", "s", "unknown"],
+                range: Range::ALL,
+                limit: Some(1),
+                newest_first: true,
+                values: Some(Values::Number),
+            })
+            .unwrap()
+            .flat_map(|batch| decode(&batch.unwrap()))
+            .map(|(_, t, v)| (t, v))
+            .collect();
+        assert_eq!(found, last_number, "numeric latest at Q={through}");
+        let expected: Vec<_> = model
+            .versions(through)
+            .into_iter()
+            .map(|(t, v, since, until)| ("s".to_owned(), t, value(v), since, until))
+            .collect();
+        assert_eq!(
+            versions(&snapshot, Some(&["s"]), None),
+            expected,
+            "versions at Q={through}"
+        );
+        let times: IntervalSet = model
+            .changed(after, through)
+            .1
+            .into_iter()
+            .map(Interval::point)
+            .collect();
+        let changes = snapshot.changed_since(after, Some(&["s"])).unwrap();
+        assert_eq!(
+            changes.get("s").cloned().unwrap_or_default(),
+            times,
+            "changes in ({after},{through}]"
+        );
+    }
+
+    /// Compare all source epochs after reopen, including historical reads
+    /// from before a later replacement. Pass epochs are checked at the head.
+    fn replay(trace: &[Vec<Write>], seal_after: Option<i64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let options = Options {
+            storage: StoragePolicy {
+                partition_interval: 8,
+                stream_groups: 2,
+                seal_after,
+                change_log_rows: 3,
+            },
+            ..Options::default()
+        };
+        let open = || {
+            let store = DuckStore::open(&path, &options).unwrap();
+            let mut manual = settings(true);
+            manual.batch_rows = 2;
+            Engine::open(Arc::new(store), reference(), manual).unwrap()
+        };
+        let mut engine = open();
+        let mut model = Oracle::default();
+        let mut checkpoints = vec![0];
+        for (i, writes) in trace.iter().enumerate() {
+            let q = publish(&engine, &mut model, writes);
+            check(&engine, &model, *checkpoints.last().unwrap(), q);
+            checkpoints.push(q);
+            if i + 1 == trace.len() / 2 || i + 1 == trace.len() {
+                engine.close(false).unwrap();
+                engine = open();
+                for &checkpoint in &checkpoints {
+                    check(&engine, &model, 0, checkpoint);
+                }
+                check(&engine, &model, q, engine.status().published);
+            }
+        }
+        engine.close(false).unwrap();
+    }
+
+    #[test]
+    fn disk_history_matches_hand_and_seeded_traces() {
+        // This checks logical behavior only. H1 separately asserts actual
+        // native rows, sealed files, reader pins and generation changes.
+        replay(&hand_trace(0), Some(8));
+        let (seeds, steps) = match std::env::var("ESCAPEMENT_LAYOUT10_PROFILE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("smoke") => (1, 8),
+            Ok("short") => (32, 100),
+            Ok("extended") => (256, 100),
+            bad => panic!("invalid ESCAPEMENT_LAYOUT10_PROFILE {bad:?}"),
+        };
+        for seed in 0..seeds {
+            let trace = seeded_trace(seed, steps);
+            for age in [None, Some(0), Some(8)] {
+                eprintln!("layout10 source replay seed={seed} steps={steps} seal_after={age:?}");
+                replay(&trace, age);
+            }
+        }
+    }
+}
