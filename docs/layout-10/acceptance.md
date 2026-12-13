@@ -2,8 +2,8 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Owners](agents.md)
 
-The proposal has no passing implementation gates yet. A test in the
-prototype is evidence for feasibility only. Require real DuckDB storage
+See the [integration ledger](integration.md) for current results. The table
+below records handoff status. A prototype test shows feasibility only. Require real DuckDB storage
 and Parquet bytes at every integrated gate. Run all destructive and fault
 cases in new, disposable directories. Use public APIs for mutations except
 for explicit test hooks, corruption injection and independent inspection.

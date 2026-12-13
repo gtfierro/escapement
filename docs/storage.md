@@ -1,72 +1,88 @@
 # Storage
 
-## Tables
+## DuckDB directory stores
 
-The database is the sole store—Escapement keeps no separate in-memory copy of
-published readings. It stores ordinary tables in DuckDB or PostgreSQL:
+Layout 10 opens a new or empty directory, or reopens a complete directory
+created by this build. A single process owns it until its connections and
+stream workers close. Migrate older single-file stores into a fresh location
+with the application migration tool. Keep the original for rollback.
 
 ```text
-Data:    readings (stream, event_time, value, text, since)   -- current version per key
-         history  (stream, event_time, value, text, since, until) -- replaced/deleted versions
-         streams  (id, name, kind)                           -- id -> name, source|derived
-
-Plan:    templates, instances, bindings                      -- versioned by (since, until)
-State:   maintenance (frontier, error, since, until)         -- staleness & failure records
-Control: log, log_state, epochs, store_state                 -- inbox, epoch records, pointers
-Assets:  modules (by digest), catalogs (by digest)           -- immutable Python & catalog bytes
+store/
+  catalog.duckdb       published epochs, change log, history, native spans and manifest
+  store.lock           exclusive ownership
+  segments/sources/    immutable source readings
+  segments/derived/    immutable derived readings
+  staging/             files being prepared
 ```
 
-`store_state` holds the layout, the published epoch, the retention point, the
-last request applied, and the evaluator's cursor `G` (`evaluated`): the
-latest source epoch whose changes the current derived values reflect. Each
-`epochs` row keeps `G` as of its epoch, and a note: for a source epoch, the
-keys it wrote; for a pass epoch, the pass's kind, cursors, rows charged and
-the instances whose output or record changed. This is layout 9; a store of
-another layout is refused on open, and no build upgrades one.
+Event time places a reading in a half-open span. The Rust storage policy
+defaults to 56-day spans aligned to Monday 1970-01-05 UTC. The catalog
+persists this width. The seal age defaults to 56 days after a span ends
+and can be set independently. At sealing, each kind gets up to eight
+contiguous stream ID groups by default. The groups balance observed row
+counts and keep each stream together within a span.
 
-Every reading version lives in **exactly one** of `readings` or `history`.
-Separating current rows from history avoids scanning dead versions on current
-reads (roughly 20× faster for day-scale scans).
+In this development build, Rust callers explicitly run `DuckStore::settle`,
+`seal` and `collect_retired`. Automatic upkeep and the Python maintenance
+controls are pending. Ordinary engine writes accumulate in the change log
+until maintenance runs.
 
-> Note: SQL tables name the columns `event_time` and `value`; the Arrow
-> read/write API exposes them as `time` and `number`.
+## Tables
+
+DuckDB keeps these tables in the catalog. A sealed span has a manifest
+entry per occupied group and retains its routing boundaries even when empty.
+
+```text
+Data:    change_log (stream, event_time, value, text, since)
+         history    (stream, event_time, value, text, since, until)
+         streams    (id, name, kind, since, until)
+Storage: spans, segments, stream_ranges, retired_segments, upkeep_state
+Plan:    templates, instances, bindings
+State:   maintenance
+Control: log, log_state, epochs, store_state
+Assets:  modules, catalogs
+```
+
+`store_state` holds the layout, published epoch, retention point, last
+applied request and evaluator cursor `G`. Each `epochs` row records the
+cursor and the work done in that epoch. The settled epoch and physical
+generation live in `upkeep_state`. SQL uses `event_time` and `value` for the
+Arrow fields `time` and `number`.
 
 ## Queries on versions
 
-| Question | Rows |
-| --- | --- |
-| Current value | `readings` |
-| Value as of epoch $E$ | `readings` where `since <= E` $\cup$ `history` where `since <= E AND until > E` |
-| Changes made by epoch $E$ | added: `since = E`; removed: `history` with `until = E` |
+A read pins one catalog snapshot and its physical generation. It selects
+native tables and Parquet files using the manifest and per-stream time
+ranges. For a given key and epoch, the newest applicable change wins.
+A tombstone hides the key. If no change applies, the reader uses the settled
+value or a retained historical version. Type filters and limits apply after
+this choice, so a numeric query cannot rediscover a number replaced by text.
 
-PostgreSQL indexes `readings (since)`, `history (since)` and `history (until)`,
-on every chunk of a hypertable with TimescaleDB, so that the changes made by a
-range of epochs are found without scanning either table. DuckDB has no index:
-it skips row groups by their `since` and `until` statistics, which follow the
-order rows were written in.
-
-Plan rows (`templates`, `instances`, `bindings`) and `maintenance` carry
-`since` and `until` epochs the same way, so historical plans and staleness are
-plain SQL queries.
+Version intervals include `since` and exclude `until`. A same-epoch
+replacement counts as one transition. Plan rows and maintenance records
+also carry version boundaries.
 
 ## Publication
 
-Each epoch commits in one database transaction:
+Each DuckDB epoch commits the following changes together.
 
-1. Move every rewritten or deleted key from `readings` to `history` with
-   `until = E`.
-2. Insert the epoch's new versions into `readings` with `since = E`.
-3. Write the `epochs` row, update `maintenance` and `store_state` (`G`, in
-   a pass epoch), and clear
-   the applied requests' payloads in `log` (retaining recent request identities
-   for deduplication).
+1. Append one net change per changed key. Both payload columns are null
+   for deletion. An unchanged key adds no row.
+2. Update plans, maintenance records, applied request identities and the
+   evaluator cursor as required. Clear the applied requests' payloads.
+3. Record the epoch and advance the published epoch, including for a no-op.
 
-An epoch that activates a plan also ends the plan rows the new plan lacks and
-adds the rows it has, and ends the records of the instances it removes. Plan
-rows and records are written set-based, as readings are: the keys of the rows
-to end go to a temporary table and one `UPDATE ... FROM` ends them, so an
-activation that changes all 30,079 instances of a plan costs one statement per
-table rather than one per row.
+Settlement takes a complete prefix of the change log, saves retained
+historical versions and updates the affected spans. A correction to a
+sealed group writes a new immutable file. One catalog transaction swaps
+the file references and index entries, advances the settled epoch and
+removes that prefix. Newer changes remain visible in the log. A reader
+holding an older generation can finish before collection removes the
+superseded files.
+
+PostgreSQL keeps layout 9 with current rows in `readings` and ended
+versions in `history`. The following example illustrates that representation.
 
 ```{figure} _generated/diagrams/versions.svg
 :label: fig-versions
@@ -136,7 +152,8 @@ By default nothing is deleted and every epoch stays readable.
 `engine.prune(before)` advances the **retention point** $H$ and deletes
 `history` rows with `until <= H` (versions that ended at or before $H$):
 
-- Current values in `readings` are untouched.
+- Current values remain readable. Expired versions still in the change log
+  are hidden and omitted when settlement writes history.
 - `snapshot(e)` for $e < H$ raises `Refused`.
 - A stale instance whose `reflects < H` recomputes in full on its next run.
 - $H$ never advances past any pinned epoch: a live `Snapshot`, an unconsumed
@@ -156,34 +173,17 @@ in `status()["prune_fault"]` until a later prune succeeds.
 
 ## Backup
 
-`engine.backup(path)` copies a DuckDB store into a new DuckDB file and
-returns the epoch the copy holds. The copy is that one published epoch,
-whole: `readings`, `history`, the plan, `maintenance`, the `epochs` records,
-and the requests pending then, still pending. `Engine.open(path)` on the
-copy resumes at that epoch, as a [restart](#restart) does.
+`engine.backup(path)` copies one published epoch into a new directory and
+returns that epoch. The copy includes the catalog, pending requests and
+all immutable files referenced by the pinned snapshot. Publishing can
+continue while the backup holds its generation pin.
 
-The copy runs on a connection of its own, in one transaction:
-
-```text
-ATTACH '<path>' AS escapement_backup_N
-BEGIN
-  SELECT published FROM store_state         -- fixes the snapshot: epoch E
-  COPY FROM DATABASE <store> TO escapement_backup_N (SCHEMA)
-  COPY FROM DATABASE <store> TO escapement_backup_N (DATA)
-COMMIT
-CHECKPOINT escapement_backup_N; DETACH escapement_backup_N
-```
-
-Each epoch publishes in one transaction, and a DuckDB transaction reads one
-snapshot for its whole life, so every table in the copy is as of epoch $E$.
-Readers never block writers in DuckDB: the driver and the evaluator keep publishing
-while the copy runs, and epochs after $E$ are not in it. Until the copy
-commits, DuckDB keeps the rows those epochs replace. DuckDB's thread count
-belongs to the whole database, not a connection, so the copy shares the
-store's threads.
-
-A path that already exists, or has a `.wal` beside it, is refused. A copy
-that fails removes what it wrote.
+Choose a new path outside the source directory. Escapement also refuses a
+destination with a `.wal` sibling. It copies into a private staging
+directory, reopens the copy to check its epoch and file digests, then
+renames the directory and syncs its parent. A failure during that last
+sync can leave a verified copy at the destination. Open the complete
+directory to resume, as described under [restart](#restart).
 
 PostgreSQL stores refuse `backup`. Use `pg_dump` on the engine's schema,
 which also reads every table in one transaction and so holds one epoch:
@@ -199,6 +199,6 @@ With TimescaleDB, follow its backup instructions, which wrap `pg_restore` in
 ## Direct SQL
 
 Use the snapshot API so epoch and history queries stay identical across
-backends. PostgreSQL allows concurrent external SQL readers; DuckDB allows
-only the engine's process to open the file. Never write directly to tables—all
+backends. PostgreSQL allows concurrent external SQL readers; the DuckDB directory
+has one owner. Never write directly to tables—all
 mutations must go through engine requests.

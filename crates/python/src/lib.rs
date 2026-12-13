@@ -573,7 +573,7 @@ impl NativeEngine {
         py.detach(|| inner.prune(before)).map_err(error)
     }
 
-    /// Copies the store to a new DuckDB file; `Engine.backup` documents it.
+    /// Copies the store to a new DuckDB directory. See `Engine.backup`.
     /// The GIL is released for the copy, which can take minutes.
     fn backup(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<u64> {
         let inner = self.engine()?;

@@ -1,8 +1,10 @@
 # Escapement
 
 `escapement-db` is the Python binding for Escapement (imported as
-`escapement`), backed by DuckDB (file path) or PostgreSQL (`postgres://` URL).
-Requires CPython 3.11+.
+`escapement`), backed by DuckDB and immutable Parquet files.
+Requires CPython 3.11+. This development branch opens layout 10 directories.
+Use a fresh path for new data. Migrate existing single-file databases externally.
+Automatic sealing is still pending. The default wheel build excludes PostgreSQL.
 
 ```sh
 pip install escapement-db
@@ -20,7 +22,7 @@ rows = pa.table({
     "text": pa.nulls(1, type=pa.string()),
 })
 
-with Engine.open("plant.duckdb", workers=4) as engine:
+with Engine.open("plant.store", workers=4) as engine:
     saved = engine.write("probe", "sample-1", rows)
     snapshot = engine.snapshot(after=saved, timeout=30)
     print(pl.DataFrame(snapshot.read(["tank_1.temp"])))
@@ -39,7 +41,7 @@ with Engine.open("plant.duckdb", workers=4) as engine:
   also accept timezone-aware datetimes). Ranges are `[start, end)` with `None`
   for open ends.
 - Every `Snapshot` holds a retention lease on its epoch until dropped (release
-  snapshots and streams before reopening the same DuckDB file). Each returned
+  snapshots and streams before reopening the same DuckDB directory). Each returned
   `Batches` stream is single-use.
 - `snapshot.read(streams, ..., values="number" | "text")` filters by value
   kind before `limit`. Unknown stream names read as empty; only `describe`

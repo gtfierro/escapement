@@ -20,7 +20,9 @@ Readers pin an epoch and never wait.
 ```
 
 Escapement is a Rust library with Python bindings (`escapement-db`, imported
-as `escapement`) backed by ordinary DuckDB or PostgreSQL tables.
+as `escapement`). The DuckDB backend opens a [layout 10 directory](docs/storage.md)
+containing the catalog and immutable Parquet segments. Settlement and sealing
+currently require explicit Rust calls. PostgreSQL retains its own schema.
 
 ## Try it
 

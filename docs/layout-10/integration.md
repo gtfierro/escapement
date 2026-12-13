@@ -2,6 +2,82 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+## Directory-store integration · 2026-12-13 · Neutra
+
+**Current scope.** The public DuckDB store uses layout 10 in this worktree.
+Open a fresh directory whose parent exists. Never point it at the original
+archive. The PostgreSQL schema stays at 9. The shared transition count now
+counts a replacement once per key and epoch. This integrates the QA
+expectations from `e1c120b`.
+
+**H1 manual crossing.** The physical implementation starts at `6ca5e4b`.
+The Rust test `store::layout10::crossing_stream_survives_replacement_and_relocation`
+applies Q1–Q5 through the public store using an explicit evaluated cursor.
+It compares retained ranges, numeric edge searches and versions to the
+independent oracle. Q1 verifies a real Parquet footer, stream range and native
+row. The Q1 stream pauses after path selection, Q4 publishes during the Q3
+settlement and a second swap precedes reader release. The old file remains
+readable, then collection reclaims both retired files. The backup and renamed
+original both reopen with the full retained history.
+
+The physical tests also exercise empty derived groups, unmodified neighboring
+files, failed transactions, corrupted bytes, missing index rows and interrupted
+collection. A separate process exits after file rename, before swap commit
+and after commit. Each reopen must find one complete generation and the
+expected log suffix. No production configuration enables these test hooks.
+
+**Driver check.** `manual_driver_crosses_sealed_and_native_spans` repeats
+the trace using real request receipts and the durable evaluator cursor after
+each manual step. It checks the independent model on both sides of explicit
+maintenance and again after reopening.
+
+### Verification
+
+The Rust storage implementation under test is
+`b461b1d698894d04f340cec559caa48a90e13a68`. The additional driver test is
+`7996c786fbab56e07040bdf8db7b7f1d3094ccd8`. The integration target is
+`.claude/layout10-target` under the original checkout. The worker interpreter
+is the Step 5 Python environment. Logs below are relative to
+`../layout10-logs/` from this worktree.
+
+| Run | Evidence |
+|---|---|
+| `full10e.log` | 54 unit, 344 integration, 1 bundled Parquet and 4 policy tests passed. The 14.5-million-reading Benicia fixture was ignored by default |
+| `driver10.log` | All 11 layout 10 integration tests passed with the added driver fixture. This overlaps the preceding run |
+| `bind10b.log`, `python10c.log` | 27 tests passed with the locally built extension and current Python source. Polars issued one FutureWarning. No wheel was tested |
+| `clippy10.log`, `checkpg10.log` | Clippy clean with warnings denied. PostgreSQL feature compile check only |
+| `h1-tree.txt`, `h1-python-tree.txt` | Both feature trees contain bundled JSON and Parquet support |
+
+```sh
+export ESCAPEMENT_PYTHON="$(realpath ../step-5/crates/python/.venv)/bin/python"
+cargo test --locked --offline --release -p escapement --no-default-features --features bench --lib --test escapement --test layout10_parquet --test layout10_policy
+cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement layout10
+cargo clippy --locked --offline --release -p escapement --no-default-features --features bench --lib --tests -- -D warnings
+cargo check --locked --offline --release -p escapement --features postgres,bench --lib --tests
+cargo build --locked --offline --release --workspace --no-default-features --features escapement/bench --lib --tests
+export PYTHONPATH="$(mktemp -d)"
+mkdir "$PYTHONPATH/escapement"
+cp crates/python/python/escapement/__init__.py "$PYTHONPATH/escapement/"
+cp "${CARGO_TARGET_DIR:-target}/release/lib_native.so" "$PYTHONPATH/escapement/_native.so"
+uv run --no-cache --offline --no-project --python "$ESCAPEMENT_PYTHON" python -m pytest -q crates/python/tests
+```
+
+**Remaining gates.** H0 still needs the final engine interfaces and schema
+review. Repeat H1 through automatic upkeep in H2. The manual store calls
+require the caller to protect in-flight build cursors. An ordinary engine
+currently accumulates changes without automatically settling them. Next,
+register both build passes before choosing a cut, run upkeep on a separate
+connection and test `flush` with a delayed evaluator and a pinned build.
+Then implement stream retirement and duration retention. Keep H3–H5 open.
+Unreferenced files left by interrupted staging still need safe reclamation.
+Recovery testing, repack, the packaged wheel, consumer migration and full
+bulk and mixed replay evidence remain incomplete. The test run gives no
+throughput or storage savings estimate.
+
+## Earlier work
+
+The following dispatch describes the first build, before the layout switch.
+
 ## First dispatch · 2026-12-13
 
 The starting SHA is `58f540f3a089fd10a04de3f82677949291b7c9c8`.
@@ -143,9 +219,8 @@ include a manual-engine disk replay and subprocess termination on both
 sides of publication. The 18 existing contract checks cover the Step 5
 DuckDB implementation.
 
-The QA branch has a pending commit `e1c120b` for transition counts.
-Integrate it with the SQL and trait change. It would deliberately fail
-the old replacement-count rule if picked alone.
+The first dispatch left `e1c120b` pending for the SQL and trait change.
+It deliberately failed the old replacement-count rule if picked alone.
 
 All 36 focused Rust checks passed in the clean integration rerun on
 Neutra. The tests exercise the Parquet helpers and existing engine

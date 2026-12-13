@@ -5,7 +5,9 @@ evaluate, seal, correct, compact, back up and reopen a directory store.
 The first integrated test must cross a real native/Parquet boundary.
 A native-only engine or the SQL prototype alone fails this target.
 
-This is the implementation packet. The source at handoff is still layout 9.
+The initial handoff used layout 9. The integration worktree now uses layout
+10 for DuckDB. See the [integration ledger](docs/layout-10/integration.md)
+for the current checks, limitations and next milestones.
 This branch starts at Step 5 `624ea0030d243bc9cca725f7df998a7a1ac410e4`
 and includes the six design and experiment reports and the Python probes
 from `641c5692d5bc9f975fbbf7eefbd42076e454ed8f`. Preserve Step 5's separate

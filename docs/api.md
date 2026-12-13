@@ -41,8 +41,9 @@ Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, e
 Open the store at `target` and start the epoch driver and the
 evaluator.
 
-- `target`: a DuckDB file path, created if needed, or a `postgres://`
-  URL.
+- `target` names a DuckDB directory. Its parent must exist. A new
+  directory is created if needed. A `postgres://` URL requires a
+  build with PostgreSQL support.
 - `python`: the interpreter that runs functions; the caller's by
   default.
 - `workers`: the Python worker processes that run functions in live
@@ -300,19 +301,20 @@ point. An engine opened with `history_epochs` does this itself.
 Engine.backup(path)
 ```
 
-Copy the store into a new DuckDB file at `path`, and return the
+Copy the store into a new DuckDB directory at `path`, and return the
 epoch the copy holds.
 
-The copy is one published epoch, whole: its readings, history, plan,
-records and epoch records as of that epoch, and the requests pending
-then, still pending. `Engine.open` on the copy resumes at that epoch.
+The copy includes the catalog and its immutable Parquet files.
+It preserves all readings, history, plans and pending requests
+at one published epoch. `Engine.open` on the copy resumes at that epoch.
 The driver and the evaluator keep publishing while the copy is made,
 and epochs published meanwhile are not in it. The call blocks until
 the copy is written and closed.
 
 Raises `Refused` if `path` already exists, and on a PostgreSQL store,
-which is backed up with `pg_dump` on its schema instead. A failed
-copy leaves nothing at `path`.
+which supports `pg_dump` on its schema. Choose a destination outside
+the source directory. The final name only appears after verification.
+If syncing the parent directory fails, a complete copy can remain.
 
 ### `Engine.close`
 
