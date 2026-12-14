@@ -18,7 +18,7 @@ from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
 from native_scans import layouts, probe
 from progress import report, trace
-from replay import build_history, compare_derived, ingest, options
+from replay import build_history, compare_derived, flush, ingest, maintenance, options
 
 
 def digest(*batches):
@@ -27,6 +27,66 @@ def digest(*batches):
     for batch in batches:
         result.add(batch)
     return result.finish()
+
+
+class ConcurrentFlush(unittest.TestCase):
+    """Live settlement can be pinned while the same call at idle must fail."""
+
+    blocked = "refused: flush reached 3, eligible 4, published 5: evaluator work is outstanding"
+    status = dict(published=5, eligible=4, evaluated=2, settled=3, retention=2,
+                  generation=1, change_log=2, sealed_files=1, pending=0,
+                  fault=None, evaluator_fault=None, upkeep_fault=None)
+
+    def test_partial_cut_retries_on_next_tick(self):
+        """The reported cut remains evidence even if the evaluator caught up."""
+        from escapement import Refused
+
+        engine, stop = Mock(), Mock()
+        engine.flush.side_effect = [Refused(self.blocked), None]
+        caught_up = self.status | dict(eligible=5, evaluated=5, settled=5, change_log=0)
+        engine.status.side_effect = [self.status, caught_up, caught_up, caught_up]
+        stop.is_set.side_effect = [False, False, True]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run"
+            with closing(Evidence(path)) as out:
+                maintenance(engine, out, "settle-0", False, stop)
+            events = list(trace(path / "events.jsonl"))
+        self.assertEqual([e["event"] for e in events], ["flush_partial", "flush"])
+        self.assertEqual([events[0][k] for k in ("reached", "eligible", "published")], [3, 4, 5])
+        self.assertEqual(report(events)["flush_results"]["settle-0"], dict(partial=1, complete=1))
+        self.assertEqual(engine.flush.call_count, 2)
+        self.assertEqual(stop.wait.call_count, 2)
+        stop.wait.assert_called_with(1)
+
+    def test_live_flush_still_checks_progress_and_faults(self):
+        """An incomplete cut cannot hide a storage fault or an unsettled target."""
+        from escapement import Refused
+
+        with patch("replay.footprint", return_value={}):
+            for change in (dict(upkeep_fault="ENOSPC"), dict(evaluator_fault="failed"),
+                           dict(settled=2)):
+                engine = Mock()
+                engine.status.return_value = self.status | change
+                engine.flush.side_effect = Refused(self.blocked)
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    flush(engine, Mock(), "settle-0", idle=False)
+
+    def test_strict_boundaries(self):
+        """Only this precise live refusal is recoverable. Final drain stays strict."""
+        from escapement import Refused
+
+        for idle, error in [(True, Refused(self.blocked)), (False, Refused("unsupported")),
+                            (False, Refused(self.blocked.replace("reached 3", "reached 5"))),
+                            (False, RuntimeError(self.blocked))]:
+            engine = Mock()
+            engine.flush.side_effect = error
+            with self.subTest(error=error), self.assertRaises(type(error)) as raised:
+                flush(engine, Mock(), "probe", idle=idle)
+            self.assertIs(raised.exception, error)
+        engine = Mock()
+        engine.status.return_value = self.status
+        with patch("replay.footprint", return_value={}), self.assertRaisesRegex(ValueError, "log rows"):
+            flush(engine, Mock(), "reclaim")
 
 
 class BuildGrowth(unittest.TestCase):

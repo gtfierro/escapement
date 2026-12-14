@@ -43,6 +43,7 @@ def report(events):
     peaks = defaultdict(int)
     rows_read = 0
     prunes = defaultdict(list)
+    flushes = defaultdict(lambda: {"complete": 0, "partial": 0})
     source_shards = 0
     last_sample = None
     end = 0
@@ -71,6 +72,8 @@ def report(events):
             source_shards += 1
         elif kind == "pruned":
             prunes[event["phase"]].append(event["actual"])
+        elif kind in ("flush", "flush_partial"):
+            flushes[event["phase"]]["partial" if kind == "flush_partial" else "complete"] += 1
         elif kind in ("failure", "aborted", "open"):
             errors.append(event)
         elif kind in ("offered", "admitted", "observed"):
@@ -114,6 +117,7 @@ def report(events):
     return {"state": state, "elapsed_s": end / 1e9, "last_sample": last_sample,
             "sampled_peaks": dict(peaks), "phases": phases, "issues": errors,
             "first_sampled_faults": faults,
+            "flush_results": dict(flushes),
             "source_shards_exported": source_shards, "source_rows_read_including_reopen": rows_read,
             "prune_results": {phase: {"attempts": len(points), "first_floor": points[0],
                                       "last_floor": points[-1]} for phase, points in prunes.items()},

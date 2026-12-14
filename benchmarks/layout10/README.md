@@ -180,6 +180,13 @@ retention floor for pruning trials. A successful call can leave it unchanged.
   deadlines and the one-second status trace enable queue drift analysis.
   Review whether maintenance actually overlapped arrivals. A nominal
   phase name alone cannot establish that.
+- In concurrent settlement trials a writer can publish while the evaluator
+  still holds an earlier cut. A `flush_partial` event records the exact
+  reached, eligible and published epochs reported by the engine. The worker
+  checks progress and faults, then tries again on the next one-second tick.
+  `progress.py` counts partial and complete calls separately in `flush_results`.
+  Other refusals remain fatal. After arrivals and receipt waits finish,
+  the final `reclaim` flush must succeed and leave an empty change log.
 - Each stream digest is a count and SHA-256 of four concatenated binary
   SHA-256 digests. Columns are little-endian int64 UTC nanoseconds,
   little-endian float64 with either zero sign and text slots normalized
