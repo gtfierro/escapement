@@ -59,7 +59,7 @@ earlier scalar energy calculations.
 
 ## How the native scans grow
 
-[Plan activation](../../crates/escapement/src/series/store.rs#L716)
+In the control, [plan activation](../../crates/escapement/src/series/store.rs#L716)
 assigns new IDs in stream-name order. [Build scheduling](../../crates/escapement/src/repair/build.rs#L78)
 prioritizes readers and depth, then instance ID. In the hourly plan the
 median group of 16 adjacent instances covers 89.9% of the output-name
@@ -74,9 +74,9 @@ Four operations can encounter that layout.
    filters by stream and time.
 2. [Publication](../../crates/escapement/src/store/duck.rs#L782) checks
    how many changed keys already exist at the preceding epoch.
-3. [Settlement](../../crates/escapement/src/store/duck/settle.rs#L54)
+3. [Settlement](../../crates/escapement/src/store/duck/settle.rs#L110)
    joins each affected native table with the delta to preserve old versions.
-4. The [swap transaction](../../crates/escapement/src/store/duck/settle.rs#L297)
+4. The [swap transaction](../../crates/escapement/src/store/duck/settle.rs#L372)
    joins it again to delete matching keys, even when the first join was empty.
 
 The [scan probe](../../benchmarks/layout10/native_scans.py) uses DuckDB
@@ -126,6 +126,44 @@ replay speedup.
    retirement, correction and restart, final seal cost, and live write
    latency. Keep the scalar comparison open. A faster build that simply
    moves its cost into sealing or foreground writes is insufficient.
+
+## Candidate and comparison
+
+The `scaling/step-4-locality` trial enables three independent Cargo
+features. All three default to off. The same batched worker and archived
+plans run on both sides.
+
+| Feature | Change | Boundary |
+|---|---|---|
+| `instance-order` | Allocate missing sources by name first, then missing outputs by template, key and port | Existing IDs stay fixed. Scheduler priority is unchanged. A mixed activation can assign different numeric IDs to new sources. |
+| `skip-empty-delete` | Skip a native table's delete when its exact old-key join is empty | The swap checks the generation and settled prefix. Intermediate versions and final inserts still publish. |
+| `sparse-settlement` | Add the complete stream list to the native history and delete joins | Use one list for the whole cut, including tombstones. Above 128 distinct streams use the original exact join alone. |
+
+The cap limits SQL size. It is a trial value. The extra distinct scan
+costs work even on broad cuts. Check source import as well as backfill.
+The stream allocator is shared by admission, preview, activation and
+repair. Read results remain ordered by name where the API promises it.
+
+Use separate fresh stores under `derived-polars` and `derived-locality`.
+Pass the control's original `derived-polars/transforms` path to both
+runs. Copying identical scripts to a different path changed the compiled
+function digests in preflight. Reusing the path matched every digest.
+Reusing an existing catalog would leave all previous output IDs in place.
+Compare the candidate against the batched trace by stream name. Require
+`verified_derived` for both plans before claiming equivalence. A missing
+reference leaves the corresponding comparison open. The small scalar
+fixture checks 780 hourly and 1,361 replacement readings including
+reopening the retired plan's snapshot. Both installed batched wheels
+also produced identical output digests after a sealed source correction
+and deletion. The fixture checked each allocation order in its closed
+catalog and reread both earlier snapshots after a second reopen. Full
+scalar equivalence remains open.
+
+Compare the 15-minute windows at similar numbers of remaining instances,
+including changes per second, rows per cut, seconds per cut and swap hold
+time. Include import, final seal, live write latency and reopen in the
+decision. If the result is mixed, rebuild with individual flags omitted
+to isolate costs. A combined run cannot assign a speedup to one flag.
 
 ## Reproduce on Neutra
 

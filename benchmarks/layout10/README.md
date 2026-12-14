@@ -121,6 +121,22 @@ completed event trace in 15-minute intervals. `native_scans.py` reads
 only the archived plan JSON and compares DuckDB scan counts on synthetic
 readings. Both leave the replay database untouched.
 
+Build the combined locality candidate from the workspace root with the
+same interpreter and dependencies as the batched control. Use a separate
+wheel directory and environment for each variant.
+
+```sh
+FEATURES=escapement/instance-order,escapement/skip-empty-delete,escapement/sparse-settlement
+uv build --offline --wheel crates/python --python "$PY" --out-dir "$OUT/wheels" \
+    -C "build-args=--features=$FEATURES"
+```
+
+Each feature is independently optional. For the full replay use a fresh
+store, the same batched transforms and derived import deferral, and
+`--reference-events "$CONTROL/full-hybrid/events.jsonl"`. Check both
+plans for verified digests. The runner records unavailable references
+as open comparisons.
+
 ## Receipt timeouts and cancellation
 
 Each admission starts one deadline for its source, cursor and optional

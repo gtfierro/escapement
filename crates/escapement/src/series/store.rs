@@ -714,7 +714,10 @@ pub fn check_plan(plan: &Plan, kind: impl Fn(&str) -> Option<StreamKind>) -> Res
 
 /// The streams `plan` needs that `known` lacks, numbered from `next`: each
 /// output as a derived stream, and each other bound stream as a source
-/// stream, in name order. Refuses a plan that [`check_plan`] would refuse
+/// stream. The default order is by name. With `instance-order`, new
+/// sources come first in name order, followed by new derived streams in
+/// template, instance key and port order. Existing IDs never move.
+/// Refuses a plan that [`check_plan`] would refuse
 /// with them added. `known` gives the kind of a stream that exists, and is
 /// asked only for the streams the plan names.
 pub fn plan_streams(
@@ -723,16 +726,28 @@ pub fn plan_streams(
     next: StreamId,
 ) -> Result<Vec<NewStream>> {
     let mut kinds: BTreeMap<&str, StreamKind> = BTreeMap::new();
-    let mut wanted: BTreeMap<&str, StreamKind> = BTreeMap::new();
-    for (stream, _, _) in plan.outputs() {
-        wanted.insert(stream, StreamKind::Derived);
+    let mut wanted = BTreeMap::new();
+    for (order, (stream, _, _)) in plan.outputs().enumerate() {
+        wanted.insert(stream, (StreamKind::Derived, Some(order)));
     }
     for b in &plan.bindings {
-        wanted.entry(&b.stream).or_insert(StreamKind::Source);
+        wanted
+            .entry(b.stream.as_str())
+            .or_insert((StreamKind::Source, None));
     }
+    // Plan::outputs traverses the same ordered instance keys as the
+    // build queue. Nearby IDs let DuckDB prune old native row groups
+    // when a batch builds adjacent instances. Stable sort retains the
+    // name order of the sources, which all have rank None.
+    #[cfg(feature = "instance-order")]
+    let wanted = {
+        let mut entries: Vec<_> = wanted.into_iter().collect();
+        entries.sort_by_key(|(_, (_, order))| *order);
+        entries
+    };
     let mut id = next.0;
     let mut new = Vec::new();
-    for (name, kind) in wanted {
+    for (name, (kind, _)) in wanted {
         if let Some(exists) = known(name) {
             kinds.insert(name, exists);
             continue;

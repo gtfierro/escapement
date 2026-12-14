@@ -10,6 +10,7 @@ use super::segments::{self, PreparedSet, SegmentSpec};
 use crate::geometry::Interval;
 use crate::series::{Epoch, Error, Result, StreamId, StreamKind};
 use crate::store::PARTITION_ORIGIN;
+use crate::store::sql::streams_in;
 use duckdb::{Connection, params};
 use std::time::Instant;
 
@@ -18,6 +19,7 @@ struct Native {
     kind: StreamKind,
     interval: Interval,
     table: Option<String>,
+    has_previous: bool,
 }
 
 /// Each old group is replaced at most once per prefix.
@@ -26,7 +28,60 @@ struct Work {
     retired: Vec<String>,
     prepared: PreparedSet,
     native: Vec<Native>,
+    native_filter: String,
     ended: Vec<String>,
+}
+
+/// Bound the SQL text for sparse corrections. This is a tuning threshold,
+/// independent of the number of keys that can be settled in one cut.
+const STREAM_LIMIT: usize = 128;
+
+/// A filter on the old side lets DuckDB prune row groups even when one
+/// outlying stream widens the join's min/max range. Take the union across
+/// the entire cut, including tombstones. One extra ID detects overflow so
+/// a broad cut always falls back to the unfiltered exact join.
+fn native_filter(db: &Connection) -> Result<String> {
+    let mut query = db
+        .prepare(&format!(
+            "SELECT DISTINCT stream FROM delta LIMIT {}",
+            STREAM_LIMIT + 1
+        ))
+        .map_err(Error::backend)?;
+    let mut ids = query
+        .query_map([], |row| row.get(0).map(StreamId))
+        .map_err(Error::backend)?
+        .collect::<duckdb::Result<Vec<_>>>()
+        .map_err(Error::backend)?;
+    if ids.len() > STREAM_LIMIT {
+        return Ok(String::new());
+    }
+    ids.sort_unstable();
+    Ok(format!(" AND {}", streams_in("old.stream", ids)))
+}
+
+/// The cap counts distinct streams, even when a single key is repeated.
+/// Never narrow a correction to a truncated set of IDs.
+#[test]
+fn native_filter_is_complete_or_absent() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(&format!(
+        "CREATE TEMP TABLE delta AS SELECT i::INTEGER AS stream FROM range({STREAM_LIMIT}) t(i);
+         INSERT INTO delta VALUES (0)"
+    ))
+    .unwrap();
+    let filter = native_filter(&db).unwrap();
+    assert!(filter.starts_with(" AND old.stream IN ("));
+    let kept: usize = db
+        .query_row(
+            &format!("SELECT count(*) FROM delta old WHERE true{filter}"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, STREAM_LIMIT + 1);
+    db.execute_batch("INSERT INTO delta VALUES (2147483647)")
+        .unwrap();
+    assert!(native_filter(&db).unwrap().is_empty());
 }
 
 /// Keys that changed twice or more can yield intermediate history rows
@@ -52,14 +107,20 @@ fn prepare_delta(db: &Connection, start: Epoch, through: Epoch) -> Result<()> {
 /// The old settled version ends at the first change even if the final
 /// change was a deletion. Unchanged rows keep their original since.
 /// Return the number of old keys consumed, including outright deletes.
-fn end_previous(db: &Connection, source: &str, work: &mut Work) -> Result<usize> {
+fn end_previous(
+    db: &Connection,
+    source: &str,
+    filter: &str,
+    ended: &mut Vec<String>,
+) -> Result<usize> {
     // DuckDB 2.0 can omit a large second INSERT following an empty
     // INSERT in the same transaction. Build each input exactly once,
     // then publish all history with one INSERT in the swap transaction.
-    let name = format!("ended_{}", work.ended.len());
+    let name = format!("ended_{}", ended.len());
     db.execute_batch(&format!(
         "CREATE TEMP TABLE {name} AS
-         SELECT old.*, d.first_change AS until FROM {source} old JOIN delta d USING(stream,event_time)"
+         SELECT old.*, d.first_change AS until FROM {source} old JOIN delta d
+         ON old.stream=d.stream AND old.event_time=d.event_time{filter}"
     ))
     .map_err(Error::backend)?;
     let count = db
@@ -69,7 +130,7 @@ fn end_previous(db: &Connection, source: &str, work: &mut Work) -> Result<usize>
         db.execute_batch(&format!("DROP TABLE temp.{name}"))
             .map_err(Error::backend)?;
     } else {
-        work.ended.push(name);
+        ended.push(name);
     }
     Ok(count)
 }
@@ -104,6 +165,9 @@ fn prepare_spans(store: &Directory, db: &Connection) -> Result<Work> {
         .collect::<duckdb::Result<Vec<_>>>()
         .map_err(Error::backend)?;
     let mut work = Work::default();
+    if cfg!(feature = "sparse-settlement") && rows.iter().any(|row| row.3.is_some()) {
+        work.native_filter = native_filter(db)?;
+    }
     for (kind, lo, hi, table, time) in rows {
         let kind = StreamKind::parse(&kind)?;
         match (lo, hi, table) {
@@ -111,13 +175,15 @@ fn prepare_spans(store: &Directory, db: &Connection) -> Result<Work> {
                 kind,
                 interval: store.policy.span(time)?,
                 table: None,
+                has_previous: false,
             }),
             (Some(lo), Some(hi), Some(name)) if catalog::valid_native(&name) => {
-                end_previous(db, &name, &mut work)?;
+                let count = end_previous(db, &name, &work.native_filter, &mut work.ended)?;
                 work.native.push(Native {
                     kind,
                     interval: Interval::new(lo, hi),
                     table: Some(name),
+                    has_previous: count > 0,
                 });
             }
             (Some(lo), Some(hi), None) => {
@@ -193,7 +259,7 @@ fn prepare_sealed(
                 [checked],
             )
             .map_err(Error::backend)?;
-            let ended = end_previous(db, "old_group", work)?;
+            let ended = end_previous(db, "old_group", "", &mut work.ended)?;
             expected += prior
                 .checked_sub(ended)
                 .ok_or_else(|| Error::Invalid(format!("too many previous keys in segment {id}")))?;
@@ -296,11 +362,19 @@ impl Directory {
                 self.hooks.at("swap.history").map_err(Error::backend)?;
                 for span in &work.native {
                     let name = if let Some(table) = &span.table {
-                        db.execute_batch(&format!(
-                            "DELETE FROM {table} USING delta d
-                        WHERE {table}.stream=d.stream AND {table}.event_time=d.event_time"
-                        ))
-                        .map_err(Error::backend)?;
+                        // The generation check protects the exact old-key
+                        // join prepared for this table. Later publications
+                        // only append to the log. An empty join proves the
+                        // delete would be a no-op even for a correction.
+                        if span.has_previous || !cfg!(feature = "skip-empty-delete") {
+                            self.hooks.at("swap.native_delete").map_err(Error::backend)?;
+                            db.execute_batch(&format!(
+                                "DELETE FROM {table} AS old USING delta d
+                                 WHERE old.stream=d.stream AND old.event_time=d.event_time{}",
+                                work.native_filter
+                            ))
+                            .map_err(Error::backend)?;
+                        }
                         table.clone()
                     } else {
                         catalog::create_native(db, span.kind, span.interval)?
