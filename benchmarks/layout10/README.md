@@ -91,6 +91,20 @@ file with the candidate or change the original. The SQL extractor uses
 `max_request_bytes=67108864` and `max_request_rows=100001` for real stream
 names and a 100k-row replace with one range delete.
 
+## Receipt timeouts and cancellation
+
+Each admission starts one deadline for its source, cursor and optional
+build observations. Time waiting for a worker counts toward `--timeout`.
+A worker retries a native snapshot wait in slices of at most one second.
+Only the wait repeats. Admission and payload verification run once.
+The producer's separate explicit build wait also checks for cancellation.
+
+The first failed observation, producer or sampler stops other queues
+sharing the trace. Workers finish outstanding calls and the runner joins
+them before closing the engine. Skipped observations stay missing in the
+report. Cancellation does not undo an admitted write or bound a running
+verification query. An aborted replay cannot pass the verification gates.
+
 ## Check a running replay
 
 Use the candidate interpreter to read the trace without connecting to the

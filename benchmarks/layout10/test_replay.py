@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from threading import Event
+from unittest.mock import patch
 import json
 import unittest
 
@@ -259,7 +260,7 @@ class Measurement(unittest.TestCase):
 
         engine = SimpleNamespace(snapshot=snapshot, epochs_of=lambda items: [items[0].sequence])
         with TemporaryDirectory() as tmp, closing(Evidence(Path(tmp) / "out")) as out:
-            with closing(Requests(engine, out, 5)) as requests:
+            with Requests(engine, out, 5) as requests:
                 try:
                     for n in (1, 2):
                         requests.submit(str(n), "ordered", lambda: SimpleNamespace(sequence=n),
@@ -272,6 +273,98 @@ class Measurement(unittest.TestCase):
             self.assertEqual(stats["missing_source"], 0)
             self.assertEqual(stats["missing_cursor"], 0)
             self.assertEqual(stats["metrics"]["built_ms"]["n"], 2)
+
+    def test_cancel_queued_observers(self):
+        """A later failure must interrupt the oldest wait and skip queued builds."""
+        from escapement import Timeout
+
+        first = Event()
+        release = Event()
+        calls = []
+        failure = ValueError("second build failed")
+
+        def snapshot(*, after, derived, built, timeout):
+            """Hold the first two workers until the whole schedule is queued."""
+            if built:
+                calls.append(after.sequence)
+                self.assertLessEqual(timeout, 1)
+                if after.sequence == 1:
+                    first.set()
+                    self.assertTrue(out.stopped.wait(5))
+                    raise Timeout("interrupted wait")
+                self.assertTrue(release.wait(5))
+                raise failure
+            return SimpleNamespace(applied=after.sequence, epoch=after.sequence)
+
+        engine = SimpleNamespace(snapshot=snapshot, epochs_of=lambda items: [items[0].sequence])
+        with TemporaryDirectory() as tmp, closing(Evidence(Path(tmp) / "out")) as out:
+            with self.assertRaisesRegex(ValueError, "second build failed") as caught:
+                with Requests(engine, out, 21600) as requests:
+                    try:
+                        for n in range(1, 1001):
+                            requests.submit(str(n), "live", lambda: SimpleNamespace(sequence=n),
+                                            built=True)
+                        self.assertTrue(first.wait(2))
+                    finally:
+                        release.set()
+                    requests.drain()
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(sorted(calls), [1, 2])
+            log = out.root / "events.jsonl"
+            failed = [e for e in trace(log) if e["event"] == "failure"]
+            self.assertEqual([(e["request"], e["at"]) for e in failed], [("2", "built")])
+            phase = report(trace(log))["phases"]["live"]
+            self.assertEqual(phase["offered"], 1000)
+            self.assertEqual(phase["metrics"]["built_ms"]["n"], 0)
+
+    def test_wait_budget(self):
+        """Time queued and repeated short waits consume one admission budget."""
+        from escapement import Timeout
+
+        calls = []
+
+        def snapshot(*, after, derived, built, timeout):
+            """Simulate one elapsed polling interval before the final short wait."""
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise Timeout("poll")
+            return after
+
+        with TemporaryDirectory() as tmp, closing(Evidence(Path(tmp) / "out")) as out:
+            receipt = SimpleNamespace(sequence=1)
+            with Requests(SimpleNamespace(snapshot=snapshot), out, 100) as requests:
+                # The deadline is fixed. Even though the configured budget is
+                # 100 s, only 1.25 s remains when this observer starts.
+                with patch("evidence.monotonic_ns", side_effect=[0, 10**9, 10**9]):
+                    result = requests._snapshot(receipt, "built", 1_250_000_000)
+                self.assertIs(result, receipt)
+                self.assertEqual(calls, [1, 0.25])
+                with patch("evidence.monotonic_ns", return_value=2_000_000_000):
+                    with self.assertRaisesRegex(Timeout, "expired"):
+                        requests._snapshot(receipt, "built", 1_250_000_000)
+                self.assertEqual(len(calls), 2)
+
+    def test_producer_cancels_workers(self):
+        """Producer failure stops other pools sharing the same evidence stream."""
+        from escapement import Timeout
+
+        waiting = Event()
+
+        def snapshot(*, after, derived, built, timeout):
+            """Stay in flight until the other producer unwinds."""
+            waiting.set()
+            self.assertTrue(out.stopped.wait(5))
+            raise Timeout("cancelled")
+
+        engine = SimpleNamespace(snapshot=snapshot)
+        with TemporaryDirectory() as tmp, closing(Evidence(Path(tmp) / "out")) as out:
+            with self.assertRaisesRegex(RuntimeError, "producer failed"):
+                with Requests(engine, out, 3600) as bulk, Requests(engine, out, 3600):
+                    bulk.submit("first", "bulk", lambda: SimpleNamespace(sequence=1))
+                    self.assertTrue(waiting.wait(2))
+                    raise RuntimeError("producer failed")
+            self.assertTrue(out.stopped.is_set())
+            self.assertFalse(any(e["event"] == "failure" for e in trace(out.root / "events.jsonl")))
 
     def test_censor_and_repeats(self):
         """Report a missing observation, and reject duplicate durable sequences."""

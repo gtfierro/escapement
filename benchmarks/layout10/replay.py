@@ -250,14 +250,14 @@ def retry_fixture(requests):
     engine = requests.engine
     marker, module, plan = derived_plan(requests.evidence.root)
     receipt = requests.submit("failure", "retry", lambda: engine.activate("failure", plan, modules=[module]))
-    snap = engine.snapshot(after=receipt, built=True, timeout=requests.timeout)
+    snap = requests.built_snapshot(receipt)
     outputs = [inst["outputs"]["value"] for inst in plan["instances"]]
     failed = snap.describe(outputs)
     require(len(failed) == 2 and all((entry["behind"] or {}).get("reason") == "failed"
                                      for entry in failed), "failed outputs missing")
     marker.touch(exist_ok=False)
     receipt = requests.submit("resume", "retry", lambda: engine.retry("resume"))
-    snap = engine.snapshot(after=receipt, built=True, timeout=requests.timeout)
+    snap = requests.built_snapshot(receipt)
     for output in outputs:
         source = output.replace("output", "live")
         expected = snapshot_digest(snap, [source])
@@ -279,7 +279,7 @@ def rebuild(requests, args, modules):
         receipt = requests.submit(name, "activation",
                                   lambda: requests.engine.activate(name, plan, modules=modules))
         scheduled(requests, f"{name}-live", args.seed, (i + 5) * 1_000_000, 1000, 10)
-        snapshot = requests.engine.snapshot(after=receipt, built=True, timeout=requests.timeout)
+        snapshot = requests.built_snapshot(receipt)
         descriptions = snapshot.describe(outputs)
         require(len(descriptions) == len(outputs) and all(not item["behind"] for item in descriptions),
                 f"{name} plan has missing or failed outputs")
@@ -299,13 +299,20 @@ def mixed_import(engine, out, args, windows, start, end):
     full = args.profile == "full"
     if args.import_mode != "automatic":
         engine.begin_import("source", start, end)
-    with closing(Requests(engine, out, args.timeout)) as bulk, \
-            closing(Requests(engine, out, args.timeout)) as stream, \
+    with Requests(engine, out, args.timeout) as bulk, \
+            Requests(engine, out, args.timeout) as stream, \
             ThreadPoolExecutor(1) as pool:
         task = pool.submit(ingest, bulk, windows, full, args.import_mode, end)
-        if not args.bulk_only:
-            scheduled(stream, "mixed", args.seed, 0, 1000 if full else 5, 10)
-        expected = task.result()
+        task.add_done_callback(out.worker_done)
+        try:
+            if not args.bulk_only:
+                scheduled(stream, "mixed", args.seed, 0, 1000 if full else 5, 10)
+            expected = task.result()
+        except BaseException as error:
+            # The producer pool joins before the request contexts unwind.
+            # Wake a bulk thread waiting on receipts before that join.
+            out.abort(error)
+            raise
     if args.import_mode != "automatic":
         engine.advance_import("source", end)
         out.log("advance_import", through=end)
@@ -314,7 +321,7 @@ def mixed_import(engine, out, args, windows, start, end):
     if args.bulk_only:
         # Keep later phases identical, including the source names used by the
         # evaluator retry case. Log the import boundary before admitting live rows.
-        with closing(Requests(engine, out, args.timeout)) as stream:
+        with Requests(engine, out, args.timeout) as stream:
             scheduled(stream, "after-bulk", args.seed, 0, 1000 if full else 5, 10)
     status = engine.status()
     if args.policy == "hybrid":
@@ -343,7 +350,7 @@ def maintenance(engine, out, phase, prune, stop):
 def stream_trials(engine, out, args):
     """Keep arrivals running while maintenance works. Capture actual overlap."""
     full = args.profile == "full"
-    with closing(Requests(engine, out, args.timeout)) as requests:
+    with Requests(engine, out, args.timeout) as requests:
         scheduled(requests, "steady-1", args.seed, 10_000, 1000 if full else 2, 1)
         scheduled(requests, "steady-10", args.seed, 20_000, 6000 if full else 10, 10)
         for i in range(3 if full else 1):
@@ -354,6 +361,7 @@ def stream_trials(engine, out, args):
                 phase = f"{label}-{i}"
                 with ThreadPoolExecutor(1) as pool:
                     work = pool.submit(maintenance, engine, out, phase, label == "prune", stop)
+                    work.add_done_callback(out.worker_done)
                     try:
                         scheduled(requests, phase, args.seed, offset + shift, 1000 if full else 5, 10)
                     finally:
@@ -380,7 +388,7 @@ def exercise(engine, out, args):
         expected = mixed_import(engine, out, args, windows, windows[0][0], windows[-1][1])
     verify_sources(engine.snapshot(), expected, out)
     read_trials(engine.snapshot(), out, names)
-    with closing(Requests(engine, out, args.timeout)) as requests:
+    with Requests(engine, out, args.timeout) as requests:
         replacements(requests, full)
         retry_fixture(requests)
         flush(engine, out, "derived")
@@ -450,7 +458,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1213)
     parser.add_argument("--workspace-gb", type=int, help="measured disk headroom needed for full replay")
     parser.add_argument("--expected-derived", type=Path, help="independent active and candidate JSON digests")
-    parser.add_argument("--timeout", type=float, help="maximum seconds per receipt wait")
+    parser.add_argument("--timeout", type=float,
+                        help="seconds per receipt observation, including time queued after admission")
     args = parser.parse_args()
     if args.align_shards and args.profile != "full":
         parser.error("--align-shards requires the full profile")

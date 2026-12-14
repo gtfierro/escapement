@@ -135,7 +135,26 @@ class Evidence:
         self.origin = monotonic_ns()
         self.lock = Lock()
         self.sequences = set()
+        self.stopped = Event()
+        self._failure = None
         self.events = (root / "events.jsonl").open("x", buffering=1, encoding="utf-8")
+
+    def abort(self, error):
+        """Share the first failure across producers, samplers and receipt queues."""
+        with self.lock:
+            if self._failure is None:
+                self._failure = error
+                self.stopped.set()
+
+    def worker_done(self, future):
+        """Interrupt receipt waits if a background import or maintenance job fails."""
+        if not future.cancelled() and (error := future.exception()) is not None:
+            self.abort(error)
+
+    def check(self):
+        """Propagate the original failure even if a different wait finished first."""
+        if self.stopped.is_set():
+            raise self._failure
 
     def log(self, event, **data):
         """Write one event as an indivisible line, including relative monotonic time."""
@@ -168,7 +187,6 @@ def sampled(engine, evidence):
     import psutil
 
     stop = Event()
-    failures = []
     process = psutil.Process()
 
     def sample():
@@ -186,7 +204,7 @@ def sampled(engine, evidence):
                 check_status(status)
                 stop.wait(1)
         except Exception as error:
-            failures.append(error)
+            evidence.abort(error)
 
     check_status(engine.status())
     thread = Thread(target=sample, name="resources")
@@ -196,8 +214,7 @@ def sampled(engine, evidence):
     finally:
         stop.set()
         thread.join()
-    if failures:
-        raise failures[0]
+    evidence.check()
     check_status(engine.status())
 
 
@@ -208,13 +225,62 @@ class Requests:
         """Use separate executors so waiting for a build cannot block a source probe."""
         self.engine = engine
         self.evidence = evidence
-        self.timeout = timeout
+        require(math.isfinite(timeout) and timeout > 0, "invalid observation timeout")
+        self.timeout_ns = int(timeout * 1e9)
         self.pools = {kind: ThreadPoolExecutor(2, thread_name_prefix=kind)
                       for kind in ("source", "cursor", "built")}
         self.pending = []
 
+    def __enter__(self):
+        """Keep observers alive until the producer leaves the block."""
+        return self
+
+    def __exit__(self, exc_type, error, traceback):
+        """On producer failure stop observers before joining their threads."""
+        self.close(error)
+
+    def close(self, error=None):
+        """Drain on success and always join workers before the engine closes."""
+        if error is not None:
+            self.evidence.abort(error)
+        try:
+            if error is None:
+                self.drain()
+        finally:
+            for pool in self.pools.values():
+                pool.shutdown(wait=True, cancel_futures=True)
+
+    def _snapshot(self, receipt, kind, deadline):
+        """Poll only the receipt wait. Never repeat admission or payload verification.
+
+        A running native wait cannot be cancelled by Future.cancel(). Return
+        to Python at least once a second to notice a failed sibling. All
+        probes share the deadline set at admission, including time queued.
+        """
+        from escapement import Timeout
+
+        while not self.evidence.stopped.is_set():
+            remaining = (deadline - monotonic_ns()) / 1e9
+            if remaining <= 0:
+                raise Timeout(f"{kind} observation expired for receipt {receipt.sequence}")
+            try:
+                return self.engine.snapshot(after=receipt, derived=kind != "source",
+                                            built=kind == "built", timeout=min(1.0, remaining))
+            except Timeout:
+                if monotonic_ns() >= deadline:
+                    raise
+        return None
+
+    def built_snapshot(self, receipt):
+        """Make the producer's explicit build wait interruptible too."""
+        deadline = monotonic_ns() + self.timeout_ns
+        snap = self._snapshot(receipt, "built", deadline)
+        self.evidence.check()
+        return snap
+
     def submit(self, request, phase, admit, count=0, *, due=None, verify=None, built=False):
         """Return on admission. Completion validation runs independently of the writer."""
+        self.evidence.check()
         if due is None:
             due = monotonic_ns()
         self.evidence.log("offered", request=request, phase=phase, rows=count,
@@ -222,17 +288,20 @@ class Requests:
         try:
             receipt = admit()
             admitted = monotonic_ns()
+            deadline = admitted + self.timeout_ns
             self.evidence.log("admitted", request=request, phase=phase, sequence=receipt.sequence,
                               admit_ms=(admitted - due) / 1e6)
         except Exception as error:
+            self.evidence.abort(error)
             self.evidence.log("failure", request=request, phase=phase, at="admit", error=repr(error))
             raise
 
         def observe(kind):
             """Record an upper bound for each event and validate its receipt mapping."""
             try:
-                snap = self.engine.snapshot(after=receipt, derived=kind != "source",
-                                            built=kind == "built", timeout=self.timeout)
+                snap = self._snapshot(receipt, kind, deadline)
+                if snap is None:
+                    return
                 elapsed = (monotonic_ns() - due) / 1e6
                 require(snap.applied >= receipt.sequence, "snapshot predates receipt")
                 details = {}
@@ -244,8 +313,10 @@ class Requests:
                 self.evidence.log("observed", request=request, phase=phase, epoch=snap.epoch,
                                   **{kind + "_ms": elapsed}, **details)
             except Exception as error:
+                # Signal from the failing worker. The producer may still be
+                # offering requests or waiting for a different receipt.
+                self.evidence.abort(error)
                 self.evidence.log("failure", request=request, phase=phase, at=kind, error=repr(error))
-                raise
 
         for kind, pool in self.pools.items():
             if kind != "built" or built:
@@ -256,13 +327,9 @@ class Requests:
         """Wait for all observations and fail the trial for any missing result."""
         futures, self.pending = self.pending, []
         for future in futures:
+            self.evidence.check()
             future.result()
-
-    def close(self):
-        """Join every observer before allowing the engine to close."""
-        for pool in self.pools.values():
-            pool.shutdown()
-        self.drain()
+        self.evidence.check()
 
 
 def distribution(values):
