@@ -13,8 +13,10 @@ import duckdb
 import pyarrow as pa
 
 from amplification import measure
+from build_growth import intervals
 from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
+from native_scans import layouts, probe
 from progress import report, trace
 from replay import build_history, compare_derived, ingest, options
 
@@ -25,6 +27,53 @@ def digest(*batches):
     for batch in batches:
         result.add(batch)
     return result.finish()
+
+
+class BuildGrowth(unittest.TestCase):
+    """Check the offline slowdown diagnostics independently of the live store."""
+
+    def test_interval_counters(self):
+        """Moving a previously published suffix cannot count as new throughput."""
+        def sample(t, settled, pending, published, remaining):
+            """Use one cut per publication and leave a suffix at both ends."""
+            stats = dict(cuts=published, swaps=published, settled_rows=settled,
+                         settle_ns=published * 500_000_000, swap_hold_ns=published * 250_000_000,
+                         swap_wait_ns=0, parquet_rows=2)
+            status = dict(upkeep=stats, published=published, change_log=pending,
+                          backfilling={"instances_remaining": remaining} if remaining else None)
+            return dict(event="sample", t_ns=t * 10**9, status=status)
+
+        events = [dict(event="plan", name="active", t_ns=0),
+                  sample(1, 10, 7, 5, 3), sample(3, 30, 1, 7, 2), sample(5, 31, 0, 8, 0),
+                  dict(event="derived"), sample(7, 55, 3, 10, 1)]
+        row, = intervals(events, seconds=2)
+        self.assertEqual(row["changes_per_s"], 7)
+        self.assertEqual(row["settled_per_cut"], 10)
+        self.assertEqual(row["seconds_per_cut"], 0.5)
+        self.assertEqual(row["swap_hold_per_cut_s"], 0.25)
+        self.assertEqual(row["parquet_rows"], 0)
+
+    def test_native_scans(self):
+        """Build in key order even if output names are reversed. Exercise rollback."""
+        plan = {"instances": [dict(template="hourly-outliers", key=i, outputs={"canonical": 6 - i})
+                              for i in reversed(range(6))], "bindings": []}
+        ids = layouts(plan)
+        self.assertEqual(ids["by_output_name"], list(reversed(range(6))))
+        self.assertEqual(ids["by_instance"], list(range(6)))
+        rows = probe(ids["by_instance"], sizes=(2, 4), batch=2, points=10)
+        self.assertEqual(rows[-1]["prior_rows"], 40)
+        for row in rows:
+            self.assertEqual(row["fresh"]["read"]["rows"], 0)
+            self.assertGreater(row["one_existing"]["delete"]["rows"], 0)
+
+    def test_energy_priority(self):
+        """The control must keep the input of a downstream reader ahead of other roots."""
+        cleaners = [dict(template="interpolated-outliers", key=i, outputs={"canonical": i})
+                    for i in range(17)]
+        meter = dict(template="kwh-daily", key=0, outputs={"canonical": 17})
+        plan = {"instances": cleaners + [meter], "bindings": [dict(template="kwh-daily", stream=16)]}
+        for ids in layouts(plan).values():
+            self.assertEqual(ids, [16, *range(8, 16), *range(8)])
 
 
 class History(unittest.TestCase):

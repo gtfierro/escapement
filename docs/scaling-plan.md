@@ -572,6 +572,7 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
+- [Test derived stream ID locality](layout-10/derived-growth-2026-12-14.md) and avoid redundant native scans during initial builds. Compare early and late settlement cost, output equality, final sealing and live writes.
 - [Investigate bulk source ingestion](layout-10/integration.md#investigate-bulk-source-ingestion) after the batched derived replay. Separate admission and publication costs from the loader's wait for every 16 requests.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 

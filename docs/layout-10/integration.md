@@ -210,6 +210,13 @@ H3–H5 remain open for the rest of the crash matrix, the packaged wheel,
 consumer migration and full bulk and mixed replay evidence. These
 fixtures establish no deployment-scale performance estimate.
 
+## Derived build slowdown
+
+The [Dec 14 investigation](derived-growth-2026-12-14.md) found rising
+settlement costs with no additional Parquet writes. Next compare stream
+ID locality and the cost of checking for old keys. Keep this separate
+from the source ingestion experiments below.
+
 ## Investigate bulk source ingestion
 
 After the batched derived replay, profile the source write path on Neutra.

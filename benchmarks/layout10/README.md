@@ -113,6 +113,14 @@ file with the candidate or change the original. The SQL extractor uses
 `max_request_bytes=67108864` and `max_request_rows=100001` for real stream
 names and a 100k-row replace with one range delete.
 
+## Investigating slower derived builds
+
+Use [the derived build analysis](../../docs/layout-10/derived-growth-2026-12-14.md)
+for commands and interpretation. `build_growth.py` reads a live or
+completed event trace in 15-minute intervals. `native_scans.py` reads
+only the archived plan JSON and compares DuckDB scan counts on synthetic
+readings. Both leave the replay database untouched.
+
 ## Receipt timeouts and cancellation
 
 Each admission starts one deadline for its source, cursor and optional
