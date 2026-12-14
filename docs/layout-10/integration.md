@@ -210,6 +210,27 @@ H3–H5 remain open for the rest of the crash matrix, the packaged wheel,
 consumer migration and full bulk and mixed replay evidence. These
 fixtures establish no deployment-scale performance estimate.
 
+## Investigate bulk source ingestion
+
+After the batched derived replay, profile the source write path on Neutra.
+In the first 606 completed groups of the 904b64c replay (592.8 million
+readings), the importer spent 41.4% of elapsed time submitting writes and
+50.2% waiting for the last source confirmation after each group. These
+are importer wall times. Publication overlaps admission, and confirmations
+include observer queueing. The trace alone cannot identify the slowest
+engine operation. See `.claude/layout10-validation/derived-polars/full-hybrid/events.jsonl`.
+
+1. Time Arrow conversion, request serialization and durable log commits
+   separately from stream lookup, difference calculation, key checks,
+   DuckDB staging and publication. Measure observer delays separately.
+2. Compare the [replay loader](../../benchmarks/layout10/replay.py)'s
+   drain every 16 requests with a sliding window of 16 outstanding
+   requests. Keep the same shard boundaries and verification barriers.
+3. If per-reading work dominates, compare columnar ingestion with the
+   current path on identical bulk and mixed inputs. Track rows/s, live
+   write p99, memory and settlement backlog. Verify matching digests
+   after reopen, receipt ordering and crash recovery.
+
 ## Earlier work
 
 The following dispatch describes the first build, before the layout switch.

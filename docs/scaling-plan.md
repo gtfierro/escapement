@@ -572,6 +572,7 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
+- [Investigate bulk source ingestion](layout-10/integration.md#investigate-bulk-source-ingestion) after the batched derived replay. Separate admission and publication costs from the loader's wait for every 16 requests.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 
 Decided: the three ideas, the stamp on every version, derived values following their inputs, whole-graph passes, holds, builds that roll forward, a 30-day configurable retention window, PostgreSQL in every step, `snapshot(after=receipt)` waiting for derived values by default, the windows before a failure publishing, and no migration in the engine.
