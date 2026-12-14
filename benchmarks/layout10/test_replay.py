@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import json
 import unittest
 
@@ -16,7 +16,7 @@ from amplification import measure
 from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
 from progress import report, trace
-from replay import ingest, options
+from replay import build_history, compare_derived, ingest, options
 
 
 def digest(*batches):
@@ -25,6 +25,45 @@ def digest(*batches):
     for batch in batches:
         result.add(batch)
     return result.finish()
+
+
+class History(unittest.TestCase):
+    """Check that the second activation, including verification, owns the release."""
+
+    def test_partial_reference(self):
+        """Compare the completed plan even if the second digest was interrupted."""
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            args = SimpleNamespace(reference_events=path, expected_derived=None)
+            actual = {"meter": [1, "digest"]}
+            path.write_text(json.dumps(dict(event="derived", name="active", streams=actual))
+                            + '\n{"event":"derived","name":"candidate"')
+            out = Mock()
+            compare_derived(out, args, "active", actual)
+            self.assertEqual(out.log.call_args.args, ("verified_derived",))
+            with self.assertRaisesRegex(ValueError, "output mismatch"):
+                compare_derived(out, args, "active", {})
+            compare_derived(out, args, "candidate", actual)
+            self.assertEqual(out.log.call_args.args, ("open",))
+
+    def test_release_only_after_both_builds(self):
+        """Failure must leave the import resumable and skip the final seal."""
+        args = SimpleNamespace(defer_derived=True)
+        requests = Mock()
+        engine = requests.engine
+        engine.pending_import.side_effect = [(-10, 20), None]
+        with patch("replay.rebuild", side_effect=ValueError("digest mismatch")), \
+                patch("replay.flush") as flush:
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                build_history(requests, args, [], None, -10, 20)
+            engine.begin_import.assert_called_once_with("derived", -10, 20)
+            engine.advance_import.assert_not_called()
+            flush.assert_not_called()
+        with patch("replay.rebuild") as build, patch("replay.flush") as flush:
+            build_history(requests, args, [], None, -10, 20)
+            build.assert_called_once_with(requests, args, [], None)
+            engine.advance_import.assert_called_once_with("derived", 20)
+            flush.assert_called_once_with(engine, requests.evidence, "derived-seal")
 
 
 class Inputs(unittest.TestCase):

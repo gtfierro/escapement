@@ -9,7 +9,9 @@ clear an implementation gate.
 From the Escapement repository root on Neutra, use the existing CPython
 environment read-only for the harness tests and metadata inventory.
 The tests create a tiny legacy-shaped fixture. They never open the
-actual archive. The preflight only stats host assets and reports settings.
+actual archive. By default preflight only stats host assets and reports
+settings. The optional batched preflight also compiles local scripts and
+validates the two plan JSON files.
 
 ```sh
 PY=/home/gabe/data/escapement-exp-2026-12-10/venv312/bin/python
@@ -76,7 +78,27 @@ Check `df -h` before each run. Set BUDGET to the measured space needed
 in decimal GB including store, sort spill, WAL, staged files and margin.
 The runner enforces a minimum of 65 GB. Supply REFERENCE containing
 independent `active.json` and `candidate.json` stream digests, or omit
-`--expected-derived` and keep that comparison explicitly open.
+`--expected-derived` and keep that comparison explicitly open. Alternatively,
+`--reference-events PATH` compares against each complete derived result
+in a previous scalar replay's `events.jsonl`. A missing plan stays open.
+Any mismatched digest fails the run.
+
+Two independent full-profile switches control the derived experiment.
+
+- `--defer-derived` registers the historical range before the active build
+  and releases it after both builds and their checks. Look at the
+  `derived-seal` flush for the final cost. Retained snapshots still require
+  the retired plan's readings. Count both plans when estimating space.
+- `--batched-transforms DIR` executes **trusted** local
+  `hourly_outliers.py`, `interpolated_outliers.py` and `energy.py` during
+  preflight and replay. Supply the first two from the batched Acquirium
+  checkout and the exact energy source embedded in the archived functions.
+  Use a separate environment with that Acquirium wheel. The harness
+  compiles new wrappers for this runtime, checks windows, roles, ports and
+  batch dispatch, and substitutes only function references in memory.
+  The environment event records source hashes, runtime and both sets of
+  digests. Historical annotations remain as recorded. Compare the output
+  against the scalar run before claiming full equivalence.
 
 ```sh
 uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/replay.py --profile full --wheel "$WHEEL" --output "$SCRATCH/full-hybrid" --workspace-gb "$BUDGET" --expected-derived "$REFERENCE"

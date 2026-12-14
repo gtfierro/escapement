@@ -265,14 +265,40 @@ def retry_fixture(requests):
     requests.drain()
 
 
-def rebuild(requests, args, modules):
+def compare_derived(out, args, name, actual):
+    """Check every available scalar result, leaving missing comparisons explicit."""
+    if args.expected_derived:
+        path = args.expected_derived / f"{name}.json"
+        reference = json.loads(path.read_text())
+    elif args.reference_events:
+        from progress import trace
+
+        # The scalar replay can time out between plans. A completed first
+        # digest is still an independent check of the hourly calculation.
+        path = args.reference_events
+        reference = next((event["streams"] for event in trace(path)
+                          if event["event"] == "derived" and event["name"] == name), None)
+        if reference is None:
+            out.log("open", reason=f"no completed {name} derived digest in {path}")
+            return
+    else:
+        out.log("open", reason=f"no independent {name} derived digest supplied")
+        return
+    require(reference == actual, f"{name} output mismatch")
+    out.log("verified_derived", name=name, reference=str(path), streams=len(actual))
+
+
+def rebuild(requests, args, modules, prepared):
     """Activate archived plans in order and hash the rebuilt outputs separately."""
     for i, name in enumerate(("active", "candidate")):
-        path = PLANS / f"{name}.json"
-        plan = json.loads(path.read_text())
+        if prepared is None:
+            path = PLANS / f"{name}.json"
+            plan, digest = json.loads(path.read_text()), file_hash(path)
+        else:
+            plan, modules, digest = prepared.pop(name)
         out = requests.evidence
         outputs = sorted(output for inst in plan["instances"] for output in inst["outputs"].values())
-        out.log("plan", name=name, sha256=file_hash(path), instances=len(plan["instances"]))
+        out.log("plan", name=name, sha256=digest, instances=len(plan["instances"]))
         if i:
             count = sum(inst["template"] == "interpolated-outliers" for inst in plan["instances"])
             require(count == 30_079, "unexpected cleaner count")
@@ -285,11 +311,7 @@ def rebuild(requests, args, modules):
                 f"{name} plan has missing or failed outputs")
         actual = snapshot_digest(snapshot, outputs)
         out.log("derived", name=name, streams=actual)
-        if args.expected_derived:
-            reference = json.loads((args.expected_derived / f"{name}.json").read_text())
-            require(reference == actual, f"{name} output mismatch")
-        else:
-            out.log("open", reason=f"no independent {name} derived digest supplied")
+        compare_derived(out, args, name, actual)
         del snapshot
         flush(requests.engine, out, name)
 
@@ -370,14 +392,29 @@ def stream_trials(engine, out, args):
     flush(engine, out, "reclaim")
 
 
-def exercise(engine, out, args):
+def build_history(requests, args, modules, prepared, start, end):
+    """Optionally keep the overlapping history native across both activations."""
+    engine, out = requests.engine, requests.evidence
+    if args.defer_derived:
+        engine.begin_import("derived", start, end)
+        out.log("derived_import", start=start, end=end, status=engine.status())
+    rebuild(requests, args, modules, prepared)
+    # A failed build or digest check leaves the import registered on disk.
+    if args.defer_derived:
+        require(engine.pending_import("derived") == (start, end), "lost derived import")
+        engine.advance_import("derived", end)
+        require(engine.pending_import("derived") is None, "derived import still open")
+        flush(engine, out, "derived-seal")
+
+
+def exercise(engine, out, args, prepared):
     """Keep the SQL extractor independent of the candidate and close it after ingest."""
     full = args.profile == "full"
     names = None
     if full:
         with archive_reader(DATABASE, out.root / "spill") as db:
             names = source_names(db)
-            modules = db.execute(
+            modules = None if prepared is not None else db.execute(
                 "SELECT module, digest, file, package, bytes FROM legacy.modules"
             ).fetchall()
             bounds = archive_bounds(db, args.width_days if args.align_shards else None)
@@ -393,7 +430,7 @@ def exercise(engine, out, args):
         retry_fixture(requests)
         flush(engine, out, "derived")
         if full:
-            rebuild(requests, args, modules)
+            build_history(requests, args, modules, prepared, bounds[0], bounds[-1])
         else:
             scheduled(requests, "derived-live", args.seed, 1000, 5, 10)
             requests.submit("retire", "retire", lambda: engine.activate(
@@ -401,6 +438,17 @@ def exercise(engine, out, args):
             requests.drain()
     stream_trials(engine, out, args)
     return expected
+
+
+def prepare_plans(args, info):
+    """Use the archived runtime by default. Only an explicit opt-in runs scripts."""
+    info["defer_derived"] = args.defer_derived
+    if args.batched_transforms:
+        from batched import prepare
+
+        plans, info["transforms"] = prepare(args.batched_transforms)
+        return plans
+    return None
 
 
 def run(args):
@@ -413,13 +461,14 @@ def run(args):
         check_full_run(info, args.workspace_gb)
     provenance = check_wheel(Engine, args.wheel, settings)
     with benchmark_lock(), closing(Evidence(args.output)) as out:
+        prepared = prepare_plans(args, info)
         store = out.root / "store"
         out.log("environment", settings=settings, seed=args.seed, profile=args.profile,
                 policy=args.policy, bulk_only=args.bulk_only, import_mode=args.import_mode,
                 align_shards=args.align_shards, **info, **provenance)
         try:
             with Engine.open(store, **settings) as engine, sampled(engine, out):
-                expected = exercise(engine, out, args)
+                expected = exercise(engine, out, args, prepared)
                 status = engine.status()
                 require(status["accepted"] == status["applied"] == len(out.sequences),
                         "accepted, applied and observed request counts disagree")
@@ -437,7 +486,7 @@ def run(args):
 
 
 def main():
-    """Run a metadata-only preflight or exactly one candidate policy and workload."""
+    """Check inputs without opening a store or run one candidate workload."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--bulk-only", action="store_true",
@@ -457,15 +506,25 @@ def main():
                         help="target rows per cut, keeping the profile's wake threshold fixed")
     parser.add_argument("--seed", type=int, default=1213)
     parser.add_argument("--workspace-gb", type=int, help="measured disk headroom needed for full replay")
-    parser.add_argument("--expected-derived", type=Path, help="independent active and candidate JSON digests")
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--expected-derived", type=Path, help="independent active and candidate JSON digests")
+    reference.add_argument("--reference-events", type=Path,
+                           help="compare each completed derived digest in a previous scalar trace")
+    parser.add_argument("--batched-transforms", type=Path,
+                        help="compile trusted local scripts in this directory, including during preflight")
+    parser.add_argument("--defer-derived", action="store_true",
+                        help="defer first seals of archive history through both plan builds")
     parser.add_argument("--timeout", type=float,
                         help="seconds per receipt observation, including time queued after admission")
     args = parser.parse_args()
+    if (args.batched_transforms or args.defer_derived) and args.profile != "full":
+        parser.error("batched transforms and derived import require the full profile")
     if args.align_shards and args.profile != "full":
         parser.error("--align-shards requires the full profile")
     if args.preflight:
         info = asset_inventory(args.output.parent if args.output else Path.cwd())
         info["options"] = options(args)
+        prepare_plans(args, info)
         if args.wheel:
             from escapement import Engine
             info.update(check_wheel(Engine, args.wheel, options(args)))

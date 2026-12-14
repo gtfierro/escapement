@@ -91,6 +91,46 @@ This was an equality check on a single SQL formulation. It did not
 compare execution speeds. The scratch probe and output are
 `arrow_hourly.py` and `arrow_hourly.log` alongside the other probes.
 
+## Batched cleaner and storage checks
+
+At 3,211 seconds into the hourly plan on 69f2ade the difference from
+the last sample before activation was 6,244,294,245 Parquet rows for
+128,142,333 settled changes, or 48.7 times. The last sample had no
+retired files waiting for deletion. This ratio counts rows written
+across all streams, including probes. It excludes DuckDB's own writes.
+
+Escapement 2b5516e delays the first seal of a derived span until the
+earliest active, nonfailed build frontier reaches the end of the span.
+The [replay](../../benchmarks/layout10/README.md) can additionally hold
+the range across the two activations. This costs native DuckDB space
+until the second plan finishes. Watch disk, settlement time, ingest
+latency and the final seal separately. Reclamation must still respect
+snapshots of the first plan.
+
+Acquirium 5039f4a4 adds a six-hour interpolation batch to the hourly
+one from a4d37410. On Neutra eight messages of 976 six-hour windows
+contained 249,401 readings sampled from the closed source store. The
+archived calculation and both new paths agreed exactly on all statuses
+and 245,135 output rows. The threshold was 3.5 with the original hourly
+source bindings. Calling-thread CPU for worker dispatch, calculation
+and validation was 8.48 s for the archived scalar path and 0.093 s for
+the batch. This excludes other threads, interprocess transport, the Rust
+evaluator and storage. It cannot predict replay wall time.
+
+A second check used both installed runtimes, the archived bindings for
+one synthetic counter per energy family, and the actual two activations
+projected to those counters. Both produced identical per-stream digests
+for 780 hourly rows and 1,361 replacement rows including energy. With
+derived import registered, neither plan flush wrote any derived Parquet.
+Releasing the range wrote all 2,141 rows once. Both snapshots still
+matched after reopen. This checks explicit deferral, not the independent
+performance effect of the automatic frontier rule.
+
+Local evidence is under `.claude/layout10-validation/derived-polars/`
+in `compare-six.py`, `six-*.log`, `tiny.py` and `small-*.txt`. The full
+trial combines batched execution and deferred sealing. A digest comparison
+remains open for each scalar plan that did not finish.
+
 ## Next checks
 
 1. Test the hourly batch function against the scalar reference over all
