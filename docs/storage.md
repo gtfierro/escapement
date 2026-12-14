@@ -77,6 +77,20 @@ after the seal decision uses normal atomic replacement. A loader that
 pauses after settlement can still trigger early sealing unless it
 registers the import.
 
+For derived data the engine also waits for every active, nonfailed
+instance to finish building through the span's exclusive end. An instance
+that has yet to start holds back all first seals of derived data. The
+engine still settles changes into DuckDB and can seal source spans.
+This rule survives restart and applies to flushes too. A downstream
+instance waiting on a failed input can keep derived data mutable until
+the dependency recovers or the instance retires.
+
+If a bulk rebuild will replace one plan with another, register the
+affected range with `begin_import("derived", start_ns, end_ns)` before
+activation. Advance it to the end after the final build succeeds. This
+prevents sealing in the gap between plans. Any spans already sealed
+continue to use atomic replacement.
+
 ### Flushing and space reclamation
 
 The flush works toward a fixed published epoch. If an evaluator pass or

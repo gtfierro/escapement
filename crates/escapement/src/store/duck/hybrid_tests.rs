@@ -457,6 +457,63 @@ fn pending_delete_defers_only_its_native_owner() {
     assert!(store.seal_next(None, true).unwrap());
 }
 
+/// Flush can settle each pass while the slowest unfinished instance
+/// holds the derived suffix native, even across a restart.
+#[test]
+fn derived_first_seal_follows_the_earliest_active_frontier() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("build");
+    let mut store = Directory::open(&path, &options()).unwrap();
+    let early = Interval::new(-20, -10);
+    let late = Interval::new(-10, 0);
+    let derived = StreamKind::Derived;
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO streams VALUES (0,'s','source',1,NULL),(1,'d','derived',1,NULL);
+         UPDATE stream_state SET next_id=2;
+         INSERT INTO change_log VALUES (0,-11,1,NULL,1),(1,-11,2,NULL,1),(1,-1,3,NULL,1);
+         INSERT INTO maintenance VALUES
+             ('t','a','',0,-10,NULL,1,NULL),
+             ('t','b','',0,NULL,NULL,1,NULL);
+         UPDATE store_state SET published=1;",
+        )
+        .unwrap();
+    store.settle(1).unwrap();
+    assert!(store.seal(StreamKind::Source, early, false).unwrap());
+    assert!(!store.seal(derived, early, true).unwrap());
+    assert_eq!(store.generations.stats().parquet_rows, 1);
+    drop(store);
+
+    let mut store = Directory::open(&path, &options()).unwrap();
+    assert!(!store.seal_next(None, true).unwrap());
+    store
+        .db
+        .execute_batch(
+            "UPDATE maintenance SET until=2 WHERE instance='b';
+         INSERT INTO change_log VALUES (1,-12,4,NULL,2);
+         UPDATE store_state SET published=2;",
+        )
+        .unwrap();
+    // The frontier alone cannot release a span with unsettled output.
+    assert!(!store.seal_next(None, true).unwrap());
+    store.settle(2).unwrap();
+    assert!(store.seal(derived, early, true).unwrap());
+    assert!(!store.seal(derived, late, false).unwrap());
+    store
+        .db
+        .execute_batch(
+            "UPDATE maintenance SET until=3 WHERE instance='a';
+         INSERT INTO maintenance VALUES ('t','a','',2,NULL,'{}',3,NULL);
+         UPDATE store_state SET published=3;",
+        )
+        .unwrap();
+    store.settle(3).unwrap();
+    assert!(store.seal(derived, late, false).unwrap());
+    // Counters reset on open. Only the three derived keys were written since.
+    assert_eq!(store.generations.stats().parquet_rows, 3);
+}
+
 /// Deleting the last derived key leaves a sealed route with no file.
 /// Reinsertion must use that route and leave the source generation intact.
 #[test]

@@ -7,7 +7,7 @@ use super::{
     generation::Generations,
     segments::{self, SegmentSpec},
 };
-use crate::geometry::Interval;
+use crate::geometry::{Interval, UNBOUNDED_END, UNBOUNDED_START};
 use crate::series::{Error, Result, StreamId, StreamKind};
 use crate::store::{Hooks, Options, StoragePolicy};
 use duckdb::{Connection, params};
@@ -92,15 +92,25 @@ fn candidate(
     flush: bool,
     requested: Option<(StreamKind, Interval)>,
 ) -> Result<Option<(StreamKind, Interval, String)>> {
+    // Streams build at different event times. An empty log between passes says
+    // nothing about the next stream's history. Each live maintenance row
+    // names its first unfinished anchor. NULL means nothing has been built
+    // and must participate in the minimum. A failed instance can recover
+    // on retry or new input through the normal correction path.
     let mut query = db
         .prepare(
             "SELECT p.kind,p.lo,p.hi,p.native_table FROM spans p
              ANTI JOIN pending_imports i ON p.kind=i.kind AND i.lo<p.hi AND i.hi>p.lo
-             WHERE p.native_table IS NOT NULL ORDER BY p.hi,p.kind",
+             WHERE p.native_table IS NOT NULL
+               AND (p.kind='source' OR p.hi <= (
+                   SELECT coalesce(min(coalesce(frontier, ?)), ?)
+                   FROM maintenance WHERE until IS NULL AND error IS NULL
+               ))
+             ORDER BY p.hi,p.kind",
         )
         .map_err(Error::backend)?;
     let rows = query
-        .query_map([], |r| {
+        .query_map(params![UNBOUNDED_START, UNBOUNDED_END], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 Interval::new(r.get(1)?, r.get(2)?),
