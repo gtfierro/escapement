@@ -69,6 +69,28 @@ serialization. Larger message sizes illustrate the window caps for
 500k and 2M pass budgets. Actual runs also obey a row cap. Neither
 measurement establishes end-to-end throughput or full-archive equality.
 
+## Arrow buffers and DuckDB execution
+
+The [Rust encoder](../../crates/escapement/src/exec/wire.rs#L251) builds
+Arrow IPC messages. The [pool](../../crates/escapement/src/exec/pool.rs#L474)
+sends them through pipes to separate processes. A probe checked the
+worker side after receipt on the eight 976-window messages above. The
+window ID, timestamp and value buffers all lay inside the received IPC
+payload, and all three retained the same addresses through the Polars
+import and timestamp cast. This check used PyArrow 23.0.1 and Polars
+1.44.2. It says nothing about string buffers, the pipe transfer or
+serialization of the results.
+
+DuckDB 2.0.0 read the same Arrow inputs. Grouping by the message-local
+window ID with `avg` and `stddev_pop`, joining the statistics to each
+row, and retaining text or values within two standard deviations returned
+40,320 rows. The reference returned 42,138. All 1,818 missing readings
+came from 153 constant windows. There were no extra rows. The batch
+function preserving the per-window reductions again matched the reference.
+This was an equality check on a single SQL formulation. It did not
+compare execution speeds. The scratch probe and output are
+`arrow_hourly.py` and `arrow_hourly.log` alongside the other probes.
+
 ## Next checks
 
 1. Test the hourly batch function against the scalar reference over all
