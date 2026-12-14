@@ -11,6 +11,7 @@ from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from threading import Event
 from time import monotonic_ns, sleep
 
@@ -71,15 +72,39 @@ def scheduled(requests, phase, seed, offset, count, hz):
                           catch_up_ms=(finished - submitted) / 1e6)
 
 
+# The wheel exposes the cut only in Refused's message. Match the exact
+# diagnostic from upkeep::cycle so other refusals remain fatal.
+BLOCKED_CUT = re.compile(
+    r"refused: flush reached (\d+), eligible (\d+), published (\d+): evaluator work is outstanding"
+)
+
+
 def flush(engine, out, phase, idle=True):
-    """Require that eligible work actually drained, including an idle log tail."""
+    """Require a full drain at idle. Live maintenance may drain a safe prefix."""
+    from escapement import Refused
+
     before = engine.status()
     start = monotonic_ns()
-    engine.flush()
+    cut = {}
+    try:
+        engine.flush()
+    except Refused as error:
+        # Concurrent arrivals can race even a pre-call check of eligibility.
+        # The evaluator can also catch up before status() returns. Use the
+        # engine's fixed cut and retry on the next maintenance tick only.
+        match = BLOCKED_CUT.fullmatch(str(error))
+        if idle or match is None:
+            raise
+        reached, eligible, published = map(int, match.groups())
+        if not (reached <= eligible <= published and reached < published):
+            raise
+        cut = dict(reached=reached, eligible=eligible, published=published)
     status = engine.status()
-    out.log("flush", phase=phase, ms=(monotonic_ns() - start) / 1e6,
-            before=before, after=status, **footprint(out.root))
+    out.log("flush_partial" if cut else "flush", phase=phase, ms=(monotonic_ns() - start) / 1e6,
+            before=before, after=status, **cut, **footprint(out.root))
     check_status(status)
+    if cut:
+        require(status["settled"] >= cut["reached"], "flush did not settle its reported cut")
     if idle:
         require(status["change_log"] == 0, f"{phase} left log rows")
 
@@ -369,26 +394,37 @@ def maintenance(engine, out, phase, prune, stop):
         stop.wait(1)
 
 
+def maintenance_trials(requests, seed, rounds, count):
+    """Pair each idle control with live settlement and pruning at 10 Hz.
+
+    A fresh range of round numbers lets a repeat on a closed store copy
+    use distinct receipt keys and event times. Reusing an earlier round
+    could measure deduplication instead of new writes.
+    """
+    engine, out = requests.engine, requests.evidence
+    for i in rounds:
+        offset = 100_000 * (i + 1)
+        scheduled(requests, f"idle-{i}", seed, offset, count, 10)
+        for label, shift in (("settle", 2000), ("prune", 4000)):
+            stop = Event()
+            phase = f"{label}-{i}"
+            with ThreadPoolExecutor(1) as pool:
+                work = pool.submit(maintenance, engine, out, phase, label == "prune", stop)
+                work.add_done_callback(out.worker_done)
+                try:
+                    scheduled(requests, phase, seed, offset + shift, count, 10)
+                finally:
+                    stop.set()
+                work.result()
+
+
 def stream_trials(engine, out, args):
     """Keep arrivals running while maintenance works. Capture actual overlap."""
     full = args.profile == "full"
     with Requests(engine, out, args.timeout) as requests:
         scheduled(requests, "steady-1", args.seed, 10_000, 1000 if full else 2, 1)
         scheduled(requests, "steady-10", args.seed, 20_000, 6000 if full else 10, 10)
-        for i in range(3 if full else 1):
-            offset = 100_000 * (i + 1)
-            scheduled(requests, f"idle-{i}", args.seed, offset, 1000 if full else 5, 10)
-            for label, shift in (("settle", 2000), ("prune", 4000)):
-                stop = Event()
-                phase = f"{label}-{i}"
-                with ThreadPoolExecutor(1) as pool:
-                    work = pool.submit(maintenance, engine, out, phase, label == "prune", stop)
-                    work.add_done_callback(out.worker_done)
-                    try:
-                        scheduled(requests, phase, args.seed, offset + shift, 1000 if full else 5, 10)
-                    finally:
-                        stop.set()
-                    work.result()
+        maintenance_trials(requests, args.seed, range(3 if full else 1), 1000 if full else 5)
     flush(engine, out, "reclaim")
 
 
