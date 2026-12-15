@@ -712,27 +712,36 @@ pub fn check_plan(plan: &Plan, kind: impl Fn(&str) -> Option<StreamKind>) -> Res
     Ok(())
 }
 
-/// The streams `plan` needs that `known` lacks, numbered from `next`: each
-/// output as a derived stream, and each other bound stream as a source
-/// stream, in name order. Refuses a plan that [`check_plan`] would refuse
-/// with them added. `known` gives the kind of a stream that exists, and is
-/// asked only for the streams the plan names.
+/// Number missing streams from `next`. Bound streams without an owner
+/// become sources in name order. Derived outputs follow in template,
+/// instance key and port order. Existing IDs never move.
+///
+/// Ask `known` only about names in the plan. Reject the allocation if
+/// [`check_plan`] would refuse the plan with the new streams added.
 pub fn plan_streams(
     plan: &Plan,
     known: impl Fn(&str) -> Option<StreamKind>,
     next: StreamId,
 ) -> Result<Vec<NewStream>> {
     let mut kinds: BTreeMap<&str, StreamKind> = BTreeMap::new();
-    let mut wanted: BTreeMap<&str, StreamKind> = BTreeMap::new();
-    for (stream, _, _) in plan.outputs() {
-        wanted.insert(stream, StreamKind::Derived);
+    let mut wanted = BTreeMap::new();
+    for (order, (stream, _, _)) in plan.outputs().enumerate() {
+        wanted.insert(stream, (StreamKind::Derived, Some(order)));
     }
     for b in &plan.bindings {
-        wanted.entry(&b.stream).or_insert(StreamKind::Source);
+        wanted
+            .entry(b.stream.as_str())
+            .or_insert((StreamKind::Source, None));
     }
+    // Plan::outputs traverses the same ordered instance keys as the
+    // build queue. Nearby IDs let DuckDB prune old native row groups
+    // when a batch builds adjacent instances. Stable sort retains the
+    // name order of the sources, which all have rank None.
+    let mut wanted: Vec<_> = wanted.into_iter().collect();
+    wanted.sort_by_key(|(_, (_, order))| *order);
     let mut id = next.0;
     let mut new = Vec::new();
-    for (name, kind) in wanted {
+    for (name, (kind, _)) in wanted {
         if let Some(exists) = known(name) {
             kinds.insert(name, exists);
             continue;

@@ -25,6 +25,38 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use std::collections::BTreeSet;
 
+/// Reverse the output names relative to the owning keys and ports.
+/// Reusing one derived name must leave the remaining IDs consecutive.
+#[test]
+fn allocation_orders_only_missing_streams() {
+    use escapement::plan::{Binding, InstanceId};
+    use escapement::series::StreamKind;
+
+    let mut plan = crate::common::store::small_plan();
+    plan.templates
+        .get_mut("mean")
+        .unwrap()
+        .ports
+        .insert("extra".into());
+    let a = InstanceId::new("mean", "a");
+    let b = InstanceId::new("mean", "b");
+    let first = plan.instances.get_mut(&a).unwrap();
+    first.outputs.insert("extra".into(), "z".into());
+    let mut second = first.clone();
+    second.outputs = [("extra".into(), "b".into()), ("mean".into(), "a".into())].into();
+    plan.instances.insert(b.clone(), second);
+    plan.bindings.insert(Binding::new(b, "x", "derived:a"));
+    let known = |name: &str| (name == "derived:a").then_some(StreamKind::Derived);
+    let streams = plan_streams(&plan, known, StreamId(10)).unwrap();
+    let names = ["s0", "s1", "z", "b", "a"];
+    assert_eq!(streams.len(), names.len());
+    for (i, (stream, name)) in streams.iter().zip(names).enumerate() {
+        assert_eq!(stream.id, StreamId(10 + i as u32));
+        assert_eq!(stream.name, name);
+    }
+    assert!(plan_streams(&plan, |_| Some(StreamKind::Source), StreamId(10)).is_err());
+}
+
 fn op() -> impl Strategy<Value = Op> {
     let value = prop_oneof![
         (0..4i32).prop_map(|x| Value::Number(x as f64 / 2.0)),

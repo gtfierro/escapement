@@ -8,6 +8,10 @@ release notes.
 
 ## Unreleased
 
+- Allocate new streams during plan activation in two groups. Missing
+  sources come first by name, then derived outputs by template, instance
+  key and port. Existing IDs stay fixed. DuckDB skips redundant deletes
+  and narrows native scans when settling changes to a few streams.
 - Evaluate derived streams in an evaluator of their own. The epoch driver
   applies requests as source epochs and evaluates nothing; the evaluator
   follows with pass epochs that commit the derived values, the maintenance

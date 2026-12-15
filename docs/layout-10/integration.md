@@ -212,10 +212,12 @@ fixtures establish no deployment-scale performance estimate.
 
 ## Derived build slowdown
 
-The [Dec 14 investigation](derived-growth-2026-12-14.md) found rising
-settlement costs with no additional Parquet writes. Next compare stream
-ID locality and the cost of checking for old keys. Keep this separate
-from the source ingestion experiments below.
+The [Dec 14 replay](derived-growth-2026-12-14.md#full-replay-results)
+cut combined build time from 11 h 26 min to 4 h 13 min. Both plans
+matched the batched control. New derived streams now receive IDs in
+instance and port order. DuckDB skips empty native deletes and uses
+bounded stream lists for sparse cuts. All three changes are enabled
+in ordinary builds. The source ingestion investigation remains open.
 
 ## Investigate bulk source ingestion
 

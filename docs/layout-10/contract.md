@@ -101,6 +101,12 @@ presence alone cannot route a late insert. No lookup may assume current
 weights, nonnegative time, contiguous IDs, a fixed number of files or
 fixed row-group size.
 
+Plan activation assigns fresh IDs to missing sources in name order,
+then to missing outputs in template, instance key and port order. Keep
+existing IDs and the stream ID high water across activation and reopen.
+This order improves locality during builds. Readers must still support
+arbitrary ID gaps and the original ordering in existing catalogs.
+
 ### Configuration to freeze
 
 | Knob | Proposed starting point | Meaning |
@@ -215,6 +221,10 @@ G ≤ E, with no required ordering between S and G.
   for the affected groups, including newly inserted keys. Multiple
   pending updates coalesce in one pass. Leave corrections in the log
   until that prefix can publish. No independent per-file log truncation.
+- For a native span, join the complete cut to existing rows by stream
+  and event time. An empty join proves the delete can be skipped for
+  that span as long as the generation remains unchanged. A stream
+  predicate must include every changed stream, even for deletes.
 - Commit native changes, history, cold swaps, indexes, S′ and deletion
   of exactly the chosen log prefix together. Recheck expected S and V.
   A correction appended after the cut remains visible in the log. With

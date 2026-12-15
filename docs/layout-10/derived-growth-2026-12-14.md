@@ -1,10 +1,10 @@
 # Why derived builds slow as a plan fills
 
-**Test stream ID locality first.** The evaluator works through instances
-whose output names sort in a different order. DuckDB repeatedly checks
-growing native tables for keys that are usually absent. In a controlled
-probe, changing only the output ID allocation let it skip almost all the
-old rows. A full replay is still needed to measure the wall-time benefit.
+**The combined builds ran 2.7 times faster.** The evaluator works
+through instances whose output names sort in a different order. Giving
+nearby outputs nearby IDs helps DuckDB skip row groups when checking
+for old keys. The [full replay](#full-replay-results) also tested
+skipping empty deletes and narrowing sparse settlement joins.
 
 ## What changed in the live replay
 
@@ -59,7 +59,7 @@ earlier scalar energy calculations.
 
 ## How the native scans grow
 
-[Plan activation](../../crates/escapement/src/series/store.rs#L716)
+In the control, [plan activation](../../crates/escapement/src/series/store.rs#L716)
 assigns new IDs in stream-name order. [Build scheduling](../../crates/escapement/src/repair/build.rs#L78)
 prioritizes readers and depth, then instance ID. In the hourly plan the
 median group of 16 adjacent instances covers 89.9% of the output-name
@@ -74,10 +74,10 @@ Four operations can encounter that layout.
    filters by stream and time.
 2. [Publication](../../crates/escapement/src/store/duck.rs#L782) checks
    how many changed keys already exist at the preceding epoch.
-3. [Settlement](../../crates/escapement/src/store/duck/settle.rs#L54)
+3. [Settlement](../../crates/escapement/src/store/duck/settle.rs#L110)
    joins each affected native table with the delta to preserve old versions.
-4. The [swap transaction](../../crates/escapement/src/store/duck/settle.rs#L297)
-   joins it again to delete matching keys, even when the first join was empty.
+4. In the control the [swap transaction](../../crates/escapement/src/store/duck/settle.rs#L372)
+   joined it again to delete matching keys, even when the first join was empty.
 
 The [scan probe](../../benchmarks/layout10/native_scans.py) uses DuckDB
 2.0.0 and the real plan names with synthetic readings. One native span
@@ -107,25 +107,73 @@ concurrency. It models output ranks rather than recovering actual row
 groups from the live database. It measures neither device I/O nor a
 replay speedup.
 
-## Recommended experiment
+## Full replay results
 
-1. Compare the current allocation with assigning **new derived IDs**
-   in deterministic template, instance key and port order. Preserve
-   existing IDs, source semantics and priority for downstream readers.
-   Review the documented name-order contract and every caller of
-   `plan_streams`. A control that changes only the scheduler's final
-   tie-break to output ID would preserve allocation but may scatter
-   source reads. Measure both input and output work.
-2. Separately skip the native delete when the staged history join found
-   zero matches, subject to the existing generation check. Test a bounded
-   explicit stream predicate for sparse corrections. Keep the exact key
-   join, history and tombstone handling. Do not infer absence from a
-   stream being new to a particular pass.
-3. Compare early and late cuts at equal input budgets. Check per-stream
-   output digests against this batched run, prior snapshots after plan
-   retirement, correction and restart, final seal cost, and live write
-   latency. Keep the scalar comparison open. A faster build that simply
-   moves its cost into sealing or foreground writes is insufficient.
+Neutra used fresh stores with the same archived plans, batched Acquirium
+worker and transform paths. The control used harness `904b64c`. The
+candidate used `5d57e6e` with all three changes. The combined result
+does not establish the contribution of any single change.
+
+| Measurement | Batched control | Candidate |
+|---|---:|---:|
+| Import through first flush | 58.6 min | 57.4 min |
+| Hourly build | 6 h 12 min | 2 h 16 min |
+| Six-hour and energy build | 5 h 14 min | 1 h 57 min |
+| Combined builds | 11 h 26 min | 4 h 13 min |
+| Derived seal | 145 s | 157 s |
+
+Build time runs from the plan event through the last built receipt,
+excluding digest computation. At about 1,540 hourly instances remaining,
+the preceding 15 minutes averaged 41,506 changes/s in the control and
+177,797 in the candidate. Settlement took 5.93 and 0.70 seconds per cut
+respectively. Sealing cost about 12 seconds more after both builds.
+
+Both `verified_derived` events matched the control by stream name.
+The hourly digest covered 1,572,459,348 readings in 28,734 nonempty
+streams. The replacement covered 1,640,570,830 in 28,807. The small
+scalar fixture also matched across plan retirement, and the two batched
+wheels agreed after a sealed source correction, deletion and second
+reopen. The interrupted full scalar run still lacks output digests.
+
+Both original runs sustained 10 writes/s before stopping on the first
+concurrent settlement trial. The harness treated a safe partial flush
+as fatal. The [corrected harness](../../benchmarks/layout10/replay.py)
+recorded partial cuts separately in fresh maintenance trials on closed
+store copies. Each copy accepted 9,000 writes across three rounds of
+idle, settlement and pruning. The control recorded 55 partial flushes
+and the candidate 47. Both drained to zero and verified 1,673,230,934
+source rows after reopening.
+
+| Source observation p99 at 10 writes/s | Control | Candidate |
+|---|---:|---:|
+| Idle | 91.2 ms | 97.4 ms |
+| Concurrent settlement | 101.8 ms | 92.9 ms |
+| Concurrent pruning | 138.5 ms | 127.8 ms |
+
+Each cell pools 3,000 receipt observations. Observer queueing contributes
+to this latency. The follow-up trials have separate traces under
+`live-flush/derived-polars` and `live-flush/derived-locality` in the
+local validation directory. Neither original trace ended with a reopen.
+
+## Default implementation
+
+- Plan activation allocates missing sources in name order followed by
+  missing outputs in template, instance key and port order. Existing IDs
+  stay fixed. Scheduler priority and public name ordering are unchanged.
+  A fresh store is necessary to measure allocation across an entire plan.
+- A native table whose history join matched no keys skips its delete.
+  The swap still checks the generation and settled prefix and publishes
+  intermediate versions and final inserts.
+- A cut of at most 128 distinct streams adds their complete list to both
+  native joins, including IDs touched only by tombstones. Broader cuts
+  use the exact key join alone. The cap limits SQL size and the extra
+  distinct scan has a cost even for broad cuts.
+
+The experimental Cargo switches were removed at promotion. To reproduce
+the historical comparison, use `5d57e6e` with `instance-order`,
+`skip-empty-delete` and `sparse-settlement` on the Escapement crate.
+Use the same transform directory for both runs. Moving identical scripts
+changed the compiled function digests in preflight.
 
 ## Reproduce on Neutra
 

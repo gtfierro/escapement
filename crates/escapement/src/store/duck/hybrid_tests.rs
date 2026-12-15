@@ -414,6 +414,59 @@ fn damaged_manifest_file_blocks_collection() {
     assert!(stage.is_file() && orphan.is_file());
 }
 
+/// One span has a tombstone for an existing key. The other changes a
+/// newly inserted key twice, so it needs history but no native delete.
+#[test]
+fn native_delete_is_decided_per_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Directory::open(&dir.path().join("store"), &options()).unwrap();
+    append(&store.db, 1);
+    store.settle(1).unwrap();
+    let deletes = Arc::new(Mutex::new(0));
+    let observed = deletes.clone();
+    store.hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |event| {
+            if event == "swap.native_delete" {
+                *observed.lock().unwrap() += 1;
+            }
+            Ok(())
+        }),
+    );
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO change_log VALUES (0,-1,NULL,NULL,2),(0,1,10,NULL,2),(0,1,20,NULL,3);
+         UPDATE store_state SET published=3;",
+        )
+        .unwrap();
+    assert_eq!(store.settle(3).unwrap().1, 3);
+    assert_eq!(*deletes.lock().unwrap(), 1);
+    assert_eq!(
+        super::count(
+            &store.db,
+            "SELECT count(*) FROM history WHERE stream=0 AND
+         ((event_time=-1 AND value=90 AND since=1 AND until=2)
+          OR (event_time=1 AND value=10 AND since=2 AND until=3))"
+        )
+        .unwrap(),
+        2
+    );
+    let view = read::as_of(
+        &store.db,
+        &store.root,
+        3,
+        Interval::ALL,
+        Some(&[StreamId(0)]),
+        &store.hooks,
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&store.db, &view),
+        vec![(0, Some(100.), None, 1), (1, Some(20.), None, 3)]
+    );
+}
+
 /// Even a delete from an unevaluated epoch blocks first seal. Skip
 /// that owner without preventing a later span or the other kind at the
 /// same timestamp from sealing in the same cycle.
