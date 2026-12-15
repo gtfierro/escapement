@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [December 15 reclamation experiments](reclamation-experiments-2026-12-15.md)
+compare maintenance scheduling, native retirement and steady write
+latency. Both experimental policies remain disabled in normal builds.
+
 The [December 14 integration report](closeout-2026-12-14.md) covers
 the combined durability checks, Acquirium, cross-version migration and
 the first native source publication measurements. Earlier dispatches
