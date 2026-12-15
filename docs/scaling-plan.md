@@ -576,8 +576,10 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
   dense retirement to 13 seconds but missed the live commit target.
   Keep the [16 MiB checkpoint threshold and 100,000-row deletes](layout-10/retirement-controls-2026-12-15.md).
   The [reader controls](layout-10/reader-controls-2026-12-15.md)
-  isolated the sustained slowdown to paused scans. Test shorter read
-  transactions under one epoch lease with slow and fast consumers.
+  isolated the sustained slowdown to paused scans. The [DuckDB probe](layout-10/reader-internals-2026-12-15.md)
+  confirmed that state reads and updates walk retained undo entries.
+  Test shorter read transactions under one epoch lease with slow and
+  fast consumers.
   Measure active retirement separately even with no reader.
   Bound workspace and uninterrupted step time
   before enabling [selective rebuilding](layout-10/selective-retirement-2026-12-15.md).

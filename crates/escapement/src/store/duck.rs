@@ -750,7 +750,17 @@ impl DuckStore {
             return Err(Error::Invalid("epoch exceeds BIGINT".to_owned()));
         }
         let tx = self.generations.snapshot(&conn, &self.hooks)?;
-        apply_requests(&tx, epoch, publication)?;
+        #[cfg(feature = "replay-profile")]
+        let applying = crate::profile::now();
+        apply_requests(
+            &tx,
+            epoch,
+            publication,
+            #[cfg(feature = "replay-profile")]
+            &self.profile,
+        )?;
+        #[cfg(feature = "replay-profile")]
+        let applied = crate::profile::now();
         if !streams.is_empty() {
             add_streams(&tx, self.streams()?.as_ref(), streams, epoch)?;
         }
@@ -796,6 +806,15 @@ impl DuckStore {
         let ended = changes.ended().count();
         #[cfg(feature = "replay-profile")]
         let staging = crate::profile::now();
+        #[cfg(feature = "replay-profile")]
+        {
+            // The same state row advances for source and derived epochs.
+            // Keep both so a delayed evaluator turn can be traced as well.
+            self.profile
+                .record(("publish_snapshot", epoch, owner, applying));
+            self.profile
+                .record(("publish_metadata", epoch, applied, staging));
+        }
         #[cfg(feature = "replay-profile")]
         let mut staged = None;
         if !changes.is_empty() {
@@ -938,7 +957,14 @@ fn sql_identifier(name: &str) -> String {
 /// Publishes `epoch` in `store_state`, unless another publisher has, marks
 /// the requests `publication` applies applied, clears their payloads, and
 /// adds the epoch's record.
-fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> Result<()> {
+fn apply_requests(
+    tx: &Connection,
+    epoch: Epoch,
+    publication: &Publication,
+    #[cfg(feature = "replay-profile")] profile: &crate::profile::Profile,
+) -> Result<()> {
+    #[cfg(feature = "replay-profile")]
+    let started = crate::profile::now();
     let (applied, accepted, evaluated): (i64, i64, i64) = tx
         .query_row(
             "SELECT applied, accepted, evaluated FROM store_state, log_state",
@@ -950,6 +976,8 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
     let through = publication.through.unwrap_or(applied);
     check_through(through, applied, epoch_of(accepted)?)?;
     let evaluated = check_evaluated(epoch, epoch_of(evaluated)?, publication)?;
+    #[cfg(feature = "replay-profile")]
+    let updating = crate::profile::now();
     let taken = tx
         .execute(
             "UPDATE store_state SET published = ?, applied = ?, evaluated = ? \
@@ -965,6 +993,8 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
     if taken != 1 {
         return Err(raced());
     }
+    #[cfg(feature = "replay-profile")]
+    let clearing = crate::profile::now();
     if through > applied {
         let cleared = tx
             .execute(
@@ -980,6 +1010,8 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
             )));
         }
     }
+    #[cfg(feature = "replay-profile")]
+    let recording = crate::profile::now();
     let record = EpochRecord::new(
         epoch,
         applied,
@@ -1002,6 +1034,16 @@ fn apply_requests(tx: &Connection, epoch: Epoch, publication: &Publication) -> R
         ],
     )
     .map_err(Error::backend)?;
+    #[cfg(feature = "replay-profile")]
+    {
+        let end = crate::profile::now();
+        profile.record(("publish_read_state", epoch, started, updating));
+        profile.record(("publish_update_state", epoch, updating, clearing));
+        if through > applied {
+            profile.record(("publish_clear_log", epoch, clearing, recording));
+        }
+        profile.record(("publish_epoch", epoch, recording, end));
+    }
     Ok(())
 }
 
@@ -2008,6 +2050,8 @@ impl Store for DuckStore {
         let started = crate::profile::now();
         let mut conn = lock(&self.logger);
         let tx = conn.transaction().map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        let reading = crate::profile::now();
         let (accepted, applied): (i64, i64) = tx
             .query_row(
                 "SELECT accepted, applied FROM log_state, store_state",
@@ -2015,9 +2059,13 @@ impl Store for DuckStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        let checking = crate::profile::now();
         let ids: Vec<RequestId> = entries.iter().map(|e| e.id().clone()).collect();
         let held = identities_in(&tx, &ids)?;
         check_append_identities(entries, &held)?;
+        #[cfg(feature = "replay-profile")]
+        let inserting = crate::profile::now();
         let mut sequence = accepted;
         {
             let mut insert = tx
@@ -2060,11 +2108,15 @@ impl Store for DuckStore {
                     .map_err(Error::backend)?;
             }
         }
+        #[cfg(feature = "replay-profile")]
+        let deleting = crate::profile::now();
         tx.execute(
             "DELETE FROM log WHERE seq <= ? AND kind <> 'group'",
             [forgotten(sequence, applied, keep)],
         )
         .map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        let updating = crate::profile::now();
         tx.execute("UPDATE log_state SET accepted = ?", [sequence])
             .map_err(Error::backend)?;
         #[cfg(feature = "replay-profile")]
@@ -2075,6 +2127,18 @@ impl Store for DuckStore {
             // A group shares one append transaction. Key it by the last
             // sequence, rather than charging its cost to each request.
             let end = crate::profile::now();
+            let key = sequence as u64;
+            self.profile.record(("append_begin", key, started, reading));
+            self.profile
+                .record(("append_read_state", key, reading, checking));
+            self.profile
+                .record(("append_ids", key, checking, inserting));
+            self.profile
+                .record(("append_insert", key, inserting, deleting));
+            self.profile
+                .record(("append_delete", key, deleting, updating));
+            self.profile
+                .record(("append_update_state", key, updating, committing));
             self.profile
                 .record(("append", sequence as u64, started, committing));
             self.profile

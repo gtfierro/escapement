@@ -357,7 +357,11 @@ def series(args):
     require(not args.output.resolve().is_relative_to(args.source.resolve()), "nested output")
     args.output.mkdir()
     names = list(READERS if args.readers else REBUILDS if args.rebuild else POLICIES)
-    for repeat in range(1 if args.smoke else 3):
+    if args.reader:
+        # Run one full trace under a process profiler. Keep all restart and
+        # inventory checks, but do not present it as a repeated comparison.
+        names = [args.reader]
+    for repeat in range(1 if args.smoke or args.reader else 3):
         for name in names[repeat:] + names[:repeat]:
             root = args.output / f"{repeat + 1}-{name}"
             print("starting", root, flush=True)
@@ -386,6 +390,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
     matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--reader", choices=READERS, help="profile one reader trial with recovery")
     matrix.add_argument("--readers", action="store_true",
                         help="compare no reader, an epoch lease and a paused Arrow scan")
     matrix.add_argument("--rebuild", action="store_true",

@@ -21,6 +21,7 @@ from profile_ingest import timings
 from profile_maintenance import reference
 from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
+from reader_profile import APPEND, PUBLISH, overlaps, summarize as reader_profile
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
 from retirement_controls import READERS, wal_bytes, worker_policy
 from retirement_summary import reader_checks, tail_after_cleanup, workspace
@@ -37,6 +38,43 @@ def digest(*batches):
 
 class Profile(unittest.TestCase):
     """Match requests to durable epochs independently of observation order."""
+
+    def test_evaluator_intersections(self):
+        """Count only visible waits, including a wait across multiple turns."""
+        duration = overlaps([(8, 12), (1, 5)])
+        self.assertEqual(duration(2, 10), 5 / 1e6)
+        self.assertEqual(duration(5, 8), 0)
+        self.assertEqual(duration(6, 1), 0)
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            overlaps([(2, 5), (4, 9)])
+
+    def test_reader_statement_timing(self):
+        """Clip waits at acceptance and distinguish evaluator and source epochs."""
+        samples = [("append", 42, 0, 10), ("log_commit", 42, 10, 20),
+                   ("accepted", 42, 20, 22), ("driver_turn_wait", 9, 0, 100),
+                   ("derived_publish", 8, 5, 90), ("publish_read_state", 8, 10, 30),
+                   ("publish_update_state", 8, 30, 50), ("publish_setup", 9, 100, 110),
+                   ("commit", 9, 110, 120)]
+        samples.extend((name, 42, i, i + 1) for i, name in enumerate(APPEND))
+        samples.extend((name, 9, 100 + i, 101 + i) for i, name in enumerate(PUBLISH))
+        events = [dict(event="environment", origin=30),
+                  dict(event="profile_clock", offset_ns=0, uncertainty_ns=1),
+                  dict(event="offered", phase="before-3", request="k", due_ns=0),
+                  dict(event="admitted", phase="before-3", request="k", sequence=42),
+                  dict(event="observed", phase="before-3", request="k", epoch=9, source_ms=1),
+                  dict(event="drain", phase="before-3", t_ns=150),
+                  dict(event="profile", dropped=0, samples=samples), dict(event="reopened")]
+        result = reader_profile(events)["before-3"]
+        self.assertEqual(result["start_ns"], 30)
+        self.assertEqual(result["end_ns"], 180)
+        costs = result["mean_ms"]
+        self.assertEqual(costs["visible_wait"], 78 / 1e6)
+        self.assertEqual(costs["wait_in_derived"], 68 / 1e6)
+        self.assertEqual(costs["wait_in_derived_state"], 28 / 1e6)
+        self.assertEqual(costs["publish_update_state"], 1 / 1e6)
+        samples[-1] = (PUBLISH[-1], 9, 108, 111)
+        with self.assertRaisesRegex(ValueError, "outside publish_setup"):
+            reader_profile(events)
 
     def setUp(self):
         """Two deadlines share a publication 5 ms after the trace origin."""

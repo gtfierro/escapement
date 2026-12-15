@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [statement profile and DuckDB probe](reader-internals-2026-12-15.md)
+identify undo traversal on frequently updated state rows as a cause
+of the paused-reader slowdown.
+
 The [reader controls](reader-controls-2026-12-15.md) show that writes
 remained slow after retirement when an Arrow scan was paused. A snapshot
 lease alone behaved much like the empty control.

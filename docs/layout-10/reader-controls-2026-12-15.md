@@ -1,5 +1,8 @@
 # Reader lifetime and live writes during retirement
 
+The [follow-up profile](reader-internals-2026-12-15.md) measured the cost
+of DuckDB walking retained versions of the engine's state rows.
+
 **The sustained slowdown followed the paused scan.** Once physical
 cleanup and manual pruning stopped, the snapshot alone behaved much
 like the empty control. Pausing the Arrow scan doubled median write

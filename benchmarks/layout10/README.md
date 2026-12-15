@@ -407,6 +407,33 @@ comparing medians and counts over the 100 ms arrival period. Only use
 the full paired idle and pruning phases for the live p99 gate. For
 `--smoke`, use the same 64-batch fixture as the held-reader trials.
 
+### Locate the cost of a paused scan
+
+Use `--reader scan` for one diagnostic replay with restart verification.
+Build the same release wheel with `replay-profile`. For native CPU sampling
+keep the symbol table by setting maturin's `strip = false` in a private
+build copy. Keep the installed library in place while decoding samples.
+
+```sh
+perf record --clockid mono -e cpu-clock:u -F 499 --call-graph dwarf,4096 --no-buildid-cache -o "$SCRATCH/replay.perf" -- uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_controls.py --reader scan --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/replay"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/reader_profile.py "$SCRATCH/replay/1-scan/events.jsonl" > "$SCRATCH/statements.json"
+```
+
+The JSON reports mean milliseconds per receipt for the whole phase
+and for consecutive blocks of 100 scheduled writes. `wait_in_derived_state`
+is the part of the visible driver wait overlapping the evaluator's
+state lookup and update. It is included in both `wait_in_derived` and
+`visible_wait`. The per-phase monotonic bounds `start_ns` and `end_ns`
+cover the first deadline through drain. Convert them to seconds for
+`perf report --time START,END`.
+
+For the separate single-threaded DuckDB probe, use the build command in
+[`duckdb_reader_cost.cpp`](duckdb_reader_cost.cpp) with the release
+archives from the bundled `libduckdb-sys` build and matching headers.
+Run once in memory and once on a fresh file. The probe validates the
+DuckDB source ID, results, undo pin counts and unchanged WAL size at
+each release boundary. Counts are specific to that build and workload.
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable
