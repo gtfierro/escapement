@@ -213,6 +213,16 @@ fn held_reader_survives_two_replacements_and_reopen() {
     store.settle(4).unwrap();
     append(&store.db, 5);
     store.settle(5).unwrap();
+    // Both identities belong to retired files. Neither may be treated as
+    // abandoned staging work while this old snapshot still needs them.
+    assert_eq!(
+        super::count(&store.db, "SELECT count(*) FROM staged_segments").unwrap(),
+        2
+    );
+    assert_eq!(
+        super::recovery::collect(&store.db, &store.root, &store.hooks).unwrap(),
+        0
+    );
     assert_eq!(
         store
             .generations
@@ -315,6 +325,13 @@ fn one_collection_turn_limits_unlinks_and_drains_oldest_first() {
         let full = store.root.join(&path);
         std::fs::write(&full, id.as_bytes()).unwrap();
         paths.push(full);
+        let old =
+            super::recovery::Retirement::select(&store.root, id.clone(), &path, kind).unwrap();
+        tx.execute(
+            "INSERT INTO staged_segments VALUES (?, ?, ?)",
+            duckdb::params![id, kind.as_str(), old.token],
+        )
+        .unwrap();
         tx.execute(
             "INSERT INTO retired_segments VALUES (?, ?, ?, ?)",
             duckdb::params![id, path, kind.as_str(), generation as u64],
@@ -380,6 +397,117 @@ fn reopen_completes_interrupted_collection() {
     );
     check(&reopened, 1);
     check(&reopened, 2);
+}
+
+/// An interrupted unlink can leave a valid retirement barrier long after
+/// the original pathname was reused. Older catalogs can also lack proof
+/// altogether. In both cases drain the work without claiming the bytes.
+#[test]
+fn recovery_preserves_replaced_and_unproven_retired_files() {
+    use std::fs;
+    for legacy in [false, true] {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("gc");
+        let mut store = initial(&path);
+        append(&store.db, 2);
+        store.settle(2).unwrap();
+        let retired: String = store
+            .db
+            .query_row("SELECT path FROM retired_segments", [], |r| r.get(0))
+            .unwrap();
+        let retired = path.join(retired);
+        if legacy {
+            store
+                .db
+                .execute_batch("DELETE FROM staged_segments")
+                .unwrap();
+        } else {
+            // Keep the old inode alive across unlink even on filesystems
+            // without birth times, so the test cannot depend on inode reuse.
+            fs::hard_link(&retired, parent.path().join("held")).unwrap();
+            let hooks = Hooks::new(
+                Arc::new(|| 1),
+                Arc::new(|phase| {
+                    if phase == "gc.unlinked" {
+                        return Err(std::io::Error::other("interrupted"));
+                    }
+                    Ok(())
+                }),
+            );
+            assert!(
+                store
+                    .generations
+                    .collect(&store.db, &store.root, &hooks)
+                    .is_err()
+            );
+            assert!(!retired.exists());
+            fs::write(&retired, b"unrelated").unwrap();
+        }
+        let bytes = fs::read(&retired).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let store = Directory::open(&path, &options()).unwrap();
+            assert_eq!(fs::read(&retired).unwrap(), bytes);
+            for table in ["retired_segments", "staged_segments"] {
+                assert_eq!(
+                    super::count(&store.db, &format!("SELECT count(*) FROM {table}")).unwrap(),
+                    0
+                );
+            }
+            check(&store, 2);
+        }
+    }
+}
+
+/// Replace a name while staging is still live. Neither an error return
+/// nor a restart may delete the replacement or install it in the manifest.
+#[test]
+fn changed_staging_and_destination_names_abort_the_whole_swap() {
+    use std::fs;
+    for (phase, folder) in [
+        ("stage.written", "staging"),
+        ("stage.dir_synced", "segments/sources"),
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("store");
+        let mut store = Directory::open(&path, &options()).unwrap();
+        append(&store.db, 1);
+        store.settle(1).unwrap();
+        let dir = path.join(folder);
+        let target = dir.clone();
+        let moved = parent.path().join("moved");
+        store.hooks = Hooks::new(
+            Arc::new(|| 1),
+            Arc::new(move |event| {
+                if event == phase && !moved.exists() {
+                    let file = fs::read_dir(&target)?.next().unwrap()?.path();
+                    fs::rename(&file, &moved)?;
+                    fs::write(file, b"unrelated")?;
+                }
+                Ok(())
+            }),
+        );
+        let err = store
+            .seal(StreamKind::Source, Interval::new(-10, 0), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        drop(store);
+        let recovered = Directory::open(&path, &options()).unwrap();
+        assert_eq!(
+            super::count(&recovered.db, "SELECT count(*) FROM segments").unwrap(),
+            0
+        );
+        assert_eq!(
+            super::count(&recovered.db, "SELECT count(*) FROM staged_segments").unwrap(),
+            0
+        );
+        let files = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(files, [b"unrelated".to_vec()]);
+        check(&recovered, 1);
+    }
 }
 
 /// A damaged active file must stop startup before it reclaims any old file.

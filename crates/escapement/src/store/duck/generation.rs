@@ -3,10 +3,11 @@
 //! before a swap can retire it. The maintenance writer durably queues retired
 //! paths with the swap and unlinks them only after all older pins drain.
 
+use super::recovery::{self, Retirement};
 use super::segments::{self, PreparedSet};
 use crate::series::{Error, Result, StreamKind};
 use crate::store::{Gate, Hooks, UpkeepStats, lock};
-use duckdb::{Connection, Transaction, params_from_iter};
+use duckdb::{Connection, Transaction, params, params_from_iter};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
@@ -112,11 +113,24 @@ impl Generations {
         &self,
         db: &mut Connection,
         expected_v: u64,
-        expected_ids: &[String],
+        retiring: &[Retirement],
         prepared: &PreparedSet,
         hooks: &Hooks,
         apply: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<u64> {
+        // The maintenance writer still owns all file changes. Keep the
+        // final filesystem checks outside the reader registration gate.
+        prepared.validate_files()?;
+        let mut expected_ids = Vec::with_capacity(retiring.len());
+        for old in retiring {
+            if !recovery::same_file(Path::new(&old.path), &old.token)? {
+                return Err(Error::Conflict(format!(
+                    "retiring segment changed at {}",
+                    old.path
+                )));
+            }
+            expected_ids.push(old.id.clone());
+        }
         let waiting = Instant::now();
         let gate = self.0.gate.write();
         let acquired = Instant::now();
@@ -140,11 +154,20 @@ impl Generations {
                     "INSERT INTO retired_segments(file_id, path, kind, retired_at)
                     SELECT file_id, path, kind, {next} FROM segments WHERE file_id IN ({marks})"
                 ),
-                params_from_iter(expected_ids),
+                params_from_iter(&expected_ids),
             )
             .map_err(Error::backend)?;
+            // Pair every retirement with its original file identity. The
+            // orphan collector excludes these IDs even while a pin delays GC.
+            let mut journal = tx.appender("staged_segments").map_err(Error::backend)?;
+            for old in retiring {
+                journal
+                    .append_row(params![old.id, old.kind.as_str(), old.token])
+                    .map_err(Error::backend)?;
+            }
+            journal.flush().map_err(Error::backend)?;
         }
-        segments::install(&tx, expected_ids, prepared, next)?;
+        segments::install(&tx, &expected_ids, prepared, next)?;
         hooks.at("swap.index").map_err(Error::backend)?;
         apply(&tx)?;
         tx.execute("UPDATE upkeep_state SET generation=?", [next])
@@ -228,7 +251,8 @@ impl Generations {
         let candidates = {
             let mut statement = db
                 .prepare(
-                    "SELECT r.file_id, r.path, r.kind FROM retired_segments r
+                    "SELECT r.file_id, r.path, r.kind, t.identity FROM retired_segments r
+                 LEFT JOIN staged_segments t ON r.file_id=t.file_id AND r.kind=t.kind
                  WHERE r.retired_at > 0 AND r.retired_at <= ?
                    AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.file_id=r.file_id)
                    AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.path=r.path)
@@ -241,6 +265,7 @@ impl Generations {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(Error::backend)?
@@ -254,10 +279,14 @@ impl Generations {
         // Failed batches leave the complete queue intact. A retry accepts
         // missing leaves and repeats the directory barriers for them too.
         let mut parents = std::collections::BTreeSet::new();
-        for (id, path, kind) in &candidates {
+        for (id, path, kind, token) in &candidates {
             let kind = StreamKind::parse(kind)?;
+            let full = segments::segment_path(root, id, path, kind)?;
+            // Earlier layout 10 builds queued only filenames. Drain those
+            // rows without touching any bytes whose identity is unknown.
+            let Some(token) = token else { continue };
             hooks.at("gc.before_unlink").map_err(Error::backend)?;
-            segments::unlink_retired(root, id, path, kind)?;
+            recovery::unlink_owned(root, &full, token)?;
             hooks.at("gc.unlinked").map_err(Error::backend)?;
             parents.insert(segments::directory(kind));
         }
@@ -267,15 +296,21 @@ impl Generations {
                 .map_err(Error::backend)?;
         }
         let marks = vec!["?"; candidates.len()].join(",");
-        let removed = db
-            .execute(
-                &format!("DELETE FROM retired_segments WHERE file_id IN ({marks})"),
-                params_from_iter(candidates.iter().map(|(id, _, _)| id)),
-            )
-            .map_err(Error::backend)?;
-        if removed != candidates.len() {
-            return Err(Error::Conflict("retired segment set changed".into()));
+        // A leftover identity without its retirement barrier would look
+        // like an orphan on restart. Forget both rows in one transaction.
+        let tx = db.unchecked_transaction().map_err(Error::backend)?;
+        for table in ["staged_segments", "retired_segments"] {
+            let removed = tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE file_id IN ({marks})"),
+                    params_from_iter(candidates.iter().map(|(id, _, _, _)| id)),
+                )
+                .map_err(Error::backend)?;
+            if table == "retired_segments" && removed != candidates.len() {
+                return Err(Error::Conflict("retired segment set changed".into()));
+            }
         }
-        Ok(removed)
+        tx.commit().map_err(Error::backend)?;
+        Ok(candidates.len())
     }
 }

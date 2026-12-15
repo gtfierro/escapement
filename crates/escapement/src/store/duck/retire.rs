@@ -4,6 +4,7 @@
 //! queue and disappear only after their last physical reference is gone.
 
 use super::directory::Directory;
+use super::recovery::Retirement;
 use super::segments::{self, PreparedSet, SegmentSpec};
 use super::{Current, catalog};
 use crate::geometry::Interval;
@@ -79,14 +80,14 @@ impl Directory {
         )
         .map_err(Error::backend)?;
         if let Some(group) = affected(&tx)? {
-            let path = segments::checked_path(&self.root, &group.id, &group.path, group.spec.kind)?;
+            let old = Retirement::select(&self.root, group.id, &group.path, group.spec.kind)?;
             let prepared = if group.mixed {
                 tx.execute(
                     "CREATE TEMP TABLE survivors AS
                     SELECT p.stream,event_time,value,text,since
                     FROM read_parquet(?, hive_partitioning=false) p
                     ANTI JOIN expired e ON p.stream=e.id",
-                    [path],
+                    [&old.path],
                 )
                 .map_err(Error::backend)?;
                 segments::stage_sorted(
@@ -103,7 +104,7 @@ impl Directory {
             self.generations.swap(
                 &mut self.db,
                 version,
-                &[group.id],
+                &[old],
                 &prepared,
                 &self.hooks,
                 |_| Ok(()),
