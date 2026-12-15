@@ -450,6 +450,8 @@ impl Shared {
         }
         match store.append(&entries, &modules, &catalogs, self.settings.identities) {
             Ok(last) => {
+                #[cfg(feature = "replay-profile")]
+                let durable = crate::profile::now();
                 let first = last + 1 - entries.len() as u64;
                 answers.extend(by_append.into_iter().map(|(ticket, index)| {
                     let sequence = first + index as u64;
@@ -458,8 +460,17 @@ impl Shared {
                 let mut state = self.state();
                 state.status.accepted = state.status.accepted.max(last);
                 state.status.admissions += 1;
+                // Timestamp the frontier while still holding state. The driver
+                // can see this group as soon as we release the lock, even if
+                // it was already awake before the notification below.
+                #[cfg(feature = "replay-profile")]
+                let visible = crate::profile::now();
                 drop(state);
                 self.changed.notify_all();
+                #[cfg(feature = "replay-profile")]
+                if let Some(profile) = store.profile() {
+                    profile.record(("accepted", last, durable, visible));
+                }
             }
             Err(e) => {
                 // The book settled what was not appended: read it again.

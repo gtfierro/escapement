@@ -20,8 +20,9 @@ from native_scans import layouts, probe
 from profile_ingest import timings
 from profile_maintenance import reference
 from progress import report, trace
-from pruning import diagnose, reclaim_windows
+from pruning import diagnose, exposure, reclaim_windows
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
+from wal import HEADER, checkpoint_windows, notifications
 
 
 def digest(*batches):
@@ -53,6 +54,32 @@ class Profile(unittest.TestCase):
         self.assertEqual(result["stages_ms"]["commit"]["total"], 1)
         self.assertEqual(result["phases"]["mixed"]["commit_ms"], distribution([3, 5]))
         self.assertEqual(result["phases"]["mixed"]["observer_ms"], distribution([1, 2]))
+
+    def test_checkpoint_notifications(self):
+        """Ignore other files and flag partial and coalesced WAL intervals."""
+        def entry(mask, name=b"catalog.duckdb.wal"):
+            return HEADER.pack(1, mask, 0, len(name) + 1) + name + b"\0"
+
+        data = entry(8, b"other") + entry(8) + entry(128) + entry(8) + entry(512)
+        self.assertEqual(list(notifications(data)), ["close", "replace", "close", "delete"])
+        with self.assertRaises(ValueError):
+            list(notifications(entry(0x4000, b"")))
+        events = [dict(event="wal", action=action, observed_ns=t) for t, action in
+                  [(1, "delete"), (2, "close"), (3, "close"), (4, "replace"),
+                   (5, "close"), (5, "delete"), (6, "close")]]
+        self.assertEqual(checkpoint_windows(events), ([(3, 4), (5, 5)], 3))
+
+    def test_overlap_uses_half_open_intervals(self):
+        """One long request may touch both spans but counts only once."""
+        rows = [(a * 1_000_000, b * 1_000_000, {"latency": b - a}) for a, b in
+                [(0, 1), (1, 3), (3, 4), (0, 8), (5, 7)]]
+        spans = [(1_000_000, 3_000_000), (4_000_000, 4_000_000), (5_000_000, 6_000_000)]
+        self.assertEqual(exposure(rows, 2, spans), dict(inside=2, misses_inside=0, fixed=2,
+                         misses_fixed=0, overlapping=3, misses_overlapping=1))
+        # A quick write can finish before maintenance starts within its fixed window.
+        self.assertEqual(exposure(rows, 4, spans)["fixed"], 4)
+        with self.assertRaises(ValueError):
+            exposure(rows, 2, [(1, 3), (2, 4)])
 
     def test_pair_control_by_round(self):
         """Compare maintenance p99 to the corresponding idle median."""
@@ -88,6 +115,20 @@ class Profile(unittest.TestCase):
         self.assertEqual(result["phases"]["during"]["latency_ms"], distribution([5]))
         self.assertEqual(result["phases"]["during"]["budget_ms"], 6)
         self.assertEqual(result["phases"]["during"]["misses"], 0)
+        # A second receipt can become visible during the same driver
+        # wait. Charge each only for the part it actually experienced.
+        samples.remove(("pending", 9, 0, 100))
+        samples.extend([("pending", 9, 2_500_000, 2_600_000),
+                        ("driver_turn_wait", 9, 500_000, 2_000_000),
+                        ("accepted", 1, 100, 200_000), ("accepted", 2, 100, 1_500_000),
+                        ("settlement", 7, 100_000, 200_000)])
+        updated = diagnose(self.events)["phases"]
+        self.assertEqual(updated["prune-3"]["mean_ms"]["turn_after_visible"], 1.5)
+        self.assertEqual(updated["idle-3"]["mean_ms"]["turn_after_visible"], 0.5)
+        self.assertEqual(updated["idle-3"]["mean_ms"]["visible_to_pending"], 1.0)
+        self.assertEqual(updated["prune-3"]["exposure"]["settlement"]["overlapping"], 1)
+        self.assertEqual(
+            updated["prune-3"]["exposure"]["settlement_outside_calls"]["overlapping"], 0)
         # The longest synchronous wait can move to a later phase when
         # the background worker hands the maintenance turn back.
         self.events.insert(-1, dict(event="pruned", phase="prune-4", previous=7, actual=8,

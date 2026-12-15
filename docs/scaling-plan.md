@@ -572,17 +572,21 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
-- [Reclamation experiments](layout-10/reclamation-experiments-2026-12-15.md)
-  reduced stalls and backlog by yielding between cleanup steps. Rebuilding
-  dense native spans shortened cleanup but still missed the live latency
-  target. Keep both changes experimental. Isolate steady write delays
-  after catch-up and measure sparse retirements and workspace limits
-  before choosing when to rebuild.
+- [Dense retirement](layout-10/maintenance-turns-2026-12-15.md) still
+  misses the live commit target. Test checkpoint frequency and delete
+  batch size independently with WAL space and recovery measurements.
+  Repeat under bulk overlap. [Selective rebuilding](layout-10/selective-retirement-2026-12-15.md)
+  needs live validation and an enforceable workspace budget. Keep
+  bounded deletes as the default.
 - [Bulk source ingestion](layout-10/closeout-2026-12-14.md) now has separate admission, publication and observer timings. Compare four and sixteen outstanding requests on archived mixed traffic. Measure routine maintenance separately.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 
 ## Decided
 
+- [FIFO maintenance handoff](layout-10/maintenance-turns-2026-12-15.md)
+  lets queued callers proceed between committed background steps.
+  Preserve fixed flush and shutdown targets. All three steady rounds
+  passed after catch-up on Neutra. The initial retirement remains open.
 - [Derived stream locality and native settlement](layout-10/derived-growth-2026-12-14.md#full-replay-results) are the default. Keep existing IDs, allocate new outputs by owner and port, skip empty native deletes and filter sparse joins.
 - Keep the three ideas, the stamp on every version, derived values following their inputs, whole-graph passes, holds, builds that roll forward, a 30-day configurable retention window, `snapshot(after=receipt)` waiting for derived values by default, the windows before a failure publishing, and no migration in the engine. PostgreSQL behavior is deferred for layout 10.
 

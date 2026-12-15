@@ -6,7 +6,7 @@ IDs and timestamps, so a retry on a fresh copy measures actual writes.
 """
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import fcntl
 import json
 from pathlib import Path
@@ -18,6 +18,7 @@ from inputs import ARCHIVE_ROWS, require
 from profile_ingest import timings
 from progress import report, trace
 from replay import BLOCKED_CUT, flush, maintenance_trials, verify_sources
+from wal import watch_wal
 
 
 def reference(events, smoke, experiment=None):
@@ -90,7 +91,7 @@ def repeat(args):
         store = args.output / "store"
         out.log("environment", source=str(args.source.resolve()), original_sha=env["git_sha"],
                 original_trace=file_hash(original), settings=settings, seed=seed, count=count,
-                rounds=list(rounds), experiment=args.experiment,
+                rounds=list(rounds), experiment=args.experiment, watch_wal=args.watch_wal,
                 **provenance, **asset_inventory(args.output))
         try:
             copy_store(args.source / "store", store)
@@ -99,7 +100,8 @@ def repeat(args):
                 require(hasattr(engine._inner, "_drain_profile"), "build with replay-profile")
                 initial = engine.status()["accepted"]
                 flush(engine, out, "recovery-start")
-                with Requests(engine, out, 300) as requests:
+                monitor = watch_wal(store, out) if args.watch_wal else nullcontext()
+                with monitor, Requests(engine, out, 300) as requests:
                     if args.experiment == "rotate":
                         maintenance_trials(requests, seed, rounds[:1], count)
                         flush(engine, out, "after-retirement")
@@ -142,6 +144,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--watch-wal", action="store_true",
+                        help="observe DuckDB checkpoint WAL transitions on Linux")
     parser.add_argument("--experiment", choices=("initial", "rotate"),
                         help="one initial retirement trial or that trial followed by three rotated controls")
     args = parser.parse_args()

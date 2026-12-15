@@ -882,6 +882,14 @@ impl DuckStore {
             }
             self.profile
                 .record(("commit", epoch, committing, committed));
+        } else {
+            // The evaluator and driver take turns. A derived publication
+            // can delay the next source epoch even with no maintenance.
+            let end = crate::profile::now();
+            self.profile
+                .record(("derived_publish", epoch, started, end));
+            self.profile
+                .record(("derived_commit", epoch, committing, end));
         }
         // A crash here must recover the new epoch even before the caches
         // see it. A returned hook error cannot turn a commit into a retry.

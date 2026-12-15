@@ -1,5 +1,9 @@
 # Scheduling and native reclamation experiments on Neutra
 
+Follow-up work tested [FIFO maintenance handoff](maintenance-turns-2026-12-15.md)
+and [selective retirement](selective-retirement-2026-12-15.md).
+The comparisons below refer to the original scheduler at `84c3edb`.
+
 The [pruning study](pruning-2026-12-15.md) identified two problems.
 Manual pruning waited for a background cycle to finish. Live writes
 slowed down during native deletion. These experiments test the two

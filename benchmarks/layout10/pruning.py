@@ -8,6 +8,7 @@ retention point. Explicit calls may overlap independent background work.
 """
 
 import argparse
+from bisect import bisect_right
 from collections import defaultdict
 import json
 from pathlib import Path
@@ -17,6 +18,39 @@ from evidence import distribution
 from inputs import require
 from profile_ingest import timings
 from progress import trace
+from wal import checkpoint_windows
+
+
+def exposure(rows, budget, spans):
+    """Report deadlines inside a span separately from any temporal overlap.
+
+    Each set must be internally disjoint. Longer writes have more opportunity
+    to touch a span. Also test a fixed interval of one paired idle median
+    after each deadline, regardless of the actual commit time. Ignore
+    coalesced notifications that cannot resolve a positive duration.
+    """
+    spans = sorted((a, b) for a, b in spans if b > a)
+    ends = [b for _, b in spans]
+    require(all(end <= following[0] for end, following in zip(ends, spans[1:])),
+            "overlapping intervals within one maintenance stage")
+    median_ns = round(budget / 2 * 1_000_000)
+    inside = missed = touched = late = fixed = fixed_late = 0
+    for due, commit, row in rows:
+        idx = bisect_right(ends, due)
+        if idx == len(spans):
+            continue
+        over = row["latency"] > budget
+        if spans[idx][0] < due + median_ns:
+            fixed += 1
+            fixed_late += over
+        if spans[idx][0] < commit:
+            touched += 1
+            late += over
+        if spans[idx][0] <= due:
+            inside += 1
+            missed += over
+    return dict(inside=inside, misses_inside=missed, fixed=fixed, misses_fixed=fixed_late,
+                overlapping=touched, misses_overlapping=late)
 
 
 def summarize_rows(rows, budget):
@@ -68,14 +102,15 @@ def diagnose(events, counts=None):
     samples = defaultdict(list)
     due, sequence, epoch = {}, {}, {}
     stages = defaultdict(dict)
-    by_sequence = ("append", "log_commit")
+    by_sequence = ("append", "log_commit", "accepted")
     by_epoch = ("commit", "pending", "apply", "publish_setup", "check",
                 "driver_turn_wait", "publish_owner_wait")
     for event in events:
         kind = event["event"]
         if kind == "profile":
             for stage, key, first, last in event["samples"]:
-                if stage.startswith("prune_") or stage == "reclaim":
+                if stage.startswith("prune_") or stage in ("reclaim", "settlement",
+                                                          "derived_publish", "derived_commit"):
                     samples[stage].append((first + offset, last + offset))
                 if stage in by_sequence + by_epoch:
                     require(key not in stages[stage], f"duplicated {stage} timing")
@@ -99,12 +134,24 @@ def diagnose(events, counts=None):
         phase = key[0]
         row = {}
         for stage in by_sequence + by_epoch:
-            if stage in ("driver_turn_wait", "publish_owner_wait") and stage not in stages:
+            if stage in ("driver_turn_wait", "publish_owner_wait", "accepted") and stage not in stages:
                 continue  # Trace predates the optional lock timers.
             index = sequence[key] if stage in by_sequence else epoch[key]
             require(index in stages[stage], f"missing {stage} for {key}")
             first, last = stages[stage][index]
             row[stage] = (last - first) / 1e6
+        # One receipt may join a driver turn already under way. Limit
+        # this charge to the wait actually between its visibility and
+        # pending read. Keep signed gaps for shared publication epochs.
+        logged = stages["log_commit"][sequence[key]][1]
+        pending = stages["pending"][epoch[key]][0]
+        row["log_to_pending"] = (pending - logged) / 1e6
+        if "accepted" in stages:
+            require(epoch[key] in stages["driver_turn_wait"], "missing driver turn for admission")
+            visible = stages["accepted"][sequence[key]][1]
+            row["visible_to_pending"] = (pending - visible) / 1e6
+            first, last = stages["driver_turn_wait"][epoch[key]]
+            row["turn_after_visible"] = max(0, min(pending, last) - max(visible, first)) / 1e6
         committed = stages["commit"][epoch[key]][1]
         row["latency"] = (committed - deadline) / 1e6
         groups[phase].append((deadline, committed, row))
@@ -115,6 +162,19 @@ def diagnose(events, counts=None):
                 require(window_phases.setdefault(label, phase) == phase,
                         "reclamation group crosses trial conditions")
                 groups[label].append(groups[phase][-1])
+    checkpoints, unmatched = checkpoint_windows(events)
+    exposures = {name: samples[name] for name in ("settlement", "derived_publish", "derived_commit")
+                 if name in samples}
+    if "settlement" in samples:
+        # A background step can run while a caller waits in the queue.
+        # Only label those known to be outside *every* manual interval.
+        calls = [(e["start_ns"], e["end_ns"]) for e in events
+                 if e["event"] in ("pruned", "flush", "flush_partial")]
+        exposures["settlement_outside_calls"] = [
+            (a, b) for a, b in samples["settlement"]
+            if not any(x < b and a < y for x, y in calls)]
+    if checkpoints:
+        exposures["wal"] = checkpoints
     phases = {}
     for name, rows in groups.items():
         phase = longest["phase"] if name in ("during", "outside") else window_phases.get(name, name)
@@ -122,6 +182,9 @@ def diagnose(events, counts=None):
         require(idle in summary["phases"], "missing paired control")
         budget = 2 * summary["phases"][idle]["commit_ms"]["p50"]
         phases[name] = summarize_rows([row for _, _, row in rows], budget)
+        if exposures:
+            phases[name]["exposure"] = {label: exposure(rows, budget, spans)
+                                        for label, spans in exposures.items()}
         if phase.startswith("prune-"):
             # An intersection rules out neither common causes nor deferred costs.
             # Include no-op calls since they can also take locks.
@@ -139,6 +202,8 @@ def diagnose(events, counts=None):
         overlap = [(min(b, end) - max(a, start)) / 1e6 for a, b in spans if a < end and b > start]
         window[stage] = {"count": len(overlap), "overlap_ms": sum(overlap)}
     return {"longest_call": window, "phases": phases, "reclaim_windows": windows,
+            "wal": {"pairs": len(checkpoints), "unmatched": unmatched,
+                    "coalesced": sum(a == b for a, b in checkpoints)},
             "maintenance_ms": {name: summary["stages_ms"][name] for name in samples}}
 
 

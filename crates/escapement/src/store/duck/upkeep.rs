@@ -13,8 +13,15 @@ use std::time::Instant;
 impl DuckStore {
     /// Change the advisory row count only after a successful swap.
     pub(super) fn settle_counted(&self, directory: &mut Directory, through: Epoch) -> Result<u64> {
+        #[cfg(feature = "replay-profile")]
+        let start = crate::profile::now();
         let (generation, removed) = directory.settle(through)?;
         self.log_rows.fetch_sub(removed, Ordering::AcqRel);
+        // Include automatic settlement, which has no explicit flush or
+        // prune event in the replay. The directory lock is already held.
+        #[cfg(feature = "replay-profile")]
+        self.profile
+            .record(("settlement", through, start, crate::profile::now()));
         Ok(generation)
     }
 }

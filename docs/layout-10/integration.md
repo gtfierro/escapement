@@ -2,9 +2,12 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
-The [December 15 reclamation experiments](reclamation-experiments-2026-12-15.md)
-compare maintenance scheduling, native retirement and steady write
-latency. Both experimental policies remain disabled in normal builds.
+The [December 15 maintenance replay](maintenance-turns-2026-12-15.md)
+tests the FIFO scheduler now in normal builds. The earlier
+[reclamation experiments](reclamation-experiments-2026-12-15.md) cover
+the fixed pause and rebuild prototypes. The [selective retirement
+study](selective-retirement-2026-12-15.md) measures how payload and
+obsolete fraction change the result. Bounded deletion remains the default.
 
 The [December 14 integration report](closeout-2026-12-14.md) covers
 the combined durability checks, Acquirium, cross-version migration and

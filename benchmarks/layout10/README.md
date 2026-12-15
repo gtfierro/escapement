@@ -253,6 +253,30 @@ covers the final protected update. Directory, owner and gate waits and
 that made progress and can overlap the wait. `publish_owner_wait` is
 part of `publish_setup`. Older captures omit the additional timers.
 
+On Linux add `--watch-wal` to `profile_maintenance.py` to record when
+the main DuckDB WAL closes and is then removed or replaced. These
+notifications bracket part of checkpoint work in the bundled engine.
+They can arrive late or together. Inspect the unmatched and coalesced
+counts in `pruning.py` before interpreting the intervals. Monitoring
+ends before the final flush and close. An empty trace cannot exclude
+other checkpoint activity.
+
+The latest profiling wheel records settlement transactions including
+background work, derived publication and its nested commit, and the
+admission bookkeeping between a durable append and the visibility of
+the accepted frontier. In the analysis, `log_to_pending` covers the
+period from durable admission through the start of the driver's pending
+read. `visible_to_pending` starts at the frontier update. Its nested
+`turn_after_visible` counts only time spent waiting to publish after that
+update. Concurrent requests may join a publication already in progress.
+The `exposure` counts distinguish requests due inside a measured interval
+from requests that overlap it at any time through commit. A longer write
+has a greater chance to overlap independent work. The `fixed` counts use
+one idle median from each deadline regardless of the actual latency.
+`settlement_outside_calls` includes only settlement transactions entirely
+outside recorded prune and flush calls. It undercounts automatic work
+when a manual caller waits behind a background transaction.
+
 For a single fixed retirement wave, supply `--turns SEALED NATIVE NAMES`
 only after independently counting the work in the closed input catalog.
 Use the number of affected sealed files, the sum of per-table counts of
@@ -264,13 +288,14 @@ this breakdown. See the [pruning study](../../docs/layout-10/pruning-2026-12-15.
 ### Compare retirement policies
 
 Build the two experimental release wheels separately using the profiling
-instructions above. Both include the native timers. Ordinary builds keep
-the existing scheduler and bounded deletes.
+instructions above. Both include the native timers. Ordinary builds use
+FIFO handoff and bounded deletes. The original whole-cycle control is
+available at `84c3edb`.
 
 | Cargo feature | Change under test | Expected native steps for this archive |
 |---|---|---:|
-| `replay-profile` | Current scheduler and 100,000-row deletes | 1,211 |
-| `replay-yield` | Release the background maintenance turn between committed cleanup steps | 1,211 |
+| `replay-profile` | Hand off between committed steps when another caller is queued, with 100,000-row deletes | 1,211 |
+| `replay-yield` | Pause 1 ms between committed cleanup steps even without waiters | 1,211 |
 | `replay-rebuild` | Same scheduling plus one transaction per affected native table to retain its survivors | 2 |
 
 For example, use `-C 'build-args=--features=replay-rebuild'` with
@@ -291,6 +316,10 @@ Event times increase throughout. Compare each round to its own idle
 median. Keep the initial retirement separate from the steady results.
 With the archived fixture, pass `--turns 178 2 8` to `pruning.py` for
 the rebuild trial and `--turns 178 1211 8` for the bounded deletes.
+
+For the isolated SQL comparison, see the [selective retirement
+report](../../docs/layout-10/selective-retirement-2026-12-15.md#reproduce).
+It varies span size, expired fraction and payload with a pinned reader.
 
 ## Investigating a settlement backlog
 
