@@ -33,6 +33,10 @@ libc = "0.2"
 default = []
 # Record bounded per-store timing samples for the layout 10 replay.
 replay-profile = []
+# Opt-in scheduling trial for the populated-store maintenance replay.
+replay-yield = ["replay-profile"]
+# Compare a transaction per native span with bounded row deletes on the same scheduler.
+replay-rebuild = ["replay-yield"]
 # A PostgreSQL store, opened with a postgres:// URL.
 postgres = ["dep:postgres"]
 # Enables the in-process Rust reference executor used by `escapement-repair-bench`

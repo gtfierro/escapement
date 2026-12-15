@@ -21,7 +21,7 @@ from profile_ingest import timings
 from profile_maintenance import reference
 from progress import report, trace
 from pruning import diagnose, reclaim_windows
-from replay import build_history, compare_derived, flush, ingest, maintenance, options
+from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
 
 
 def digest(*batches):
@@ -88,6 +88,14 @@ class Profile(unittest.TestCase):
         self.assertEqual(result["phases"]["during"]["latency_ms"], distribution([5]))
         self.assertEqual(result["phases"]["during"]["budget_ms"], 6)
         self.assertEqual(result["phases"]["during"]["misses"], 0)
+        # The longest synchronous wait can move to a later phase when
+        # the background worker hands the maintenance turn back.
+        self.events.insert(-1, dict(event="pruned", phase="prune-4", previous=7, actual=8,
+                                    start_ns=10_000_000, end_ns=14_000_000))
+        result = diagnose(self.events, (0, 1, 0))
+        self.assertEqual(result["longest_call"]["phase"], "prune-4")
+        self.assertEqual(result["phases"]["native"]["latency_ms"], distribution([3]))
+        self.events.pop(-2)
         # Moving the deadline before the call changes the arrival group.
         # The publication still spans the call and now misses its budget.
         for event in self.events:
@@ -157,9 +165,24 @@ class Profile(unittest.TestCase):
                   dict(event="expected", kind="source", low=0, high=1, streams={"x": [1]}),
                   dict(event="reopened")]
         self.assertEqual(list(reference(events, True)[2]), [3])
+        self.assertEqual(list(reference(events, True, "rotate")[2]), [3, 4, 5, 6])
+        with self.assertRaisesRegex(ValueError, "keys already used"):
+            reference(events[:-1] + [dict(event="offered", phase="prune-6"), events[-1]],
+                      True, "rotate")
         events.insert(-1, dict(event="offered", phase="idle-3"))
         with self.assertRaisesRegex(ValueError, "keys already used"):
             reference(events, True)
+
+    def test_rotation_keeps_arrivals_forward(self):
+        """Every condition takes each position once with the identical time grid."""
+        with patch("replay.maintenance"), patch("replay.scheduled") as offer:
+            maintenance_trials(Mock(), 1213, range(4, 7), 1000, rotate=True)
+        self.assertEqual([call.args[1] for call in offer.call_args_list], [
+            "idle-4", "settle-4", "prune-4", "settle-5", "prune-5", "idle-5",
+            "prune-6", "idle-6", "settle-6"])
+        self.assertEqual([call.args[3] for call in offer.call_args_list],
+                         [base + shift for base in (500000, 600000, 700000)
+                          for shift in (0, 2000, 4000)])
 
     def test_full_maintenance_preconditions(self):
         """Only the known partial flush diagnostic permits an interrupted reference."""

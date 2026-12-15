@@ -91,6 +91,9 @@ def diagnose(events, counts=None):
                 epoch[key] = event["epoch"]
     require(due.keys() == sequence.keys() == epoch.keys(), "incomplete receipt mapping")
     windows = reclaim_windows(samples.get("reclaim", []), counts) if counts else {}
+    # Once the worker yields, a later short prune can be the longest
+    # synchronous call. Attribute each step by its own native timestamps.
+    window_phases = {}
     groups = defaultdict(list)
     for key, deadline in due.items():
         phase = key[0]
@@ -107,12 +110,14 @@ def diagnose(events, counts=None):
         groups[phase].append((deadline, committed, row))
         if phase == longest["phase"]:
             groups["during" if start <= deadline < end else "outside"].append(groups[phase][-1])
-            for label, window in windows.items():
-                if window["start_ns"] <= deadline < window["end_ns"]:
-                    groups[label].append(groups[phase][-1])
+        for label, window in windows.items():
+            if window["start_ns"] <= deadline < window["end_ns"]:
+                require(window_phases.setdefault(label, phase) == phase,
+                        "reclamation group crosses trial conditions")
+                groups[label].append(groups[phase][-1])
     phases = {}
     for name, rows in groups.items():
-        phase = longest["phase"] if name in ("during", "outside") or name in windows else name
+        phase = longest["phase"] if name in ("during", "outside") else window_phases.get(name, name)
         idle = "idle-" + phase.split("-")[-1]
         require(idle in summary["phases"], "missing paired control")
         budget = 2 * summary["phases"][idle]["commit_ms"]["p50"]
@@ -141,6 +146,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("events", type=Path)
     parser.add_argument("--turns", type=int, nargs=3, metavar=("SEALED", "NATIVE", "NAMES"),
-                        help="independent inventory for one retirement wave in the longest prune phase")
+                        help="independent inventory for one retirement wave")
     args = parser.parse_args()
     print(json.dumps(diagnose(trace(args.events), args.turns), indent=2))

@@ -182,11 +182,18 @@ fn floor_releases_native_and_mixed_groups_without_reusing_the_highest_id() {
         }
 
         let mut retry = options.clone();
-        if sealed {
-            // Only the mixed-file rewrite stages data on this open.
+        let inject = sealed || cfg!(feature = "replay-rebuild");
+        if inject {
+            // Fail the mixed-file stage or the native replacement before
+            // commit. Retrying must find the original routing and survivors.
+            let event = if sealed {
+                "stage.written"
+            } else {
+                "retire.rebuilt"
+            };
             retry.hooks = Hooks::new(
                 Arc::new(|| i64::MAX),
-                fail_once("stage.written", std::io::ErrorKind::StorageFull),
+                fail_once(event, std::io::ErrorKind::StorageFull),
             );
         }
         let (store, engine) = open(path, &retry);
@@ -200,7 +207,7 @@ fn floor_releases_native_and_mixed_groups_without_reusing_the_highest_id() {
         assert!(store.streams().unwrap().name(retired).is_some());
         drop(pin);
         assert_eq!(engine.prune(target).unwrap(), target);
-        if sealed {
+        if inject {
             assert!(engine.flush().is_err());
             assert!(store.streams().unwrap().name(retired).is_some());
             assert_eq!(numbers_of(&engine.snapshot(), "out"), [(0, 20.)]);

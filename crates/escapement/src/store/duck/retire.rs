@@ -50,8 +50,48 @@ fn affected(db: &Connection) -> Result<Option<Group>> {
     rows.next().transpose().map_err(Error::backend)
 }
 
+/// Experimental dense retirement. The caller holds the directory writer
+/// and a DuckDB transaction. Only an affected table pays for the copy.
+/// Reuse the original constraints and stamps. A snapshot opened before
+/// commit must still resolve its old table through DuckDB's catalog.
+#[cfg(feature = "replay-rebuild")]
+fn rebuild_native(db: &Connection, table: &str) -> Result<bool> {
+    let affected: bool = db
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} t SEMI JOIN expired e ON t.stream=e.id)"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(Error::backend)?;
+    if !affected {
+        return Ok(false);
+    }
+    let replacement = catalog::create_native_table(db)?;
+    db.execute_batch(&format!(
+        "INSERT INTO {replacement} SELECT t.stream,t.event_time,t.value,t.text,t.since
+         FROM {table} t ANTI JOIN expired e ON t.stream=e.id"
+    ))
+    .map_err(Error::backend)?;
+    let moved = db
+        .execute(
+            "UPDATE spans SET native_table=? WHERE kind='derived' AND native_table=?",
+            duckdb::params![replacement, table],
+        )
+        .map_err(Error::backend)?;
+    if moved != 1 {
+        return Err(Error::Conflict(
+            "native span changed during retirement".into(),
+        ));
+    }
+    db.execute_batch(&format!("DROP TABLE {table}"))
+        .map_err(Error::backend)?;
+    Ok(true)
+}
+
 impl Directory {
-    /// Do at most one sealed swap or one batch of native deletes. S must
+    /// Do at most one sealed swap or one native cleanup step. S must
     /// cover every retirement we select, even for a direct Store caller
     /// that moved R ahead of settlement. No later log entry can use its ID.
     pub(super) fn reclaim(&mut self, floor: Epoch, current: &Current) -> Result<bool> {
@@ -113,7 +153,8 @@ impl Directory {
         }
 
         // Native spans have no per-stream manifest. Visit derived tables
-        // only. Bound the number of row versions deleted per transaction.
+        // only. The replay experiment copies the survivors of a whole
+        // affected span. Ordinary builds bound the number of deletions.
         let tables = tx
             .prepare(
                 "SELECT native_table FROM spans WHERE kind='derived' AND native_table IS NOT NULL",
@@ -127,7 +168,10 @@ impl Directory {
             if !catalog::valid_native(&table) {
                 return Err(Error::Invalid(format!("invalid native table {table}")));
             }
-            let removed = tx
+            #[cfg(feature = "replay-rebuild")]
+            let changed = rebuild_native(&tx, &table)?;
+            #[cfg(not(feature = "replay-rebuild"))]
+            let changed = tx
                 .execute(
                     &format!(
                         "DELETE FROM {table} WHERE rowid IN (
@@ -136,8 +180,11 @@ impl Directory {
                     ),
                     [],
                 )
-                .map_err(Error::backend)?;
-            if removed != 0 {
+                .map_err(Error::backend)?
+                != 0;
+            if changed {
+                #[cfg(feature = "replay-rebuild")]
+                self.hooks.at("retire.rebuilt").map_err(Error::backend)?;
                 tx.finish()?;
                 return Ok(true);
             }
@@ -162,4 +209,54 @@ impl Directory {
         current.forget(&ids);
         Ok(true)
     }
+}
+
+/// A reader can select a table name, pause through its replacement and
+/// only then bind its scan. It must see the original table on its snapshot.
+#[cfg(all(test, feature = "replay-rebuild"))]
+#[test]
+fn held_reader_can_bind_a_replaced_native_table() {
+    let mut writer = Connection::open_in_memory().unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE spans(kind VARCHAR,lo BIGINT,hi BIGINT,native_table VARCHAR UNIQUE,
+                            PRIMARY KEY(kind,lo));
+         CREATE TEMP TABLE expired AS SELECT 1 AS id;",
+        )
+        .unwrap();
+    let table = catalog::create_native(&writer, StreamKind::Derived, Interval::new(0, 10)).unwrap();
+    writer
+        .execute_batch(&format!(
+            "INSERT INTO {table} VALUES (1,1,2,NULL,2),(2,2,NULL,'kept',3);"
+        ))
+        .unwrap();
+    let mut reader = writer.try_clone().unwrap();
+    let held = reader.transaction().unwrap();
+    let route = |db: &Connection| -> String {
+        db.query_row("SELECT native_table FROM spans", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(route(&held), table);
+    let tx = writer.transaction().unwrap();
+    assert!(rebuild_native(&tx, &table).unwrap());
+    tx.commit().unwrap();
+    let next = route(&writer);
+    assert_ne!(table, next);
+    assert_eq!(route(&held), table);
+    assert_eq!(
+        super::count(&held, &format!("SELECT count(*) FROM {table}")).unwrap(),
+        2
+    );
+    assert_eq!(
+        super::count(
+            &writer,
+            &format!(
+                "SELECT count(*) FROM {next} WHERE
+        stream=2 AND event_time=2 AND text='kept' AND since=3"
+            )
+        )
+        .unwrap(),
+        1
+    );
+    assert!(!rebuild_native(&writer, &next).unwrap());
 }

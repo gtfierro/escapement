@@ -156,12 +156,33 @@ fn cycle(shared: &Shared, flush: bool) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         let mut checked_age = false;
+        #[cfg(feature = "replay-yield")]
+        let (mut turn, mut target, mut refresh) = (_single, target, Instant::now());
         loop {
             if shared.state().closing == Some(false) {
                 return if flush { Err(Error::Closed) } else { Ok(()) };
             }
+            #[cfg(feature = "replay-yield")]
+            let cleaning = !flush && shared.state().status.settled >= target;
             let progress = advance(shared, writer, target, flush)?;
             if progress {
+                // A background cleanup can take thousands of steps. Give a
+                // waiting manual caller a chance to acquire the turn after a
+                // committed step, never while a generation is being installed.
+                // Do not change explicit flush targets or delay shutdown.
+                #[cfg(feature = "replay-yield")]
+                if cleaning && shared.state().closing.is_none() {
+                    drop(turn);
+                    std::thread::sleep(Duration::from_millis(1));
+                    turn = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+                    // Check for new work at the same cadence as the small
+                    // write timer. Finish the old target and allow one
+                    // cleanup step before resampling to avoid starvation.
+                    if refresh.elapsed() >= Duration::from_secs(1) {
+                        target = cut(&shared.state());
+                        refresh = Instant::now();
+                    }
+                }
                 continue;
             }
             // Check age once per cycle. When R moves, drain the newly

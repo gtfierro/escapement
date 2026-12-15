@@ -404,20 +404,26 @@ def maintenance(engine, out, phase, prune, stop):
         stop.wait(1)
 
 
-def maintenance_trials(requests, seed, rounds, count):
+def maintenance_trials(requests, seed, rounds, count, *, rotate=False):
     """Pair each idle control with live settlement and pruning at 10 Hz.
 
     A fresh range of round numbers lets a repeat on a closed store copy
     use distinct receipt keys and event times. Reusing an earlier round
-    could measure deduplication instead of new writes.
+    could measure deduplication instead of new writes. Rotate conditions
+    by position for steady trials while keeping input time increasing.
     """
     engine, out = requests.engine, requests.evidence
-    for i in rounds:
+    labels = ("idle", "settle", "prune")
+    for index, i in enumerate(rounds):
         offset = 100_000 * (i + 1)
-        scheduled(requests, f"idle-{i}", seed, offset, count, 10)
-        for label, shift in (("settle", 2000), ("prune", 4000)):
-            stop = Event()
+        start = index % len(labels) if rotate else 0
+        for position, label in enumerate(labels[start:] + labels[:start]):
+            shift = position * 2000
             phase = f"{label}-{i}"
+            if label == "idle":
+                scheduled(requests, phase, seed, offset + shift, count, 10)
+                continue
+            stop = Event()
             with ThreadPoolExecutor(1) as pool:
                 work = pool.submit(maintenance, engine, out, phase, label == "prune", stop)
                 work.add_done_callback(out.worker_done)

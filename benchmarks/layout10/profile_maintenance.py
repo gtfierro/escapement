@@ -20,7 +20,7 @@ from progress import report, trace
 from replay import BLOCKED_CUT, flush, maintenance_trials, verify_sources
 
 
-def reference(events, smoke):
+def reference(events, smoke, experiment=None):
     """Allow the known live partial-flush stop only after both full builds."""
     events = iter(events)
     env = next(events)
@@ -51,7 +51,10 @@ def reference(events, smoke):
         stopped = (last["event"] == "aborted" and error.startswith("Refused('")
                    and error.endswith("')") and BLOCKED_CUT.fullmatch(error[9:-2]))
         require(last["event"] == "reopened" or stopped, "unrelated replay failure")
-    rounds = range(3, 4 if smoke else 6)
+    # The initial experiment measures only the first large retirement.
+    # The rotated experiment adds three paired rounds after a strict drain.
+    length = {"initial": 1, "rotate": 4, None: 1 if smoke else 3}[experiment]
+    rounds = range(3, 3 + length)
     require(all(f"{label}-{i}" not in phases for i in rounds
                 for label in ("idle", "settle", "prune")), "maintenance keys already used")
     return env, expected, rounds
@@ -77,7 +80,7 @@ def repeat(args):
     from escapement import Engine
 
     original = args.source / "events.jsonl"
-    env, expected, rounds = reference(trace(original), args.smoke)
+    env, expected, rounds = reference(trace(original), args.smoke, args.experiment)
     settings = env["settings"]
     provenance = check_wheel(Engine, args.wheel, settings)
     count = 5 if args.smoke else 1000
@@ -87,7 +90,8 @@ def repeat(args):
         store = args.output / "store"
         out.log("environment", source=str(args.source.resolve()), original_sha=env["git_sha"],
                 original_trace=file_hash(original), settings=settings, seed=seed, count=count,
-                rounds=list(rounds), **provenance, **asset_inventory(args.output))
+                rounds=list(rounds), experiment=args.experiment,
+                **provenance, **asset_inventory(args.output))
         try:
             copy_store(args.source / "store", store)
             out.log("copied")
@@ -96,7 +100,13 @@ def repeat(args):
                 initial = engine.status()["accepted"]
                 flush(engine, out, "recovery-start")
                 with Requests(engine, out, 300) as requests:
-                    maintenance_trials(requests, seed, rounds, count)
+                    if args.experiment == "rotate":
+                        maintenance_trials(requests, seed, rounds[:1], count)
+                        flush(engine, out, "after-retirement")
+                        require(engine.status()["retired_files"] == 0, "retired files still pinned")
+                        maintenance_trials(requests, seed, rounds[1:], count, rotate=True)
+                    else:
+                        maintenance_trials(requests, seed, rounds, count)
                 flush(engine, out, "reclaim")
                 final = engine.status()
                 total = count * 3 * len(rounds)
@@ -132,6 +142,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--experiment", choices=("initial", "rotate"),
+                        help="one initial retirement trial or that trial followed by three rotated controls")
     args = parser.parse_args()
     with benchmark_lock():
         print(json.dumps(repeat(args), indent=2))

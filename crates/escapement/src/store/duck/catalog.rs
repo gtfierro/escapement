@@ -284,6 +284,18 @@ pub(super) fn create_native(
             "overlapping {kind:?} span {interval:?}"
         )));
     }
+    let name = create_native_table(db)?;
+    db.execute(
+        "INSERT INTO spans VALUES (?, ?, ?, ?)",
+        params![kind.as_str(), interval.start, interval.end, name],
+    )
+    .map_err(Error::backend)?;
+    Ok(name)
+}
+
+/// Create an empty owner with the native constraints. The caller installs
+/// the routing row in the same transaction so no orphan table is visible.
+pub(super) fn create_native_table(db: &Connection) -> Result<String> {
     let name: String = db
         .query_row(
             "SELECT 'native_' || replace(uuid()::VARCHAR, '-', '')",
@@ -304,11 +316,6 @@ pub(super) fn create_native(
             CHECK (value IS NULL OR isfinite(value))
         )"
     ))
-    .map_err(Error::backend)?;
-    db.execute(
-        "INSERT INTO spans VALUES (?, ?, ?, ?)",
-        params![kind.as_str(), interval.start, interval.end, name],
-    )
     .map_err(Error::backend)?;
     Ok(name)
 }

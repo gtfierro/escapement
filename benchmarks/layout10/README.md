@@ -261,6 +261,37 @@ batches rounded up. The analyzer rejects a mismatch in the total.
 Additional retirements, retries, or changing the batch sizes invalidate
 this breakdown. See the [pruning study](../../docs/layout-10/pruning-2026-12-15.md).
 
+### Compare retirement policies
+
+Build the two experimental release wheels separately using the profiling
+instructions above. Both include the native timers. Ordinary builds keep
+the existing scheduler and bounded deletes.
+
+| Cargo feature | Change under test | Expected native steps for this archive |
+|---|---|---:|
+| `replay-profile` | Current scheduler and 100,000-row deletes | 1,211 |
+| `replay-yield` | Release the background maintenance turn between committed cleanup steps | 1,211 |
+| `replay-rebuild` | Same scheduling plus one transaction per affected native table to retain its survivors | 2 |
+
+For example, use `-C 'build-args=--features=replay-rebuild'` with
+`uv build`. Select the matching interpreter and wheel for each trial.
+Each run requires a fresh copy and enough free space for the copy plus
+65 GB. Run the trials serially. Rebuild can copy an entire table even
+when only one row expired. Restrict it to disposable benchmark stores.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_maintenance.py --experiment initial --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/initial"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_maintenance.py --experiment rotate --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/rotated"
+```
+
+`initial` stops after round 3 and verifies the reopened store.
+`rotate` drains retirement after round 3, then runs rounds 4–6 in
+cyclic order so each condition occurs first, second and last once.
+Event times increase throughout. Compare each round to its own idle
+median. Keep the initial retirement separate from the steady results.
+With the archived fixture, pass `--turns 178 2 8` to `pruning.py` for
+the rebuild trial and `--turns 178 1211 8` for the bounded deletes.
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable
