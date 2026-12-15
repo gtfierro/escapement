@@ -236,6 +236,31 @@ a flush or prune call where the corresponding cursor advanced. Inspect
 that count alongside each ratio. An absent count provides no evidence of
 overlap. Automatic upkeep can also advance a cursor during a call.
 
+For a completed maintenance trial, inspect the longest explicit prune
+and requests that exceeded twice their paired idle median.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/pruning.py "$SCRATCH/paired/events.jsonl"
+```
+
+This analysis requires one live producer with serial admission. It groups
+arrivals by scheduled deadline. A request scheduled before a prune can
+still overlap it. All explicit calls count here, even when a lease kept
+the retention point fixed. `prune_wait` is the wait for the maintenance
+worker, `prune_settle` is the synchronous catch-up and `prune_state`
+covers the final protected update. Directory, owner and gate waits and
+`prune_tx` are nested inside that update. `reclaim` records physical steps
+that made progress and can overlap the wait. `publish_owner_wait` is
+part of `publish_setup`. Older captures omit the additional timers.
+
+For a single fixed retirement wave, supply `--turns SEALED NATIVE NAMES`
+only after independently counting the work in the closed input catalog.
+Use the number of affected sealed files, the sum of per-table counts of
+100,000-row batches (round each table up), then the count of 4,096-ID
+batches rounded up. The analyzer rejects a mismatch in the total.
+Additional retirements, retries, or changing the batch sizes invalidate
+this breakdown. See the [pruning study](../../docs/layout-10/pruning-2026-12-15.md).
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable

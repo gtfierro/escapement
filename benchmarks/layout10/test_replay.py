@@ -20,6 +20,7 @@ from native_scans import layouts, probe
 from profile_ingest import timings
 from profile_maintenance import reference
 from progress import report, trace
+from pruning import diagnose, reclaim_windows
 from replay import build_history, compare_derived, flush, ingest, maintenance, options
 
 
@@ -66,6 +67,41 @@ class Profile(unittest.TestCase):
         self.events[-2]["previous"] = 2
         self.assertNotIn("overlapping_requests", timings(self.events))
 
+    def test_prune_diagnostic_uses_due_time_and_native_clock(self):
+        """The idle request shares a commit but must not enter the prune group."""
+        phases = {"a": "prune-3", "b": "idle-3"}
+        for event in self.events:
+            if "request" in event:
+                event["phase"] = phases[event["request"]]
+        for sequence, (request, phase) in enumerate(phases.items(), 1):
+            self.events.insert(3, dict(event="admitted", phase=phase, request=request,
+                                       sequence=sequence))
+        samples = self.events[-2]["samples"]
+        samples.extend((stage, key, 0, 100) for key in (1, 2) for stage in ("append", "log_commit"))
+        samples.extend((stage, 9, 0, 100) for stage in ("pending", "apply", "publish_setup", "check"))
+        # After clock alignment, 1 ms of the 2 ms reclaim step precedes the end.
+        samples.extend([("prune_wait", 7, 0, 1_000_000), ("reclaim", 5, 0, 2_000_000)])
+        self.events.insert(-1, dict(event="pruned", phase="prune-3", previous=5, actual=7,
+                                    start_ns=0, end_ns=2_000_000))
+        result = diagnose(self.events)
+        self.assertEqual(result["longest_call"]["reclaim"], {"count": 1, "overlap_ms": 1})
+        self.assertEqual(result["phases"]["during"]["latency_ms"], distribution([5]))
+        self.assertEqual(result["phases"]["during"]["budget_ms"], 6)
+        self.assertEqual(result["phases"]["during"]["misses"], 0)
+        # Moving the deadline before the call changes the arrival group.
+        # The publication still spans the call and now misses its budget.
+        for event in self.events:
+            if event.get("request") == "a":
+                if event["event"] == "offered":
+                    event["due_ns"] = -2_000_000
+                elif event["event"] == "observed":
+                    event["source_ms"] = 7
+        result = diagnose(self.events)
+        self.assertEqual(result["phases"]["outside"]["misses_overlapping_call"], 1)
+        samples.pop(1)
+        with self.assertRaisesRegex(ValueError, "missing append"):
+            diagnose(self.events)
+
     def test_bad_trace(self):
         """An incomplete trace or impossible clock alignment must never pass."""
         for index, changes in [(3, dict(epoch=10)), (4, dict(source_ms=1)), (5, dict(dropped=1))]:
@@ -75,6 +111,16 @@ class Profile(unittest.TestCase):
                 timings(events)
         with self.assertRaises(ValueError):
             timings(self.events[:-1])
+
+    def test_retirement_inventory(self):
+        """Allow empty stages and keep inter-step waits out of active time."""
+        steps = [(0, 1_000_000), (3_000_000, 4_000_000), (4_000_000, 5_000_000)]
+        windows = reclaim_windows(steps, (0, 2, 1))
+        self.assertNotIn("sealed", windows)
+        self.assertEqual(windows["native"], dict(start_ns=0, end_ns=4_000_000, steps=2, active_ms=2))
+        self.assertEqual(windows["names"]["start_ns"], 4_000_000)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            reclaim_windows(steps, (1, 2, 1))
 
     def test_receipt_window(self):
         """Both observers on the oldest receipt finish before a slot opens."""

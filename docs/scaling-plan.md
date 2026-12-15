@@ -572,6 +572,10 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
+- [Pruning interference](layout-10/pruning-2026-12-15.md) reproduced on
+  a populated store. Test yielding between completed reclamation steps
+  when settlement or manual pruning is waiting. Measure steady write
+  latency separately after retired streams have been reclaimed.
 - [Bulk source ingestion](layout-10/closeout-2026-12-14.md) now has separate admission, publication and observer timings. Compare four and sixteen outstanding requests on archived mixed traffic. Measure routine maintenance separately.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 
