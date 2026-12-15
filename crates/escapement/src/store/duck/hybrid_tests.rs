@@ -304,6 +304,63 @@ fn failed_swap_keeps_old_manifest_and_complete_log() {
     check(&store, 2);
 }
 
+/// A failed second COPY leaves one final name and one staging name.
+/// Neither belongs to the manifest. Retry must settle both groups and
+/// the native span in a single swap from the original log prefix.
+#[test]
+fn storage_full_on_second_group_preserves_the_complete_prefix() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("full");
+    let mut store = initial(&path);
+    append(&store.db, 2);
+    store
+        .db
+        .execute_batch("INSERT INTO change_log VALUES (1,-8,13,NULL,2)")
+        .unwrap();
+    let written = AtomicUsize::new(0);
+    store.hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |phase| {
+            if phase == "stage.written" && written.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "second COPY",
+                ));
+            }
+            Ok(())
+        }),
+    );
+    let failure = store.settle(2).unwrap_err();
+    assert!(failure.to_string().contains("second COPY"), "{failure}");
+    assert_eq!(path.join("segments/sources").read_dir().unwrap().count(), 3);
+    assert_eq!(path.join("staging").read_dir().unwrap().count(), 1);
+    drop(store);
+    let mut store = Directory::open(&path, &options()).unwrap();
+    assert_eq!(path.join("segments/sources").read_dir().unwrap().count(), 2);
+    assert_eq!(path.join("staging").read_dir().unwrap().count(), 0);
+    let state: (u64, u64, u64, u64) = store.db.query_row(
+        "SELECT settled,generation,(SELECT count(*) FROM change_log),(SELECT count(*) FROM history) FROM upkeep_state",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    ).unwrap();
+    assert_eq!(state, (1, 2, 3, 0));
+    check(&store, 1);
+    check(&store, 2);
+    assert_eq!(store.settle(2).unwrap(), (3, 3));
+    let second = read::as_of(
+        &store.db,
+        &store.root,
+        2,
+        Interval::ALL,
+        Some(&[StreamId(1)]),
+        &store.hooks,
+    )
+    .unwrap();
+    assert_eq!(rows(&store.db, &second), [(-8, Some(13.), None, 2)]);
+    check(&store, 1);
+    check(&store, 2);
+}
+
 /// Simulate the queue left after a long reader released its pin. Use
 /// both directories and reverse ID order relative to retirement order.
 #[test]
