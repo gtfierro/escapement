@@ -11,10 +11,11 @@ import json
 from pathlib import Path
 import sys
 
+from evidence import distribution
 from inputs import ARCHIVE_ROWS, require
 from profile_ingest import timings
 from progress import trace
-from retirement_controls import POLICIES, REBUILDS
+from retirement_controls import POLICIES, READERS, REBUILDS
 from wal import checkpoint_windows
 
 
@@ -30,7 +31,7 @@ def workspace(events, native_start, native_end):
     initial = next(e for e in events if e["event"] == "initial_space")
     after = next(e for e in events if e["event"] == "after_space")
     held = [e for e in events if e["event"] == "held"]
-    require(len(held) == int(policy.endswith("-held")), "unexpected reader state")
+    require(len(held) == int(policy.endswith("-held") or policy == "scan"), "unexpected reader state")
     if held:
         pin = next(e for e in events if e["event"] == "pinned")
         released = next(e for e in events if e["event"] == "released")
@@ -53,22 +54,70 @@ def workspace(events, native_start, native_end):
                 initial_gib=initial["disk_bytes"] / 2**30, after_gib=after["disk_bytes"] / 2**30)
 
 
-def tail_after_cleanup(events, end, budget):
-    """Count misses after physical work ends while the held stream is still open.
-
-    Select by scheduled deadline to exclude slow writes that straddled the
-    final name batch. Different cleanup durations leave different sample sizes.
-    """
+def commit_delays(events, phase):
+    """Order native commit latencies by scheduled arrival, including overdue writes."""
     offset = next(e["offset_ns"] for e in events if e["event"] == "profile_clock")
     commits = {epoch: finish + offset for e in events if e["event"] == "profile"
                for stage, epoch, _, finish in e["samples"] if stage == "commit"}
     due = {e["request"]: e["due_ns"] for e in events
-           if e["event"] == "offered" and e["phase"] == "prune-3" and e["due_ns"] >= end}
-    delays = [(commits[e["epoch"]] - due[e["request"]]) / 1e6 for e in events
-              if e["event"] == "observed" and e["phase"] == "prune-3" and "source_ms" in e
-              and e["request"] in due]
-    require(len(delays) == len(due), "incomplete post-cleanup observations")
+           if e["event"] == "offered" and e["phase"] == phase}
+    observed = {e["request"]: commits[e["epoch"]] for e in events
+                if e["event"] == "observed" and e["phase"] == phase and "source_ms" in e}
+    require(observed.keys() == due.keys(), "incomplete commit observations")
+    return sorted((start, (observed[key] - start) / 1e6) for key, start in due.items())
+
+
+def tail_after_cleanup(events, end, budget):
+    """Exclude writes scheduled before the last physical commit, even if they ran late."""
+    delays = [ms for due, ms in commit_delays(events, "prune-3") if due >= end]
     return dict(post_n=len(delays), post_misses=sum(d > budget for d in delays))
+
+
+def reader_checks(events, end, budget):
+    """Reject early release or a physical pin in the lease-only control.
+
+    The last 300 pruning offers test the lingering effect while callers
+    still request pruning. The two subsequent windows have no manual calls.
+    Compare to the same 100 ms period as well as each run's own idle budget.
+    """
+    policy = events[0]["policy"]
+    markers = {e["event"]: e for e in events if e["event"] in
+               ("control", "pinned", "before_release", "released", "after_release")}
+    scan = policy == "scan"
+    held = markers["pinned" if scan else "control"]
+    before, after = markers["before_release"], markers["after_release"]
+    release = markers["released"]
+    require(held.get("mode", "scan") == policy and held["rows"] == release["rows"]
+            and held["t_ns"] < end < before["t_ns"] < release["t_ns"] < after["t_ns"],
+            "incorrect reader lifetime")
+    floor = before["status"]["retention"]
+    require(floor > held["epoch"] if policy == "none" else floor == held["epoch"],
+            "unexpected retention floor")
+    files = before["status"]["retired_files"]
+    require((files >= 178 if scan else files == 0) and not after["status"]["retired_files"],
+            "incorrect physical pin")
+    result = dict(advances=sum(e["actual"] > e["previous"] for e in events if e["event"] == "pruned"),
+                  before_wal_mib=before["wal"] / 2**20, after_wal_mib=after["wal"] / 2**20)
+    for label, start, stop, size in (
+        ("idle", held["t_ns"], end, 1000), ("prune", held["t_ns"], before["t_ns"], 1000),
+        ("tail", end, before["t_ns"], 300), ("before", before["t_ns"], release["t_ns"], 500),
+        ("after", after["t_ns"], events[-1]["t_ns"], 500),
+    ):
+        phase = ("prune" if label == "tail" else label) + "-3"
+        rows = commit_delays(events, phase)
+        if label == "tail":
+            rows = rows[-size:]
+        drain = next(e for e in events if e["event"] == "drain" and e["phase"] == phase)
+        require(len(rows) == size and start < rows[0][0] < drain["t_ns"] < stop
+                and all(due == rows[0][0] + i * 100_000_000 for i, (due, _) in enumerate(rows)),
+                f"unmatched {label} window")
+        delays = [ms for _, ms in rows]
+        stats = distribution(delays)
+        for key in ("p50", "p99"):
+            result[f"{label}_{key}"] = stats[key]
+        result[f"{label}_over_period"] = sum(ms > 100 for ms in delays)
+        result[f"{label}_over_budget"] = sum(ms > budget for ms in delays)
+    return result
 
 
 def measurement(events, result):
@@ -84,7 +133,8 @@ def measurement(events, result):
     advancing = live.get("overlapping_requests", {}).get("prune-3", 0)
     # A held lease can limit retention to its first advance. Report the
     # actual count and independently require writes during physical work.
-    require(advancing or events[0]["policy"].endswith("-held"), "no advancing prune overlap")
+    require(advancing or events[0]["policy"].endswith("-held")
+            or events[0]["policy"] in ("lease", "scan"), "no advancing prune overlap")
     require(events[-1]["event"] == "reopened", "missing restart")
     policy = result["policy"]
     require(policy == events[0]["policy"], "policy mismatch")
@@ -94,7 +144,7 @@ def measurement(events, result):
     pairs, unmatched = checkpoint_windows(events)
     require(not unmatched, "unpaired WAL event")
     during = [(a, b) for a, b in pairs if low <= a < high]
-    if not policy.startswith("rebuild") and not policy.endswith("-held"):
+    if policy in POLICIES:
         require(during, "no checkpoint notifications during deletion")
     drain = next(e for e in events if e["event"] == "drain" and e["phase"] == "prune-3")
     flush = next(e for e in events if e["event"] == "flush" and e["phase"] == "reclaim")
@@ -108,6 +158,8 @@ def measurement(events, result):
     extra = workspace(events, low, high) if any(e["event"] == "workspace" for e in events) else {}
     if extra:
         extra.update(tail_after_cleanup(events, end, prune["budget_ms"]))
+    if policy in READERS:
+        extra.update(reader_checks(events, end, prune["budget_ms"]))
     return dict(policy=policy, idle_ms=idle["p50"], idle_p99_ms=idle["p99"],
                 p99_ms=prune["latency_ms"]["p99"], target_ms=prune["budget_ms"],
                 ratio=live["commit_p99_over_idle_p50"]["prune-3"],
@@ -129,10 +181,10 @@ def measurement(events, result):
                 rss_gib=sampled["rss_bytes"]/2**30, disk_gib=sampled["disk_bytes"]/2**30, **extra)
 
 
-def compare(root, rebuild=False):
+def compare(root, rebuild=False, readers=False):
     """Accept only matching input, settings, wheel and seed across all runs."""
     identity = None
-    policies = list(REBUILDS if rebuild else POLICIES)
+    policies = list(READERS if readers else REBUILDS if rebuild else POLICIES)
     for i in range(3):
         for policy in policies[i:] + policies[:i]:
             run = root / f"{i + 1}-{policy}"
@@ -149,9 +201,11 @@ def compare(root, rebuild=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--rebuild", action="store_true")
+    matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--rebuild", action="store_true")
+    matrix.add_argument("--readers", action="store_true")
     args = parser.parse_args()
-    rows = list(compare(args.directory, args.rebuild))
+    rows = list(compare(args.directory, args.rebuild, args.readers))
     writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
     writer.writeheader()
     writer.writerows(rows)

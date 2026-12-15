@@ -575,8 +575,11 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 - [FIFO survivor rebuilds](layout-10/fifo-rebuild-2026-12-15.md) shortened
   dense retirement to 13 seconds but missed the live commit target.
   Keep the [16 MiB checkpoint threshold and 100,000-row deletes](layout-10/retirement-controls-2026-12-15.md).
-  Compare an epoch lease alone with a paused Arrow scan and matched
-  periods after release. Bound workspace and uninterrupted step time
+  The [reader controls](layout-10/reader-controls-2026-12-15.md)
+  isolated the sustained slowdown to paused scans. Test shorter read
+  transactions under one epoch lease with slow and fast consumers.
+  Measure active retirement separately even with no reader.
+  Bound workspace and uninterrupted step time
   before enabling [selective rebuilding](layout-10/selective-retirement-2026-12-15.md).
   Repeat under bulk overlap before closing H4.
 - [Bulk source ingestion](layout-10/closeout-2026-12-14.md) now has separate admission, publication and observer timings. Compare four and sixteen outstanding requests on archived mixed traffic. Measure routine maintenance separately.

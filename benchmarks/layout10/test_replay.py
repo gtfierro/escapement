@@ -22,8 +22,8 @@ from profile_maintenance import reference
 from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
-from retirement_controls import wal_bytes
-from retirement_summary import tail_after_cleanup, workspace
+from retirement_controls import READERS, wal_bytes, worker_policy
+from retirement_summary import reader_checks, tail_after_cleanup, workspace
 from wal import HEADER, checkpoint_windows, notifications
 
 
@@ -264,6 +264,38 @@ class Profile(unittest.TestCase):
                            dict(event="observed", phase="prune-3", request=number,
                                 epoch=7, source_ms=12)])
         self.assertEqual(tail_after_cleanup(events, 5_000_000, 5), dict(post_n=2, post_misses=1))
+
+    def test_reader_controls(self):
+        """A lease must cap pruning without keeping retired files or an open scan."""
+        self.assertEqual({worker_policy(mode) for mode in READERS}, {"baseline"})
+        tick = 100_000_000
+        before = dict(event="before_release", status=dict(retention=23, retired_files=0),
+                      t_ns=2100*tick, wal=123)
+        events = [dict(event="environment", policy="lease"), dict(event="profile_clock", offset_ns=0),
+                  dict(event="control", mode="lease", epoch=23, rows=42, t_ns=0), before,
+                  dict(event="released", rows=42, t_ns=2700*tick),
+                  dict(event="after_release", status=dict(retired_files=0), t_ns=2800*tick, wal=22)]
+        for phase, start, size in (("idle-3", 1, 1000), ("prune-3", 1050, 1000),
+                                   ("before-3", 2150, 500), ("after-3", 2850, 500)):
+            for i in range(start, start + size):
+                # Exactly 100 ms is on time. The last offer misses each window.
+                commit = (i + 1)*tick + int(i == start + size - 1)
+                events.extend([dict(event="offered", phase=phase, request=i, due_ns=i*tick),
+                               dict(event="observed", phase=phase, request=i, epoch=i, source_ms=110),
+                               dict(event="profile", samples=[("commit", i, i*tick, commit)])])
+            events.append(dict(event="drain", phase=phase, t_ns=(start + size + 1)*tick))
+        events.append(dict(event="reopened", t_ns=3500*tick))
+        stats = reader_checks(events, 1700*tick, 105)
+        self.assertEqual(stats["before_over_period"], 1)
+        self.assertEqual(stats["tail_over_budget"], 0)
+        with self.assertRaisesRegex(ValueError, "unmatched tail"):
+            reader_checks(events, 1751*tick, 105)
+        before["status"]["retired_files"] = 178
+        with self.assertRaisesRegex(ValueError, "physical pin"):
+            reader_checks(events, 1700*tick, 105)
+        before["status"]["retention"] = 24
+        with self.assertRaisesRegex(ValueError, "retention floor"):
+            reader_checks(events, 1700*tick, 105)
 
     def test_rotation_keeps_arrivals_forward(self):
         """Every condition takes each position once with the identical time grid."""

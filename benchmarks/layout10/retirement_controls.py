@@ -25,13 +25,14 @@ from inputs import Digests, live, require, snapshot_digest
 from profile_maintenance import copy_store, reference
 from progress import report, trace
 from pruning import diagnose
-from replay import flush, maintenance_trials, verify_sources
+from replay import flush, maintenance_trials, scheduled, verify_sources
 from wal import watch_wal
 
 POLICIES = {"baseline": (16, 100_000), "checkpoint64": (64, 100_000), "delete50k": (16, 50_000)}
 REBUILDS = {"rebuild-held": (16, None), "baseline": POLICIES["baseline"],
             "baseline-held": POLICIES["baseline"], "rebuild": (16, None)}
-ALL_POLICIES = POLICIES | REBUILDS
+READERS = dict.fromkeys(("lease", "scan", "none"), POLICIES["baseline"])
+ALL_POLICIES = POLICIES | REBUILDS | READERS
 CONTROL = "ESCAPEMENT_REPLAY_RETIREMENT"
 EXIT = 87
 
@@ -142,8 +143,8 @@ def reader_selection(db, spans):
 
 
 @contextmanager
-def paused_read(engine, selection, out, smoke):
-    """Hold a real Arrow stream through both phases and the physical drain.
+def reader_control(engine, selection, out, smoke, mode):
+    """Warm the same selection, then keep nothing, a lease or a paused scan.
 
     The first page starts the DuckDB snapshot. The worker can enqueue only
     two more pages before waiting for the consumer. A logical epoch lease
@@ -155,13 +156,30 @@ def paused_read(engine, selection, out, smoke):
     snapshot = engine.snapshot()
     expected = snapshot_digest(snapshot, names, low, high)
     total = sum(row[0] for row in expected.values())
+    epoch = snapshot.epoch
+    if mode != "scan":
+        # Drop every reference in the empty control. The lease case keeps
+        # the public snapshot but no query or DuckDB transaction.
+        if mode == "none":
+            del snapshot
+        out.log("control", mode=mode, epoch=epoch, rows=total)
+        yield
+        flush(engine, out, "held")
+        out.log("control_end", status=engine.status(), **footprint(out.root / "store"))
+        if mode == "none":
+            snapshot = engine.snapshot()
+        require(snapshot_digest(snapshot, names, low, high) == expected,
+                "reader selection changed across retirement")
+        del snapshot
+        out.log("released", rows=total)
+        return
     actual = Digests()
     stream = snapshot.read(names, start=low, end=high)
     with pa.RecordBatchReader.from_stream(stream) as reader:
         first = reader.read_next_batch()
         actual.add(first)
         require(total > 6 * first.num_rows, "reader fits in buffered pages")
-        out.log("pinned", rows=total, names=len(names), first=first.num_rows)
+        out.log("pinned", rows=total, names=len(names), first=first.num_rows, epoch=epoch)
         yield
         flush(engine, out, "held")
         held = engine.status()
@@ -175,6 +193,27 @@ def paused_read(engine, selection, out, smoke):
     out.log("released", rows=total)
 
 
+def reader_windows(engine, out, selection, args, seed, rounds, count, window):
+    """Bracket release with identical 10 Hz loads, each starting after a flush.
+
+    The initial idle and pruning phases reproduce the retirement experiment.
+    Stop explicit prune calls for both extra windows so their frequency and
+    progress cannot explain any remaining difference. Keep automatic work on.
+    """
+    store = out.root / "store"
+    with watch_wal(store, out), wal_peak(store, out), Requests(engine, out, 300) as requests:
+        with reader_control(engine, selection, out, args.smoke, args.worker):
+            out.log("before_writes", **footprint(store))
+            maintenance_trials(requests, seed, rounds, count, skip_settle=True)
+            flush(engine, out, "cleanup")
+            out.log("before_release", status=engine.status(), wal=wal_bytes(store))
+            scheduled(requests, "before-3", seed, 406_000, window, 10)
+        flush(engine, out, "reclaim")
+        out.log("after_release", status=engine.status(), wal=wal_bytes(store))
+        scheduled(requests, "after-3", seed, 408_000, window, 10)
+    flush(engine, out, "final")
+
+
 def trial(args):
     """Exit without closing only after checking that all live writes drained."""
     from escapement import Engine
@@ -185,14 +224,16 @@ def trial(args):
     wheel = check_wheel(Engine, args.wheel, settings)
     seed = env.get("seed", 1213)
     count = 5 if args.smoke else 1000
+    readers = args.worker in READERS
+    window = (5 if args.smoke else 500) if readers else 0
     with closing(Evidence(args.output)) as out:
         store = out.root / "store"
         out.log("environment", origin=out.origin, original_trace=file_hash(source),
-                settings=settings, seed=seed, count=count, policy=args.worker,
+                settings=settings, seed=seed, count=count, policy=args.worker, window=window,
                 **wheel, **asset_inventory(args.output))
         copy_store(args.source / "store", store)
         held = args.worker.endswith("-held")
-        before = native(store, select_reader=held)
+        before = native(store, select_reader=held or readers)
         selection = before.pop("reader", None)
         out.log("copied", before=before)
         engine = Engine.open(store, **settings)
@@ -203,17 +244,21 @@ def trial(args):
         with sampled(engine, out):
             flush(engine, out, "recovery-start")
             out.log("initial_space", **footprint(store))
-            pin = paused_read(engine, selection, out, args.smoke) if held else nullcontext()
-            with pin:
-                out.log("before_writes", **footprint(store))
-                with watch_wal(store, out), wal_peak(store, out), Requests(engine, out, 300) as requests:
-                    maintenance_trials(requests, seed, rounds, count, skip_settle=True)
-            flush(engine, out, "reclaim")
+            if readers:
+                reader_windows(engine, out, selection, args, seed, rounds, count, window)
+            else:
+                pin = reader_control(engine, selection, out, args.smoke, "scan") if held else nullcontext()
+                with pin:
+                    out.log("before_writes", **footprint(store))
+                    with watch_wal(store, out), wal_peak(store, out), Requests(engine, out, 300) as requests:
+                        maintenance_trials(requests, seed, rounds, count, skip_settle=True)
+                flush(engine, out, "reclaim")
             out.log("after_space", **footprint(store))
         status = engine.status()
         check_status(status)
-        require(status["accepted"] == status["applied"] == initial + 2 * count
-                and len(out.sequences) == 2 * count and min(out.sequences) > initial
+        writes = 2 * (count + window)
+        require(status["accepted"] == status["applied"] == initial + writes
+                and len(out.sequences) == writes and min(out.sequences) > initial
                 and status["settled"] == status["published"] and not status["retired_files"],
                 "incomplete trial")
         out.log("drained", status=status, wal=wal_bytes(store))
@@ -222,14 +267,16 @@ def trial(args):
     os._exit(EXIT)
 
 
-def verify_live(snapshot, seed, count):
+def verify_live(snapshot, seed, count, window=0):
     """Recompute all new rows after restart, outside the measured recovery time."""
-    for offset in (400_000, 404_000):
+    for offset, size in ((400_000, count), (404_000, count), (406_000, window), (408_000, window)):
+        if not size:
+            continue
         expected = Digests()
-        for i in range(count):
+        for i in range(size):
             expected.add(live(seed, offset + i))
         low = live(seed, offset).column("time")[0].as_py()
-        actual = snapshot_digest(snapshot, list(expected.counts), low, low + count)
+        actual = snapshot_digest(snapshot, list(expected.counts), low, low + size)
         require(actual == expected.finish(), "recovered live digest mismatch")
 
 
@@ -259,7 +306,7 @@ def recover(root, expected):
                     and not status["change_log"] and not status["retired_files"], "lost frontier")
             out.log("recovered", ms=elapsed, catalog_ms=times[0], wal=size)
             snapshot = engine.snapshot()
-            verify_live(snapshot, env["seed"], env["count"])
+            verify_live(snapshot, env["seed"], env["count"], env["window"])
             verify_sources(snapshot, expected, out)
             del snapshot
         after = native(store)
@@ -276,10 +323,13 @@ def analyze(root, before, after, smoke):
     env = events[0]
     stats = report(events)
     require(not stats["first_sampled_faults"] and not stats["issues"], "replay issue")
-    require(len(stats["phases"]) == 2 and all(
-        p["offered"] == env["count"] and not any(p[k] for k in
+    sizes = dict.fromkeys(("idle-3", "prune-3"), env["count"])
+    if env["window"]:
+        sizes.update(dict.fromkeys(("before-3", "after-3"), env["window"]))
+    require(stats["phases"].keys() == sizes.keys() and all(
+        p["offered"] == sizes[name] and not any(p[k] for k in
             ("missing_source", "missing_built", "missing_cursor", "missing_confirmed"))
-        for p in stats["phases"].values()), "incomplete observations")
+        for name, p in stats["phases"].items()), "incomplete observations")
     limit = ALL_POLICIES[env["policy"]][1]
     native_steps = (len(before["retired"]) if limit is None else
                     sum((n + limit - 1) // limit for n in before["retired"]))
@@ -295,13 +345,18 @@ def analyze(root, before, after, smoke):
     return data
 
 
+def worker_policy(name):
+    """Use the same FIFO delete policy in all three reader conditions."""
+    return "baseline" if name in READERS else name.removesuffix("-held")
+
+
 def series(args):
     """Rotate policies. Delete only successful private copies while locked."""
     require(CONTROL not in os.environ, "set the policy only inside the disposable worker")
     _, expected, _ = reference(trace(args.source / "events.jsonl"), args.smoke, "initial")
     require(not args.output.resolve().is_relative_to(args.source.resolve()), "nested output")
     args.output.mkdir()
-    names = list(REBUILDS if args.rebuild else POLICIES)
+    names = list(READERS if args.readers else REBUILDS if args.rebuild else POLICIES)
     for repeat in range(1 if args.smoke else 3):
         for name in names[repeat:] + names[:repeat]:
             root = args.output / f"{repeat + 1}-{name}"
@@ -311,7 +366,7 @@ def series(args):
                        str(args.source), "--wheel", str(args.wheel), "--output", str(root)]
             if args.smoke:
                 command.append("--smoke")
-            result = subprocess.run(command, env={**os.environ, CONTROL: name.removesuffix("-held")})
+            result = subprocess.run(command, env={**os.environ, CONTROL: worker_policy(name)})
             require(result.returncode == EXIT, f"worker failed with status {result.returncode}")
             before, after = recover(root, expected)
             data = analyze(root, before, after, args.smoke)
@@ -330,12 +385,15 @@ if __name__ == "__main__":
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--rebuild", action="store_true",
+    matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--readers", action="store_true",
+                        help="compare no reader, an epoch lease and a paused Arrow scan")
+    matrix.add_argument("--rebuild", action="store_true",
                         help="compare FIFO deletes and rebuilds with and without a held reader")
     parser.add_argument("--worker", choices=ALL_POLICIES, help="internal worker for a new copy")
     args = parser.parse_args()
     if args.worker:
-        require(os.environ.get(CONTROL) == args.worker.removesuffix("-held") and
+        require(os.environ.get(CONTROL) == worker_policy(args.worker) and
                 not args.output.resolve().is_relative_to(args.source.resolve()), "unsafe worker")
         trial(args)
     else:

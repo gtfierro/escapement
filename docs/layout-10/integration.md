@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [reader controls](reader-controls-2026-12-15.md) show that writes
+remained slow after retirement when an Arrow scan was paused. A snapshot
+lease alone behaved much like the empty control.
+
 The [FIFO rebuild study](fifo-rebuild-2026-12-15.md) covers held Arrow
 readers, temporary storage and live latency in twelve full trials.
 Rebuild remains opt-in for profiling. H4 is open.

@@ -1,5 +1,8 @@
 # Native survivor rebuilds under FIFO maintenance
 
+The [reader controls](reader-controls-2026-12-15.md) separate the
+snapshot lease from a paused Arrow scan in matched write windows.
+
 The [checkpoint and delete controls](retirement-controls-2026-12-15.md)
 left the live latency target open. This comparison keeps the same FIFO
 scheduler and 16 MiB checkpoint threshold. It changes the native cleanup

@@ -379,6 +379,34 @@ run about every 10 ms during writes. Directory scans remain at about
 one-second intervals. File growth cannot measure DuckDB's reuse of
 previously allocated blocks. These samples do not bound workspace needs.
 
+### Compare reader lifetimes during retirement
+
+Use the same profiling wheel, closed archive and benchmark lock as the
+FIFO rebuild trials. All three cases use FIFO deletes with the same
+100,000-row batch size and 16 MiB checkpoint threshold.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_controls.py --readers --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/readers"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_summary.py --readers "$SCRATCH/readers" > "$SCRATCH/readers.csv"
+```
+
+The runner rotates the order across three rounds. Each worker warms
+the same derived range and computes its digest. `none` drops the snapshot,
+`lease` holds the public snapshot without a query and `scan` pauses an
+Arrow stream after one batch. Following the usual 1,000 idle writes and
+1,000 writes under pruning, the worker stops manual calls and flushes.
+It schedules 500 more writes, flushes, verifies the selected range,
+releases the reader and flushes again before a final 500 writes.
+The empty control reads the current snapshot when verifying that range.
+Every phase runs at 10 Hz. Restart verification includes all four ranges.
+
+The CSV checks the retention floor, retired files, scheduled deadlines
+and release boundary. The tail covers the last 300 pruning offers and
+must start after the final physical step. The short windows are for
+comparing medians and counts over the 100 ms arrival period. Only use
+the full paired idle and pruning phases for the live p99 gate. For
+`--smoke`, use the same 64-batch fixture as the held-reader trials.
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable
