@@ -2,6 +2,11 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [stabilization report](stabilization-2026-12-15.md) covers resumable
+DuckDB scans, fresh inserts and the short archive and retirement trials.
+Use those fixtures to screen changes before a populated-store run. Dense
+retirement remains above the live commit budget.
+
 The [statement profile and DuckDB probe](reader-internals-2026-12-15.md)
 identify undo traversal on frequently updated state rows as a cause
 of the paused-reader slowdown.

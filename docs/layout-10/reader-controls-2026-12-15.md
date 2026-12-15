@@ -1,5 +1,8 @@
 # Reader lifetime and live writes during retirement
 
+The [resumable reader trial](stabilization-2026-12-15.md) tests the
+follow-up change. The paused scans below use the original implementation.
+
 The [follow-up profile](reader-internals-2026-12-15.md) measured the cost
 of DuckDB walking retained versions of the engine's state rows.
 

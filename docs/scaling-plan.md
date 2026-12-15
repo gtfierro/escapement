@@ -578,13 +578,15 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
   The [reader controls](layout-10/reader-controls-2026-12-15.md)
   isolated the sustained slowdown to paused scans. The [DuckDB probe](layout-10/reader-internals-2026-12-15.md)
   confirmed that state reads and updates walk retained undo entries.
-  Test shorter read transactions under one epoch lease with slow and
-  fast consumers.
-  Measure active retirement separately even with no reader.
+  The [resumable reader](layout-10/stabilization-2026-12-15.md)
+  releases the transaction after sustained backpressure. Repeat the
+  populated-store controls before sign-off. The [short retirement
+  fixture](layout-10/retirement-stabilization.md) still shows misses
+  without a reader. Isolate checkpoint stalls from native deletes.
   Bound workspace and uninterrupted step time
   before enabling [selective rebuilding](layout-10/selective-retirement-2026-12-15.md).
   Repeat under bulk overlap before closing H4.
-- [Bulk source ingestion](layout-10/closeout-2026-12-14.md) now has separate admission, publication and observer timings. Compare four and sixteen outstanding requests on archived mixed traffic. Measure routine maintenance separately.
+- [Bulk source ingestion](layout-10/stabilization-2026-12-15.md) now has a short archive fixture. Validate the four-request mixed producer with sustained live arrivals and the 16-request bulk producer over the full archive. Keep the performance gate unchanged.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 
 ## Decided
