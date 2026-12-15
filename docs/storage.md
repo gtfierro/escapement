@@ -108,6 +108,13 @@ failure leaves those records for retry and preserves the committed
 settlement boundary. The batch limits file count. File size and long
 reader pins still affect peak space.
 
+Cleanup checks the original file identity before unlinking a retired
+name. If the name now belongs to a different file, or a pending
+retirement from an earlier layout 10 build lacks an identity, cleanup
+leaves the bytes in place and removes the queue entry. These files
+can continue to occupy disk space. Keep the store directory under the
+exclusive control of its owner.
+
 `engine.status()["upkeep"]` reports cumulative work since open. Divide
 the increase in `parquet_rows` by the increase in `settled_rows` to
 measure output per change over a load, including its final flush.
@@ -124,7 +131,8 @@ entry per occupied group and retains its routing boundaries even when empty.
 Data:    change_log (stream, event_time, value, text, since)
          history    (stream, event_time, value, text, since, until)
          streams    (id, name, kind, since, until)
-Storage: spans, segments, stream_ranges, retired_segments, upkeep_state, pending_imports
+Storage: spans, segments, stream_ranges, staged_segments, retired_segments,
+         upkeep_state, pending_imports
 Plan:    templates, instances, bindings
 State:   maintenance
 Control: log, log_state, epochs, store_state
