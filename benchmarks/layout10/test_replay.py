@@ -22,6 +22,7 @@ from profile_maintenance import reference
 from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
+from retirement_controls import wal_bytes
 from wal import HEADER, checkpoint_windows, notifications
 
 
@@ -213,6 +214,25 @@ class Profile(unittest.TestCase):
         events.insert(-1, dict(event="offered", phase="idle-3"))
         with self.assertRaisesRegex(ValueError, "keys already used"):
             reference(events, True)
+
+    def test_two_phase_controls(self):
+        """Omitting settlement must keep the two original payload and receipt ranges."""
+        with patch("replay.maintenance"), patch("replay.scheduled") as offer:
+            maintenance_trials(Mock(), 1213, [3], 1000, skip_settle=True)
+        self.assertEqual([call.args[1:] for call in offer.call_args_list],
+                         [("idle-3", 1213, 400000, 1000, 10), ("prune-3", 1213, 404000, 1000, 10)])
+
+    def test_checkpoint_wal_size(self):
+        """Observe simultaneous WALs without counting unrelated files or the catalog."""
+        with TemporaryDirectory() as root:
+            store = Path(root)
+            (store / "catalog.duckdb").write_bytes(b"catalog")
+            self.assertEqual(wal_bytes(store), 0)
+            (store / "catalog.duckdb.wal").write_bytes(b"original")
+            (store / "catalog.duckdb.wal.checkpoint").write_bytes(b"new")
+            self.assertEqual(wal_bytes(store), 11)
+            (store / "catalog.duckdb.wal").unlink()
+            self.assertEqual(wal_bytes(store), 3)
 
     def test_rotation_keeps_arrivals_forward(self):
         """Every condition takes each position once with the identical time grid."""

@@ -1,5 +1,8 @@
 # Maintenance handoff and live writes on Neutra
 
+The [checkpoint and delete controls](retirement-controls-2026-12-15.md)
+complete the follow-up experiments proposed below.
+
 The [earlier comparison](reclamation-experiments-2026-12-15.md) separated
 two problems. A manual prune could wait for the entire retirement wave.
 At the same time, an unrelated source write could take longer to commit

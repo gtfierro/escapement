@@ -11,6 +11,8 @@ use std::time::Instant;
 /// use epochs so a single commit can cover many requests. Maintenance
 /// uses the requested or effective retention point. The same point can
 /// occur multiple times. Wait samples can nest inside their parent stage.
+/// Catalog open uses the verified replay checkpoint threshold in MiB,
+/// or zero when no override was requested.
 pub type Sample = (&'static str, u64, u64, u64);
 
 /// Nanoseconds on a monotonic process clock. The Python harness samples

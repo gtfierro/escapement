@@ -164,6 +164,10 @@ impl Directory {
             .map_err(Error::backend)?
             .collect::<duckdb::Result<Vec<_>>>()
             .map_err(Error::backend)?;
+        #[cfg(not(feature = "replay-profile"))]
+        let batch = 100_000;
+        #[cfg(all(feature = "replay-profile", not(feature = "replay-rebuild")))]
+        let batch = self.delete_rows;
         for table in tables {
             if !catalog::valid_native(&table) {
                 return Err(Error::Invalid(format!("invalid native table {table}")));
@@ -175,7 +179,7 @@ impl Directory {
                 .execute(
                     &format!(
                         "DELETE FROM {table} WHERE rowid IN (
-                SELECT t.rowid FROM {table} t SEMI JOIN expired e ON t.stream=e.id LIMIT 100000
+                SELECT t.rowid FROM {table} t SEMI JOIN expired e ON t.stream=e.id LIMIT {batch}
             )"
                     ),
                     [],

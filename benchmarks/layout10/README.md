@@ -321,6 +321,35 @@ For the isolated SQL comparison, see the [selective retirement
 report](../../docs/layout-10/selective-retirement-2026-12-15.md#reproduce).
 It varies span size, expired fraction and payload with a pinned reader.
 
+### Compare checkpoint thresholds and deletion batches
+
+On Linux, build with `replay-profile` alone. Use the closed full hybrid
+input from the retirement study and a new output path with room for a
+private store plus 65 GB. The parent holds the benchmark lock, sets the
+worker policy and starts each run in a fresh process. Leave
+`ESCAPEMENT_REPLAY_RETIREMENT` unset in the parent. An ordinary build
+ignores this variable.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_controls.py --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/controls"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_summary.py "$SCRATCH/controls" > "$SCRATCH/controls.csv"
+```
+
+The three rounds rotate baseline (16 MiB, 100,000 rows), checkpoint64
+(64 MiB, 100,000 rows) and delete50k (16 MiB, 50,000 rows). Every trial
+uses a new copy. Schedule 1,000 idle writes, then 1,000 during pruning at
+10 Hz on the same clock grid as the initial study. Omit its separate
+settlement phase. Idle still permits automatic maintenance.
+
+The worker verifies admission, payloads and the final flush, then exits
+without closing the engine so the parent must recover the WAL. The parent
+checks frontiers, rereads all new writes and the source archive, and
+compares native survivor fingerprints. It removes only verified copies,
+leaving the trace, recovery events and analysis. A failed trial can leave
+its private store behind. `--smoke` runs each configuration once on a
+closed small fixture and checks the recovery path with five writes per
+condition. The CSV analysis requires the full nine-run series.
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable

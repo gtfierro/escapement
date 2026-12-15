@@ -572,12 +572,12 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
-- [Dense retirement](layout-10/maintenance-turns-2026-12-15.md) still
-  misses the live commit target. Test checkpoint frequency and delete
-  batch size independently with WAL space and recovery measurements.
-  Repeat under bulk overlap. [Selective rebuilding](layout-10/selective-retirement-2026-12-15.md)
-  needs live validation and an enforceable workspace budget. Keep
-  bounded deletes as the default.
+- [Dense retirement](layout-10/retirement-controls-2026-12-15.md) missed
+  the live commit target in all nine controlled trials. Keep the 16 MiB
+  checkpoint threshold and 100,000-row deletes. Test [selective
+  rebuilding](layout-10/selective-retirement-2026-12-15.md) on the same
+  FIFO scheduler with a pinned reader and a workspace limit. Repeat
+  under bulk overlap before closing H4.
 - [Bulk source ingestion](layout-10/closeout-2026-12-14.md) now has separate admission, publication and observer timings. Compare four and sixteen outstanding requests on archived mixed traffic. Measure routine maintenance separately.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 

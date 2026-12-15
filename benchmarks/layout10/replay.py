@@ -404,13 +404,15 @@ def maintenance(engine, out, phase, prune, stop):
         stop.wait(1)
 
 
-def maintenance_trials(requests, seed, rounds, count, *, rotate=False):
+def maintenance_trials(requests, seed, rounds, count, *, rotate=False, skip_settle=False):
     """Pair each idle control with live settlement and pruning at 10 Hz.
 
     A fresh range of round numbers lets a repeat on a closed store copy
     use distinct receipt keys and event times. Reusing an earlier round
     could measure deduplication instead of new writes. Rotate conditions
     by position for steady trials while keeping input time increasing.
+    Retirement controls omit the explicit settlement phase but keep
+    the exact idle and prune payloads from the three-phase replay.
     """
     engine, out = requests.engine, requests.evidence
     labels = ("idle", "settle", "prune")
@@ -418,6 +420,8 @@ def maintenance_trials(requests, seed, rounds, count, *, rotate=False):
         offset = 100_000 * (i + 1)
         start = index % len(labels) if rotate else 0
         for position, label in enumerate(labels[start:] + labels[:start]):
+            if label == "settle" and skip_settle:
+                continue
             shift = position * 2000
             phase = f"{label}-{i}"
             if label == "idle":

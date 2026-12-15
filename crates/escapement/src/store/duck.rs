@@ -548,7 +548,11 @@ impl DuckStore {
             path: path.to_owned(),
             hooks: options.hooks.clone(),
             #[cfg(feature = "replay-profile")]
-            profile: Default::default(),
+            profile: {
+                let profile = crate::profile::Profile::default();
+                profile.record(directory.catalog_open);
+                profile
+            },
             source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             logger: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             log_rows: AtomicU64::new(count(&conn, "SELECT count(*) FROM change_log")? as u64),

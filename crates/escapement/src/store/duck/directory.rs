@@ -23,7 +23,43 @@ pub(super) struct Directory {
     pub generations: Generations,
     pub hooks: Hooks,
     pub policy: StoragePolicy,
+    #[cfg(feature = "replay-profile")]
+    pub catalog_open: crate::profile::Sample,
+    #[cfg(all(feature = "replay-profile", not(feature = "replay-rebuild")))]
+    pub delete_rows: usize,
     _owner: Ownership,
+}
+
+/// Read the controls once per replay directory. Keep the original settings
+/// for profiling runs that did not request a controlled retirement trial.
+/// Only the replay wheel accepts overrides, one variable per experiment.
+#[cfg(feature = "replay-profile")]
+fn replay_policy(db: &Connection) -> Result<(u64, usize)> {
+    let (mib, rows) = match std::env::var("ESCAPEMENT_REPLAY_RETIREMENT") {
+        Err(std::env::VarError::NotPresent) => return Ok((0, 100_000)),
+        Ok(name) if name == "baseline" => (16, 100_000),
+        Ok(name) if name == "checkpoint64" => (64, 100_000),
+        Ok(name) if name == "delete50k" => (16, 50_000),
+        _ => return Err(Error::Invalid("unknown replay retirement policy".into())),
+    };
+    if cfg!(feature = "replay-yield") {
+        return Err(Error::Invalid(
+            "retirement controls require FIFO maintenance".into(),
+        ));
+    }
+    db.execute_batch(&format!("SET checkpoint_threshold='{mib}MiB'"))
+        .map_err(Error::backend)?;
+    let actual: String = db
+        .try_clone()
+        .map_err(Error::backend)?
+        .query_row("SELECT current_setting('checkpoint_threshold')", [], |r| {
+            r.get(0)
+        })
+        .map_err(Error::backend)?;
+    if actual != format!("{mib}.0 MiB") {
+        return Err(Error::Invalid(format!("unexpected threshold {actual}")));
+    }
+    Ok((mib, rows))
 }
 
 /// A concurrently spawned worker may briefly inherit the same open file
@@ -226,8 +262,16 @@ impl Directory {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(Error::backend(e)),
         }
+        // Stop the replay timer before checking segment hashes. That scan
+        // can dominate open time independently of the amount of WAL replay.
+        #[cfg(feature = "replay-profile")]
+        let start = crate::profile::now();
         let mut db = Connection::open(&catalog).map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        let end = crate::profile::now();
         super::configure(&db, memory_limit)?;
+        #[cfg(feature = "replay-profile")]
+        let replay = replay_policy(&db)?;
         let mut policy = options.storage.clone();
         if offline {
             policy.partition_interval = db
@@ -263,6 +307,10 @@ impl Directory {
             generations,
             hooks: options.hooks.clone(),
             policy,
+            #[cfg(feature = "replay-profile")]
+            catalog_open: ("catalog_open", replay.0, start, end),
+            #[cfg(all(feature = "replay-profile", not(feature = "replay-rebuild")))]
+            delete_rows: replay.1,
             _owner: Ownership(owner),
         })
     }

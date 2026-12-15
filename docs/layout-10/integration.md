@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [checkpoint and delete controls](retirement-controls-2026-12-15.md)
+include nine runs of dense retirement and recovery. None met the p99
+target. The checkpoint and deletion defaults remain unchanged.
+
 The [December 15 maintenance replay](maintenance-turns-2026-12-15.md)
 tests the FIFO scheduler now in normal builds. The earlier
 [reclamation experiments](reclamation-experiments-2026-12-15.md) cover
