@@ -85,17 +85,19 @@ selected event. A panic, timeout, missing event or zero-test filter fails.
 Reopen twice **before** retry and assert a single complete state. Retry
 the original request, then make an unrelated write and physical rewrite.
 The publication test already drives this protocol for source commits.
-The remaining file cases require their provider callbacks and fixtures.
+The replacement and backup tests in `tests/store/layout10.rs` exercise
+the file boundaries below. The [durability review](../../../docs/layout-10/durability-2026-12-14.md)
+lists additional race and platform checks that remain open.
 
 | Exact event | Expected recovery |
 |---|---|
 | `publish.before_commit` | Old epoch and applied sequence. Pending payload available and receipt has no epoch |
 | `publish.committed` | New epoch and applied sequence before cache updates. Receipt identifies that epoch and retry never duplicates it |
-| `stage.before`, `stage.written`, `stage.synced`, `stage.renamed`, `stage.dir_synced` | Old S and V, old manifest and entire log. Unreferenced files may be collected. Repeat on the second file of a multi-file replacement, simulating a full filesystem |
+| `stage.before`, `stage.registered`, `stage.written`, `stage.synced`, `stage.renamed`, `stage.dest_synced`, `stage.dir_synced` | Old S and V, old manifest and entire log. Unreferenced files may be collected. Repeat on the second file of a multi-file replacement, simulating a full filesystem |
 | `swap.history`, `swap.index`, `swap.log_deleted`, `swap.before_commit` | Transaction rolled back. Old S and V, manifest, index, history and log match the pre-swap image |
 | `swap.committed` | New S and V, or unchanged S for a pure rewrite. All replacements and index rows visible. Exactly the suffix remains. No cleanup may remove a committed path |
-| `gc.before_unlink`, `gc.unlinked` | The retired path can be present or already gone. Repeated cleanup preserves every current file. Inject PermissionDenied on the first unlink, observe the fault and verify retry |
-| `backup.copied`, `backup.before_publish` | Source intact, destination absent. A private staging directory cannot masquerade as a completed backup |
+| `gc.before_unlink`, `gc.unlinked`, `gc.dir_synced` | The retired path can be present or already gone. Repeated cleanup preserves every current file. Inject PermissionDenied on the first unlink, observe the fault and verify retry |
+| `backup.pinned`, `backup.copied`, `backup.before_publish` | Source intact, destination absent. A private staging directory cannot masquerade as a completed backup |
 | `backup.published` | Independently reopenable destination with its own catalog and exact pinned files. The original may continue to advance |
 
 A process exit exercises recovery from a dead owner. The durability
