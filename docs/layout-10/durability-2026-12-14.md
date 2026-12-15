@@ -60,11 +60,11 @@ and no-replace rename semantics outside Linux and macOS remain unverified.
 
 ## Reproduction
 
-The private branch passed `cargo fmt --all -- --check` and
-`git diff --check dc8a5d1`. The integration owner reported all 66 release
-library tests passing with `3c9a103`. The expanded cases in `f339033`
-require the integrated release run. Use the integration log for the
-candidate SHA and runtime results.
+The integration branch took the changes as `f184c37` and `e099fd4`.
+All 67 release library tests, 366 integration tests (including a separate
+run of the ignored Benicia fixture), one bundled Parquet test and four
+policy tests passed. The [integration report](closeout-2026-12-14.md)
+records the exact revisions and evidence. Formatting and diff checks passed.
 
 ```sh
 cargo test --locked --offline --release -p escapement --no-default-features --features bench --lib store::duck

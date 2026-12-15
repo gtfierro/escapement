@@ -2,6 +2,11 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [December 14 integration report](closeout-2026-12-14.md) covers
+the combined durability checks, Acquirium, cross-version migration and
+the first native source publication measurements. Earlier dispatches
+below describe the work at their individual revisions.
+
 See the [scale validation report](validation-2026-12-13.md) for the first
 release-wheel replay on archived sources and the randomized disk run.
 
@@ -221,7 +226,8 @@ in ordinary builds. The source ingestion investigation remains open.
 
 ## Investigate bulk source ingestion
 
-After the batched derived replay, profile the source write path on Neutra.
+The [first paired runs](closeout-2026-12-14.md) cover items 1 and 2
+on synthetic mixed traffic. Repeat on the archive before changing defaults.
 In the first 606 completed groups of the 904b64c replay (592.8 million
 readings), the importer spent 41.4% of elapsed time submitting writes and
 50.2% waiting for the last source confirmation after each group. These
