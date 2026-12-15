@@ -182,7 +182,10 @@ fn floor_releases_native_and_mixed_groups_without_reusing_the_highest_id() {
         }
 
         let mut retry = options.clone();
-        let inject = sealed || cfg!(feature = "replay-rebuild");
+        let inject = sealed
+            || cfg!(feature = "replay-rebuild")
+            || (cfg!(feature = "replay-profile")
+                && std::env::var("ESCAPEMENT_REPLAY_RETIREMENT").as_deref() == Ok("rebuild"));
         if inject {
             // Fail the mixed-file stage or the native replacement before
             // commit. Retrying must find the original routing and survivors.

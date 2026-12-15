@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [FIFO rebuild study](fifo-rebuild-2026-12-15.md) covers held Arrow
+readers, temporary storage and live latency in twelve full trials.
+Rebuild remains opt-in for profiling. H4 is open.
+
 The [checkpoint and delete controls](retirement-controls-2026-12-15.md)
 include nine runs of dense retirement and recovery. None met the p99
 target. The checkpoint and deletion defaults remain unchanged.

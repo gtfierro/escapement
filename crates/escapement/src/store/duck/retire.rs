@@ -54,7 +54,7 @@ fn affected(db: &Connection) -> Result<Option<Group>> {
 /// and a DuckDB transaction. Only an affected table pays for the copy.
 /// Reuse the original constraints and stamps. A snapshot opened before
 /// commit must still resolve its old table through DuckDB's catalog.
-#[cfg(feature = "replay-rebuild")]
+#[cfg(feature = "replay-profile")]
 fn rebuild_native(db: &Connection, table: &str) -> Result<bool> {
     let affected: bool = db
         .query_row(
@@ -164,17 +164,21 @@ impl Directory {
             .map_err(Error::backend)?
             .collect::<duckdb::Result<Vec<_>>>()
             .map_err(Error::backend)?;
-        #[cfg(not(feature = "replay-profile"))]
-        let batch = 100_000;
-        #[cfg(all(feature = "replay-profile", not(feature = "replay-rebuild")))]
-        let batch = self.delete_rows;
         for table in tables {
             if !catalog::valid_native(&table) {
                 return Err(Error::Invalid(format!("invalid native table {table}")));
             }
-            #[cfg(feature = "replay-rebuild")]
-            let changed = rebuild_native(&tx, &table)?;
-            #[cfg(not(feature = "replay-rebuild"))]
+            #[cfg(not(feature = "replay-profile"))]
+            let batch = 100_000;
+            #[cfg(feature = "replay-profile")]
+            let Some(batch) = self.delete_rows else {
+                if !rebuild_native(&tx, &table)? {
+                    continue;
+                }
+                self.hooks.at("retire.rebuilt").map_err(Error::backend)?;
+                tx.finish()?;
+                return Ok(true);
+            };
             let changed = tx
                 .execute(
                     &format!(
@@ -187,8 +191,6 @@ impl Directory {
                 .map_err(Error::backend)?
                 != 0;
             if changed {
-                #[cfg(feature = "replay-rebuild")]
-                self.hooks.at("retire.rebuilt").map_err(Error::backend)?;
                 tx.finish()?;
                 return Ok(true);
             }
@@ -217,7 +219,7 @@ impl Directory {
 
 /// A reader can select a table name, pause through its replacement and
 /// only then bind its scan. It must see the original table on its snapshot.
-#[cfg(all(test, feature = "replay-rebuild"))]
+#[cfg(all(test, feature = "replay-profile"))]
 #[test]
 fn held_reader_can_bind_a_replaced_native_table() {
     let mut writer = Connection::open_in_memory().unwrap();

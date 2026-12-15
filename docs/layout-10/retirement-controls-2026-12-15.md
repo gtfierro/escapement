@@ -1,5 +1,8 @@
 # Checkpoint and native delete controls on Neutra
 
+The [FIFO rebuild comparison](fifo-rebuild-2026-12-15.md) reports the
+follow-up with and without a paused Arrow reader.
+
 The [FIFO scheduling study](maintenance-turns-2026-12-15.md) found more
 slow source commits close to DuckDB checkpoint activity. These experiments
 change one setting at a time while repeating the same large retirement.

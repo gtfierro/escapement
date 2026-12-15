@@ -350,6 +350,35 @@ its private store behind. `--smoke` runs each configuration once on a
 closed small fixture and checks the recovery path with five writes per
 condition. The CSV analysis requires the full nine-run series.
 
+### Compare FIFO rebuilds with held readers
+
+Use the same release profiling wheel and source as above. Pass
+`--rebuild` to both commands, leaving the separate `replay-rebuild`
+Cargo feature off. That feature selects the earlier 1 ms pause.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_controls.py --rebuild --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/rebuild"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/retirement_summary.py --rebuild "$SCRATCH/rebuild" > "$SCRATCH/rebuild.csv"
+```
+
+Each of three rounds runs four cases in rotating order. At a 16 MiB
+checkpoint threshold, compare 100,000-row deletes against one survivor
+copy per affected native span, each with and without a paused Arrow
+stream. Pinned trials hold the stream from before the idle phase through
+the first post-prune flush. They verify the remaining batches against
+the pre-swap digest before releasing the reader and draining old files.
+The epoch lease also limits retention advances, so compare policies
+within each reader condition. For the small smoke case, use the closed
+64-batch numeric fixture from `profile_ingest.py`. Its reader uses source
+streams and exercises restart and release without retiring native spans.
+
+The CSV includes the longest complete native step, sampled RSS, growth
+of the allocated catalog plus logical WAL size, and the change in
+allocated Parquet bytes after releasing the reader. The fast samples
+run about every 10 ms during writes. Directory scans remain at about
+one-second intervals. File growth cannot measure DuckDB's reuse of
+previously allocated blocks. These samples do not bound workspace needs.
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable

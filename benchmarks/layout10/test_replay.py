@@ -23,6 +23,7 @@ from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
 from retirement_controls import wal_bytes
+from retirement_summary import tail_after_cleanup, workspace
 from wal import HEADER, checkpoint_windows, notifications
 
 
@@ -222,6 +223,26 @@ class Profile(unittest.TestCase):
         self.assertEqual([call.args[1:] for call in offer.call_args_list],
                          [("idle-3", 1213, 400000, 1000, 10), ("prune-3", 1213, 404000, 1000, 10)])
 
+    def test_workspace_requires_a_held_generation_across_both_swaps(self):
+        """Reject a lease released early even if two native steps succeeded."""
+        events = [dict(event="environment", policy="rebuild-held"),
+                  dict(event="profile_clock", offset_ns=100),
+                  dict(event="initial_space", disk_bytes=8000),
+                  dict(event="pinned", t_ns=90, rows=500000),
+                  dict(event="workspace", native=300, rss=100),
+                  dict(event="workspace", native=500, rss=200),
+                  dict(event="profile", samples=[("reclaim", 1, 10, 20), ("reclaim", 1, 30, 60)]),
+                  dict(event="held", t_ns=170, status={"retired_files": 178}, parquet_bytes=5000),
+                  dict(event="released", t_ns=180, rows=500000),
+                  dict(event="after_space", disk_bytes=3000, parquet_bytes=1000)]
+        stats = workspace(events, 110, 160)
+        self.assertEqual(stats["native_growth_mib"], 200 / 2**20)
+        self.assertEqual(stats["parquet_freed_mib"], 4000 / 2**20)
+        self.assertEqual(stats["longest_native_ms"], 30 / 1e6)
+        events[-2]["t_ns"] = 150
+        with self.assertRaisesRegex(ValueError, "reader did not span"):
+            workspace(events, 110, 160)
+
     def test_checkpoint_wal_size(self):
         """Observe simultaneous WALs without counting unrelated files or the catalog."""
         with TemporaryDirectory() as root:
@@ -233,6 +254,16 @@ class Profile(unittest.TestCase):
             self.assertEqual(wal_bytes(store), 11)
             (store / "catalog.duckdb.wal").unlink()
             self.assertEqual(wal_bytes(store), 3)
+
+    def test_retirement_tail_uses_deadlines(self):
+        """Exclude a slow write scheduled before the last physical commit."""
+        events = [dict(event="profile_clock", offset_ns=1_000_000),
+                  dict(event="profile", samples=[("commit", 7, 0, 10_000_000)])]
+        for number, due in enumerate((0, 5_000_000, 6_000_000)):
+            events.extend([dict(event="offered", phase="prune-3", request=number, due_ns=due),
+                           dict(event="observed", phase="prune-3", request=number,
+                                epoch=7, source_ms=12)])
+        self.assertEqual(tail_after_cleanup(events, 5_000_000, 5), dict(post_n=2, post_misses=1))
 
     def test_rotation_keeps_arrivals_forward(self):
         """Every condition takes each position once with the identical time grid."""

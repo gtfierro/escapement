@@ -25,8 +25,9 @@ pub(super) struct Directory {
     pub policy: StoragePolicy,
     #[cfg(feature = "replay-profile")]
     pub catalog_open: crate::profile::Sample,
-    #[cfg(all(feature = "replay-profile", not(feature = "replay-rebuild")))]
-    pub delete_rows: usize,
+    /// None selects a survivor copy for the replay only.
+    #[cfg(feature = "replay-profile")]
+    pub delete_rows: Option<usize>,
     _owner: Ownership,
 }
 
@@ -34,12 +35,15 @@ pub(super) struct Directory {
 /// for profiling runs that did not request a controlled retirement trial.
 /// Only the replay wheel accepts overrides, one variable per experiment.
 #[cfg(feature = "replay-profile")]
-fn replay_policy(db: &Connection) -> Result<(u64, usize)> {
+fn replay_policy(db: &Connection) -> Result<(u64, Option<usize>)> {
     let (mib, rows) = match std::env::var("ESCAPEMENT_REPLAY_RETIREMENT") {
-        Err(std::env::VarError::NotPresent) => return Ok((0, 100_000)),
-        Ok(name) if name == "baseline" => (16, 100_000),
-        Ok(name) if name == "checkpoint64" => (64, 100_000),
-        Ok(name) if name == "delete50k" => (16, 50_000),
+        Err(std::env::VarError::NotPresent) => {
+            return Ok((0, (!cfg!(feature = "replay-rebuild")).then_some(100_000)));
+        }
+        Ok(name) if name == "baseline" => (16, Some(100_000)),
+        Ok(name) if name == "checkpoint64" => (64, Some(100_000)),
+        Ok(name) if name == "delete50k" => (16, Some(50_000)),
+        Ok(name) if name == "rebuild" => (16, None),
         _ => return Err(Error::Invalid("unknown replay retirement policy".into())),
     };
     if cfg!(feature = "replay-yield") {
@@ -309,7 +313,7 @@ impl Directory {
             policy,
             #[cfg(feature = "replay-profile")]
             catalog_open: ("catalog_open", replay.0, start, end),
-            #[cfg(all(feature = "replay-profile", not(feature = "replay-rebuild")))]
+            #[cfg(feature = "replay-profile")]
             delete_rows: replay.1,
             _owner: Ownership(owner),
         })

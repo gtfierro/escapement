@@ -572,12 +572,13 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
-- [Dense retirement](layout-10/retirement-controls-2026-12-15.md) missed
-  the live commit target in all nine controlled trials. Keep the 16 MiB
-  checkpoint threshold and 100,000-row deletes. Test [selective
-  rebuilding](layout-10/selective-retirement-2026-12-15.md) on the same
-  FIFO scheduler with a pinned reader and a workspace limit. Repeat
-  under bulk overlap before closing H4.
+- [FIFO survivor rebuilds](layout-10/fifo-rebuild-2026-12-15.md) shortened
+  dense retirement to 13 seconds but missed the live commit target.
+  Keep the [16 MiB checkpoint threshold and 100,000-row deletes](layout-10/retirement-controls-2026-12-15.md).
+  Compare an epoch lease alone with a paused Arrow scan and matched
+  periods after release. Bound workspace and uninterrupted step time
+  before enabling [selective rebuilding](layout-10/selective-retirement-2026-12-15.md).
+  Repeat under bulk overlap before closing H4.
 - [Bulk source ingestion](layout-10/closeout-2026-12-14.md) now has separate admission, publication and observer timings. Compare four and sixteen outstanding requests on archived mixed traffic. Measure routine maintenance separately.
 - **The change log's size limit.** It comes out of step 4. The pass budget starts at 500,000 rows (`pass_rows`), from the evaluator design.
 
