@@ -113,7 +113,12 @@ impl Upkeep for DuckStore {
             return Ok(true);
         }
         let floor = settled.min(self.retention.load(Ordering::Acquire));
+        #[cfg(feature = "replay-profile")]
+        let reclaim_start = crate::profile::now();
         if directory.reclaim(floor, &self.current)? {
+            #[cfg(feature = "replay-profile")]
+            self.profile
+                .record(("reclaim", floor, reclaim_start, crate::profile::now()));
             return Ok(true);
         }
         if directory.policy.seal_after.is_some() && directory.seal_next(None, flush)? {

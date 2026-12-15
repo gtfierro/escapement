@@ -80,8 +80,16 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     // commit waiting for the turn goes first (`Shared::stepping`), so a
     // run of pending requests does not hold every live pass back until
     // the log is empty.
+    #[cfg(feature = "replay-profile")]
+    let start = crate::profile::now();
     let _one = shared.stepping(false);
+    #[cfg(feature = "replay-profile")]
+    let acquired = crate::profile::now();
     let result = publish(shared);
+    #[cfg(feature = "replay-profile")]
+    if let (Ok(Some((epoch, ..))), Some(profile)) = (&result, shared.store.profile()) {
+        profile.record(("driver_turn_wait", *epoch, start, acquired));
+    }
     let mut state = shared.state();
     match &result {
         Ok(Some((epoch, through, catalog, backfilling))) => {

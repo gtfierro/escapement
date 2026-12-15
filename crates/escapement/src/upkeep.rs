@@ -119,12 +119,24 @@ pub(super) fn prepare_prune(shared: &Shared, before: Epoch) -> Result<()> {
             return Ok(());
         }
     }
+    #[cfg(feature = "replay-profile")]
+    let start = crate::profile::now();
     let _single = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "replay-profile")]
+    let acquired = crate::profile::now();
     let target = goal(&shared.state());
     while shared.state().status.settled < target {
         if !advance(shared, writer, target, false)? {
             break;
         }
+    }
+    // The requested epoch can repeat. Join these intervals by time, not
+    // by epoch alone, to distinguish waiting from doing the settlement.
+    #[cfg(feature = "replay-profile")]
+    if let Some(profile) = shared.store.profile() {
+        let end = crate::profile::now();
+        profile.record(("prune_wait", before, start, acquired));
+        profile.record(("prune_settle", before, acquired, end));
     }
     Ok(())
 }

@@ -738,6 +738,8 @@ impl DuckStore {
         #[cfg(feature = "replay-profile")]
         let started = crate::profile::now();
         let conn = lock(&self.owner);
+        #[cfg(feature = "replay-profile")]
+        let owner = crate::profile::now();
         check_publish(epoch, self.published.load(Ordering::Acquire), publication)?;
         let (streams, changes) = (publication.streams, publication.changes);
         if i64::try_from(epoch).is_err() {
@@ -868,6 +870,8 @@ impl DuckStore {
             // One timestamp per committed source epoch, shared by every
             // receipt in it. Cache updates and observer wakeups come later.
             let committed = crate::profile::now();
+            self.profile
+                .record(("publish_owner_wait", epoch, started, owner));
             self.profile
                 .record(("publish_setup", epoch, started, staging));
             if let Some((checking, inserting)) = staged {
@@ -2195,9 +2199,25 @@ impl Store for DuckStore {
     fn prune(&self, before: Epoch) -> Result<()> {
         // Settlement also inserts history. Serialize the floor move so a
         // prepared prefix cannot restore versions that pruning just removed.
+        #[cfg(feature = "replay-profile")]
+        let started = crate::profile::now();
         let _maintenance = lock(&self.directory);
+        #[cfg(feature = "replay-profile")]
+        let directory = crate::profile::now();
         let mut conn = lock(&self.owner);
+        #[cfg(feature = "replay-profile")]
+        let owner = crate::profile::now();
         let _gate = self.gate.write();
+        #[cfg(feature = "replay-profile")]
+        {
+            let gate = crate::profile::now();
+            self.profile
+                .record(("prune_directory_wait", before, started, directory));
+            self.profile
+                .record(("prune_owner_wait", before, directory, owner));
+            self.profile
+                .record(("prune_gate_wait", before, owner, gate));
+        }
         let moves = check_prune(
             before,
             self.published.load(Ordering::Acquire),
@@ -2206,10 +2226,15 @@ impl Store for DuckStore {
         if !moves {
             return Ok(());
         }
+        #[cfg(feature = "replay-profile")]
+        let start = crate::profile::now();
         let tx = conn.transaction().map_err(Error::backend)?;
         tx.execute_batch(&sql::prune(before))
             .map_err(Error::backend)?;
         tx.commit().map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        self.profile
+            .record(("prune_tx", before, start, crate::profile::now()));
         self.retention.store(before, Ordering::Release);
         Ok(())
     }

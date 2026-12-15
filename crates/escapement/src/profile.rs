@@ -8,7 +8,9 @@ use std::time::Instant;
 
 /// Stage, request sequence or publication epoch, start and end in ns.
 /// Admission stages use sequences. Driver and store publication stages
-/// use epochs so a single commit can cover many requests.
+/// use epochs so a single commit can cover many requests. Maintenance
+/// uses the requested or effective retention point. The same point can
+/// occur multiple times. Wait samples can nest inside their parent stage.
 pub type Sample = (&'static str, u64, u64, u64);
 
 /// Nanoseconds on a monotonic process clock. The Python harness samples

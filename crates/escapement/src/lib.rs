@@ -583,6 +583,8 @@ impl Shared {
         // Hold state and the lease registry through the commit so no
         // reader can pin earlier history once chosen for pruning.
         let mut state = self.state();
+        #[cfg(feature = "replay-profile")]
+        let acquired = crate::profile::now();
         let oldest = state.oldest_reflects;
         let status = &mut state.status;
         let mut point = before.min(status.published).min(status.evaluated);
@@ -602,6 +604,10 @@ impl Shared {
         let retention = status.retention.max(point);
         store.prune(retention)?;
         status.retention = retention;
+        #[cfg(feature = "replay-profile")]
+        if let Some(profile) = store.profile() {
+            profile.record(("prune_state", before, acquired, crate::profile::now()));
+        }
         Ok(retention)
     }
 
