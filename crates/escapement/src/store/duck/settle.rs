@@ -6,6 +6,7 @@
 
 use super::catalog;
 use super::directory::Directory;
+use super::recovery::Retirement;
 use super::segments::{self, PreparedSet, SegmentSpec};
 use crate::geometry::Interval;
 use crate::series::{Epoch, Error, Result, StreamId, StreamKind};
@@ -25,7 +26,7 @@ struct Native {
 /// Each old group is replaced at most once per prefix.
 #[derive(Default)]
 struct Work {
-    retired: Vec<String>,
+    retired: Vec<Retirement>,
     prepared: PreparedSet,
     native: Vec<Native>,
     native_filter: String,
@@ -248,7 +249,7 @@ fn prepare_sealed(
         );
         let mut expected = inserted;
         if let Some((id, path, prior)) = file {
-            let checked = segments::checked_path(&store.root, &id, &path, kind)?;
+            let old = Retirement::select(&store.root, id, &path, kind)?;
             // Materialize in one statement. With DuckDB 2.0 an INSERT
             // into a freshly created empty temp table can report a full
             // row group yet hide it from scans until commit. Both joins
@@ -256,15 +257,15 @@ fn prepare_sealed(
             db.execute(
                 "CREATE TEMP TABLE old_group AS SELECT stream,event_time,value,text,since
                FROM read_parquet(?,hive_partitioning=false)",
-                [checked],
+                [&old.path],
             )
             .map_err(Error::backend)?;
             let ended = end_previous(db, "old_group", "", &mut work.ended)?;
-            expected += prior
-                .checked_sub(ended)
-                .ok_or_else(|| Error::Invalid(format!("too many previous keys in segment {id}")))?;
+            expected += prior.checked_sub(ended).ok_or_else(|| {
+                Error::Invalid(format!("too many previous keys in segment {}", old.id))
+            })?;
             rows.push_str(" UNION ALL SELECT old_group.* FROM old_group ANTI JOIN delta USING(stream,event_time)");
-            work.retired.push(id);
+            work.retired.push(old);
         }
         let spec = SegmentSpec {
             kind,

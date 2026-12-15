@@ -1,9 +1,8 @@
-//! Proof of ownership for unpublished segment files. A second connection
+//! Proof of ownership for segment files outside the manifest. A second connection
 //! records the empty staging file before COPY writes any data. Installing
-//! its manifest row removes that record in the same commit. A crash can
-//! therefore leave a ticket for either name, never a published orphan.
-//! Only the directory writer collects tickets, between maintenance turns
-//! or after recovery has validated the complete committed generation.
+//! its manifest row removes that record in the same commit. Retirement
+//! records the old file's identity again, this time alongside a generation
+//! barrier. Orphan collection always excludes these paired tickets.
 
 use super::segments;
 use crate::series::{Error, Result, StreamKind};
@@ -11,6 +10,35 @@ use crate::store::Hooks;
 use duckdb::{Connection, params};
 use std::fs::{File, Metadata};
 use std::path::Path;
+
+/// Keep the identity observed before reading the old group. Sampling it
+/// for the first time at collection could authorize deleting a different
+/// file placed at the same name after a crash.
+pub(super) struct Retirement {
+    pub id: String,
+    pub path: String,
+    pub kind: StreamKind,
+    pub token: String,
+}
+
+impl Retirement {
+    /// Validate the manifest path before opening it for replacement.
+    pub fn select(root: &Path, id: String, relative: &str, kind: StreamKind) -> Result<Self> {
+        let path = segments::checked_path(root, &id, relative, kind)?;
+        let meta = Path::new(&path)
+            .symlink_metadata()
+            .map_err(Error::backend)?;
+        if !meta.is_file() {
+            return Err(Error::Invalid(format!("invalid segment {id} at {path}")));
+        }
+        Ok(Self {
+            id,
+            path,
+            kind,
+            token: identity(&meta),
+        })
+    }
+}
 
 /// A copied store or a file placed at a previously used name must not
 /// authorize deletion of new bytes. Include birth time where available
@@ -60,7 +88,7 @@ pub(super) fn same_file(path: &Path, token: &str) -> Result<bool> {
 /// link. Keep the containing directory open from the final identity check
 /// through unlink, so an ancestor rename cannot redirect deletion.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn unlink_owned(root: &Path, path: &Path, token: &str) -> Result<()> {
+pub(super) fn unlink_owned(root: &Path, path: &Path, token: &str) -> Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
     use rustix::io::Errno;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -84,7 +112,7 @@ fn unlink_owned(root: &Path, path: &Path, token: &str) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn unlink_owned(_root: &Path, path: &Path, token: &str) -> Result<()> {
+pub(super) fn unlink_owned(_root: &Path, path: &Path, token: &str) -> Result<()> {
     if same_file(path, token)? {
         std::fs::remove_file(path).map_err(Error::backend)?;
     }

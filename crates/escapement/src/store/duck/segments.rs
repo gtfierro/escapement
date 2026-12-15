@@ -15,7 +15,7 @@ use std::fs::File;
 use std::path::Path;
 
 /// Empty sealed spans live in the span catalog. These tables contain
-/// the unpublished file journal and the occupied groups and their runs.
+/// the file identity journal and the occupied groups and their runs.
 /// Only the latter two participate in query routing.
 pub(super) const TABLES: &str = "
 CREATE TABLE staged_segments (
@@ -78,6 +78,8 @@ pub(super) struct PreparedFile {
     pub n: i64,
     pub bytes: i64,
     pub digest: String,
+    destination: std::path::PathBuf,
+    token: String,
     row_groups: i64,
     runs: Vec<Run>,
 }
@@ -96,6 +98,20 @@ impl PreparedSet {
     /// Inspect the files whose references will become visible together.
     pub fn files(&self) -> &[PreparedFile] {
         &self.0
+    }
+
+    /// Staging later groups can take a long time. Check every destination
+    /// again before making any of these names visible to readers.
+    pub fn validate_files(&self) -> Result<()> {
+        for file in &self.0 {
+            if !super::recovery::same_file(&file.destination, &file.token)? {
+                return Err(Error::Conflict(format!(
+                    "prepared segment changed at {}",
+                    file.path
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -158,18 +174,6 @@ pub(super) fn segment_path(
     checked_entry(&root.join("segments"), true)?;
     checked_entry(&root.join(directory(kind)), true)?;
     Ok(root.join(path))
-}
-
-/// Retry an interrupted unlink. Only a missing leaf counts as success.
-/// Match the I/O error here before the backend wraps it for display.
-pub(super) fn unlink_retired(root: &Path, id: &str, path: &str, kind: StreamKind) -> Result<()> {
-    let full = segment_path(root, id, path, kind)?;
-    match full.symlink_metadata() {
-        Ok(meta) if meta.is_file() => std::fs::remove_file(&full).map_err(Error::backend),
-        Ok(_) => Err(Error::Invalid(format!("invalid retired segment {path}"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::backend(e)),
-    }
 }
 
 /// Active manifest entries require a present, regular file.
@@ -305,7 +309,10 @@ fn stage_file(
         .tempfile_in(&staging)
         .map_err(Error::backend)?;
     let token = super::recovery::register(db, &id, spec.kind, temp.as_file())?;
-    let temp = temp.into_temp_path();
+    // The journal now owns cleanup, including COPY and rename errors.
+    // TempPath would unlink a replacement at this name on any early return.
+    let mut temp = temp.into_temp_path();
+    temp.disable_cleanup(true);
     let name = path_text(&temp)?;
     db.execute(
         &format!(
@@ -331,7 +338,11 @@ fn stage_file(
     drop(file);
     let (runs, row_groups) = inspect(db, name, spec, n)?;
     let digest = digest(&temp)?;
-    temp.persist_noclobber(root.join(&path))
+    if !super::recovery::same_file(&temp, &token)? {
+        return Err(Error::Invalid(format!("staged file changed for {id}")));
+    }
+    let destination = root.join(&path);
+    temp.persist_noclobber(&destination)
         .map_err(|e| Error::backend(e.error))?;
     hooks.at("stage.renamed").map_err(Error::backend)?;
     // This directory barrier is POSIX-specific. Before enabling Windows
@@ -350,6 +361,8 @@ fn stage_file(
         n,
         bytes,
         digest,
+        destination,
+        token,
         row_groups,
         runs,
     })
