@@ -32,6 +32,7 @@ def timings(events):
     """
     offers, observations, commits = {}, {}, {}
     stages = defaultdict(list)
+    maintenance = defaultdict(list)
     clock = None
     imported = None
     reopened = False
@@ -58,6 +59,13 @@ def timings(events):
             observations[key] = event
         elif kind == "import":
             imported = event
+        elif kind in ("flush", "flush_partial", "pruned") and "start_ns" in event:
+            # Only count intervals where a cursor actually advanced. This
+            # shows temporal overlap, not which thread advanced the cursor.
+            advanced = (event["actual"] > event["previous"] if kind == "pruned" else
+                        event["after"]["settled"] > event["before"]["settled"])
+            if advanced:
+                maintenance[event["phase"]].append((event["start_ns"], event["end_ns"]))
         elif kind == "reopened":
             reopened = True
         elif kind in ("failure", "aborted"):
@@ -66,12 +74,17 @@ def timings(events):
     require(clock is not None and commits, "missing profile clock or commits")
     require(offers and offers.keys() == observations.keys(), "incomplete source observations")
     phases = defaultdict(lambda: defaultdict(list))
+    overlaps = defaultdict(int)
     tolerance = clock["uncertainty_ns"] / 1e6
     for key, due in offers.items():
         observation = observations[key]
         epoch = observation["epoch"]
         require(epoch in commits, f"missing source commit at {epoch}")
-        latency = (commits[epoch] + clock["offset_ns"] - due) / 1e6
+        committed = commits[epoch] + clock["offset_ns"]
+        latency = (committed - due) / 1e6
+        if key[0] in maintenance:
+            overlaps[key[0]] += any(start < committed and due < end
+                                    for start, end in maintenance[key[0]])
         observer = observation["source_ms"] - latency
         require(min(latency, observer) >= -tolerance, "commit outside observation interval")
         phases[key[0]]["commit_ms"].append(latency)
@@ -94,6 +107,8 @@ def timings(events):
             ratios[phase] = metrics["commit_ms"]["p99"] / idle["commit_ms"]["p50"]
     if ratios:
         result["commit_p99_over_idle_p50"] = ratios
+    if overlaps:
+        result["overlapping_requests"] = dict(overlaps)
     if imported:
         first = min(t for (phase, _), t in offers.items() if phase == "bulk")
         seconds = (imported["t_ns"] - first) / 1e9

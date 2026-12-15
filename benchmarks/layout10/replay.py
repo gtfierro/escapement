@@ -99,8 +99,10 @@ def flush(engine, out, phase, idle=True):
         if not (reached <= eligible <= published and reached < published):
             raise
         cut = dict(reached=reached, eligible=eligible, published=published)
+    end = monotonic_ns()
     status = engine.status()
-    out.log("flush_partial" if cut else "flush", phase=phase, ms=(monotonic_ns() - start) / 1e6,
+    out.log("flush_partial" if cut else "flush", phase=phase, ms=(end - start) / 1e6,
+            start_ns=start - out.origin, end_ns=end - out.origin,
             before=before, after=status, **cut, **footprint(out.root))
     check_status(status)
     if cut:
@@ -353,7 +355,8 @@ def mixed_import(engine, out, args, windows, start, end):
     with Requests(engine, out, args.timeout) as bulk, \
             Requests(engine, out, args.timeout) as stream, \
             ThreadPoolExecutor(1) as pool:
-        task = pool.submit(ingest, bulk, windows, full, args.import_mode, end, args.sliding_window)
+        task = pool.submit(ingest, bulk, windows, full, args.import_mode, end,
+                           args.sliding_window, args.window)
         task.add_done_callback(out.worker_done)
         try:
             if not args.bulk_only:
@@ -388,11 +391,14 @@ def maintenance(engine, out, phase, prune, stop):
     """Repeat explicit work until the live trial ends, logging each observed interval."""
     while not stop.is_set():
         if prune:
-            floor = engine.status()["evaluated"]
+            before = engine.status()
+            floor = before["evaluated"]
             start = monotonic_ns()
             actual = engine.prune(floor)
+            end = monotonic_ns()
             out.log("pruned", phase=phase, requested=floor, actual=actual,
-                    ms=(monotonic_ns() - start) / 1e6, **footprint(out.root))
+                    previous=before["retention"], ms=(end - start) / 1e6,
+                    start_ns=start - out.origin, end_ns=end - out.origin, **footprint(out.root))
         else:
             flush(engine, out, phase, idle=False)
         stop.wait(1)
@@ -505,7 +511,8 @@ def run(args):
         store = out.root / "store"
         out.log("environment", settings=settings, seed=args.seed, profile=args.profile,
                 policy=args.policy, bulk_only=args.bulk_only, import_mode=args.import_mode,
-                align_shards=args.align_shards, sliding_window=args.sliding_window, **info, **provenance)
+                align_shards=args.align_shards, sliding_window=args.sliding_window,
+                window=args.window, **info, **provenance)
         try:
             with Engine.open(store, **settings) as engine, sampled(engine, out):
                 expected = exercise(engine, out, args, prepared)
@@ -532,7 +539,8 @@ def main():
     parser.add_argument("--bulk-only", action="store_true",
                         help="finish initial import and flush before starting live traffic")
     parser.add_argument("--sliding-window", action="store_true",
-                        help="replace completed bulk receipts one at a time within a window of 16")
+                        help="replace completed bulk receipts one at a time")
+    parser.add_argument("--window", type=int, default=16, help="maximum outstanding bulk receipts")
     parser.add_argument("--output", type=Path, help="new, absent directory below an existing root")
     parser.add_argument("--wheel", type=Path, help="exact release wheel already installed")
     parser.add_argument("--profile", choices=["small", "full"], default="small")
@@ -559,6 +567,8 @@ def main():
     parser.add_argument("--timeout", type=float,
                         help="seconds per receipt observation, including time queued after admission")
     args = parser.parse_args()
+    if args.window < 1:
+        parser.error("--window must be positive")
     if (args.batched_transforms or args.defer_derived) and args.profile != "full":
         parser.error("batched transforms and derived import require the full profile")
     if args.align_shards and args.profile != "full":

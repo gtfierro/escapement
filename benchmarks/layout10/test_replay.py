@@ -18,6 +18,7 @@ from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
 from native_scans import layouts, probe
 from profile_ingest import timings
+from profile_maintenance import reference
 from progress import report, trace
 from replay import build_history, compare_derived, flush, ingest, maintenance, options
 
@@ -57,7 +58,13 @@ class Profile(unittest.TestCase):
         for event in self.events:
             if "request" in event:
                 event["phase"] = "idle-1" if event["request"] == "a" else "prune-1"
-        self.assertEqual(timings(self.events)["commit_p99_over_idle_p50"], {"prune-1": 3/5})
+        self.events.insert(-1, dict(event="pruned", phase="prune-1", previous=1, actual=2,
+                                    start_ns=3_000_000, end_ns=6_000_000))
+        result = timings(self.events)
+        self.assertEqual(result["commit_p99_over_idle_p50"], {"prune-1": 3 / 5})
+        self.assertEqual(result["overlapping_requests"], {"prune-1": 1})
+        self.events[-2]["previous"] = 2
+        self.assertNotIn("overlapping_requests", timings(self.events))
 
     def test_bad_trace(self):
         """An incomplete trace or impossible clock alignment must never pass."""
@@ -97,6 +104,31 @@ class Profile(unittest.TestCase):
                 ingest(requests, [(0, 17, batches)], False, "automatic", 17, sliding)
                 self.assertFalse(requests.pending)
                 self.assertEqual(outstanding, [*range(1, 17), 16 if sliding else 1])
+
+    def test_fresh_maintenance_keys(self):
+        """Never time a replay of receipts that were already in the copy."""
+        events = [dict(event="environment", profile="small"),
+                  dict(event="expected", kind="source", low=0, high=1, streams={"x": [1]}),
+                  dict(event="reopened")]
+        self.assertEqual(list(reference(events, True)[2]), [3])
+        events.insert(-1, dict(event="offered", phase="idle-3"))
+        with self.assertRaisesRegex(ValueError, "keys already used"):
+            reference(events, True)
+
+    def test_full_maintenance_preconditions(self):
+        """Only the known partial flush diagnostic permits an interrupted reference."""
+        from inputs import ARCHIVE_ROWS
+
+        events = [dict(event="environment", profile="full"),
+                  dict(event="expected", kind="source", low=0, high=1, streams={"x": [ARCHIVE_ROWS]}),
+                  dict(event="verified_derived", name="active"),
+                  dict(event="verified_derived", name="candidate"),
+                  dict(event="flush", phase="derived-seal"),
+                  dict(event="aborted", error=f"Refused('{ConcurrentFlush.blocked}')")]
+        self.assertEqual(list(reference(events, False)[2]), [3, 4, 5])
+        events[-1]["error"] = "Refused('unexpected')"
+        with self.assertRaisesRegex(ValueError, "unrelated replay failure"):
+            reference(events, False)
 
 
 class ConcurrentFlush(unittest.TestCase):
@@ -139,7 +171,7 @@ class ConcurrentFlush(unittest.TestCase):
                 engine.status.return_value = self.status | change
                 engine.flush.side_effect = Refused(self.blocked)
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    flush(engine, Mock(), "settle-0", idle=False)
+                    flush(engine, Mock(origin=0), "settle-0", idle=False)
 
     def test_strict_boundaries(self):
         """Only this precise live refusal is recoverable. Final drain stays strict."""
@@ -156,7 +188,7 @@ class ConcurrentFlush(unittest.TestCase):
         engine = Mock()
         engine.status.return_value = self.status
         with patch("replay.footprint", return_value={}), self.assertRaisesRegex(ValueError, "log rows"):
-            flush(engine, Mock(), "reclaim")
+            flush(engine, Mock(origin=0), "reclaim")
 
 
 class BuildGrowth(unittest.TestCase):

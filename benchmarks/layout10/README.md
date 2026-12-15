@@ -206,7 +206,8 @@ Live traffic offers 20-key requests at 10 Hz. Use a new output directory
 per run. Vary `--window` to cap outstanding bulk receipts (default 16).
 The default producer drains all observers at each barrier.
 `--sliding-window` frees one slot at a time. Both drain at shard boundaries.
-Add `--maintenance 1000 --rounds 3` for paired idle, settle and prune
+Both window options also work with `replay.py`. In `profile_ingest.py`
+add `--maintenance 1000 --rounds 3` for paired idle, settle and prune
 trials **after** the import. Verify actual maintenance overlap separately.
 
 The same analyzer accepts completed `replay.py` runs on an instrumented
@@ -218,6 +219,22 @@ Stage `commit` counts only the transaction finish once per source epoch.
 `log_commit` measures admission log commit. Stages from different threads
 overlap. The sum is not elapsed time. Bulk throughput stops at the final
 receipt barrier and excludes final settlement and reopen verification.
+
+For a populated-store trial, set `SOURCE` to a closed full replay directory
+with both derived comparisons and the source digests. Use the instrumented
+environment. Allow room for a full copy plus 65 GB. The owner lock protects
+the copy. Only the copy is opened and pruned. A small reopened fixture with
+`--smoke` exercises the same path with five requests per condition.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_maintenance.py --source "$SOURCE" --wheel "$WHEEL" --output "$SCRATCH/paired" > "$SCRATCH/paired.json"
+```
+
+This repeats 1,000 writes at 10 Hz for each condition in rounds 3–5.
+`overlapping_requests` counts scheduled-to-commit intervals intersecting
+a flush or prune call where the corresponding cursor advanced. Inspect
+that count alongside each ratio. An absent count provides no evidence of
+overlap. Automatic upkeep can also advance a cursor during a call.
 
 ## Investigating a settlement backlog
 
