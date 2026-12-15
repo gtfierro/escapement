@@ -188,6 +188,37 @@ retention floor for pruning trials. A successful call can leave it unchanged.
   pin-blocked GC and offline repack require separate evidence. Never
   infer exact archival equivalence from a successful smoke run.
 
+## Measure source commit time
+
+Build an opt-in wheel for a **separate** candidate environment. Ordinary
+wheels omit the Rust collector. With the environment described above,
+set `WHEEL` to the resulting artifact and install it in that environment.
+
+```sh
+uv build --offline --wheel crates/python --python "$PY" --out-dir "$SCRATCH/profile-wheels" -C 'build-args=--features=replay-profile'
+uv pip install --offline --no-deps --reinstall --python "$PY" "$WHEEL"
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_ingest.py --wheel "$WHEEL" --output "$SCRATCH/barrier" --batches 64 --live 80
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_ingest.py --analyze --output "$SCRATCH/barrier"
+```
+
+Each synthetic batch writes 100,000 numeric points over 100 streams.
+Live traffic offers 20-key requests at 10 Hz. Use a new output directory
+per run. Vary `--window` to cap outstanding bulk receipts (default 16).
+The default producer drains all observers at each barrier.
+`--sliding-window` frees one slot at a time. Both drain at shard boundaries.
+Add `--maintenance 1000 --rounds 3` for paired idle, settle and prune
+trials **after** the import. Verify actual maintenance overlap separately.
+
+The same analyzer accepts completed `replay.py` runs on an instrumented
+wheel. It aligns monotonic clocks, joins source receipts by publication
+epoch and rejects missing observations, lost samples and missing reopen
+checks. Phase `commit_ms` runs from scheduled offer through DuckDB commit.
+`observer_ms` is the additional wait for Python to observe that publication.
+Stage `commit` counts only the transaction finish once per source epoch.
+`log_commit` measures admission log commit. Stages from different threads
+overlap. The sum is not elapsed time. Bulk throughput stops at the final
+receipt barrier and excludes final settlement and reopen verification.
+
 ## Investigating a settlement backlog
 
 During an append-only portion of the full hybrid import, collect immutable

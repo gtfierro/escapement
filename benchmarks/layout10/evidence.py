@@ -6,6 +6,7 @@ another admission. Their timings include observer queueing. None of
 these observations is an engine-internal commit timestamp.
 """
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
@@ -181,6 +182,22 @@ def check_status(status):
         require(status[field] is None, f"{field} reported {status[field]}")
 
 
+def profile_clock(clock, origin):
+    """Bound the offset between the Rust clock and this trace's origin.
+
+    Take the tightest bracket around a native call. A context switch
+    during one sample must not shift every measured commit.
+    """
+    brackets = []
+    for _ in range(16):
+        before = monotonic_ns()
+        native = clock()
+        after = monotonic_ns()
+        brackets.append((after - before, (before + after) // 2 - native - origin))
+    width, offset = min(brackets)
+    return dict(offset_ns=offset, uncertainty_ns=(width + 1) // 2)
+
+
 @contextmanager
 def sampled(engine, evidence):
     """Track the process tree and backlog. Never lose a background exception."""
@@ -188,6 +205,18 @@ def sampled(engine, evidence):
 
     stop = Event()
     process = psutil.Process()
+    native = getattr(engine, "_inner", None)
+    profiling = hasattr(native, "_drain_profile")
+    if profiling:
+        evidence.log("profile_clock", **profile_clock(native._profile_clock, evidence.origin))
+
+    def transfer():
+        """The collector drops instead of blocking a busy writer. Reject any loss."""
+        if profiling:
+            samples, dropped = native._drain_profile()
+            if samples or dropped:
+                evidence.log("profile", samples=samples, dropped=dropped)
+            require(not dropped, f"lost {dropped} native timing samples")
 
     def sample():
         """A child can retire during sampling. Other failures invalidate the run."""
@@ -201,6 +230,7 @@ def sampled(engine, evidence):
                         pass
                 status = engine.status()
                 evidence.log("sample", status=status, rss_bytes=rss, **footprint(evidence.root))
+                transfer()
                 check_status(status)
                 stop.wait(1)
         except Exception as error:
@@ -214,6 +244,7 @@ def sampled(engine, evidence):
     finally:
         stop.set()
         thread.join()
+        transfer()
     evidence.check()
     check_status(engine.status())
 
@@ -229,7 +260,7 @@ class Requests:
         self.timeout_ns = int(timeout * 1e9)
         self.pools = {kind: ThreadPoolExecutor(2, thread_name_prefix=kind)
                       for kind in ("source", "cursor", "built")}
-        self.pending = []
+        self.pending = deque()
 
     def __enter__(self):
         """Keep observers alive until the producer leaves the block."""
@@ -318,17 +349,19 @@ class Requests:
                 self.evidence.abort(error)
                 self.evidence.log("failure", request=request, phase=phase, at=kind, error=repr(error))
 
-        for kind, pool in self.pools.items():
-            if kind != "built" or built:
-                self.pending.append(pool.submit(observe, kind))
+        # Retire the whole receipt together. Counting individual futures
+        # would give the built and source-only paths different window sizes.
+        self.pending.append([pool.submit(observe, kind) for kind, pool in self.pools.items()
+                             if kind != "built" or built])
         return receipt
 
-    def drain(self):
-        """Wait for all observations and fail the trial for any missing result."""
-        futures, self.pending = self.pending, []
-        for future in futures:
-            self.evidence.check()
-            future.result()
+    def drain(self, keep=0):
+        """Wait in admission order, leaving at most keep receipts in flight."""
+        require(keep >= 0, "invalid receipt window")
+        while len(self.pending) > keep:
+            for future in self.pending.popleft():
+                self.evidence.check()
+                future.result()
         self.evidence.check()
 
 

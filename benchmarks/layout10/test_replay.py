@@ -17,6 +17,7 @@ from build_growth import intervals
 from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
 from native_scans import layouts, probe
+from profile_ingest import timings
 from progress import report, trace
 from replay import build_history, compare_derived, flush, ingest, maintenance, options
 
@@ -27,6 +28,75 @@ def digest(*batches):
     for batch in batches:
         result.add(batch)
     return result.finish()
+
+
+class Profile(unittest.TestCase):
+    """Match requests to durable epochs independently of observation order."""
+
+    def setUp(self):
+        """Two deadlines share a publication 5 ms after the trace origin."""
+        self.events = [
+            dict(event="profile_clock", offset_ns=1_000_000, uncertainty_ns=10),
+            dict(event="offered", phase="mixed", request="a", due_ns=0),
+            dict(event="offered", phase="mixed", request="b", due_ns=2_000_000),
+            dict(event="observed", phase="mixed", request="b", epoch=9, source_ms=4),
+            dict(event="observed", phase="mixed", request="a", epoch=9, source_ms=7),
+            dict(event="profile", dropped=0, samples=[("commit", 9, 3_000_000, 4_000_000)]),
+            dict(event="reopened"),
+        ]
+
+    def test_epoch_counted_once(self):
+        """The transaction takes 1 ms and both requests see the same end time."""
+        result = timings(self.events)
+        self.assertEqual(result["stages_ms"]["commit"]["total"], 1)
+        self.assertEqual(result["phases"]["mixed"]["commit_ms"], distribution([3, 5]))
+        self.assertEqual(result["phases"]["mixed"]["observer_ms"], distribution([1, 2]))
+
+    def test_pair_control_by_round(self):
+        """Compare maintenance p99 to the corresponding idle median."""
+        for event in self.events:
+            if "request" in event:
+                event["phase"] = "idle-1" if event["request"] == "a" else "prune-1"
+        self.assertEqual(timings(self.events)["commit_p99_over_idle_p50"], {"prune-1": 3/5})
+
+    def test_bad_trace(self):
+        """An incomplete trace or impossible clock alignment must never pass."""
+        for index, changes in [(3, dict(epoch=10)), (4, dict(source_ms=1)), (5, dict(dropped=1))]:
+            events = self.events.copy()
+            events[index] = events[index] | changes
+            with self.assertRaises(ValueError):
+                timings(events)
+        with self.assertRaises(ValueError):
+            timings(self.events[:-1])
+
+    def test_receipt_window(self):
+        """Both observers on the oldest receipt finish before a slot opens."""
+        with Requests(Mock(), Mock(), 1) as requests:
+            first, second = [Mock(), Mock()], [Mock(), Mock(), Mock()]
+            requests.pending.extend([first, second])
+            requests.drain(keep=1)
+            for future in first:
+                future.result.assert_called_once()
+            for future in second:
+                future.result.assert_not_called()
+        for future in second:
+            future.result.assert_called_once()
+
+    def test_shard_barrier(self):
+        """Limit outstanding work even when a shard ends mid-window."""
+        for sliding in (True, False):
+            outstanding = []
+            with Requests(Mock(), Mock(), 1) as requests:
+                def submit(*args):
+                    """Record occupancy immediately after admitting a batch."""
+                    requests.pending.append([Mock()])
+                    outstanding.append(len(requests.pending))
+
+                requests.submit = submit
+                batches = [rows(["stream"], [i], [1.0]) for i in range(17)]
+                ingest(requests, [(0, 17, batches)], False, "automatic", 17, sliding)
+                self.assertFalse(requests.pending)
+                self.assertEqual(outstanding, [*range(1, 17), 16 if sliding else 1])
 
 
 class ConcurrentFlush(unittest.TestCase):

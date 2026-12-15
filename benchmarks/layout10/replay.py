@@ -109,8 +109,9 @@ def flush(engine, out, phase, idle=True):
         require(status["change_log"] == 0, f"{phase} left log rows")
 
 
-def ingest(requests, windows, full, mode, end):
+def ingest(requests, windows, full, mode, end, sliding=False, window=16):
     """Admit bounded batches, saving the independent source digest per time shard."""
+    require(window > 0, "empty receipt window")
     total = large = writes = 0
     expected = []
     for low, high, batches in windows:
@@ -125,8 +126,11 @@ def ingest(requests, windows, full, mode, end):
             total += batch.num_rows
             if batch.num_rows == BATCH:
                 large += batch.num_rows
-            # Bound inflight receipts and avoid unbounded evaluator debt.
-            if writes % 16 == 0:
+            # Both policies bound outstanding receipts. The sliding
+            # producer can replace the oldest as soon as its observers finish.
+            if sliding:
+                requests.drain(keep=window - 1)
+            elif writes % window == 0:
                 requests.drain()
         # Keep the observation barrier identical across policies. A shard
         # can end inside a span. The store releases only complete spans.
@@ -349,7 +353,7 @@ def mixed_import(engine, out, args, windows, start, end):
     with Requests(engine, out, args.timeout) as bulk, \
             Requests(engine, out, args.timeout) as stream, \
             ThreadPoolExecutor(1) as pool:
-        task = pool.submit(ingest, bulk, windows, full, args.import_mode, end)
+        task = pool.submit(ingest, bulk, windows, full, args.import_mode, end, args.sliding_window)
         task.add_done_callback(out.worker_done)
         try:
             if not args.bulk_only:
@@ -501,7 +505,7 @@ def run(args):
         store = out.root / "store"
         out.log("environment", settings=settings, seed=args.seed, profile=args.profile,
                 policy=args.policy, bulk_only=args.bulk_only, import_mode=args.import_mode,
-                align_shards=args.align_shards, **info, **provenance)
+                align_shards=args.align_shards, sliding_window=args.sliding_window, **info, **provenance)
         try:
             with Engine.open(store, **settings) as engine, sampled(engine, out):
                 expected = exercise(engine, out, args, prepared)
@@ -527,6 +531,8 @@ def main():
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--bulk-only", action="store_true",
                         help="finish initial import and flush before starting live traffic")
+    parser.add_argument("--sliding-window", action="store_true",
+                        help="replace completed bulk receipts one at a time within a window of 16")
     parser.add_argument("--output", type=Path, help="new, absent directory below an existing root")
     parser.add_argument("--wheel", type=Path, help="exact release wheel already installed")
     parser.add_argument("--profile", choices=["small", "full"], default="small")
