@@ -2,10 +2,85 @@
 //! E advances only on the publication turn. Pass registration and sampling
 //! the cut share the state lock. Once sampled, a cut stays safe because any
 //! new evaluator pin starts at or beyond it. No state lock spans staging.
+//! Physical work runs in FIFO order. A background cycle may give up its
+//! turn after a committed step and resume behind the callers already queued.
 
 use crate::series::StreamKind;
 use crate::{Engine, Epoch, Error, Interval, Result, Shared, State, Store, repair::Pass};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Small writes wait at most one timer interval before a settlement is
+/// due. A transaction already in progress still finishes first.
+const BATCH: Duration = Duration::from_secs(1);
+
+/// Never hold the queue lock during physical work. The ticket, rather
+/// than the mutex, stays with the caller until it finishes. This keeps
+/// maintenance waiters independent of publication and reader wakeups.
+#[derive(Default)]
+pub(super) struct Turns {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    serving: u64,
+    next: u64,
+}
+
+/// The one active owner. Drop also passes the turn on error or unwind.
+pub(super) struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take a ticket before waiting. Never enter with engine state held.
+    fn acquire(&self) -> Turn<'_> {
+        self.enqueue(self.lock());
+        Turn(self)
+    }
+
+    /// The ticket test and sleep share the mutex with release. A wakeup
+    /// before this thread sleeps is visible through the updated cursor.
+    fn enqueue(&self, mut queue: MutexGuard<'_, Queue>) {
+        let ticket = queue.next;
+        queue.next = ticket.wrapping_add(1);
+        while ticket != queue.serving {
+            queue = self.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release(&self, queue: &mut Queue) {
+        queue.serving = queue.serving.wrapping_add(1);
+        if queue.serving != queue.next {
+            // Only the next ticket may proceed. notify_one could wake a
+            // later ticket and leave the next one asleep indefinitely.
+            self.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.release(&mut self.0.lock());
+    }
+}
+
+impl Turn<'_> {
+    /// Let each queued caller run once. Reserve the worker's next turn
+    /// under the same lock so continuing arrivals cannot starve cleanup.
+    #[cfg(not(feature = "replay-yield"))]
+    fn handoff(&self) {
+        let mut queue = self.0.lock();
+        if queue.serving.wrapping_add(1) != queue.next {
+            self.0.release(&mut queue);
+            self.0.enqueue(queue);
+        }
+    }
+}
 
 /// An empty change log does not imply an empty source epoch has run.
 /// On the common caught-up path Pass::next already ruled out any source.
@@ -106,22 +181,25 @@ fn advance(
 
 /// Manual pruning and history_epochs promise synchronous progress. Settle
 /// the requested prefix before taking the lease lock, then recheck the
-/// retention constraints at commit. Only the age worker already owns the
-/// maintenance turn and calls prune_settled directly.
-pub(super) fn prepare_prune(shared: &Shared, before: Epoch) -> Result<()> {
+/// retention constraints at commit. Return the turn for the caller to
+/// hold through that commit. The age worker already owns the turn and
+/// calls prune_settled directly.
+pub(super) fn prepare_prune(shared: &Shared, before: Epoch) -> Result<Option<Turn<'_>>> {
     let Some(writer) = shared.store.upkeep() else {
-        return Ok(());
+        return Ok(None);
     };
     let goal = |state: &State| before.min(state.status.evaluated).min(cut(state));
+    // Preserve the earlier replay's lock boundaries for comparison.
+    #[cfg(feature = "replay-yield")]
     {
         let state = shared.state();
         if goal(&state) <= state.status.settled {
-            return Ok(());
+            return Ok(None);
         }
     }
     #[cfg(feature = "replay-profile")]
     let start = crate::profile::now();
-    let _single = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = shared.upkeep.acquire();
     #[cfg(feature = "replay-profile")]
     let acquired = crate::profile::now();
     let target = goal(&shared.state());
@@ -138,15 +216,15 @@ pub(super) fn prepare_prune(shared: &Shared, before: Epoch) -> Result<()> {
         profile.record(("prune_wait", before, start, acquired));
         profile.record(("prune_settle", before, acquired, end));
     }
-    Ok(())
+    Ok((!cfg!(feature = "replay-yield")).then_some(turn))
 }
 
-/// Work toward one fixed target. A stream of newer writes must not keep
-/// a flush waiting indefinitely. A stopped engine finishes its current
-/// transaction and leaves the remaining work for the next owner.
+/// A flush or shutdown drain has one fixed target. Only an open engine's
+/// background cycle can take a new target and only after cleanup has had
+/// a step. An immediate stop leaves the rest for the next owner.
 fn cycle(shared: &Shared, flush: bool) -> Result<()> {
     let writer = shared.store.upkeep().expect("maintenance backend");
-    let _single = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = shared.upkeep.acquire();
     let (target, eligible, published) = {
         let state = shared.state();
         if flush && state.closing.is_some() {
@@ -156,31 +234,45 @@ fn cycle(shared: &Shared, flush: bool) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         let mut checked_age = false;
+        let (mut goal, mut refresh) = (target, Instant::now() + BATCH);
         #[cfg(feature = "replay-yield")]
-        let (mut turn, mut target, mut refresh) = (_single, target, Instant::now());
+        let mut turn = turn;
         loop {
-            if shared.state().closing == Some(false) {
-                return if flush { Err(Error::Closed) } else { Ok(()) };
-            }
-            #[cfg(feature = "replay-yield")]
-            let cleaning = !flush && shared.state().status.settled >= target;
-            let progress = advance(shared, writer, target, flush)?;
+            let cleaning = {
+                let state = shared.state();
+                if state.closing == Some(false) {
+                    return if flush { Err(Error::Closed) } else { Ok(()) };
+                }
+                state.status.settled >= goal
+            };
+            let progress = advance(shared, writer, goal, flush)?;
             if progress {
-                // A background cleanup can take thousands of steps. Give a
-                // waiting manual caller a chance to acquire the turn after a
-                // committed step, never while a generation is being installed.
-                // Do not change explicit flush targets or delay shutdown.
+                if flush || shared.state().closing.is_some() {
+                    continue;
+                }
+                // The physical transaction and its progress sample are
+                // complete. No directory, state or lease lock spans a wait.
+                #[cfg(not(feature = "replay-yield"))]
+                turn.handoff();
                 #[cfg(feature = "replay-yield")]
-                if cleaning && shared.state().closing.is_none() {
+                if cleaning {
                     drop(turn);
                     std::thread::sleep(Duration::from_millis(1));
-                    turn = shared.upkeep.lock().unwrap_or_else(|e| e.into_inner());
-                    // Check for new work at the same cadence as the small
-                    // write timer. Finish the old target and allow one
-                    // cleanup step before resampling to avoid starvation.
-                    if refresh.elapsed() >= Duration::from_secs(1) {
-                        target = cut(&shared.state());
-                        refresh = Instant::now();
+                    turn = shared.upkeep.acquire();
+                }
+                if cleaning {
+                    // Finish the current prefix and one cleanup step
+                    // before revisiting E, even under continuous load.
+                    // Pins can change while another caller has the turn.
+                    let (rows, trigger) = writer.backlog();
+                    if Instant::now() >= refresh
+                        || (!cfg!(feature = "replay-yield") && rows >= trigger)
+                    {
+                        let state = shared.state();
+                        if state.closing.is_none() {
+                            goal = cut(&state);
+                            refresh = Instant::now() + BATCH;
+                        }
                     }
                 }
                 continue;
@@ -251,7 +343,7 @@ pub(super) fn run(shared: &Shared) {
             // The first eligible write starts a short timer. Later small
             // writes cannot postpone it, and a large batch wakes us early.
             batching = true;
-            deadline = Instant::now() + Duration::from_secs(1);
+            deadline = Instant::now() + BATCH;
             continue;
         }
         batching = false;
@@ -330,4 +422,44 @@ impl Engine {
         }
         cycle(&self.shared, true)
     }
+}
+
+/// Two callers queue while a worker owns the turn. The first caller
+/// immediately requests another turn. It must go behind the worker.
+#[cfg(all(test, not(feature = "replay-yield")))]
+#[test]
+fn queued_callers_run_once_before_the_worker_resumes() {
+    let turns = Turns::default();
+    let wait_for = |next| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while turns.lock().next != next {
+            assert!(Instant::now() < deadline, "waiting for ticket {next}");
+            std::thread::yield_now();
+        }
+    };
+    let order = Mutex::new(Vec::new());
+    std::thread::scope(|threads| {
+        let worker = turns.acquire();
+        worker.handoff();
+        assert_eq!(turns.lock().next, 1);
+        threads.spawn(|| {
+            for label in ["prune", "again"] {
+                let _turn = turns.acquire();
+                order.lock().unwrap().push(label);
+            }
+        });
+        wait_for(2);
+        threads.spawn(|| {
+            let _turn = turns.acquire();
+            order.lock().unwrap().push("flush");
+        });
+        wait_for(3);
+        worker.handoff();
+        wait_for(5);
+        order.lock().unwrap().push("worker");
+    });
+    assert_eq!(
+        order.into_inner().unwrap(),
+        ["prune", "flush", "worker", "again"]
+    );
 }

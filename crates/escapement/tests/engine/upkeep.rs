@@ -76,6 +76,50 @@ fn idle_tail_and_concurrent_correction_settle_without_another_write() {
     engine.close(false).unwrap();
 }
 
+/// A fresh eligible prefix that reaches the trigger during the first
+/// seal must settle before the next seal, without another write. Pause
+/// on either side of that opportunity, independent of elapsed time.
+#[cfg(not(feature = "replay-yield"))]
+#[test]
+fn new_backlog_settles_between_background_seals() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = options();
+    let (first, a) = pause("stage.written");
+    let (second, b) = pause("stage.written");
+    let started = AtomicBool::new(false);
+    options.hooks = Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |event| {
+            if event == "stage.written" && !started.swap(true, Ordering::SeqCst) {
+                first(event)
+            } else {
+                second(event)
+            }
+        }),
+    );
+    let store = DuckStore::open(&dir.path().join("store"), &options).unwrap();
+    let engine = Engine::open(Arc::new(store), reference(), settings(false)).unwrap();
+    engine.begin_import(Source, Interval::ALL).unwrap();
+    let bulk = write(&engine, "bulk", vec![put("s", -11, 1.), put("s", -1, 2.)]);
+    engine.snapshot_after(bulk, WAIT).unwrap();
+    engine.flush().unwrap();
+    engine.advance_import(Source, i64::MAX).unwrap();
+    a.wait();
+    let live = write(&engine, "live", vec![put("s", 0, 3.)]);
+    let epoch = engine.snapshot_after(live, WAIT).unwrap().epoch();
+    assert!(eventually(10, || engine.status().evaluator_pins == 0));
+    assert_eq!(engine.status().change_log, 1);
+    a.resume();
+    b.wait();
+    let status = engine.status();
+    b.resume();
+    assert_eq!(status.sealed_files, 1);
+    assert_eq!((status.settled, status.change_log), (epoch, 0));
+    engine.close(true).unwrap();
+}
+
 /// An input shard ending partway through a span releases only the
 /// preceding complete spans. The protected remainder survives a drain,
 /// a backup, and a restart even when the change log is empty.

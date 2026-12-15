@@ -433,8 +433,8 @@ pub(crate) struct Shared {
     /// Held while a pass runs: the records, plans and comparisons passes
     /// keep from one to the next.
     pub memory: Mutex<crate::repair::Memory>,
-    /// One owner across a background cycle or an explicit flush.
-    upkeep: Mutex<()>,
+    /// Serializes physical steps with explicit flushes and pruning.
+    upkeep: upkeep::Turns,
     leases: Arc<Mutex<Leases>>,
 }
 
@@ -572,7 +572,9 @@ impl Shared {
     /// reflects, or an epoch a reader has leased. Returns the retention
     /// point once committed.
     pub(crate) fn prune(&self, before: Epoch) -> Result<Epoch> {
-        upkeep::prepare_prune(self, before)?;
+        // Keep the turn until the floor commits. Otherwise a background
+        // step could take the directory while we hold state and leases.
+        let _turn = upkeep::prepare_prune(self, before)?;
         self.prune_settled(before)
     }
 
@@ -766,7 +768,7 @@ impl Engine {
             state: Mutex::new(state),
             changed: Condvar::new(),
             memory: Mutex::default(),
-            upkeep: Mutex::new(()),
+            upkeep: upkeep::Turns::default(),
             leases: Arc::default(),
         });
         // A store opened with less history kept than it holds is pruned at
