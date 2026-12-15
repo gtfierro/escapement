@@ -1,5 +1,8 @@
 # Short native retirement replay
 
+The [direct timing follow-up](retirement-costs.md) isolates checkpoint
+work and shared storage lock waits in the same fixture.
+
 ## Workload
 
 The [runner](../../benchmarks/layout10/fast_retire.py) creates a fresh

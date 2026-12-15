@@ -94,7 +94,12 @@ impl Directory {
     /// Do at most one sealed swap or one native cleanup step. S must
     /// cover every retirement we select, even for a direct Store caller
     /// that moved R ahead of settlement. No later log entry can use its ID.
-    pub(super) fn reclaim(&mut self, floor: Epoch, current: &Current) -> Result<bool> {
+    pub(super) fn reclaim(
+        &mut self,
+        floor: Epoch,
+        current: &Current,
+        #[cfg(feature = "replay-profile")] profile: &crate::profile::Profile,
+    ) -> Result<bool> {
         if floor == 0 {
             return Ok(false);
         }
@@ -179,6 +184,8 @@ impl Directory {
                 tx.finish()?;
                 return Ok(true);
             };
+            #[cfg(feature = "replay-profile")]
+            let deleting = crate::profile::now();
             let changed = tx
                 .execute(
                     &format!(
@@ -191,7 +198,17 @@ impl Directory {
                 .map_err(Error::backend)?
                 != 0;
             if changed {
+                // Separate the row search and DELETE from the durable
+                // commit, which can also run an automatic checkpoint.
+                #[cfg(feature = "replay-profile")]
+                let committing = crate::profile::now();
                 tx.finish()?;
+                #[cfg(feature = "replay-profile")]
+                {
+                    let end = crate::profile::now();
+                    profile.record(("native_delete", floor, deleting, committing));
+                    profile.record(("native_commit", floor, committing, end));
+                }
                 return Ok(true);
             }
         }

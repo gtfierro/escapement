@@ -23,6 +23,7 @@ from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
 from reader_profile import APPEND, PUBLISH, overlaps, summarize as reader_profile
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
+from retire_cost import attribute, storage_waits
 from retirement_controls import READERS, wal_bytes, worker_policy
 from retirement_summary import reader_checks, tail_after_cleanup, workspace
 from wal import HEADER, checkpoint_windows, notifications
@@ -37,6 +38,36 @@ def digest(*batches):
 
 
 class Profile(unittest.TestCase):
+    def test_commit_attribution_with_overlapping_writers(self):
+        """Keep the checkpoint on its owner even when a live commit fits inside it."""
+        stages = dict(native_commit=[(0, 110)], log_commit=[(20, 40)],
+                      commit=[(120, 135)], derived_commit=[(140, 151)], settlement=[])
+        spans = [(1, 2, 1, "wal_lock"), (2, 7, 1, "commit"),
+                 (7, 100, 1, "checkpoint"), (8, 11, 1, "sync")]
+        for start in (21, 121, 141):
+            spans.extend([(start, start+2, 2, "wal_lock"), (start+2, start+3, 2, "wal_write"),
+                          (start+3, start+8, 2, "commit"), (start+4, start+7, 2, "sync")])
+        owned = attribute(stages, spans)
+        self.assertEqual(owned["native_commit", 0]["checkpoint"], 93)
+        self.assertEqual(owned["native_commit", 0]["sync"], 0)
+        self.assertEqual(owned["log_commit", 0]["sync"], 3)
+        with self.assertRaisesRegex(ValueError, "missing log_commit"):
+            attribute(stages, [row for row in spans if row[0] != 21])
+        stages["log_commit"] = stages["native_commit"]
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            attribute(stages, spans)
+
+    def test_storage_waits_use_distinct_threads(self):
+        """A long wait during an insert can overlap an independent checkpoint."""
+        stages = dict(append_insert=[(0, 40_000_000)], append_update_state=[],
+                      publish_update_state=[], native_delete=[])
+        spans = [(0, 25_000_000, 1, "checkpoint"), (1, 30_000_001, 2, "vacuum_lock"),
+                 (2, 10_000_002, 1, "checkpoint_lock")]
+        waits = storage_waits(stages, spans, 0, 40_000_000)
+        self.assertEqual(waits["vacuum_lock"]["long"],
+                         [dict(ms=30, statements=["append_insert"], other_checkpoint=True)])
+        self.assertFalse(waits["checkpoint_lock"]["long"][0]["other_checkpoint"])
+
     """Match requests to durable epochs independently of observation order."""
 
     def test_evaluator_intersections(self):

@@ -13,7 +13,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 import duckdb
 from escapement import Engine
@@ -104,13 +104,14 @@ def run(args):
     """Verify a trial immediately and again after a clean restart."""
     started = monotonic()
     require(CONTROL not in os.environ and GRACE not in os.environ, "external overrides")
-    os.environ[CONTROL] = "baseline"
+    os.environ[CONTROL] = "baseline" if args.checkpoint_mib == 16 else "checkpoint256"
     if args.grace:
         os.environ[GRACE] = str(args.grace)
     wheel = check_wheel(Engine, args.wheel, SETTINGS)
     with benchmark_lock(), closing(Evidence(args.output)) as out, TemporaryDirectory(dir=out.root) as temp:
         store = Path(temp) / "store"
-        out.log("environment", settings=SETTINGS, grace=args.grace, batches=args.batches,
+        out.log("environment", origin=out.origin, checkpoint_mib=args.checkpoint_mib,
+                settings=SETTINGS, grace=args.grace, batches=args.batches,
                 count=args.count, seed=SEED, **wheel)
         before = seed(store, args.batches)
         out.log("seeded", inventory=before)
@@ -119,6 +120,11 @@ def run(args):
                 maintenance_trials(requests, SEED, [3], args.count, skip_settle=True)
                 flush(engine, out, "reclaim")
             require(len(out.sequences) == args.count*2, "lost live write")
+            # A high threshold defers checkpoint work until close. Account
+            # for the WAL and close cost even when no live writes pay it.
+            wal = sum(p.stat().st_size for p in store.glob("catalog.duckdb.wal*"))
+            start = monotonic_ns()
+        out.log("closed", wal=wal, start_ns=start - out.origin)
         with Engine.open(store, **SETTINGS) as engine:
             status = engine.status()
             check_status(status)
@@ -143,6 +149,7 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=100)
     parser.add_argument("--count", type=int, default=60)
     parser.add_argument("--grace", type=int, choices=(0, 25, 50), default=0)
+    parser.add_argument("--checkpoint-mib", type=int, choices=(16, 256), default=16)
     args = parser.parse_args()
     require(1 <= args.batches <= 300 and 20 <= args.count <= 1000, "fixture outside bounds")
     run(args)

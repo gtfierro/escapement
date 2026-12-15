@@ -582,7 +582,10 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
   releases the transaction after sustained backpressure. Repeat the
   populated-store controls before sign-off. The [short retirement
   fixture](layout-10/retirement-stabilization.md) still shows misses
-  without a reader. Isolate checkpoint stalls from native deletes.
+  without a reader. [Direct timings](layout-10/retirement-costs.md)
+  found live commits running checkpoints and inserts waiting for the
+  vacuum lock. Keep the current defaults. A larger WAL postpones work
+  and needs a recovery budget before any production trial.
   Bound workspace and uninterrupted step time
   before enabling [selective rebuilding](layout-10/selective-retirement-2026-12-15.md).
   Repeat under bulk overlap before closing H4.

@@ -225,6 +225,8 @@ uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/lay
 ```
 
 For a 15–20 second retirement trial see the [native fixture](../../docs/layout-10/retirement-stabilization.md).
+The [checkpoint study](../../docs/layout-10/retirement-costs.md) shows how to
+time native DELETE, WAL, fsync and shared storage locks independently.
 
 The same analyzer accepts completed `replay.py` runs on an instrumented
 wheel. It aligns monotonic clocks, joins source receipts by publication

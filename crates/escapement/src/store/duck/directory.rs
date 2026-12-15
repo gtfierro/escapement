@@ -42,6 +42,9 @@ fn replay_policy(db: &Connection) -> Result<(u64, Option<usize>)> {
         }
         Ok(name) if name == "baseline" => (16, Some(100_000)),
         Ok(name) if name == "checkpoint64" => (64, Some(100_000)),
+        // Keep automatic checkpoints outside the short native fixture.
+        // Its committed WAL remains durable and is checkpointed on close.
+        Ok(name) if name == "checkpoint256" => (256, Some(100_000)),
         Ok(name) if name == "delete50k" => (16, Some(50_000)),
         Ok(name) if name == "rebuild" => (16, None),
         _ => return Err(Error::Invalid("unknown replay retirement policy".into())),

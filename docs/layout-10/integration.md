@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [checkpoint and delete timings](retirement-costs.md) separate
+live commits performing checkpoints from live inserts waiting for
+another thread's checkpoint. Both affect the dense retirement tail.
+
 The [stabilization report](stabilization-2026-12-15.md) covers resumable
 DuckDB scans, fresh inserts and the short archive and retirement trials.
 Use those fixtures to screen changes before a populated-store run. Dense
