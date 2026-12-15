@@ -268,6 +268,21 @@ pub trait Store: Send + Sync {
         Ok(None)
     }
 
+    /// Like [`Store::stream_range`], but the caller holds a lease preventing
+    /// pruning past `epoch` until the iterator is dropped. A stalled worker
+    /// may release its physical snapshot and resume from the same epoch.
+    fn leased_stream_range(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<Values>,
+        page_rows: usize,
+    ) -> Result<Option<ReadingPages>> {
+        self.stream_range(epoch, streams, interval, newest_first, values, page_rows)
+    }
+
     /// For each request, the first or last `limit` readings of its stream in
     /// its interval matching `values`, as of `epoch`, ordered by `request`
     /// then from the requested end. A request with no matching readings has

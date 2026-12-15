@@ -14,5 +14,6 @@ mod queries;
 mod recovery;
 mod retention;
 mod retirement;
+mod slow_reader;
 mod upkeep;
 mod windows;

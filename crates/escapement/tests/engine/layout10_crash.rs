@@ -161,12 +161,24 @@ fn crash_during_publication(path: &Path, hook: Hook) -> ! {
 /// Relaunch exactly one test, killing only the child we started on a
 /// watchdog expiry. A panic, empty filter or successful exit cannot pass.
 pub(crate) fn run_child(test: &str, path: &Path, phase: &str) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    run_child_with(test, path, phase, |_| {});
+}
+
+/// Configure the disposable child before spawning. In particular, a
+/// file fault must never affect the process verifying the recovered store.
+pub(crate) fn run_child_with(
+    test: &str,
+    path: &Path,
+    phase: &str,
+    configure: impl FnOnce(&mut Command),
+) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_STORE, path)
-        .env(CHILD_PHASE, phase)
-        .spawn()
-        .unwrap();
+        .env(CHILD_PHASE, phase);
+    configure(&mut command);
+    let mut child = command.spawn().unwrap();
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait().unwrap() {

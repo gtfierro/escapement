@@ -11,6 +11,7 @@
 //   -Wl,--end-group -ldl -pthread
 // ./probe > results.csv
 // ./probe fresh.duckdb > disk.csv
+// ./probe --compare > readers.csv
 // Omit the path for a no-WAL control. The optional file remains on disk.
 
 #include "duckdb.h"
@@ -62,7 +63,7 @@ static string publish(int epoch, int applied) {
 static void sample(duckdb_connection writer, const char *phase, int n, int retained,
                    const char *label, const string &stmt, int expected, size_t expected_pins) {
     vector<double> durations;
-    const bool update = stmt.find("UPDATE") == 0;
+    const bool update = stmt.find("SELECT") != 0;
     for (int i = 0; i < 32; ++i) {
         sql(writer, "BEGIN");
         pins = 0;
@@ -105,33 +106,73 @@ static void measure(duckdb_connection w, const char *phase, int n, int retained)
     fflush(stdout);
 }
 
-int main(int argc, char **argv) {
-    const char *path = argc == 2 ? argv[1] : nullptr;
-    if (argc > 2 || (path && (filesystem::exists(path) || filesystem::exists(string(path) + ".wal")))) {
-        throw runtime_error("expected no argument or a fresh database path");
+// Replay the same writes with one paused transaction, a reader refreshing
+// every 16 writes and an append-only metadata table. The append prototype
+// assumes a serialized writer. The guard rejects stale publication attempts.
+// It deliberately excludes collection, disk durability and restart.
+static void compare(duckdb_connection w, duckdb_connection r, const string &policy) {
+    const bool append = policy == "append";
+    const int refresh = policy == "bounded" ? 16 : 0;
+    const string head = append ? "(SELECT * FROM store_state ORDER BY published DESC LIMIT 1)"
+                               : "store_state";
+    const string log = append ? "(SELECT max(accepted) AS accepted FROM log_state)" : "log_state";
+    const string lookup = "SELECT applied, accepted, evaluated FROM " + head + ", " + log;
+    const string publish_read = "SELECT published FROM " + head;
+    vector<double> costs;
+    sql(r, "BEGIN; SELECT id FROM unrelated", 42);
+    for (int i = 1; i <= 512; ++i) {
+        const auto start = Clock::now();
+        sql(w, "BEGIN");
+        sql(w, "SELECT accepted, applied FROM " + log + ", " + head, i-1);
+        sql(w, append ? "INSERT INTO log_state VALUES (" + to_string(i) + ")"
+                      : "UPDATE log_state SET accepted=" + to_string(i), 1);
+        sql(w, "COMMIT");
+        for (int epoch : {2*i-1, 2*i}) {
+            sql(w, "BEGIN");
+            sql(w, lookup, epoch/2);
+            sql(w, append ? "INSERT INTO store_state SELECT 10," + to_string(epoch) + ",0," +
+                           to_string(i) + "," + to_string(epoch-1) + " FROM " + head +
+                           " WHERE published=" + to_string(epoch-1)
+                         : publish(epoch, i), 1);
+            sql(w, "COMMIT");
+        }
+        costs.push_back(chrono::duration<double, milli>(Clock::now() - start).count());
+        if (i % 128 == 0) {
+            string label = policy + "_write_ms";
+            sort(costs.begin(), costs.end());
+            // Keep wall-clock block medians separate from exact pin counts.
+            fprintf(stderr, "%s,%d,median_ms=%.3f,p90_ms=%.3f\n", label.c_str(), i,
+                    costs[63], costs[115]);
+            costs.clear();
+        }
+        if (refresh && i % refresh == 0 && i < 512) {
+            sql(r, publish_read, (i-refresh)*2);
+            sql(r, "COMMIT");
+            sql(r, "BEGIN; SELECT id FROM unrelated", 42);
+        }
     }
-    duckdb_database db;
-    duckdb_config config;
-    duckdb_connection writer, old, recent;
-    if (duckdb_create_config(&config) || duckdb_set_config(config, "threads", "1") ||
-        duckdb_open_ext(path, &db, config, nullptr) || duckdb_connect(db, &writer) ||
-        duckdb_connect(db, &old) || duckdb_connect(db, &recent)) {
-        throw runtime_error("failed to create database");
+    sql(r, publish_read, refresh ? 2*(512-refresh) : 0);
+    sql(w, publish_read, 1024);
+    if (append) {
+        sample(w, "append", 512, 512, "publish_read", lookup, 512, 0);
+        sample(w, "append", 512, 512, "publish_insert",
+               "INSERT INTO store_state SELECT 10,1025,0,513,1024 FROM " + head +
+               " WHERE published=1024", 1, 0);
+    } else {
+        measure(w, policy.c_str(), 512, refresh ? refresh : 512);
     }
-    duckdb_destroy_config(&config);
-    sql(writer, "SELECT count(*) FROM pragma_version() WHERE library_version='v2.0.0'"
-                " AND source_id='d54cbbe3df'", 1);
-    sql(writer, "SET checkpoint_threshold='1GiB';"
-                "CREATE TABLE store_state(layout INTEGER NOT NULL, published BIGINT NOT NULL,"
-                " retention BIGINT NOT NULL, applied BIGINT NOT NULL, evaluated BIGINT NOT NULL);"
-                "INSERT INTO store_state VALUES (10,0,0,0,0);"
-                "CREATE TABLE log_state(accepted BIGINT NOT NULL); INSERT INTO log_state VALUES (0);"
-                "CREATE TABLE unrelated(id INTEGER); INSERT INTO unrelated VALUES(42);");
+    sql(r, "COMMIT");
+    sql(w, publish_read, 1024);
+}
+
+// Keep the original held-reader experiment as a check on the update
+// chain formulas at increasing depths and through both releases.
+static void rotate_readers(duckdb_connection writer, duckdb_connection old,
+                           duckdb_connection recent, const char *path) {
     // Reading a different table is enough to pin the database's oldest
     // visibility bound. No stream, file-generation lease or query stays open.
     const char *hold = "BEGIN; SELECT id FROM unrelated";
     sql(old, hold, 42);
-    puts("phase,writes,retained_writes,statement,pins,median_us");
     for (int i = 1; i <= 2500; ++i) {
         sql(writer, "UPDATE log_state SET accepted=" + to_string(i), 1);
         sql(writer, publish(i*2-1, i), 1);
@@ -152,8 +193,47 @@ int main(int argc, char **argv) {
     measure(writer, "released", 2500, 0);
     if (wal() != bytes) throw runtime_error("WAL changed");
     fprintf(stderr, "WAL bytes through release = %zu\n", size_t(bytes));
+}
+
+// Use a fresh database for every policy, even in the in-memory run.
+static void run(const char *path, const string &policy) {
+    duckdb_database db;
+    duckdb_config config;
+    duckdb_connection writer, old, recent;
+    if (duckdb_create_config(&config) || duckdb_set_config(config, "threads", "1") ||
+        duckdb_open_ext(path, &db, config, nullptr) || duckdb_connect(db, &writer) ||
+        duckdb_connect(db, &old) || duckdb_connect(db, &recent)) {
+        throw runtime_error("failed to create database");
+    }
+    duckdb_destroy_config(&config);
+    sql(writer, "SELECT count(*) FROM pragma_version() WHERE library_version='v2.0.0'"
+                " AND source_id='d54cbbe3df'", 1);
+    sql(writer, "SET checkpoint_threshold='1GiB';"
+                "CREATE TABLE store_state(layout INTEGER NOT NULL, published BIGINT NOT NULL,"
+                " retention BIGINT NOT NULL, applied BIGINT NOT NULL, evaluated BIGINT NOT NULL);"
+                "INSERT INTO store_state VALUES (10,0,0,0,0);"
+                "CREATE TABLE log_state(accepted BIGINT NOT NULL); INSERT INTO log_state VALUES (0);"
+                "CREATE TABLE unrelated(id INTEGER); INSERT INTO unrelated VALUES(42);");
+    if (!policy.empty()) {
+        compare(writer, old, policy);
+    } else {
+        rotate_readers(writer, old, recent, path);
+    }
     duckdb_disconnect(&recent);
     duckdb_disconnect(&old);
     duckdb_disconnect(&writer);
     duckdb_close(&db);
+}
+
+int main(int argc, char **argv) {
+    puts("phase,writes,retained_writes,statement,pins,median_us");
+    if (argc == 2 && string(argv[1]) == "--compare") {
+        for (auto policy : {"held", "bounded", "append"}) run(nullptr, policy);
+        return 0;
+    }
+    const char *path = argc == 2 ? argv[1] : nullptr;
+    if (argc > 2 || (path && (filesystem::exists(path) || filesystem::exists(string(path) + ".wal")))) {
+        throw runtime_error("expected no argument or a fresh database path");
+    }
+    run(path, "");
 }

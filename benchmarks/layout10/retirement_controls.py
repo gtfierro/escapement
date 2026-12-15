@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 from threading import Event, Thread
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 
 from evidence import (Evidence, Requests, asset_inventory, benchmark_lock, check_status,
                       check_wheel, file_hash, footprint, sampled)
@@ -31,8 +31,10 @@ from wal import watch_wal
 POLICIES = {"baseline": (16, 100_000), "checkpoint64": (64, 100_000), "delete50k": (16, 50_000)}
 REBUILDS = {"rebuild-held": (16, None), "baseline": POLICIES["baseline"],
             "baseline-held": POLICIES["baseline"], "rebuild": (16, None)}
-READERS = dict.fromkeys(("lease", "scan", "none"), POLICIES["baseline"])
-ALL_POLICIES = POLICIES | REBUILDS | READERS
+READERS = dict.fromkeys(("lease", "resume", "none"), POLICIES["baseline"])
+# A control wheel from before resumable scans must still prove its physical pin.
+READER_TRIALS = READERS | {"scan": POLICIES["baseline"]}
+ALL_POLICIES = POLICIES | REBUILDS | READER_TRIALS
 CONTROL = "ESCAPEMENT_REPLAY_RETIREMENT"
 EXIT = 87
 
@@ -157,7 +159,7 @@ def reader_control(engine, selection, out, smoke, mode):
     expected = snapshot_digest(snapshot, names, low, high)
     total = sum(row[0] for row in expected.values())
     epoch = snapshot.epoch
-    if mode != "scan":
+    if mode not in ("scan", "resume"):
         # Drop every reference in the empty control. The lease case keeps
         # the public snapshot but no query or DuckDB transaction.
         if mode == "none":
@@ -179,11 +181,17 @@ def reader_control(engine, selection, out, smoke, mode):
         first = reader.read_next_batch()
         actual.add(first)
         require(total > 6 * first.num_rows, "reader fits in buffered pages")
-        out.log("pinned", rows=total, names=len(names), first=first.num_rows, epoch=epoch)
+        out.log("pinned", rows=total, names=len(names), first=first.num_rows, epoch=epoch, mode=mode)
+        if mode == "resume":
+            # Give the producer time to fill the two-page queue and reach
+            # its timeout. The file inventory below verifies actual release.
+            sleep(0.5)
         yield
         flush(engine, out, "held")
         held = engine.status()
-        if not smoke:
+        if mode == "resume":
+            require(not held["retired_files"], "paused stream kept the old generation")
+        elif not smoke:
             require(held["retired_files"] >= 178, "reader did not retain the old generation")
         out.log("held", status=held, **footprint(out.root / "store"))
         for batch in reader:
@@ -224,7 +232,7 @@ def trial(args):
     wheel = check_wheel(Engine, args.wheel, settings)
     seed = env.get("seed", 1213)
     count = 5 if args.smoke else 1000
-    readers = args.worker in READERS
+    readers = args.worker in READER_TRIALS
     window = (5 if args.smoke else 500) if readers else 0
     with closing(Evidence(args.output)) as out:
         store = out.root / "store"
@@ -247,7 +255,7 @@ def trial(args):
             if readers:
                 reader_windows(engine, out, selection, args, seed, rounds, count, window)
             else:
-                pin = reader_control(engine, selection, out, args.smoke, "scan") if held else nullcontext()
+                pin = reader_control(engine, selection, out, args.smoke, "resume") if held else nullcontext()
                 with pin:
                     out.log("before_writes", **footprint(store))
                     with watch_wal(store, out), wal_peak(store, out), Requests(engine, out, 300) as requests:
@@ -347,7 +355,7 @@ def analyze(root, before, after, smoke):
 
 def worker_policy(name):
     """Use the same FIFO delete policy in all three reader conditions."""
-    return "baseline" if name in READERS else name.removesuffix("-held")
+    return "baseline" if name in READER_TRIALS else name.removesuffix("-held")
 
 
 def series(args):
@@ -390,7 +398,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
     matrix = parser.add_mutually_exclusive_group()
-    matrix.add_argument("--reader", choices=READERS, help="profile one reader trial with recovery")
+    matrix.add_argument("--reader", choices=READER_TRIALS, help="profile one reader trial with recovery")
     matrix.add_argument("--readers", action="store_true",
                         help="compare no reader, an epoch lease and a paused Arrow scan")
     matrix.add_argument("--rebuild", action="store_true",

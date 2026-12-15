@@ -236,6 +236,7 @@ impl Changes {
 
     /// [`apply`](Self::apply), with the published readings as rows.
     pub fn apply_rows(&mut self, ops: &[Op], published: &[Reading]) -> Result<()> {
+        let mut inserts = published.is_empty() && self.keys.is_empty();
         for op in ops {
             if let Op::Put { time, value, .. } = op {
                 value.check()?;
@@ -244,7 +245,31 @@ impl Changes {
                         "{time} is not a valid reading time"
                     )));
                 }
+            } else {
+                inserts = false;
             }
+        }
+        // A fresh import often touches only absent keys. After the whole
+        // batch passes validation there is no before image to merge. Build
+        // the final map once, in request order so the last put always wins.
+        if inserts {
+            for op in ops {
+                if let Op::Put {
+                    stream,
+                    time,
+                    value,
+                } = op
+                {
+                    self.keys.insert(
+                        Key::new(*stream, *time),
+                        Change {
+                            before: None,
+                            after: Some(value.clone()),
+                        },
+                    );
+                }
+            }
+            return Ok(());
         }
         let touched = by_stream(Self::touched(ops));
         let inside = |key: &Key| {
@@ -368,6 +393,38 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert!(c.rebase(4).is_err());
         assert_eq!(c.base(), 5);
+    }
+
+    #[test]
+    fn fresh_inserts_match_the_merge_path_and_validate_before_writing() {
+        let ops = [
+            put(4, 1.0),
+            put(1, 3.0),
+            Op::Put {
+                stream: StreamId(7),
+                time: 4,
+                value: Value::text("raw"),
+            },
+            put(4, 2.0),
+        ];
+        let mut fresh = Changes::new(8);
+        assert!(
+            fresh
+                .apply_rows(&[put(1, 0.0), put(2, f64::NAN)], &[])
+                .is_err()
+        );
+        assert!(fresh.is_empty());
+        fresh.apply_rows(&ops, &[]).unwrap();
+        // An unrelated published row forces the same operations through
+        // the general merge, as happens when a lookup fills a time gap.
+        let mut merged = Changes::new(8);
+        merged.apply_rows(&ops, &published(&[(2, 5.0)])).unwrap();
+        assert_eq!(fresh, merged);
+        assert_eq!(fresh.len(), 3);
+        assert_eq!(
+            fresh.get(&Key::new(S, 4)).unwrap().after,
+            Some(Value::Number(2.0))
+        );
     }
 
     #[test]

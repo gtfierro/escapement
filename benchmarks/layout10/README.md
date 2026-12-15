@@ -206,9 +206,25 @@ Live traffic offers 20-key requests at 10 Hz. Use a new output directory
 per run. Vary `--window` to cap outstanding bulk receipts (default 16).
 The default producer drains all observers at each barrier.
 `--sliding-window` frees one slot at a time. Both drain at shard boundaries.
-Both window options also work with `replay.py`. In `profile_ingest.py`
+Both window options also work with `replay.py`, which defaults to four
+outstanding receipts with live traffic and 16 with `--bulk-only`.
+Pass `--window 16` to reproduce older mixed replays. In `profile_ingest.py`
 add `--maintenance 1000 --rounds 3` for paired idle, settle and prune
 trials **after** the import. Verify actual maintenance overlap separately.
+
+Cache a small sorted prefix of the first read-only archive shard for
+quick comparisons. Preparation keeps the original Arrow boundaries.
+Use a private scratch directory because the IPC file contains real data.
+The loader creates a fresh store and compares both archive and live
+digests after reopening. `mixed_during_bulk_ms` counts offers scheduled
+from the first bulk offer up to the final native source commit.
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_ingest.py --prepare-prefix "$SCRATCH/prefix.arrow" --batches 256
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_ingest.py --archive-prefix "$SCRATCH/prefix.arrow" --batches 64 --live 50 --window 4 --wheel "$WHEEL" --output "$SCRATCH/mixed-4"
+```
+
+For a 15–20 second retirement trial see the [native fixture](../../docs/layout-10/retirement-stabilization.md).
 
 The same analyzer accepts completed `replay.py` runs on an instrumented
 wheel. It aligns monotonic clocks, joins source receipts by publication
@@ -364,9 +380,9 @@ uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/lay
 Each of three rounds runs four cases in rotating order. At a 16 MiB
 checkpoint threshold, compare 100,000-row deletes against one survivor
 copy per affected native span, each with and without a paused Arrow
-stream. Pinned trials hold the stream from before the idle phase through
+stream. Held trials keep the epoch lease from before the idle phase through
 the first post-prune flush. They verify the remaining batches against
-the pre-swap digest before releasing the reader and draining old files.
+the pre-swap digest and require retired files to drain during the pause.
 The epoch lease also limits retention advances, so compare policies
 within each reader condition. For the small smoke case, use the closed
 64-batch numeric fixture from `profile_ingest.py`. Its reader uses source
@@ -392,7 +408,7 @@ uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/lay
 
 The runner rotates the order across three rounds. Each worker warms
 the same derived range and computes its digest. `none` drops the snapshot,
-`lease` holds the public snapshot without a query and `scan` pauses an
+`lease` holds the public snapshot without a query and `resume` pauses an
 Arrow stream after one batch. Following the usual 1,000 idle writes and
 1,000 writes under pruning, the worker stops manual calls and flushes.
 It schedules 500 more writes, flushes, verifies the selected range,
@@ -409,7 +425,11 @@ the full paired idle and pruning phases for the live p99 gate. For
 
 ### Locate the cost of a paused scan
 
-Use `--reader scan` for one diagnostic replay with restart verification.
+Use `--reader resume` for one diagnostic replay with restart verification.
+Run `retirement_summary.py --single "$SCRATCH/replay/1-resume"` to
+audit retention, file release, cleanup and the matched write windows.
+The historical `--reader scan` control below requires a wheel from
+`3b1a797` that holds the original transaction while blocked.
 Build the same release wheel with `replay-profile`. For native CPU sampling
 keep the symbol table by setting maturin's `strip = false` in a private
 build copy. Keep the installed library in place while decoding samples.

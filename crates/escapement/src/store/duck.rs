@@ -1514,6 +1514,174 @@ impl DuckStore {
     }
 }
 
+impl DuckStore {
+    /// A raw store reader must hold the original transaction through prune.
+    /// Only an engine lease makes it safe to replace the transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_pages(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<Values>,
+        page_rows: usize,
+        leased: bool,
+    ) -> Result<Option<ReadingPages>> {
+        let _gate = self.gate.read();
+        check_read(
+            epoch,
+            self.published.load(Ordering::Acquire),
+            self.retention.load(Ordering::Acquire),
+        )?;
+        if streams.is_empty() || interval.is_empty() {
+            return Ok(Some(Box::new(std::iter::empty())));
+        }
+        let page_rows = page_rows.max(1);
+        // Build the SQL on the worker after pinning its own snapshot.
+        let inner = "{resolved}";
+        let order = if newest_first { "DESC" } else { "ASC" };
+        let sorted_ids = streams.windows(2).all(|w| w[0] < w[1]);
+        let (query, temp_order) = if streams.len() == 1 {
+            (
+                format!(
+                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
+                     ORDER BY event_time {order}"
+                ),
+                None,
+            )
+        } else if sorted_ids {
+            (
+                format!(
+                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
+                     ORDER BY stream ASC, event_time {order}"
+                ),
+                None,
+            )
+        } else if streams.len() <= 1024 {
+            let values_list = streams
+                .iter()
+                .enumerate()
+                .map(|(ord, s)| format!("({ord}, {})", s.0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "WITH q(ord, stream) AS (VALUES {values_list}), x AS ({inner}) \
+                     SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
+                     FROM x JOIN q ON x.stream = q.stream \
+                     ORDER BY q.ord, x.event_time {order}"
+                ),
+                None,
+            )
+        } else {
+            (
+                format!(
+                    "WITH x AS ({inner}) \
+                     SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
+                     FROM x JOIN requests q ON x.stream = q.stream \
+                     ORDER BY q.request, x.event_time {order}"
+                ),
+                Some(streams.to_vec()),
+            )
+        };
+
+        let conn = self.take_reader()?;
+        let interrupt = conn.interrupt_handle();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pool = Arc::clone(&self.pool);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<Result<StreamPage>>(2);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let generations = self.generations.clone();
+        let hooks = self.hooks.clone();
+        let root = self.root.clone();
+        let directory = Arc::clone(&self.directory);
+        let temporary = self._temporary.clone();
+        let ids = streams.to_vec();
+        let handle = std::thread::Builder::new()
+            .name("escapement-duck-stream".into())
+            .spawn(move || {
+                // A consumer may outlive its DuckStore. Keep both the root
+                // and lock until the connection and its pool are released.
+                let _temporary = temporary;
+                let _directory = directory;
+                stream_worker(
+                    conn,
+                    pool,
+                    generations,
+                    hooks,
+                    move |db, hooks, cursor: Option<(StreamId, i64)>| {
+                        // Each call resolves the leased epoch against the new
+                        // physical generation. A saved path could be gone.
+                        let mut interval = interval;
+                        let mut remaining = &ids[..];
+                        let mut resume = String::new();
+                        if let Some((id, time)) = cursor {
+                            // The caller passes distinct ids in request order.
+                            // Only the first remaining id needs a time bound.
+                            let index = ids
+                                .iter()
+                                .position(|s| *s == id)
+                                .ok_or_else(|| Error::Backend("unknown stream in cursor".into()))?;
+                            remaining = &ids[index..];
+                            if remaining.len() == 1 {
+                                if newest_first {
+                                    interval.end = time;
+                                } else {
+                                    interval.start = time.saturating_add(1);
+                                }
+                            } else {
+                                let cmp = if newest_first { "<" } else { ">" };
+                                resume =
+                                    format!(" AND (stream <> {id} OR event_time {cmp} {time})");
+                            }
+                        }
+                        let mut plan =
+                            read::as_of(db, &root, epoch, interval, Some(remaining), hooks)?;
+                        let inner = format!(
+                            "SELECT stream,event_time,value,text FROM {} WHERE true{}{resume}",
+                            plan.relation,
+                            sql::value_clause(values)
+                        );
+                        plan.relation = query.replace("{resolved}", &inner);
+                        Ok(plan)
+                    },
+                    temp_order,
+                    page_rows,
+                    leased,
+                    worker_cancelled,
+                    ready_tx,
+                    batch_tx,
+                );
+            })
+            .map_err(Error::backend)?;
+
+        // Wait until the worker opens its DuckDB transaction while we still
+        // hold `gate.read()`. DuckDB's MVCC snapshot then pins the `history`
+        // rows visible at `epoch` even if `prune` runs next, and releasing
+        // `gate` here keeps pruning from waiting on slow readers.
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Some(Box::new(DuckStream {
+                rx: Some(batch_rx),
+                interrupt,
+                cancelled,
+                handle: Some(handle),
+            }))),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(Error::Backend(
+                    "duckdb stream worker exited before starting".into(),
+                ))
+            }
+        }
+    }
+}
+
 impl Store for DuckStore {
     #[cfg(feature = "replay-profile")]
     fn profile(&self) -> Option<&crate::profile::Profile> {
@@ -1601,130 +1769,35 @@ impl Store for DuckStore {
         values: Option<Values>,
         page_rows: usize,
     ) -> Result<Option<ReadingPages>> {
-        let _gate = self.gate.read();
-        check_read(
+        self.stream_pages(
             epoch,
-            self.published.load(Ordering::Acquire),
-            self.retention.load(Ordering::Acquire),
-        )?;
-        if streams.is_empty() || interval.is_empty() {
-            return Ok(Some(Box::new(std::iter::empty())));
-        }
-        let page_rows = page_rows.max(1);
-        // Build the SQL on the worker after pinning its own snapshot.
-        let inner = "{resolved}";
-        let order = if newest_first { "DESC" } else { "ASC" };
-        let sorted_ids = streams.windows(2).all(|w| w[0] < w[1]);
-        let (query, temp_order) = if streams.len() == 1 {
-            (
-                format!(
-                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
-                     ORDER BY event_time {order}"
-                ),
-                None,
-            )
-        } else if sorted_ids {
-            (
-                format!(
-                    "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
-                     ORDER BY stream ASC, event_time {order}"
-                ),
-                None,
-            )
-        } else if streams.len() <= 1024 {
-            let values_list = streams
-                .iter()
-                .enumerate()
-                .map(|(ord, s)| format!("({ord}, {})", s.0))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (
-                format!(
-                    "WITH q(ord, stream) AS (VALUES {values_list}), x AS ({inner}) \
-                     SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
-                     FROM x JOIN q ON x.stream = q.stream \
-                     ORDER BY q.ord, x.event_time {order}"
-                ),
-                None,
-            )
-        } else {
-            (
-                format!(
-                    "WITH x AS ({inner}) \
-                     SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
-                     FROM x JOIN requests q ON x.stream = q.stream \
-                     ORDER BY q.request, x.event_time {order}"
-                ),
-                Some(streams.to_vec()),
-            )
-        };
+            streams,
+            interval,
+            newest_first,
+            values,
+            page_rows,
+            false,
+        )
+    }
 
-        let conn = self.take_reader()?;
-        let interrupt = conn.interrupt_handle();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let pool = Arc::clone(&self.pool);
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
-        let (batch_tx, batch_rx) = mpsc::sync_channel::<Result<Vec<Reading>>>(2);
-        let worker_cancelled = Arc::clone(&cancelled);
-        let generations = self.generations.clone();
-        let hooks = self.hooks.clone();
-        let root = self.root.clone();
-        let directory = Arc::clone(&self.directory);
-        let temporary = self._temporary.clone();
-        let ids = streams.to_vec();
-        let handle = std::thread::Builder::new()
-            .name("escapement-duck-stream".into())
-            .spawn(move || {
-                // A consumer may outlive its DuckStore. Keep both the root
-                // and lock until the connection and its pool are released.
-                let _temporary = temporary;
-                let _directory = directory;
-                stream_worker(
-                    conn,
-                    pool,
-                    generations,
-                    hooks,
-                    move |db, hooks| {
-                        let mut plan = read::as_of(db, &root, epoch, interval, Some(&ids), hooks)?;
-                        let inner = format!(
-                            "SELECT stream,event_time,value,text FROM {} WHERE true{}",
-                            plan.relation,
-                            sql::value_clause(values)
-                        );
-                        plan.relation = query.replace("{resolved}", &inner);
-                        Ok(plan)
-                    },
-                    temp_order,
-                    page_rows,
-                    worker_cancelled,
-                    ready_tx,
-                    batch_tx,
-                );
-            })
-            .map_err(Error::backend)?;
-
-        // Wait until the worker opens its DuckDB transaction while we still
-        // hold `gate.read()`. DuckDB's MVCC snapshot then pins the `history`
-        // rows visible at `epoch` even if `prune` runs next, and releasing
-        // `gate` here keeps pruning from waiting on slow readers.
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Some(Box::new(DuckStream {
-                rx: Some(batch_rx),
-                interrupt,
-                cancelled,
-                handle: Some(handle),
-            }))),
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = handle.join();
-                Err(Error::Backend(
-                    "duckdb stream worker exited before starting".into(),
-                ))
-            }
-        }
+    fn leased_stream_range(
+        &self,
+        epoch: Epoch,
+        streams: &[StreamId],
+        interval: Interval,
+        newest_first: bool,
+        values: Option<Values>,
+        page_rows: usize,
+    ) -> Result<Option<ReadingPages>> {
+        self.stream_pages(
+            epoch,
+            streams,
+            interval,
+            newest_first,
+            values,
+            page_rows,
+            true,
+        )
     }
 
     /// Searched from the requested end in windows that widen until each
@@ -2320,11 +2393,19 @@ impl Store for DuckStore {
     }
 }
 
-/// A single-scan DuckDB streaming read backed by a dedicated reader connection
+/// A stalled leased read drains the queued rows before asking for a new
+/// transaction. Dropping the receiver discards the signal and wakes the
+/// worker even if it is already waiting for the consumer to resume.
+enum StreamPage {
+    Rows(Vec<Reading>),
+    Resume(mpsc::SyncSender<()>),
+}
+
+/// A DuckDB streaming read backed by a dedicated reader connection
 /// and a bounded channel. Dropping early interrupts DuckDB and joins the
 /// worker so the database file lock and connection pool are always cleaned up.
 struct DuckStream {
-    rx: Option<mpsc::Receiver<Result<Vec<Reading>>>>,
+    rx: Option<mpsc::Receiver<Result<StreamPage>>>,
     interrupt: Arc<InterruptHandle>,
     cancelled: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -2334,8 +2415,20 @@ impl Iterator for DuckStream {
     type Item = Result<Vec<Reading>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let item = self.rx.as_ref()?.recv().ok();
-        if item.is_none() {
+        while let Ok(item) = self.rx.as_ref()?.recv() {
+            if let Some(handle) = &self.handle {
+                // Batch delivery may be waiting for room with a deadline.
+                handle.thread().unpark();
+            }
+            match item {
+                Ok(StreamPage::Rows(rows)) => return Some(Ok(rows)),
+                Ok(StreamPage::Resume(start)) => {
+                    let _ = start.send(());
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        {
             // Stream exhausted normally: drop the channel and join eagerly so
             // the connection is already back in the pool.
             self.rx.take();
@@ -2343,17 +2436,18 @@ impl Iterator for DuckStream {
                 let _ = handle.join();
             }
         }
-        item
+        None
     }
 }
 
 impl Drop for DuckStream {
     fn drop(&mut self) {
-        if self.handle.is_some() {
+        if let Some(handle) = &self.handle {
             self.cancelled.store(true, Ordering::Release);
             // Drop the receiver before interrupting so a worker blocked in
             // `batch_tx.send` wakes immediately.
             self.rx.take();
+            handle.thread().unpark();
             self.interrupt.interrupt();
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
@@ -2362,7 +2456,59 @@ impl Drop for DuckStream {
     }
 }
 
-/// Runs one DuckDB streaming query inside a read transaction and sends pages
+/// On a full queue, a raw store reader must keep its transaction alive.
+/// An engine reader can instead finish the transaction and deliver the
+/// pending page after closing it. Brief stalls should not repeat the sort.
+enum Delivery {
+    Sent,
+    Cancelled,
+    Pause(Vec<Reading>),
+}
+
+/// Enqueue a page, returning ownership to a leased worker if the queue
+/// stays full long enough to justify starting a new scan on demand.
+fn deliver(
+    tx: &mpsc::SyncSender<Result<StreamPage>>,
+    page: Vec<Reading>,
+    hooks: &Hooks,
+    leased: bool,
+) -> Result<Delivery> {
+    use mpsc::TrySendError::{Disconnected, Full};
+    let mut page = match tx.try_send(Ok(StreamPage::Rows(page))) {
+        Ok(()) => return Ok(Delivery::Sent),
+        Err(Disconnected(_)) => return Ok(Delivery::Cancelled),
+        Err(Full(page)) => page,
+    };
+    hooks.at("stream.full").map_err(Error::backend)?;
+    if !leased {
+        return Ok(if tx.send(page).is_ok() {
+            Delivery::Sent
+        } else {
+            Delivery::Cancelled
+        });
+    }
+    // The receiver wakes this thread whenever it takes a page or drops
+    // the channel. A wake racing park_timeout leaves an unpark token.
+    let start = std::time::Instant::now();
+    let wait = std::time::Duration::from_millis(250);
+    loop {
+        match tx.try_send(page) {
+            Ok(()) => return Ok(Delivery::Sent),
+            Err(Disconnected(_)) => return Ok(Delivery::Cancelled),
+            Err(Full(pending)) => page = pending,
+        }
+        let remaining = wait.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            let Ok(StreamPage::Rows(rows)) = page else {
+                unreachable!()
+            };
+            return Ok(Delivery::Pause(rows));
+        }
+        std::thread::park_timeout(remaining);
+    }
+}
+
+/// Runs one DuckDB streaming query per transaction and sends pages
 /// of `page_rows` readings over `batch_tx`. Signals `ready_tx` once the
 /// transaction's MVCC snapshot is active so the caller can drop `gate.read()`.
 #[allow(clippy::too_many_arguments)]
@@ -2371,12 +2517,13 @@ fn stream_worker(
     pool: Arc<Mutex<Vec<Connection>>>,
     generations: generation::Generations,
     hooks: Hooks,
-    resolve: impl FnOnce(&Connection, &Hooks) -> Result<read::Resolved>,
+    resolve: impl Fn(&Connection, &Hooks, Option<(StreamId, i64)>) -> Result<read::Resolved>,
     temp_order: Option<Vec<StreamId>>,
     page_rows: usize,
+    leased: bool,
     cancelled: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<()>>,
-    batch_tx: mpsc::SyncSender<Result<Vec<Reading>>>,
+    batch_tx: mpsc::SyncSender<Result<StreamPage>>,
 ) {
     if let Some(order) = temp_order
         && let Err(e) = fill_requests(
@@ -2390,74 +2537,94 @@ fn stream_worker(
         let _ = ready_tx.send(Err(e));
         return;
     }
-    let snapshot = match generations.snapshot(&conn, &hooks) {
-        Ok(snapshot) => snapshot,
-        Err(e) => {
-            let _ = ready_tx.send(Err(e));
-            return;
-        }
-    };
-    let plan = match resolve(&snapshot, &hooks) {
-        Ok(plan) => plan,
-        Err(e) => {
-            let _ = ready_tx.send(Err(e));
-            return;
-        }
-    };
-    if ready_tx.send(Ok(())).is_err() {
-        return;
-    }
-
+    let mut first = Some(ready_tx);
     let outcome: Result<bool> = (|| {
-        if cancelled.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let mut statement = snapshot.prepare(&plan.relation).map_err(Error::backend)?;
-        if cancelled.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let stream = statement
-            .stream_arrow(params_from_iter(&plan.paths))
-            .map_err(Error::backend)?;
-        let mut buf = Vec::with_capacity(page_rows);
-        for batch in stream {
-            if cancelled.load(Ordering::Acquire) {
+        let mut cursor = None;
+        loop {
+            let snapshot = generations.snapshot(&conn, &hooks)?;
+            let plan = resolve(&snapshot, &hooks, cursor)?;
+            if let Some(ready) = first.take()
+                && ready.send(Ok(())).is_err()
+            {
                 return Ok(false);
             }
-            let b = batch.map_err(Error::backend)?;
-            let stream_col = b.column(0).as_primitive::<UInt32Type>();
-            let time_col = b.column(1).as_primitive::<Int64Type>();
-            let value_col = b.column(2).as_primitive::<Float64Type>();
-            let text_col = b.column(3).as_string::<i32>();
-            for i in 0..b.num_rows() {
-                buf.push(Reading {
-                    stream: StreamId(stream_col.value(i)),
-                    time: time_col.value(i),
-                    value: value_at(value_col, text_col, i)?,
-                });
-            }
-            if buf.len() >= page_rows {
-                let page = std::mem::replace(&mut buf, Vec::with_capacity(page_rows));
-                if batch_tx.send(Ok(page)).is_err() {
+            let mut paused = false;
+            let mut buf = Vec::with_capacity(page_rows);
+            {
+                if cancelled.load(Ordering::Acquire) {
                     return Ok(false);
                 }
+                let mut statement = snapshot.prepare(&plan.relation).map_err(Error::backend)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let stream = statement
+                    .stream_arrow(params_from_iter(&plan.paths))
+                    .map_err(Error::backend)?;
+                for batch in stream {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    let b = batch.map_err(Error::backend)?;
+                    let stream_col = b.column(0).as_primitive::<UInt32Type>();
+                    let time_col = b.column(1).as_primitive::<Int64Type>();
+                    let value_col = b.column(2).as_primitive::<Float64Type>();
+                    let text_col = b.column(3).as_string::<i32>();
+                    for i in 0..b.num_rows() {
+                        buf.push(Reading {
+                            stream: StreamId(stream_col.value(i)),
+                            time: time_col.value(i),
+                            value: value_at(value_col, text_col, i)?,
+                        });
+                    }
+
+                    if buf.len() >= page_rows {
+                        let page = std::mem::replace(&mut buf, Vec::with_capacity(page_rows));
+                        match deliver(&batch_tx, page, &hooks, leased)? {
+                            Delivery::Sent => {}
+                            Delivery::Cancelled => return Ok(false),
+                            Delivery::Pause(page) => {
+                                buf = page;
+                                paused = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Resolve no more rows until the consumer explicitly asks for
+            // them. A final partial page can also be delivered after close.
+            drop(snapshot);
+            if paused {
+                let last = buf.last().expect("a full page");
+                cursor = Some((last.stream, last.time));
+                hooks.at("stream.paused").map_err(Error::backend)?;
+            }
+            if !buf.is_empty() && batch_tx.send(Ok(StreamPage::Rows(buf))).is_err() {
+                return Ok(false);
+            }
+            if !paused {
+                return Ok(true);
+            }
+            let (start, demand) = mpsc::sync_channel(0);
+            if batch_tx.send(Ok(StreamPage::Resume(start))).is_err() || demand.recv().is_err() {
+                return Ok(false);
             }
         }
-        Ok(buf.is_empty() || batch_tx.send(Ok(buf)).is_ok())
     })();
 
     let clean = match outcome {
         Ok(completed) => completed && !cancelled.load(Ordering::Acquire),
         Err(e) => {
-            if !cancelled.load(Ordering::Acquire) {
+            if let Some(ready) = first {
+                let _ = ready.send(Err(e));
+            } else if !cancelled.load(Ordering::Acquire) {
                 let _ = batch_tx.send(Err(e));
             }
             false
         }
     };
-    // Only reuse connections that finished cleanly without interruption;
-    // dropping an interrupted connection rolls back and clears its state.
-    drop(snapshot);
+    // Only reuse connections that finished cleanly without interruption.
     if clean {
         lock(&pool).push(conn);
     }

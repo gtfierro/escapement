@@ -15,7 +15,7 @@ from evidence import distribution
 from inputs import ARCHIVE_ROWS, require
 from profile_ingest import timings
 from progress import trace
-from retirement_controls import POLICIES, READERS, REBUILDS
+from retirement_controls import POLICIES, READERS, READER_TRIALS, REBUILDS
 from wal import checkpoint_windows
 
 
@@ -31,12 +31,16 @@ def workspace(events, native_start, native_end):
     initial = next(e for e in events if e["event"] == "initial_space")
     after = next(e for e in events if e["event"] == "after_space")
     held = [e for e in events if e["event"] == "held"]
-    require(len(held) == int(policy.endswith("-held") or policy == "scan"), "unexpected reader state")
+    require(len(held) == int(policy.endswith("-held") or policy in ("scan", "resume")),
+            "unexpected reader state")
     if held:
         pin = next(e for e in events if e["event"] == "pinned")
         released = next(e for e in events if e["event"] == "released")
+        files = held[0]["status"]["retired_files"]
+        # Archived rebuild controls predate the explicit reader mode.
+        mode = pin.get("mode", "scan") if policy.endswith("-held") else policy
         require(pin["t_ns"] < native_start < native_end < held[0]["t_ns"] < released["t_ns"]
-                and pin["rows"] == released["rows"] and held[0]["status"]["retired_files"] >= 178,
+                and pin["rows"] == released["rows"] and (files == 0 if mode == "resume" else files >= 178),
                 "reader did not span native retirement")
     offset = next(e["offset_ns"] for e in events if e["event"] == "profile_clock")
     steps = [(b - a) / 1e6 for e in events if e["event"] == "profile"
@@ -84,7 +88,7 @@ def reader_checks(events, end, budget):
     markers = {e["event"]: e for e in events if e["event"] in
                ("control", "pinned", "before_release", "released", "after_release")}
     scan = policy == "scan"
-    held = markers["pinned" if scan else "control"]
+    held = markers["pinned" if scan or policy == "resume" else "control"]
     before, after = markers["before_release"], markers["after_release"]
     release = markers["released"]
     require(held.get("mode", "scan") == policy and held["rows"] == release["rows"]
@@ -134,7 +138,7 @@ def measurement(events, result):
     # A held lease can limit retention to its first advance. Report the
     # actual count and independently require writes during physical work.
     require(advancing or events[0]["policy"].endswith("-held")
-            or events[0]["policy"] in ("lease", "scan"), "no advancing prune overlap")
+            or events[0]["policy"] in ("lease", "scan", "resume"), "no advancing prune overlap")
     require(events[-1]["event"] == "reopened", "missing restart")
     policy = result["policy"]
     require(policy == events[0]["policy"], "policy mismatch")
@@ -158,7 +162,7 @@ def measurement(events, result):
     extra = workspace(events, low, high) if any(e["event"] == "workspace" for e in events) else {}
     if extra:
         extra.update(tail_after_cleanup(events, end, prune["budget_ms"]))
-    if policy in READERS:
+    if policy in READER_TRIALS:
         extra.update(reader_checks(events, end, prune["budget_ms"]))
     return dict(policy=policy, idle_ms=idle["p50"], idle_p99_ms=idle["p99"],
                 p99_ms=prune["latency_ms"]["p99"], target_ms=prune["budget_ms"],
@@ -185,6 +189,9 @@ def compare(root, rebuild=False, readers=False):
     """Accept only matching input, settings, wheel and seed across all runs."""
     identity = None
     policies = list(READERS if readers else REBUILDS if rebuild else POLICIES)
+    if readers and (root / "1-scan").exists():
+        require(not (root / "1-resume").exists(), "mixed reader controls")
+        policies[policies.index("resume")] = "scan"
     for i in range(3):
         for policy in policies[i:] + policies[:i]:
             run = root / f"{i + 1}-{policy}"
@@ -202,10 +209,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--single", action="store_true",
+                        help="summarize a verified run directory containing events.jsonl")
     matrix.add_argument("--rebuild", action="store_true")
     matrix.add_argument("--readers", action="store_true")
     args = parser.parse_args()
-    rows = list(compare(args.directory, args.rebuild, args.readers))
+    if args.single:
+        events = list(trace(args.directory / "events.jsonl"))
+        rows = [measurement(events, json.loads((args.directory / "result.json").read_text()))]
+    else:
+        rows = list(compare(args.directory, args.rebuild, args.readers))
     writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
     writer.writeheader()
     writer.writerows(rows)

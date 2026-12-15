@@ -17,7 +17,7 @@ from build_growth import intervals
 from evidence import Evidence, Requests, check_status, distribution, summarize
 from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
 from native_scans import layouts, probe
-from profile_ingest import timings
+from profile_ingest import prefix, prepare_prefix, timings
 from profile_maintenance import reference
 from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
@@ -75,6 +75,21 @@ class Profile(unittest.TestCase):
         samples[-1] = (PUBLISH[-1], 9, 108, 111)
         with self.assertRaisesRegex(ValueError, "outside publish_setup"):
             reader_profile(events)
+
+    def test_mixed_overlap_uses_scheduled_arrivals(self):
+        """Exclude arrivals before the first bulk offer and after its last commit."""
+        events = [dict(event="profile_clock", offset_ns=10, uncertainty_ns=0),
+                  dict(event="profile", dropped=0, samples=[("commit", 8, 10, 30),
+                                                            ("commit", 9, 40, 80)])]
+        for i, (phase, due, epoch) in enumerate([
+            ("mixed", 2, 8), ("bulk", 10, 8), ("mixed", 11, 9), ("mixed", 40, 9)
+        ]):
+            events.append(dict(event="offered", phase=phase, request=i, due_ns=due))
+            events.append(dict(event="observed", phase=phase, request=i, epoch=epoch, source_ms=1))
+        events.extend([dict(event="import", rows=12, t_ns=100), dict(event="reopened")])
+        mixed = timings(events)["mixed_during_bulk_ms"]
+        self.assertEqual(mixed["n"], 1)
+        self.assertEqual(mixed["p50"], 79 / 1e6)
 
     def setUp(self):
         """Two deadlines share a publication 5 ms after the trace origin."""
@@ -277,6 +292,11 @@ class Profile(unittest.TestCase):
         self.assertEqual(stats["native_growth_mib"], 200 / 2**20)
         self.assertEqual(stats["parquet_freed_mib"], 4000 / 2**20)
         self.assertEqual(stats["longest_native_ms"], 30 / 1e6)
+        events[3]["mode"] = "resume"
+        with self.assertRaisesRegex(ValueError, "reader did not span"):
+            workspace(events, 110, 160)
+        events[-3]["status"]["retired_files"] = 0
+        self.assertEqual(workspace(events, 110, 160)["held_files"], 0)
         events[-2]["t_ns"] = 150
         with self.assertRaisesRegex(ValueError, "reader did not span"):
             workspace(events, 110, 160)
@@ -328,6 +348,9 @@ class Profile(unittest.TestCase):
         self.assertEqual(stats["tail_over_budget"], 0)
         with self.assertRaisesRegex(ValueError, "unmatched tail"):
             reader_checks(events, 1751*tick, 105)
+        events[0]["policy"] = "resume"
+        events[2].update(event="pinned", mode="resume")
+        self.assertEqual(reader_checks(events, 1700*tick, 105), stats)
         before["status"]["retired_files"] = 178
         with self.assertRaisesRegex(ValueError, "physical pin"):
             reader_checks(events, 1700*tick, 105)
@@ -578,6 +601,27 @@ class Inputs(unittest.TestCase):
                 self.assertEqual(sorted(set(bounds)), bounds)
                 self.assertGreater(len(bounds), 2)
                 self.assertTrue(all((t - 4 * DAY) % (days * DAY) == 0 for t in bounds[1:-1]))
+
+    def test_archive_prefix_keeps_short_batches_and_rejects_partial_files(self):
+        """Preserve the input reader's actual cuts when caching a short mixed replay."""
+        with TemporaryDirectory() as tmp, patch("profile_ingest.benchmark_lock"), \
+                patch("profile_ingest.archive_reader"), patch("profile_ingest.source_names"), \
+                patch("profile_ingest.archive_bounds", return_value=[0, 5, 9]), \
+                patch("profile_ingest.archive_windows") as windows:
+            path = Path(tmp) / "prefix.arrow"
+            expected = [rows(["a", "a"], [1, 2], [1, 2]), rows(["b"], [3], [None], [""])]
+            windows.side_effect = lambda *_: iter([(0, 5, iter(expected))])
+            with self.assertRaisesRegex(ValueError, "too small"):
+                prepare_prefix(path, 3)
+            self.assertFalse(path.exists())
+            prepare_prefix(path, 2)
+            with self.assertRaises(FileExistsError):
+                prepare_prefix(path, 1)
+            low, high, actual = prefix(path, 2)
+            self.assertEqual((low, high), (0, 5))
+            self.assertEqual(list(actual), expected)
+            with self.assertRaisesRegex(ValueError, "insufficient"):
+                prefix(path, 3)
 
     def test_progressive_failure(self):
         """Release earlier complete shards but keep a failing final shard native."""

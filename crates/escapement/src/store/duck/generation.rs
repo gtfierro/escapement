@@ -14,6 +14,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(test)]
+mod tests;
+
 /// All connections of one exclusively owned directory share this gate.
 #[derive(Clone, Default)]
 pub(super) struct Generations(Arc<State>);

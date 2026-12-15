@@ -2,6 +2,8 @@
 //! connection settles Q2 and Q3. Q4 races that cut. Q5 is a no-op.
 //! All changes go through the public DuckStore publication transaction.
 
+mod durability;
+
 use super::layout10_oracle::{Datum, Oracle, Write, hand_trace};
 use crate::common::store::streams;
 use crate::engine::layout10_crash::{crash_child, pause, run_child};

@@ -550,7 +550,8 @@ def main():
                         help="finish initial import and flush before starting live traffic")
     parser.add_argument("--sliding-window", action="store_true",
                         help="replace completed bulk receipts one at a time")
-    parser.add_argument("--window", type=int, default=16, help="maximum outstanding bulk receipts")
+    parser.add_argument("--window", type=int,
+                        help="maximum outstanding bulk receipts (4 with live traffic, 16 for --bulk-only)")
     parser.add_argument("--output", type=Path, help="new, absent directory below an existing root")
     parser.add_argument("--wheel", type=Path, help="exact release wheel already installed")
     parser.add_argument("--profile", choices=["small", "full"], default="small")
@@ -577,6 +578,10 @@ def main():
     parser.add_argument("--timeout", type=float,
                         help="seconds per receipt observation, including time queued after admission")
     args = parser.parse_args()
+    if args.window is None:
+        # Fewer queued batches shorten the wait behind an import publication.
+        # An isolated loader can instead optimize for source throughput.
+        args.window = 16 if args.bulk_only else 4
     if args.window < 1:
         parser.error("--window must be positive")
     if (args.batched_transforms or args.defer_derived) and args.profile != "full":

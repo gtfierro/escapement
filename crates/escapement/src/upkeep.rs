@@ -235,8 +235,15 @@ fn cycle(shared: &Shared, flush: bool) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut checked_age = false;
         let (mut goal, mut refresh) = (target, Instant::now() + BATCH);
-        #[cfg(feature = "replay-yield")]
+        #[cfg(feature = "replay-profile")]
         let mut turn = turn;
+        #[cfg(all(feature = "replay-profile", not(feature = "replay-yield")))]
+        let grace = match std::env::var("ESCAPEMENT_REPLAY_RECLAIM_GRACE_MS") {
+            Err(std::env::VarError::NotPresent) => Duration::ZERO,
+            Ok(value) if value == "25" => Duration::from_millis(25),
+            Ok(value) if value == "50" => Duration::from_millis(50),
+            _ => return Err(Error::Refused("unsupported replay cleanup grace".into())),
+        };
         loop {
             let cleaning = {
                 let state = shared.state();
@@ -254,6 +261,35 @@ fn cycle(shared: &Shared, flush: bool) -> Result<()> {
                 // complete. No directory, state or lease lock spans a wait.
                 #[cfg(not(feature = "replay-yield"))]
                 turn.handoff();
+                #[cfg(all(feature = "replay-profile", not(feature = "replay-yield")))]
+                if cleaning && !grace.is_zero() {
+                    // A source request can already be waiting on the driver
+                    // when a native delete commits. Test yielding to just
+                    // those requests, releasing the FIFO ticket first so
+                    // manual maintenance can still make progress. Never
+                    // follow fresh arrivals or wait past the fixed deadline.
+                    let pending = {
+                        let state = shared.state();
+                        (state.status.pending() > 0).then_some(state.status.accepted)
+                    };
+                    if let Some(sequence) = pending {
+                        drop(turn);
+                        let start = crate::profile::now();
+                        let (state, _) = shared.wait_until(Some(Instant::now() + grace), |s| {
+                            s.closing.is_some() || s.status.applied >= sequence
+                        });
+                        drop(state);
+                        if let Some(profile) = shared.store.profile() {
+                            profile.record((
+                                "reclaim_grace",
+                                sequence,
+                                start,
+                                crate::profile::now(),
+                            ));
+                        }
+                        turn = shared.upkeep.acquire();
+                    }
+                }
                 #[cfg(feature = "replay-yield")]
                 if cleaning {
                     drop(turn);

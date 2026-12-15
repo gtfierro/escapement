@@ -255,7 +255,12 @@ A single epoch may be served by several different physical generations.
    own transactional I/O. Define a single lock order at H0.
    No path holding the generation gate may wait for engine state.
 3. Keep the V pin until the transaction and all file users finish,
-   including the dedicated stream worker. On cancellation disconnect,
+   including the dedicated stream worker. While holding an epoch lease,
+   the worker may close its query and transaction after copying a page
+   into owned memory. Resume in a new pinned transaction at the same
+   logical epoch, resolving the manifest again and continuing strictly
+   after the delivered key in query order. A raw store scan without
+   that lease must keep its original transaction. On cancellation disconnect,
    interrupt, join and release in an order that cannot strand a bounded
    channel. If a file is removed from V when installing V+1, readers at
    **any** older generation might still use it. Unlink conservatively

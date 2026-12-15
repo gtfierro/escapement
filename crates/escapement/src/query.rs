@@ -769,7 +769,9 @@ impl Snapshot {
                     .map(|&(_, _, _, h)| h)
                     .reduce(|a, b| a.hull(&b))
                     .expect("non-empty group");
-                match store.stream_range(
+                // Batches owns the epoch lease until all pages have been
+                // consumed, including while a slow consumer is suspended.
+                match store.leased_stream_range(
                     epoch,
                     &stream_ids,
                     hull,

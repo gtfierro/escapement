@@ -10,15 +10,16 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from itertools import chain
+from itertools import chain, islice
 import json
 from pathlib import Path
 
 import pyarrow as pa
 
 from evidence import (Evidence, Requests, asset_inventory, benchmark_lock, check_status,
-                      check_wheel, distribution, sampled)
-from inputs import ANCHOR, BATCH, DAY, require
+                      check_wheel, distribution, file_hash, sampled)
+from inputs import (ANCHOR, BATCH, DATABASE, DAY, Digests, archive_bounds, archive_reader,
+                    archive_windows, live, require, snapshot_digest, source_names)
 from progress import trace
 from replay import flush, ingest, maintenance_trials, scheduled, verify_sources
 
@@ -111,6 +112,15 @@ def timings(events):
         result["overlapping_requests"] = dict(overlaps)
     if imported:
         first = min(t for (phase, _), t in offers.items() if phase == "bulk")
+        last = max(commits[e["epoch"]] + clock["offset_ns"]
+                   for (phase, _), e in observations.items() if phase == "bulk")
+        # A short import can end before the live stream. Only use arrivals
+        # scheduled while publication was outstanding for this comparison.
+        mixed = [(commits[observations[key]["epoch"]] + clock["offset_ns"] - deadline) / 1e6
+                 for key, deadline in offers.items()
+                 if key[0] == "mixed" and first <= deadline < last]
+        if mixed:
+            result["mixed_during_bulk_ms"] = distribution(mixed)
         seconds = (imported["t_ns"] - first) / 1e9
         require(seconds > 0, "invalid import duration")
         result.update(bulk_s=seconds, bulk_rows_per_s=imported["rows"] / seconds)
@@ -130,6 +140,49 @@ def fixture(batches):
         yield pa.record_batch(dict(stream=names, time=times, number=values, text=text))
 
 
+def prepare_prefix(path, batches):
+    """Cache a sorted source-only prefix once, outside the timed loader.
+
+    Keep the original first shard boundaries even for a prefix. It is safe
+    to release that range only in a new disposable benchmark store.
+    """
+    with benchmark_lock(), archive_reader(DATABASE, path.parent) as db:
+        bounds = archive_bounds(db)[:2]
+        low, high, source = next(archive_windows(db, source_names(db), bounds))
+        first = next(source)
+        schema = first.schema.with_metadata({"low": str(low), "high": str(high)})
+        # Closing an IPC writer after an exception can leave a readable
+        # prefix. Remove that incomplete file and never overwrite a fixture.
+        with path.open("xb") as dest:
+            try:
+                with pa.ipc.new_file(dest, schema) as writer:
+                    for i, batch in enumerate(islice(chain([first], source), batches), 1):
+                        require(0 < batch.num_rows <= BATCH, "invalid archive batch")
+                        writer.write_batch(batch)
+                    require(i == batches, "first shard too small")
+            except BaseException:
+                path.unlink()
+                raise
+
+
+def prefix(path, batches):
+    """Preserve the archive's actual batch boundaries, including short batches."""
+    reader = pa.ipc.open_file(str(path))
+    require(0 < batches <= reader.num_record_batches, "insufficient cached batches")
+    metadata = reader.schema.metadata
+    return (int(metadata[b"low"]), int(metadata[b"high"]),
+            (reader.get_batch(i) for i in range(batches)))
+
+
+def check_live(snapshot, count):
+    """Recompute the mixed writes independently of the archive after restart."""
+    expected = Digests()
+    for i in range(count):
+        expected.add(live(1213, i))
+    actual = snapshot_digest(snapshot, list(expected.counts), ANCHOR, ANCHOR + count)
+    require(actual == expected.finish(), "live payload changed across restart")
+
+
 def run(args):
     """Run a fresh hybrid store and verify the entire input again on reopen."""
     from escapement import Engine
@@ -141,14 +194,19 @@ def run(args):
         store = out.root / "store"
         out.log("environment", settings=settings, batches=args.batches, live=args.live,
                 window=args.window, rounds=args.rounds, maintenance=args.maintenance,
-                sliding_window=args.sliding_window, **provenance, **asset_inventory(out.root))
+                sliding_window=args.sliding_window,
+                archive_sha256=file_hash(args.archive_prefix) if args.archive_prefix else None,
+                **provenance, **asset_inventory(out.root))
         try:
             with Engine.open(store, **settings) as engine, sampled(engine, out):
                 require(hasattr(engine._inner, "_drain_profile"), "build with replay-profile")
-                low = ANCHOR - 168 * DAY
-                high = low + DAY
+                if args.archive_prefix:
+                    low, high, batches = prefix(args.archive_prefix, args.batches)
+                else:
+                    low = ANCHOR - 168 * DAY
+                    high = low + DAY
+                    batches = fixture(args.batches)
                 engine.begin_import("source", low, high)
-                batches = fixture(args.batches)
                 # Pay first-use Arrow initialization before scheduling arrivals.
                 windows = [(low, high, chain([next(batches)], batches))]
                 with Requests(engine, out, 120) as bulk, Requests(engine, out, 120) as stream, \
@@ -169,6 +227,8 @@ def run(args):
                         "receipt count mismatch")
             with Engine.open(store, **settings) as engine:
                 verify_sources(engine.snapshot(), expected, out)
+                if args.live:
+                    check_live(engine.snapshot(), args.live)
                 status = engine.status()
                 check_status(status)
                 require(not status["change_log"], "unsettled on reopen")
@@ -182,7 +242,9 @@ def main():
     """Write a new profile or analyze an existing replay without opening its store."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--prepare-prefix", type=Path, help="create a fresh archive IPC file and exit")
+    parser.add_argument("--archive-prefix", type=Path, help="use a prepared archive IPC file")
     parser.add_argument("--analyze", action="store_true")
     parser.add_argument("--sliding-window", action="store_true")
     parser.add_argument("--window", type=int, default=16, help="maximum outstanding bulk receipts")
@@ -191,6 +253,12 @@ def main():
     parser.add_argument("--maintenance", type=int, default=0, help="writes per extra trial")
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
+    if args.prepare_prefix:
+        require(args.batches > 0 and not (args.analyze or args.archive_prefix or args.output),
+                "use --prepare-prefix with --batches alone")
+        prepare_prefix(args.prepare_prefix, args.batches)
+        return
+    require(args.output, "specify --output")
     if not args.analyze:
         require(args.wheel and 0 < args.batches <= DAY // (BATCH // 100)
                 and args.window > 0 and 0 <= args.live < 100_000
