@@ -348,6 +348,22 @@ impl NativeEngine {
         })
     }
 
+    /// Reference clock for aligning Python deadlines with Rust commits.
+    #[cfg(feature = "replay-profile")]
+    fn _profile_clock(&self) -> u64 {
+        engine::profile::now()
+    }
+
+    /// Transfer per-store stage timings and the overflow count to the runner.
+    #[cfg(feature = "replay-profile")]
+    fn _drain_profile(&self) -> PyResult<(Vec<engine::profile::Sample>, u64)> {
+        let inner = self.engine()?;
+        let profile = inner
+            .profile()
+            .ok_or_else(|| Refused::new_err("store lacks profiling"))?;
+        Ok(profile.drain())
+    }
+
     #[pyo3(signature = (source, request_id, rows=None, *, deletes=None))]
     fn write(
         &self,
@@ -367,14 +383,23 @@ impl NativeEngine {
             .max_request_rows
             .checked_sub(deletes.len())
             .ok_or_else(|| Refused::new_err("too many range deletes in one write"))?;
+        #[cfg(feature = "replay-profile")]
+        let start = engine::profile::now();
         let rows = match rows {
             Some(rows) => arrow::import(rows, room)?,
             None => Vec::new(),
         };
+        #[cfg(feature = "replay-profile")]
+        let imported = engine::profile::now();
         let id = RequestId::new(source, request_id);
-        py.detach(|| inner.write(id, deletes, rows))
-            .map(Into::into)
-            .map_err(error)
+        let receipt = py
+            .detach(|| inner.write(id, deletes, rows))
+            .map_err(error)?;
+        #[cfg(feature = "replay-profile")]
+        if let Some(profile) = inner.profile() {
+            profile.record(("arrow", receipt.sequence, start, imported));
+        }
+        Ok(receipt.into())
     }
 
     fn write_group(

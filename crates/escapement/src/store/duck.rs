@@ -93,6 +93,8 @@ CREATE TABLE catalogs (digest VARCHAR NOT NULL, bytes BLOB NOT NULL);
 /// A directory store with one publisher and one maintenance writer.
 /// The directory lease outlives streaming workers and the last connection.
 pub struct DuckStore {
+    #[cfg(feature = "replay-profile")]
+    profile: crate::profile::Profile,
     path: PathBuf,
     hooks: Hooks,
     /// The connection that publishes.
@@ -545,6 +547,8 @@ impl DuckStore {
         Ok(Self {
             path: path.to_owned(),
             hooks: options.hooks.clone(),
+            #[cfg(feature = "replay-profile")]
+            profile: Default::default(),
             source: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             logger: Mutex::new(conn.try_clone().map_err(Error::backend)?),
             log_rows: AtomicU64::new(count(&conn, "SELECT count(*) FROM change_log")? as u64),
@@ -731,6 +735,8 @@ impl DuckStore {
         publication: &Publication,
         before_commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        #[cfg(feature = "replay-profile")]
+        let started = crate::profile::now();
         let conn = lock(&self.owner);
         check_publish(epoch, self.published.load(Ordering::Acquire), publication)?;
         let (streams, changes) = (publication.streams, publication.changes);
@@ -782,6 +788,10 @@ impl DuckStore {
         // Precomputed differences still have to agree with this snapshot.
         // Append one row per key. Missing payloads represent deletions.
         let ended = changes.ended().count();
+        #[cfg(feature = "replay-profile")]
+        let staging = crate::profile::now();
+        #[cfg(feature = "replay-profile")]
+        let mut staged = None;
         if !changes.is_empty() {
             tx.execute_batch("DELETE FROM keys; DELETE FROM began;")
                 .map_err(Error::backend)?;
@@ -809,6 +819,8 @@ impl DuckStore {
                 }
                 began.flush().map_err(Error::backend)?;
             }
+            #[cfg(feature = "replay-profile")]
+            let checking = crate::profile::now();
             let first = changes.iter().map(|(k, _)| k.time).min().unwrap();
             let last = changes.iter().map(|(k, _)| k.time).max().unwrap();
             let ids: Vec<_> = altered.iter().copied().collect();
@@ -833,6 +845,10 @@ impl DuckStore {
             if moved != ended {
                 return Err(mismatched(moved as u64, changes));
             }
+            #[cfg(feature = "replay-profile")]
+            {
+                staged = Some((checking, crate::profile::now()));
+            }
             tx.execute(
                 "INSERT INTO change_log SELECT k.stream,k.event_time,b.value,b.text,?
                          FROM keys k LEFT JOIN began b USING(stream,event_time)",
@@ -844,7 +860,25 @@ impl DuckStore {
         self.hooks
             .at("publish.before_commit")
             .map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        let committing = crate::profile::now();
         tx.finish()?;
+        #[cfg(feature = "replay-profile")]
+        if publication.through.is_some() {
+            // One timestamp per committed source epoch, shared by every
+            // receipt in it. Cache updates and observer wakeups come later.
+            let committed = crate::profile::now();
+            self.profile
+                .record(("publish_setup", epoch, started, staging));
+            if let Some((checking, inserting)) = staged {
+                self.profile.record(("stage", epoch, staging, checking));
+                self.profile.record(("check", epoch, checking, inserting));
+                self.profile
+                    .record(("insert", epoch, inserting, committing));
+            }
+            self.profile
+                .record(("commit", epoch, committing, committed));
+        }
         // A crash here must recover the new epoch even before the caches
         // see it. A returned hook error cannot turn a commit into a retry.
         let _ = self.hooks.at("publish.committed");
@@ -1423,6 +1457,11 @@ impl DuckStore {
 }
 
 impl Store for DuckStore {
+    #[cfg(feature = "replay-profile")]
+    fn profile(&self) -> Option<&crate::profile::Profile> {
+        Some(&self.profile)
+    }
+
     fn retires_outputs(&self) -> bool {
         true
     }
@@ -1949,6 +1988,8 @@ impl Store for DuckStore {
         catalogs: &[Catalog],
         keep: u64,
     ) -> Result<Sequence> {
+        #[cfg(feature = "replay-profile")]
+        let started = crate::profile::now();
         let mut conn = lock(&self.logger);
         let tx = conn.transaction().map_err(Error::backend)?;
         let (accepted, applied): (i64, i64) = tx
@@ -2010,7 +2051,19 @@ impl Store for DuckStore {
         .map_err(Error::backend)?;
         tx.execute("UPDATE log_state SET accepted = ?", [sequence])
             .map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        let committing = crate::profile::now();
         tx.commit().map_err(Error::backend)?;
+        #[cfg(feature = "replay-profile")]
+        {
+            // A group shares one append transaction. Key it by the last
+            // sequence, rather than charging its cost to each request.
+            let end = crate::profile::now();
+            self.profile
+                .record(("append", sequence as u64, started, committing));
+            self.profile
+                .record(("log_commit", sequence as u64, committing, end));
+        }
         epoch_of(sequence)
     }
 

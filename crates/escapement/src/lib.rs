@@ -32,6 +32,8 @@
 pub mod exec;
 pub mod geometry;
 pub mod plan;
+#[cfg(feature = "replay-profile")]
+pub mod profile;
 pub mod repair;
 pub mod series;
 pub mod store;
@@ -670,6 +672,12 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Replay measurements for this store, if its backend collects them.
+    #[cfg(feature = "replay-profile")]
+    pub fn profile(&self) -> Option<&profile::Profile> {
+        self.shared.store.profile()
+    }
+
     /// Opens a DuckDB directory or PostgreSQL database with two Python pools
     /// ([`Executors::python`]): `python` for live passes, and one of
     /// `build_workers` workers, otherwise the same, for build passes.

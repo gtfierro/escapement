@@ -264,8 +264,17 @@ impl Shared {
             )));
         }
         // Apply the size limit and calculate the retry digest on the stored format.
+        #[cfg(feature = "replay-profile")]
+        let start = crate::profile::now();
         let entry = Entry::new(id, request).map_err(|e| Error::Refused(e.to_string()))?;
-        self.submit_entry(entry, modules, catalog)
+        #[cfg(feature = "replay-profile")]
+        let encoded = crate::profile::now();
+        let receipt = self.submit_entry(entry, modules, catalog)?;
+        #[cfg(feature = "replay-profile")]
+        if let Some(profile) = self.store.profile() {
+            profile.record(("encode", receipt.sequence, start, encoded));
+        }
+        Ok(receipt)
     }
 
     /// Enforce the byte bounds and queue a request with its durable encoding.

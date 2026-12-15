@@ -149,10 +149,14 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
             state.catalog.clone(),
         )
     };
+    #[cfg(feature = "replay-profile")]
+    let start = crate::profile::now();
     let taken = compose(store.pending(applied, shared.settings.epoch_requests)?);
     let Some(&(through, _)) = taken.last() else {
         return Ok(None);
     };
+    #[cfg(feature = "replay-profile")]
+    let decoded = crate::profile::now();
     // Names are looked up, not listed: an epoch costs what its requests
     // name, however many streams the store holds. `created` holds the
     // streams the epoch's own puts create.
@@ -221,7 +225,11 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     }
     // A stream the epoch adds has nothing published to read.
     let mut changes = Changes::new(base);
+    #[cfg(feature = "replay-profile")]
+    let resolved = crate::profile::now();
     view::apply(store, &mut changes, &ops)?;
+    #[cfg(feature = "replay-profile")]
+    let compared = crate::profile::now();
     let mut epoch = crate::repair::Epoch::new(changes)
         .adding(streams)
         .retrying(retry);
@@ -250,6 +258,12 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     store
         .publish(next_epoch, &publication)
         .map_err(Error::from)?;
+    #[cfg(feature = "replay-profile")]
+    if let Some(profile) = store.profile() {
+        profile.record(("pending", next_epoch, start, decoded));
+        profile.record(("resolve", next_epoch, decoded, resolved));
+        profile.record(("apply", next_epoch, resolved, compared));
+    }
     // An activation ends the records of the instances it removes.
     let backfilling = match plan {
         Some(_) => Some(crate::backfilling(

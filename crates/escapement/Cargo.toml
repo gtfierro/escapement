@@ -31,6 +31,8 @@ libc = "0.2"
 
 [features]
 default = []
+# Record bounded per-store timing samples for the layout 10 replay.
+replay-profile = []
 # A PostgreSQL store, opened with a postgres:// URL.
 postgres = ["dep:postgres"]
 # Enables the in-process Rust reference executor used by `escapement-repair-bench`
