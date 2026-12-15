@@ -371,6 +371,133 @@ fn expired_versions_stay_expired_across_settlement() {
     verify(&DuckStore::open(&path, &options).unwrap());
 }
 
+/// A closed store can have both the retired generation and its identity
+/// journal outstanding. Neither belongs to the verified copy. Repack
+/// leaves this cleanup to the next ordinary startup of the source.
+#[test]
+fn backup_and_repack_exclude_pending_retirements() {
+    let parent = tempfile::tempdir().unwrap();
+    let source = parent.path().join("source");
+    let backup = parent.path().join("backup");
+    let repack = parent.path().join("repack");
+    let options = Options {
+        storage: StoragePolicy {
+            partition_interval: 10,
+            seal_after: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = DuckStore::open(&source, &options).unwrap();
+    let trace = hand_trace(0);
+    let mut model = Oracle::default();
+    publish(&store, &mut model, 1, &trace[0]);
+    store.settle(1).unwrap();
+    assert!(
+        store
+            .seal(StreamKind::Source, Interval::new(-10, 0), false)
+            .unwrap()
+    );
+    publish(&store, &mut model, 2, &trace[1]);
+    store.settle(2).unwrap();
+    let retired: String = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT path FROM retired_segments JOIN staged_segments USING(file_id)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(store.backup(&backup).unwrap(), 2);
+    drop(store);
+    assert_eq!(
+        DuckStore::repack(&source, &repack, &options).unwrap().epoch,
+        2
+    );
+    for path in [&backup, &repack] {
+        assert!(!path.join(&retired).exists());
+        // Check the copy before normal startup could finish any cleanup.
+        let catalog = duckdb::Connection::open(path.join("catalog.duckdb")).unwrap();
+        let pending: u64 = catalog.query_row(
+            "SELECT (SELECT count(*) FROM staged_segments) + (SELECT count(*) FROM retired_segments)",
+            [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(pending, 0);
+        drop(catalog);
+        let copy = DuckStore::open(path, &options).unwrap();
+        check(&copy, &model, 1);
+        check(&copy, &model, 2);
+    }
+    assert!(source.join(&retired).is_file());
+    let restored = DuckStore::open(&source, &options).unwrap();
+    assert!(!source.join(&retired).exists());
+    check(&restored, &model, 2);
+}
+
+/// A dead owner can leave private staging bytes. Only a completed backup
+/// may have the requested name and it must reopen without its source.
+#[test]
+fn backup_crash_exposes_only_a_verified_destination() {
+    let mut options = Options {
+        storage: StoragePolicy {
+            partition_interval: 10,
+            seal_after: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if let Some((source, hook)) = crash_child() {
+        options.hooks = Hooks::new(Arc::new(|| 1), hook);
+        let store = DuckStore::open(&source, &options).unwrap();
+        store.backup(&source.with_file_name("backup")).unwrap();
+        panic!("did not reach the requested backup phase");
+    }
+    for phase in [
+        "backup.pinned",
+        "backup.copied",
+        "backup.before_publish",
+        "backup.published",
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source");
+        let backup = parent.path().join("backup");
+        let store = DuckStore::open(&source, &options).unwrap();
+        let mut model = Oracle::default();
+        let trace = hand_trace(0);
+        publish(&store, &mut model, 1, &trace[0]);
+        store.settle(1).unwrap();
+        assert!(
+            store
+                .seal(StreamKind::Source, Interval::new(-10, 0), false)
+                .unwrap()
+        );
+        publish(&store, &mut model, 2, &trace[1]);
+        drop(store);
+        run_child(
+            "store::layout10::backup_crash_exposes_only_a_verified_destination",
+            &source,
+            phase,
+        );
+        assert_eq!(backup.exists(), phase == "backup.published", "{phase}");
+        for _ in 0..2 {
+            let store = DuckStore::open(&source, &options).unwrap();
+            check(&store, &model, 1);
+            check(&store, &model, 2);
+        }
+        if !backup.exists() {
+            let store = DuckStore::open(&source, &options).unwrap();
+            assert_eq!(store.backup(&backup).unwrap(), 2);
+        }
+        std::fs::rename(&source, parent.path().join("unavailable")).unwrap();
+        let copy = DuckStore::open(&backup, &options).unwrap();
+        check(&copy, &model, 1);
+        check(&copy, &model, 2);
+        copy.settle(2).unwrap();
+        check(&copy, &model, 2);
+    }
+}
+
 /// Terminate a separate owner without dropping DuckDB. The logical view
 /// must agree on both sides of the physical commit, while the manifest,
 /// settled epoch and remaining log must all describe the same side.
@@ -386,18 +513,28 @@ fn replacement_crash_recovers_one_complete_generation() {
     };
     if let Some((path, hook)) = crash_child() {
         options.hooks = Hooks::new(Arc::new(|| 1), hook);
-        DuckStore::open(&path, &options).unwrap().settle(2).unwrap();
+        let store = DuckStore::open(&path, &options).unwrap();
+        store.settle(2).unwrap();
+        store.collect_retired().unwrap();
         panic!("did not reach the requested swap phase");
     }
     let trace = hand_trace(0);
     for phase in [
         "stage.before",
+        "stage.registered",
         "stage.written",
         "stage.synced",
         "stage.renamed",
+        "stage.dest_synced",
         "stage.dir_synced",
+        "swap.index",
+        "swap.history",
+        "swap.log_deleted",
         "swap.before_commit",
         "swap.committed",
+        "gc.before_unlink",
+        "gc.unlinked",
+        "gc.dir_synced",
     ] {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("source");
@@ -411,54 +548,63 @@ fn replacement_crash_recovers_one_complete_generation() {
                 .unwrap()
         );
         publish(&store, &mut model, 2, &trace[1]);
-        let physical = |store: &DuckStore| -> (String, u64, u64) {
-            store.connection().unwrap().query_row(
-                "SELECT file_id,settled,(SELECT count(*) FROM change_log) FROM segments,upkeep_state",
-                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
-            ).unwrap()
+        let physical = |store: &DuckStore| -> (String, u64, u64, u64) {
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT file_id,settled,(SELECT count(*) FROM change_log),u.generation
+                 FROM segments,upkeep_state u",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap()
         };
-        let (old, _, _) = physical(&store);
+        let (old, _, _, generation) = physical(&store);
         drop(store);
         run_child(
             "store::layout10::replacement_crash_recovers_one_complete_generation",
             &path,
             phase,
         );
-        let store = DuckStore::open(&path, &options).unwrap();
-        let (active, settled, rows) = physical(&store);
-        assert_eq!(
-            path.join("staging").read_dir().unwrap().count(),
-            0,
-            "{phase}"
-        );
-        assert_eq!(
-            path.join("segments/sources").read_dir().unwrap().count(),
-            1,
-            "{phase}"
-        );
-        assert_eq!(
-            store
-                .connection()
-                .unwrap()
-                .query_row("SELECT count(*) FROM staged_segments", [], |r| r
-                    .get::<_, u64>(0))
-                .unwrap(),
-            0,
-            "{phase}"
-        );
-        if phase == "swap.committed" {
-            assert_ne!(active, old);
-            assert_eq!((settled, rows), (2, 0));
-        } else {
-            assert_eq!(active, old);
-            assert_eq!((settled, rows), (1, 2));
+        // A second startup must be idempotent before any retry repairs
+        // the log or creates another generation.
+        for _ in 0..2 {
+            let store = DuckStore::open(&path, &options).unwrap();
+            let (active, settled, rows, version) = physical(&store);
+            assert_eq!(
+                path.join("staging").read_dir().unwrap().count(),
+                0,
+                "{phase}"
+            );
+            assert_eq!(
+                path.join("segments/sources").read_dir().unwrap().count(),
+                1,
+                "{phase}"
+            );
+            let pending: u64 = store.connection().unwrap().query_row(
+                "SELECT (SELECT count(*) FROM staged_segments) + (SELECT count(*) FROM retired_segments)",
+                [], |r| r.get(0)
+            ).unwrap();
+            assert_eq!(pending, 0, "{phase}");
+            if phase == "swap.committed" || phase.starts_with("gc.") {
+                assert_ne!(active, old);
+                assert_eq!((settled, rows, version), (2, 0, generation + 1), "{phase}");
+            } else {
+                assert_eq!(active, old);
+                assert_eq!((settled, rows, version), (1, 2, generation), "{phase}");
+            }
+            check(&store, &model, 1);
+            check(&store, &model, 2);
         }
-        check(&store, &model, 1);
-        check(&store, &model, 2);
+        let store = DuckStore::open(&path, &options).unwrap();
         store.settle(2).unwrap();
+        publish(&store, &mut model, 3, &trace[2]);
+        assert_eq!(store.settle(3).unwrap(), generation + 2);
         drop(store);
         let reopened = DuckStore::open(&path, &options).unwrap();
-        check(&reopened, &model, 1);
-        check(&reopened, &model, 2);
+        for q in 1..=3 {
+            check(&reopened, &model, q);
+        }
     }
 }

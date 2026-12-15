@@ -313,6 +313,7 @@ fn stage_file(
     // TempPath would unlink a replacement at this name on any early return.
     let mut temp = temp.into_temp_path();
     temp.disable_cleanup(true);
+    hooks.at("stage.registered").map_err(Error::backend)?;
     let name = path_text(&temp)?;
     db.execute(
         &format!(
@@ -348,11 +349,13 @@ fn stage_file(
     // This directory barrier is POSIX-specific. Before enabling Windows
     // stores, use the shared durability layer's write-through rename.
     // A directory that cannot be synced blocks manifest publication.
-    for dir in [&dest, &staging] {
-        File::open(dir)
-            .and_then(|f| f.sync_all())
-            .map_err(Error::backend)?;
-    }
+    File::open(dest)
+        .and_then(|f| f.sync_all())
+        .map_err(Error::backend)?;
+    hooks.at("stage.dest_synced").map_err(Error::backend)?;
+    File::open(staging)
+        .and_then(|f| f.sync_all())
+        .map_err(Error::backend)?;
     hooks.at("stage.dir_synced").map_err(Error::backend)?;
     Ok(PreparedFile {
         id,
@@ -723,9 +726,11 @@ mod tests {
         let (db, root, spec) = fixture();
         for fail in [
             "stage.before",
+            "stage.registered",
             "stage.written",
             "stage.synced",
             "stage.renamed",
+            "stage.dest_synced",
             "stage.dir_synced",
         ] {
             let hooks = Hooks::new(

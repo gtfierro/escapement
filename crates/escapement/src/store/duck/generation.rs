@@ -295,6 +295,7 @@ impl Generations {
                 .and_then(|dir| dir.sync_all())
                 .map_err(Error::backend)?;
         }
+        hooks.at("gc.dir_synced").map_err(Error::backend)?;
         let marks = vec!["?"; candidates.len()].join(",");
         // A leftover identity without its retirement barrier would look
         // like an orphan on restart. Forget both rows in one transaction.
