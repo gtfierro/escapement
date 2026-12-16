@@ -2,6 +2,9 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [Phase 2 mixed replay](phase2-2026-12-15.md) records the full hybrid
+workload, reference checks and location of the live evidence.
+
 The [Phase 1 validation report](phase1-2026-12-15.md) tracks the pinned
 release wheel, resource controls, crash and retry tests, extended seed
 coverage and open acceptance gates. It supersedes earlier gate summaries.
