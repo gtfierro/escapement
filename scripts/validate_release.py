@@ -48,7 +48,7 @@ def compatibility(wheel, app, temp, environment):
     venv = temp / "consumer"
     environment["UV_PROJECT_ENVIRONMENT"] = str(venv)
     run("uv", "sync", "--locked", "--python", "3.12", "--extra", "mqtt", "--extra", "pyomo",
-        "--no-install-project", cwd=app, env=environment)
+        "--no-install-project", "--no-install-package", "escapement-db", cwd=app, env=environment)
     python = interpreter(venv)
     run("uv", "pip", "install", "--python", python, "--no-deps", "--reinstall", wheel, env=environment)
     run("uv", "pip", "check", "--python", python, env=environment)
@@ -56,8 +56,10 @@ def compatibility(wheel, app, temp, environment):
     run(python, "-I", "-c",
         "import escapement, sys; assert escapement.__version__ == sys.argv[1]; print(escapement.__file__)",
         python_version(version), env=environment)
+    # Transforms capture Acquirium's installed distribution metadata. Install
+    # the tested checkout without resolving its existing Escapement pin again.
+    run("uv", "pip", "install", "--python", python, "--no-deps", "--editable", app, env=environment)
     environment["ESCAPEMENT_PYTHON"] = str(python)
-    environment["PYTHONPATH"] = str(app / "src")
     run(python, "-m", "pytest", "-q", "-rs", "-o", f"cache_dir={temp / 'pytest'}",
         "tests/unit", "tests/rehearse_layout8.py", "tests/rehearse_layout10.py", cwd=app, env=environment)
 

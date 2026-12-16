@@ -67,7 +67,7 @@ jobs:
 
   version:
     name: Check version and changelog
-    needs: main-ci
+    if: inputs.operation == 'prepare' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
@@ -259,7 +259,7 @@ jobs:
 
   bundle:
     name: Save the tested release bundle
-    needs: [version, wheels, sdist, smoke]
+    needs: [main-ci, version, wheels, sdist, smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -339,6 +339,20 @@ jobs:
           version=$(python3 scripts/release_bundle.py verify bundle --commit "$RELEASE_COMMIT")
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Verified $version from $RELEASE_COMMIT." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the public version and tag before publishing
+        if: inputs.operation == 'publish'
+        env:
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
+          RELEASE_VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          python3 scripts/release_bundle.py verify bundle --commit "$RELEASE_COMMIT" --check-index partial
+          ref="refs/tags/v$RELEASE_VERSION"
+          existing=$(git ls-remote --tags origin "$ref" "$ref^{}")
+          target=$(awk 'END {print $1}' <<< "$existing")
+          if [[ -n "$target" && "$target" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Existing release tag points to $target instead of $RELEASE_COMMIT."
+            exit 1
+          fi
       - uses: actions/upload-artifact@v6
         if: inputs.operation == 'publish'
         id: staged
@@ -365,6 +379,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: bundle/dist
+          skip-existing: true
 
   github-release:
     name: Tag the source and publish the GitHub release
@@ -377,6 +392,13 @@ jobs:
         with:
           artifact-ids: ${{ needs.verify.outputs.artifact }}
           path: bundle
+      - uses: actions/checkout@v5
+        with:
+          path: source
+      - name: Confirm that PyPI serves exactly the tested distributions
+        env:
+          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: python3 source/scripts/release_bundle.py verify bundle --commit "$RELEASE_COMMIT" --check-index complete
       - name: Create the release from the verified source commit
         env:
           GH_TOKEN: ${{ github.token }}

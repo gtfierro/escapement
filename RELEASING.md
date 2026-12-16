@@ -53,7 +53,8 @@ use `make test-postgres` or select `postgres` in a manual CI run.
 4. The run builds seven `cp311-abi3` wheels for Linux (glibc and musl, x86_64 and
    aarch64), macOS (Intel and Apple Silicon), and Windows x64. It smoke-tests
    each wheel on Python 3.11 and 3.14. A wheel built from the exact source archive
-   must pass the smoke test too.
+   must pass the smoke test too. GitHub saves the bundle after the build,
+   smoke tests, and CI for the same commit succeed.
 5. Download `tested-release` from the preparation run and run the Acquirium
    compatibility check on the Linux wheel. The bundle contains the seven wheels,
    the source archive, release notes, SHA-256 hashes, and the source commit.
@@ -85,10 +86,11 @@ upload succeeds it creates the GitHub tag at the prepared commit and attaches
 the same files and checksums to the GitHub release. Tags by themselves do not
 trigger a release.
 
-If a wheel reaches PyPI and a later step fails, compare the published files
-with `SHA256SUMS` before retrying. Rerun just the GitHub release job if PyPI
-succeeded. PyPI files cannot be replaced. Published bytes that differ from the
-approved bundle require a new version.
+If an upload is interrupted, dispatch `publish` again with the same bundle.
+It checks the hashes of any files already on PyPI before resuming, then checks
+that PyPI serves all eight approved files before tagging. If only the GitHub
+release job failed, rerun that job. A published file with a different hash
+requires a new version.
 
 ## Performance checks
 

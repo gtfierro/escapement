@@ -5,6 +5,8 @@ from hashlib import file_digest
 import json
 from pathlib import Path
 import re
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 
 WHEEL_PLATFORMS = (
@@ -43,13 +45,34 @@ def checksums(root, version):
     return hashes
 
 
+def check_index(version, expected, *, complete):
+    """Reject foreign bytes before upload and verify public files after upload."""
+    url = f"https://pypi.org/pypi/escapement-db/{python_version(version)}/json"
+    try:
+        with urlopen(url, timeout=30) as response:
+            data = json.load(response)
+    except HTTPError as error:
+        if error.code == 404 and not complete:
+            return
+        raise
+    actual = {file["filename"]: file["digests"]["sha256"] for file in data["urls"]}
+    if any(expected.get(name) != digest for name, digest in actual.items()):
+        raise ValueError("PyPI already serves files outside the approved bundle or with different hashes")
+    if complete and actual != expected:
+        raise ValueError(f"PyPI is missing {sorted(expected.keys() - actual.keys())}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["create", "verify"])
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--version", help="required when assembling a bundle")
+    parser.add_argument("--check-index", choices=["partial", "complete"],
+                        help="compare PyPI's hashes before or after upload")
     args = parser.parse_args()
+    if args.check_index and args.operation != "verify":
+        parser.error("--check-index requires verify")
 
     try:
         root = args.bundle
@@ -72,6 +95,8 @@ def main():
             computed = checksums(root, version)
             if manifest.read_text() != "".join(f"{digest}  {name}\n" for name, digest in computed.items()):
                 raise ValueError("The distribution hashes differ from the tested bundle")
+            if args.check_index:
+                check_index(version, computed, complete=args.check_index == "complete")
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"release bundle: {error}\n")
     print(version)
