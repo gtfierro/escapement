@@ -7,6 +7,7 @@ mod evaluator;
 mod isolation;
 mod laws;
 pub(crate) mod layout10_crash;
+mod overlap;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod python;
