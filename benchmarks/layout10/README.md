@@ -487,3 +487,34 @@ The example creates temporary stores and verifies all results on reopen.
 cargo build --locked --offline --release -p escapement --no-default-features --features bench --example settlement
 flock -n /home/gabe/data/escapement-bench.lock "${CARGO_TARGET_DIR:-target}/release/examples/settlement"
 ```
+
+## Sampling and buffering
+
+The [sampling study](../../docs/layout-10/sampling-2026-12-15.md) uses a fresh
+store for each 20-second cell. Use a release wheel in an environment with the
+Acquirium checkout's test dependencies, NumPy and psutil. Set `PY` to that
+Python interpreter, `APP` to the checkout and `OUT` to an empty scratch directory.
+The shared benchmark lock in `inputs.py` must exist. Driver runs use the
+checkout's in-process test server and require a working asyncio event loop.
+
+```sh
+export PYTHONPATH="$APP/src:$APP" ESCAPEMENT_PYTHON="$PY" POLARS_MAX_THREADS=4
+run_sampling() {
+    uv run --no-cache --offline --no-project --python "$PY" python -B "$@"
+}
+sample_cell() {
+    run_sampling benchmarks/layout10/sampling.py "$2" --output "$OUT/$1-$2" "${@:3}"
+}
+set -e
+run_sampling benchmarks/layout10/test_sampling.py
+for c in A B C D E 25 50 200 500; do sample_cell source "$c"; done
+for c in C E 50 25 A B D 200 500; do sample_cell mean "$c" --derived; done
+for c in C E; do sample_cell driver "$c" --driver; done
+for c in C E 50 E50 D A B; do sample_cell both "$c" --driver --derived; done
+for c in E C; do sample_cell frames "$c" --frames --derived; done
+run_sampling benchmarks/layout10/sampling_report.py "$OUT"/*.json > "$OUT/results.csv"
+```
+
+Each summary has a matching JSONL trace with one row per receipt. The
+report independently recomputes p99 from those traces before emitting CSV.
+Run in Bash. The interval cases use 20 streams except E50, which uses 100.

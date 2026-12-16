@@ -2,6 +2,9 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [sampling study](sampling-2026-12-15.md) compares source throughput,
+complete batched means and Acquirium driver timing on short fresh-store runs.
+
 The [checkpoint and delete timings](retirement-costs.md) separate
 live commits performing checkpoints from live inserts waiting for
 another thread's checkpoint. Both affect the dense retirement tail.

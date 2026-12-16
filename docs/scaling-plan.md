@@ -572,6 +572,8 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
+- [Sampling and buffering](layout-10/sampling-2026-12-15.md) reached the 100,000 readings/s offered load in a short frame trial. Validate sustained freshness under maintenance and test the event driver cadence separately.
+
 - [FIFO survivor rebuilds](layout-10/fifo-rebuild-2026-12-15.md) shortened
   dense retirement to 13 seconds but missed the live commit target.
   Keep the [16 MiB checkpoint threshold and 100,000-row deletes](layout-10/retirement-controls-2026-12-15.md).
