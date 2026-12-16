@@ -8,6 +8,7 @@ use escapement::series::{
     Edge, EdgeRow, Entry, Epoch, EpochRecord, Error, Extent, Module, PlanHistory, Publication,
     Reading, Records, Request, RequestId, Result, Sequence, Store, StreamId, Streams, Version,
 };
+use escapement::store::{Hooks, Upkeep};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,29 +19,45 @@ pub struct Faulty {
     /// How many times each call was made.
     calls: Mutex<BTreeMap<&'static str, usize>>,
     publisher: Option<Box<Publish>>,
+    upkeep_hooks: Option<Hooks>,
 }
 
 type Publish = dyn Fn(Epoch, &Publication) -> Result<()> + Send + Sync;
 
 impl Faulty {
-    pub fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self {
+    /// Leave physical maintenance disabled for the ordinary fault fixtures.
+    fn wrapping(inner: Arc<dyn Store>) -> Self {
+        Self {
             inner,
             failing: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(BTreeMap::new()),
             publisher: None,
+            upkeep_hooks: None,
+        }
+    }
+
+    /// Forward calls unless a failure is armed.
+    pub fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self::wrapping(inner))
+    }
+
+    /// Preserve the directory writer and expose the retention boundaries
+    /// reached by the engine while it holds the lease registry.
+    pub fn with_upkeep(inner: Arc<dyn Store>, hooks: Hooks) -> Arc<Self> {
+        Arc::new(Self {
+            upkeep_hooks: Some(hooks),
+            ..Self::wrapping(inner)
         })
     }
 
+    /// Replace the publication call so a test can interrupt a commit.
     pub fn with_publisher(
         inner: Arc<dyn Store>,
         publish: impl Fn(Epoch, &Publication) -> Result<()> + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
-            inner,
-            failing: Mutex::new(BTreeMap::new()),
-            calls: Mutex::new(BTreeMap::new()),
             publisher: Some(Box::new(publish)),
+            ..Self::wrapping(inner)
         })
     }
 
@@ -78,6 +95,11 @@ impl Faulty {
 }
 
 impl Store for Faulty {
+    fn upkeep(&self) -> Option<&dyn Upkeep> {
+        self.upkeep_hooks.as_ref()?;
+        self.inner.upkeep()
+    }
+
     fn retires_outputs(&self) -> bool {
         self.inner.retires_outputs()
     }
@@ -86,7 +108,12 @@ impl Store for Faulty {
         self.inner.published()
     }
     fn retention(&self) -> Result<Epoch> {
-        self.inner.retention()
+        let floor = self.inner.retention()?;
+        if let Some(hooks) = &self.upkeep_hooks {
+            // Leases::acquire has sampled the floor but has yet to pin it.
+            hooks.at("lease.admit").map_err(Error::backend)?;
+        }
+        Ok(floor)
     }
 
     fn evaluated(&self) -> Result<Epoch> {
@@ -197,6 +224,10 @@ impl Store for Faulty {
     }
     fn prune(&self, before: Epoch) -> Result<()> {
         self.check("prune")?;
+        if let Some(hooks) = &self.upkeep_hooks {
+            // Shared::prune_settled has chosen the floor but has yet to commit it.
+            hooks.at("prune.commit").map_err(Error::backend)?;
+        }
         self.inner.prune(before)
     }
     fn maintenance(&self, epoch: Epoch) -> Result<Records> {

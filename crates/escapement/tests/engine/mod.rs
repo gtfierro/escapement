@@ -7,7 +7,9 @@ mod evaluator;
 mod isolation;
 mod laws;
 pub(crate) mod layout10_crash;
+mod lease_race;
 mod overlap;
+mod plan_change;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod python;
@@ -16,5 +18,6 @@ mod recovery;
 mod retention;
 mod retirement;
 mod slow_reader;
+mod staggered;
 mod upkeep;
 mod windows;
