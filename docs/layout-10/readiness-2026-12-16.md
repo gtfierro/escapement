@@ -53,8 +53,43 @@ uses internal staging and swap helpers under controlled test ownership.
 The final run verified 96 of 96 combinations, seeds 0–31 with sealing
 disabled, immediate and delayed. Each replay has ten epochs, five
 hand-written and five generated. This complements the earlier
-[76,800 source checkpoints](phase1-correctness.md). It does not mix
-random plan activation and stream retirement into the same trace.
+[76,800 source checkpoints](phase1-correctness.md). The separate
+lifecycle run below combines plan changes with stream retirement.
+
+## Stream retirement and failure recovery
+
+The [lifecycle tests](../../crates/escapement/tests/engine/retirement/lifecycle.rs)
+passed all 96 traces across seeds 0–31 and three layouts (native,
+sealed and mixed). Eight workers took 58 seconds on Neutra. Each trace
+keeps one sum live, changes its bucket width and retires a second sum
+three times. The name returns twice as a derived stream and finally as
+a source. That gives 288 ownership changes. The order of corrections
+and revisions, correction values, flushes and restarts vary by seed.
+
+- Retained snapshots preserved the old owner and the gap before reuse.
+  After releasing them and pruning, the old snapshot was rejected.
+  Reissuing the request returned the same receipt. A separate map
+  computed expected sums, and a direct scan of the active Parquet files
+  and native tables checked every ID, timestamp and value after cleanup,
+  preserving duplicates.
+- Cleanup returned an injected error before unlink, after one unlink
+  and after directory sync. Both cleanup records survived all three
+  cases. Retry cleared the fault and records without another swap.
+- Three child processes exited just before the first swap committed,
+  just after commit and after the first unlink. The first open saw
+  zero, one and two committed swaps respectively. Two opens and a
+  subsequent correction verified the new owner, receipt and sums.
+  Cleanup preserved unrelated files and the source manifest.
+- The regrouping fixture verified Snappy input and Zstandard output
+  in every column chunk. It rejected a byte-identical replacement
+  inode and a second install with a stale generation. Startup refused
+  missing, truncated, substituted and digest-mismatched live files
+  before collecting retired files.
+
+These short manual traces use four input timestamps and a fixed plan
+family. They complement the longer source oracle and the concurrent
+build tests. Process exits and injected I/O errors exercise recovery
+without establishing hardware power-loss behavior.
 
 ## Hourly and application checks
 
@@ -122,8 +157,8 @@ native commit timings.
 |---|---|
 | H0 | PASS for the reviewed schema, interfaces, baseline and bundled codec on Linux |
 | H1 | PASS carried forward for both crossing tests |
-| H2 | OPEN for randomized activation and retirement alongside the physical checks |
-| H3 | OPEN for the remaining failure matrix, including recompression and cleanup failure coverage. The archive backup, Linux file faults and fixture migrations passed |
+| H2 | PASS for the local lifecycle, physical row, source oracle and concurrency checks |
+| H3 | PASS for the tested Linux recovery, recompression, cleanup, backup, repack and consumer fixtures. See the platform limits above |
 | H4 | OPEN for end-to-end verification with the corrected transform and independent comparison. The archived store still contains the previous implementation |
 | H5 | HOLD pending a deployment-sized migration with a verified write fence and fallback. A new write requires reconciliation before routing back |
 
@@ -163,3 +198,34 @@ suite. The local Rust commands use the locked offline release profile,
 | `bind.log`, `wheel-smoke.log`, `app-host.log` | 34 binding tests, external wheel smoke and 49 consumer tests passed |
 | `replay.log`, `sampling.log`, `repack.log` | 51 replay tests, four sampling tests and both repack fixtures passed |
 | `clippy-all.log` | All Rust crate targets passed Clippy with warnings denied |
+
+### Reproducing the lifecycle checks
+
+The local QA run used the test changes in this revision on top of
+`f6c1ed16e11d5f15418b86740342e2451523ae3e` with the same engine sources.
+Logs are under `.claude/layout10-validation/lifecycle/final` in the main
+checkout on Neutra, December 16, 09:06–09:11 MST. The integration runner
+SHA-256 was `f9f2f98c0f14d050a54ff2aa68c629eccc491d4100fbf98e60e28d5e47b224e8`.
+This Rust-only follow-up used disposable stores. The wheel, consumer
+and archive results above are carried forward.
+
+```sh
+cargo test --locked --offline --release -p escapement --no-default-features --features bench --lib -- --test-threads=3
+cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement --no-run
+# Set runner to the integration executable printed by Cargo.
+ESCAPEMENT_LAYOUT10_PROFILE=short "$runner" --exact engine::retirement::lifecycle::revisions_preserve_each_owner_across_retirement --nocapture
+"$runner" engine::retirement engine::plan_change engine::lease_race engine::duration engine::overlap engine::staggered --test-threads=3
+"$runner" store::layout10 engine::layout10_crash engine::backup --test-threads=3
+"$runner" --ignored --exact store::layout10::durability::io::recover_file_errors --nocapture
+"$runner" --ignored --exact store::layout10::resources::oversized_sealed_correction_retries_after_spill_limit --nocapture
+```
+
+The short command above runs seeds serially. The timed run set
+`ESCAPEMENT_LAYOUT10_SEEDS` to eight disjoint ranges from `0..4`
+through `28..32`. Each `seed-*.log` had all 12 expected completions
+in order. See `matrix.log` for elapsed time and `lifecycle.log` for
+crash phases. The library, related engine and durability runs passed
+71, 14 and 25 tests respectively (`lib.log`, `related.log`,
+`durability.log`). Both opt-in cases passed separately (`io.log`
+and `oversized.log`), including a retry of 2.5 million corrections
+after a spill limit failure. Formatting and Clippy passed.

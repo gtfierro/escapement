@@ -586,17 +586,33 @@ fn damaged_manifest_file_blocks_collection() {
             r.get(0)
         })
         .unwrap();
+    let other: String = store
+        .db
+        .query_row("SELECT path FROM segments WHERE first_stream=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
     let (stage, orphan) = unfinished(&store, &"e".repeat(32));
     drop(store);
-    let mut bytes = std::fs::read(path.join(&live)).unwrap();
+    let reject = || {
+        let error = Directory::open(&path, &options())
+            .err()
+            .expect("accepted damaged file");
+        assert!(error.to_string().contains(&live), "{error}");
+        assert!(path.join(&retired).is_file());
+        assert!(stage.is_file() && orphan.is_file());
+    };
+    let file = path.join(&live);
+    let mut bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    reject();
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    reject();
+    std::fs::copy(path.join(other), &file).unwrap();
+    reject();
     bytes[0] ^= 1;
-    std::fs::write(path.join(&live), bytes).unwrap();
-    let error = Directory::open(&path, &options())
-        .err()
-        .expect("accepted damaged file");
-    assert!(error.to_string().contains(&live));
-    assert!(path.join(retired).is_file());
-    assert!(stage.is_file() && orphan.is_file());
+    std::fs::write(&file, bytes).unwrap();
+    reject();
 }
 
 /// One span has a tombstone for an existing key. The other changes a
@@ -1056,6 +1072,54 @@ fn sealed_rewrite_rejects_inconsistent_input_count() {
     check(&store, 2);
 }
 
+/// Simulate a different writer before the first seal inspects, hashes
+/// or publishes any bytes. Preserve the staging inode and never change
+/// a live file. The replacement uses the ordinary Zstandard writer.
+fn snappy_inputs(root: &std::path::Path) -> Hooks {
+    let staging = root.join("staging");
+    Hooks::new(
+        Arc::new(|| 1),
+        Arc::new(move |phase| {
+            if phase == "stage.written" {
+                let paths = std::fs::read_dir(&staging)?
+                    .map(|entry| entry.map(|e| e.path()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                assert_eq!(paths.len(), 1);
+                let db = Connection::open_in_memory().unwrap();
+                super::configure(&db, None, None).unwrap();
+                let tmp = tempfile::tempdir()?;
+                let encoded = tmp.path().join("input.parquet");
+                db.execute(
+                    "CREATE TABLE input_rows AS
+                     SELECT * FROM read_parquet(?, hive_partitioning=false)",
+                    [paths[0].to_str().unwrap()],
+                )
+                .unwrap();
+                db.execute(
+                    "COPY (SELECT * FROM input_rows ORDER BY stream,event_time)
+                     TO ? (FORMAT PARQUET, COMPRESSION SNAPPY)",
+                    [encoded.to_str().unwrap()],
+                )
+                .unwrap();
+                std::fs::copy(encoded, &paths[0])?;
+            }
+            Ok(())
+        }),
+    )
+}
+
+/// Inspect all column chunks, including the nullable text payload.
+fn check_codec(db: &Connection, path: &std::path::Path, expected: &str) {
+    let matches: bool = db
+        .query_row(
+            "SELECT count(*) > 0 AND bool_and(compression = ?) FROM parquet_metadata(?)",
+            [expected, path.to_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(matches, "expected {expected} in {}", path.display());
+}
+
 /// Change two stream groups into three time ranges without changing an
 /// epoch. A correction published during preparation must use the new time
 /// boundaries on settlement. The old reader still owns both input files.
@@ -1074,7 +1138,9 @@ fn pinned_reader_survives_regrouping_and_a_late_correction() {
         .unwrap();
     store.settle(1).unwrap();
     let kind = StreamKind::Source;
+    store.hooks = snappy_inputs(&store.root);
     assert!(store.seal(kind, Interval::new(-10, 0), false).unwrap());
+    store.hooks = options().hooks;
     let reader = store.db.try_clone().unwrap();
     let held = store.generations.snapshot(&reader, &store.hooks).unwrap();
     let old = read::as_of(&held, &store.root, 1, Interval::ALL, None, &store.hooks).unwrap();
@@ -1089,6 +1155,9 @@ fn pinned_reader_survives_regrouping_and_a_late_correction() {
         })
         .collect::<Vec<_>>();
     assert_eq!(inputs.len(), 2);
+    for input in &inputs {
+        check_codec(&store.db, std::path::Path::new(&input.path), "SNAPPY");
+    }
     // Read the immutable inputs, never the mutable overlay. Use a separate
     // staging connection so the paused reader opens its files after the swap.
     let staging = store.db.try_clone().unwrap();
@@ -1117,14 +1186,63 @@ fn pinned_reader_survives_regrouping_and_a_late_correction() {
         );
     }
     assert_eq!(prepared.files().len(), 3);
+    for file in prepared.files() {
+        check_codec(&store.db, &store.root.join(&file.path), "ZSTD");
+    }
     let generation = snapshot.generation();
     snapshot.finish().unwrap();
     append(&store.db, 2);
-    store.generations.swap(&mut store.db,generation,&inputs,&prepared,&store.hooks,|tx| {
-        tx.execute_batch("DELETE FROM spans WHERE kind='source' AND lo=-10;
-            INSERT INTO spans VALUES ('source',-10,-7,NULL),('source',-7,-3,NULL),('source',-3,0,NULL)")
-            .map_err(crate::series::Error::backend)
-    }).unwrap();
+    // Even a byte-identical copy cannot authorize retirement of another
+    // inode. Put the selected file back before retrying the same plan.
+    let stale_swap = |store: &mut Directory| {
+        store
+            .generations
+            .swap(
+                &mut store.db,
+                generation,
+                &inputs,
+                &prepared,
+                &store.hooks,
+                |_| panic!("stale swap reached the logical update"),
+            )
+            .unwrap_err()
+    };
+    let input = &inputs[0].path;
+    let saved = parent.path().join("original");
+    std::fs::rename(input, &saved).unwrap();
+    std::fs::copy(&saved, input).unwrap();
+    let err = stale_swap(&mut store);
+    assert!(
+        err.to_string().contains("retiring segment changed"),
+        "{err}"
+    );
+    std::fs::rename(&saved, input).unwrap();
+    check(&store, 2);
+    store
+        .generations
+        .swap(
+            &mut store.db,
+            generation,
+            &inputs,
+            &prepared,
+            &store.hooks,
+            |tx| {
+                tx.execute_batch(
+                    "DELETE FROM spans WHERE kind='source' AND lo=-10;
+                 INSERT INTO spans VALUES ('source',-10,-7,NULL),
+                     ('source',-7,-3,NULL),('source',-3,0,NULL)",
+                )
+                .map_err(crate::series::Error::backend)
+            },
+        )
+        .unwrap();
+    // The reader keeps the old files alive. Their existence alone
+    // must not permit the same replacement to commit twice.
+    let err = stale_swap(&mut store);
+    assert!(
+        err.to_string().contains("stale segment generation"),
+        "{err}"
+    );
     assert_eq!(
         super::count(&store.db, "SELECT settled FROM upkeep_state").unwrap(),
         1

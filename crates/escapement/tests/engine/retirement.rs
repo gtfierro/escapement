@@ -1,6 +1,8 @@
 //! A name can be released and reused while snapshots, evaluator turns
 //! and immutable files from its previous lifetime still exist.
 
+mod lifecycle;
+
 use super::epochs::gated;
 use super::layout10_crash::fail_once;
 use crate::common::fixture::{
