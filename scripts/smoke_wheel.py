@@ -66,7 +66,10 @@ def mean(snapshot):
 
 def main():
     if len(sys.argv) > 1:
-        assert escapement.__version__ == sys.argv[1], (escapement.__version__, sys.argv[1])
+        # The release workflow supplies the Cargo version from the tag.
+        expected = sys.argv[1]
+        assert escapement._native.__version__ == expected, (escapement._native.__version__, expected)
+        assert escapement.__version__ == expected.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc")
     print("escapement", escapement.__version__, "from", pathlib.Path(escapement.__file__).parent)
 
     with tempfile.TemporaryDirectory(prefix="escapement-smoke-") as directory:

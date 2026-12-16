@@ -9,6 +9,7 @@ import json
 import os
 import sys
 from importlib.machinery import PathFinder
+from importlib.metadata import version as _version
 from pathlib import Path
 
 from ._native import (
@@ -23,8 +24,11 @@ from ._native import (
     Refused,
     Snapshot,
     Timeout,
-    __version__,
 )
+
+# Maturin translates Cargo prereleases (e.g. -alpha.1) into Python's
+# package version (a1). Keep the native module's version for tag checks.
+__version__ = _version("escapement-db")
 
 __all__ = [
     "Batches", "Capacity", "Closed", "Engine", "EscapementError", "Fault",

@@ -2,14 +2,14 @@
 
 `escapement-db` is the Python binding for Escapement (imported as
 `escapement`), backed by DuckDB and immutable Parquet files.
-Requires CPython 3.11+. This development branch opens layout 10 directories.
+Requires CPython 3.11+. This alpha opens layout 10 directories.
 Use a fresh path for new data. Migrate existing single-file databases externally.
 A background worker settles changes and seals eligible spans. History defaults
 to 30 days of commit age. Set `retention=None` for unlimited history.
 The default wheel build excludes PostgreSQL.
 
 ```sh
-pip install escapement-db
+pip install escapement-db==0.5.0a1
 ```
 
 ```python

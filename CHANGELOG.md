@@ -8,6 +8,23 @@ release notes.
 
 ## Unreleased
 
+## 0.5.0-alpha.1
+
+Install this preview with `pip install escapement-db==0.5.0a1`.
+Use a fresh directory for testing. Preserve the previous store and its
+WAL, application configuration and binaries before migrating.
+
+- **Breaking.** DuckDB layout 10 uses a directory with a DuckDB catalog,
+  native spans and immutable Parquet segments. Earlier single-file stores
+  require external migration. The Python wheels use DuckDB only.
+- Apply corrections and reclaim retired streams by replacing sealed
+  files atomically. Readers retain the old files until they finish.
+  Configure partition width, sealing age, history retention and resource
+  limits when opening the engine. History defaults to 30 days.
+- Add grouped writes, import progress tracking, background maintenance,
+  explicit flush and offline repack. A backup preserves receipts and
+  history. Migrating raw readings and rebuilding starts new sequences.
+
 - Allocate new streams during plan activation in two groups. Missing
   sources come first by name, then derived outputs by template, instance
   key and port. Existing IDs stay fixed. DuckDB skips redundant deletes
@@ -16,7 +33,7 @@ release notes.
   applies requests as source epochs and evaluates nothing; the evaluator
   follows with pass epochs that commit the derived values, the maintenance
   records and its cursor `G` (`Status::evaluated`, `Snapshot.evaluated`)
-  together. Store layout 9; a layout-8 store is refused, with no migration.
+  together. PostgreSQL remains on its separate layout 9 in the Rust feature.
   **Breaking.**
 - `snapshot(after=receipt)` waits for the derived values (`G` at or past the
   request's epoch); `derived=False` gives the epoch that applied it, and the
@@ -56,7 +73,7 @@ release notes.
   the storage interface. `Snapshot.versions(after=...)` stays, and a backup
   replaces the feed as the way to copy a store. **Breaking.**
 - Add `Engine::backup(path)` in Rust and `Engine.backup(path)` in Python. On
-  DuckDB it copies the store into a new file at one published epoch, which it
+  DuckDB it copies the store into a new directory at one published epoch, which it
   returns, while epochs keep publishing; an engine opened on the copy resumes
   at that epoch. A PostgreSQL store refuses and names `pg_dump`. `Store` gains
   a `backup` method that refuses by default.
