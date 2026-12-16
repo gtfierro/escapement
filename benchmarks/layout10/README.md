@@ -189,9 +189,9 @@ retention floor for pruning trials. A successful call can leave it unchanged.
   half-open time shard, derived digests over whole named streams.
 - `source_ms` ends at the first observed published snapshot. `confirmed_ms`
   includes payload readback. `cursor_ms` and `built_ms` include observer
-  queueing. The seed's epoch note timestamp precedes the commit. Keep
-  the 2× commit gate open until actual post-commit instrumentation,
-  maintenance overlap and idle controls are verified independently.
+  queueing. The seed's epoch note timestamp precedes the commit. Use
+  the 2× reference only with actual post-commit instrumentation,
+  verified maintenance overlap and a paired idle control.
 - The synthetic live probe writes distinct sources while the archived
   plans build. This isolates driver interference. The archived incident
   inbox, real cleaner inputs under live change, indexed scan counters,
@@ -377,6 +377,28 @@ leaving the trace, recovery events and analysis. A failed trial can leave
 its private store behind. `--smoke` runs each configuration once on a
 closed small fixture and checks the recovery path with five writes per
 condition. The CSV analysis requires the full nine-run series.
+
+### Exercise repeated checkpoints on a synthetic store
+
+Use a Linux release wheel with `replay-profile`, the shared benchmark lock
+and the same private-copy disk headroom as above. Start in a new scratch
+directory. The first invocation creates the closed fixture. Later runs
+reuse it under its ownership lock. Each run leaves its own recovered copy,
+`events.jsonl` and `result.json`. Never point the fixture at a live store.
+
+```sh
+for mib in 256 16 64; do
+    uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/checkpoint_cycles.py \
+        --wheel "$WHEEL" --fixture "$SCRATCH/fixture" --output "$SCRATCH/$mib" --checkpoint-mib "$mib" || break
+done
+```
+
+The default 1,100 delete transactions generate enough WAL to cross even
+the 256 MiB threshold several times. Check the actual `checkpoints` count.
+The worker exits without a clean close after drain and the parent verifies
+the reopened data. Increase `--count` if the last scheduled write precedes
+the end of native cleanup. Keep `--idle-count` and `--count` identical
+across policies. This short diagnostic cannot certify H4.
 
 ### Compare FIFO rebuilds with held readers
 

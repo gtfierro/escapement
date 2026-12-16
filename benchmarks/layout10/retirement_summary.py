@@ -6,6 +6,7 @@ can extend the period with competing work without changing its intensity.
 """
 
 import argparse
+from bisect import bisect_right
 import csv
 import json
 from pathlib import Path
@@ -69,6 +70,28 @@ def commit_delays(events, phase):
                 if e["event"] == "observed" and e["phase"] == phase and "source_ms" in e}
     require(observed.keys() == due.keys(), "incomplete commit observations")
     return sorted((start, (observed[key] - start) / 1e6) for key, start in due.items())
+
+
+def commit_trend(delays, start, end):
+    """Track outstanding scheduled writes and latency across one cleanup wave.
+
+    Use sorted deadlines, including late submissions. Count all requests
+    in a shared publication as complete at its commit, even when that
+    coincides with the next deadline. This is client-visible lag, not
+    the length of an internal queue.
+    """
+    finishes = sorted(due + round(ms * 1e6) for due, ms in delays)
+    peak = max(i - bisect_right(finishes, due)
+               for i, (due, _) in enumerate(delays, start=1))
+    thirds = [[], [], []]
+    after = []
+    for due, ms in delays:
+        if start <= due < end:
+            thirds[3 * (due - start) // (end - start)].append(ms)
+        elif due >= end:
+            after.append(ms)
+    return dict(peak_outstanding=peak, active_thirds_ms=list(map(distribution, thirds)),
+                after_ms=distribution(after))
 
 
 def tail_after_cleanup(events, end, budget):

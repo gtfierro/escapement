@@ -81,6 +81,10 @@ defaults, test a bounded configuration through several actual checkpoint
 cycles and measure recovery from an unclean exit. Do not add scheduling
 or storage machinery based on the short run. H4 remains open.
 
+The [follow-up experiment](checkpoint-cycles-2026-12-16.md) exercises
+all three checkpoint thresholds across 1,100 deletes and reopens each
+store after an unclean exit.
+
 ## Reproduction
 
 Local evidence is under `.claude/layout10-validation/retire-cost` in

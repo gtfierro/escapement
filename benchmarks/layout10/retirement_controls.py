@@ -275,9 +275,10 @@ def trial(args):
     os._exit(EXIT)
 
 
-def verify_live(snapshot, seed, count, window=0):
+def verify_live(snapshot, seed, count, window=0, *, idle_count=None):
     """Recompute all new rows after restart, outside the measured recovery time."""
-    for offset, size in ((400_000, count), (404_000, count), (406_000, window), (408_000, window)):
+    idle = count if idle_count is None else idle_count
+    for offset, size in ((400_000, idle), (404_000, count), (406_000, window), (408_000, window)):
         if not size:
             continue
         expected = Digests()
@@ -314,7 +315,8 @@ def recover(root, expected):
                     and not status["change_log"] and not status["retired_files"], "lost frontier")
             out.log("recovered", ms=elapsed, catalog_ms=times[0], wal=size)
             snapshot = engine.snapshot()
-            verify_live(snapshot, env["seed"], env["count"], env["window"])
+            verify_live(snapshot, env["seed"], env["count"], env["window"],
+                        idle_count=env.get("idle_count"))
             verify_sources(snapshot, expected, out)
             del snapshot
         after = native(store)

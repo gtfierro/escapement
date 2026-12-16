@@ -18,14 +18,15 @@ from time import monotonic, monotonic_ns
 import duckdb
 from escapement import Engine
 
-from evidence import Evidence, Requests, benchmark_lock, check_status, check_wheel, sampled
+from evidence import (Evidence, Requests, benchmark_lock, check_status, check_wheel,
+                      distribution, sampled)
 from inputs import live, require
 from progress import trace
 from pruning import diagnose
 from replay import flush, maintenance_trials
 from retirement import SCHEMA
 from retirement_controls import CONTROL, native, verify_live
-from retirement_summary import commit_delays
+from retirement_summary import commit_delays, commit_trend
 from wal import checkpoint_windows, watch_wal
 
 
@@ -81,6 +82,7 @@ def summarize(events, batches, count, grace):
     due = commit_delays(events, "prune-3")
     active = [ms for t, ms in due if first <= t < last]
     require(active and len(due) == count, "missing native overlap")
+    idle = data["phases"]["idle-3"]["latency_ms"]
     waits = [(b-a)/1e6 for e in events if e["event"] == "profile"
              for n, _, a, b in e["samples"] if n == "reclaim_grace"]
     require(bool(grace) == bool(waits), "grace policy never exercised or wrong wheel")
@@ -91,6 +93,10 @@ def summarize(events, batches, count, grace):
     wal = data["phases"]["native"]["exposure"].get("wal", {})
     return dict(batches=batches, count=count, grace_ms=grace, budget_ms=budget,
                 cleanup_ms=(last-first)/1e6, active=len(active),
+                active_ms=distribution(active), idle_ms=idle,
+                trend=commit_trend(due, first, last),
+                wal_overlap=wal.get("overlapping", 0),
+                wal_overlap_misses=wal.get("misses_overlapping", 0),
                 active_misses=sum(ms > budget for ms in active),
                 active_over_100ms=sum(ms > 100 for ms in active),
                 near_wal=wal.get("fixed", 0), near_misses=wal.get("misses_fixed", 0),

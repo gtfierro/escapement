@@ -15,7 +15,8 @@ import pyarrow as pa
 from amplification import measure
 from build_growth import intervals
 from evidence import Evidence, Requests, check_status, distribution, summarize
-from inputs import DAY, Digests, archive_bounds, archive_reader, archive_windows, rows, source_names, synthetic
+from inputs import (ANCHOR, DAY, Digests, archive_bounds, archive_reader, archive_windows,
+                    live, rows, source_names, synthetic)
 from native_scans import layouts, probe
 from profile_ingest import prefix, prepare_prefix, timings
 from profile_maintenance import reference
@@ -24,8 +25,8 @@ from pruning import diagnose, exposure, reclaim_windows
 from reader_profile import APPEND, PUBLISH, overlaps, summarize as reader_profile
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
 from retire_cost import attribute, storage_waits
-from retirement_controls import READERS, wal_bytes, worker_policy
-from retirement_summary import reader_checks, tail_after_cleanup, workspace
+from retirement_controls import READERS, verify_live, wal_bytes, worker_policy
+from retirement_summary import commit_trend, reader_checks, tail_after_cleanup, workspace
 from wal import HEADER, checkpoint_windows, notifications
 
 
@@ -307,6 +308,22 @@ class Profile(unittest.TestCase):
         self.assertEqual([call.args[1:] for call in offer.call_args_list],
                          [("idle-3", 1213, 400000, 1000, 10), ("prune-3", 1213, 404000, 1000, 10)])
 
+    def test_short_idle_recovery(self):
+        """Shortening idle must leave every prune offer in the restart check."""
+        with patch("replay.maintenance"), patch("replay.scheduled") as offer:
+            maintenance_trials(Mock(), 1213, [3], 3, skip_settle=True, idle_count=1)
+        self.assertEqual([call.args[1:] for call in offer.call_args_list],
+                         [("idle-3", 1213, 400000, 1, 10), ("prune-3", 1213, 404000, 3, 10)])
+        idle = digest(live(1213, 400000))
+        prune = digest(*(live(1213, 404000 + i) for i in range(3)))
+        with patch("retirement_controls.snapshot_digest", side_effect=[idle, prune]) as read:
+            verify_live(Mock(), 1213, 3, idle_count=1)
+        self.assertEqual([call.args[-2:] for call in read.call_args_list],
+                         [(ANCHOR + 400000, ANCHOR + 400001), (ANCHOR + 404000, ANCHOR + 404003)])
+        with patch("retirement_controls.snapshot_digest", side_effect=[idle, {}]):
+            with self.assertRaisesRegex(ValueError, "recovered live digest mismatch"):
+                verify_live(Mock(), 1213, 3, idle_count=1)
+
     def test_workspace_requires_a_held_generation_across_both_swaps(self):
         """Reject a lease released early even if two native steps succeeded."""
         events = [dict(event="environment", policy="rebuild-held"),
@@ -343,6 +360,14 @@ class Profile(unittest.TestCase):
             self.assertEqual(wal_bytes(store), 11)
             (store / "catalog.duckdb.wal").unlink()
             self.assertEqual(wal_bytes(store), 3)
+
+    def test_commit_trend_counts_shared_commits_once_per_write(self):
+        """A shared commit at the next deadline clears both outstanding writes."""
+        arrivals = [(i * 1_000_000, ms) for i, ms in enumerate([2, 1, 1, 1, 1])]
+        trend = commit_trend(arrivals, 1_000_000, 4_000_000)
+        self.assertEqual(trend["peak_outstanding"], 2)
+        self.assertEqual(trend["active_thirds_ms"], [distribution([1])] * 3)
+        self.assertEqual(trend["after_ms"], distribution([1]))
 
     def test_retirement_tail_uses_deadlines(self):
         """Exclude a slow write scheduled before the last physical commit."""

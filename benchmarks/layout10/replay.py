@@ -404,7 +404,8 @@ def maintenance(engine, out, phase, prune, stop):
         stop.wait(1)
 
 
-def maintenance_trials(requests, seed, rounds, count, *, rotate=False, skip_settle=False):
+def maintenance_trials(requests, seed, rounds, count, *, rotate=False, skip_settle=False,
+                       idle_count=None):
     """Pair each idle control with live settlement and pruning at 10 Hz.
 
     A fresh range of round numbers lets a repeat on a closed store copy
@@ -412,7 +413,8 @@ def maintenance_trials(requests, seed, rounds, count, *, rotate=False, skip_sett
     could measure deduplication instead of new writes. Rotate conditions
     by position for steady trials while keeping input time increasing.
     Retirement controls omit the explicit settlement phase but keep
-    the exact idle and prune payloads from the three-phase replay.
+    the exact idle and prune payloads from the three-phase replay. A
+    shorter idle sample is for exploratory checkpoint trials only.
     """
     engine, out = requests.engine, requests.evidence
     labels = ("idle", "settle", "prune")
@@ -425,7 +427,8 @@ def maintenance_trials(requests, seed, rounds, count, *, rotate=False, skip_sett
             shift = position * 2000
             phase = f"{label}-{i}"
             if label == "idle":
-                scheduled(requests, phase, seed, offset + shift, count, 10)
+                scheduled(requests, phase, seed, offset + shift,
+                          count if idle_count is None else idle_count, 10)
                 continue
             stop = Event()
             with ThreadPoolExecutor(1) as pool:
