@@ -2,6 +2,8 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [migration and rollback rehearsal](rollback-2026-12-16.md) covers interrupted copy, recovery of the five queued incident writes on fresh stores and the H5 hold.
+
 The [December 16 readiness review](readiness-2026-12-16.md) records
 the layout and interface review, physical row checks, packaged hourly
 comparison, archive-scale restore and remaining release work. Its gate

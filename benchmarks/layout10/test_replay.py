@@ -22,6 +22,7 @@ from profile_ingest import prefix, prepare_prefix, timings
 from profile_maintenance import reference
 from progress import report, trace
 from pruning import diagnose, exposure, reclaim_windows
+from qa.legacy_backup import watermark
 from reader_profile import APPEND, PUBLISH, overlaps, summarize as reader_profile
 from replay import build_history, compare_derived, flush, ingest, maintenance, maintenance_trials, options
 from retire_cost import attribute, storage_waits
@@ -644,6 +645,24 @@ class Inputs(unittest.TestCase):
                 with self.assertRaises(duckdb.Error):
                     db.execute("DELETE FROM legacy.readings")
             self.assertEqual(path.read_bytes(), before)
+
+    def test_legacy_backup_watermark(self):
+        """A readable backup can contain work beyond its published snapshot."""
+        with duckdb.connect() as db:
+            db.execute("CREATE SCHEMA legacy")
+            db.execute("CREATE TABLE legacy.store_state AS SELECT 8 layout, 2 published, 1 retention, 5 applied")
+            db.execute("CREATE TABLE legacy.log_state AS SELECT 5 accepted")
+            db.execute("CREATE TABLE legacy.log(seq BIGINT, kind VARCHAR)")
+            db.execute("INSERT INTO legacy.log VALUES (5, 'write')")
+            self.assertTrue(watermark(db)["drained"])
+            db.execute("UPDATE legacy.log_state SET accepted=7")
+            db.execute("INSERT INTO legacy.log VALUES (7, 'write')")
+            with self.assertRaisesRegex(ValueError, "incomplete pending log"):
+                watermark(db)
+            db.execute("INSERT INTO legacy.log VALUES (6, 'catalog')")
+            state = watermark(db)
+            self.assertFalse(state["drained"])
+            self.assertEqual(state["pending"], [(6, "catalog"), (7, "write")])
 
     def test_aligned_archive(self):
         """Preserve coverage while aligning only interior boundaries."""

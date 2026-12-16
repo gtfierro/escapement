@@ -160,7 +160,7 @@ native commit timings.
 | H2 | PASS for the local lifecycle, physical row, source oracle and concurrency checks |
 | H3 | PASS for the tested Linux recovery, recompression, cleanup, backup, repack and consumer fixtures. See the platform limits above |
 | H4 | OPEN for end-to-end verification with the corrected transform and independent comparison. The archived store still contains the previous implementation |
-| H5 | HOLD pending a deployment-sized migration with a verified write fence and fallback. A new write requires reconciliation before routing back |
+| H5 | HOLD. The [rollback rehearsal](rollback-2026-12-16.md) passed locally. The frozen legacy archive has six unpublished requests. A deployment rehearsal still needs a drained backup and verified fence |
 
 The next large run should use the corrected packaged cleaner and compare
 the full engine output against the frozen prediction. Preserve the old
