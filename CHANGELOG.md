@@ -8,9 +8,9 @@ release notes.
 
 ## Unreleased
 
-## 0.5.0-alpha.2
+## 0.5.0-alpha.3
 
-Install this preview with `pip install escapement-db==0.5.0a2`.
+Install this preview with `pip install escapement-db==0.5.0a3`.
 Use a fresh directory for testing. Preserve the previous store and its
 WAL, application configuration and binaries before migrating.
 
@@ -19,7 +19,9 @@ WAL, application configuration and binaries before migrating.
   require external migration. The Python wheels use DuckDB only.
 - Support Windows x64 directory stores, write-through publication of
   segments and backups, and free space checks. The first alpha tag failed
-  Windows validation before publication.
+  Windows validation before publication. The second tag exposed a race
+  in the smoke test. Use `snapshot(after=receipt, built=True)` when a
+  newly activated instance must finish building before the read.
 - PostgreSQL and TimescaleDB remain experimental Rust features outside
   the 0.5 release suite. Their catalogs can still list retired streams.
 - Apply corrections and reclaim retired streams by replacing sealed

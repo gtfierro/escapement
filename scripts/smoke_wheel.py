@@ -59,6 +59,9 @@ def readings(*rows):
 
 
 def mean(snapshot):
+    """Report a failed or incomplete build before indexing its output."""
+    stream, = snapshot.describe([MEAN])
+    assert stream["behind"] is None, stream
     table = pa.RecordBatchReader.from_stream(snapshot.read([MEAN])).read_all()
     assert table["time"][0].as_py().utcoffset() == timedelta(0)
     return table["number"].to_pylist()
@@ -80,9 +83,11 @@ def main():
         with Engine.open(database, module_paths=[str(directory)]) as engine:
             engine.activate("deploy", plan())
             first = engine.write("gateway", "initial", readings((A, 1 * SECOND, 20.0), (B, 2 * SECOND, 30.0)))
-            assert mean(engine.snapshot(after=first, timeout=60)) == [25.0]
+            # The activation and first write can be evaluated together.
+            # Its new instance may still be backfilling at that epoch.
+            assert mean(engine.snapshot(after=first, built=True, timeout=60)) == [25.0]
             corrected = engine.write("gateway", "correct", readings((B, 2 * SECOND, 10.0)))
-            assert mean(engine.snapshot(after=corrected, timeout=60)) == [15.0]
+            assert mean(engine.snapshot(after=corrected, built=True, timeout=60)) == [15.0]
 
         with Engine.open(database, module_paths=[str(directory)]) as reopened:
             assert mean(reopened.snapshot()) == [15.0]
