@@ -42,6 +42,7 @@ jobs:
       # The runner's python3 (3.12) has tomllib; uv isn't needed here.
       - name: Check versions agree
         run: python3 scripts/check_release.py
+      - run: python3 -m unittest discover -s scripts -p test_release_bundle.py
       - run: cargo fmt --all -- --check
       - name: Clippy (workspace, all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -105,6 +106,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --locked --release --workspace ${{ inputs.postgres && '--all-features' || '--features escapement/bench,escapement/replay-rebuild' }}
+      - name: Small DuckDB benchmark
+        if: matrix.os == 'ubuntu-latest'
+        run: make bench-smoke
       - name: Python package
         if: matrix.suite != 'rust'
         run: uv run --project crates/python --locked pytest crates/python/tests

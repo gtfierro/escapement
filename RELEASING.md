@@ -1,64 +1,105 @@
-# Releasing
+# Releasing Escapement
 
-Escapement is released as one Python package, `escapement-db` on PyPI,
-imported as `escapement`. Its version lives in `[workspace.package]` in
-`Cargo.toml`; every crate inherits it, and maturin gives it to the wheel. The
-Rust crates are not published.
+The Python package is `escapement-db` on PyPI and imports as `escapement`.
+Cargo's workspace version supplies the package version. For example,
+`0.5.0-alpha.4` becomes `0.5.0a4` on PyPI.
 
-## One-time setup
+The `release.yml` workflow uses the existing `pypi` environment and
+[PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
+The explicit `publish` dispatch is the release approval. GitHub environment
+reviewers, when configured, can also review the publish job.
 
-Do these steps before the first release.
+## Local checks
 
-1. **PyPI.** Under *Your projects → Publishing*, add a pending trusted publisher
-   for project `escapement-db`. Use owner `gtfierro`, repository `escapement`,
-   workflow `release.yml` and environment `pypi`. No token is needed.
-2. **GitHub environment.** Create `pypi` under *Settings → Environments*.
-   Requiring a reviewer makes each publish wait for a click.
-3. **Runners.** The release uses `ubuntu-24.04-arm` for Linux aarch64,
-   `macos-15` for Apple Silicon, and `macos-15-intel` for Intel macOS. The
-   workflow dry run checks that these runners are available to the repository.
+| Command | Coverage |
+| --- | --- |
+| `make check` | Formatting, Clippy, release metadata, and the Parquet and storage policy tests |
+| `make verify` | The full supported Rust and Python suites, including recovery and the example |
+| `make release-check` | Build a wheel and smoke-test it in clean Python 3.11 through 3.14 environments |
+| `make release-check WHEEL=/path/to/candidate.whl` | Run the same clean-install checks on a downloaded wheel |
 
-## 0.5 backend scope
+The local wheel checks install binary dependencies in fresh environments. The
+same smoke test exercises a Python worker, initial writes, sealing, a correction,
+a backup, and reopening on every release platform.
 
-The Python package ships the DuckDB directory store on all supported platforms.
-CI runs the DuckDB suite on Linux, macOS and Windows. Clippy and the minimum
-Rust version check still compile all features. PostgreSQL lacks stream
-retirement parity. Run its tests with `make test-postgres` or select
-`postgres` in a manual CI run to include the TimescaleDB service.
+Use the Acquirium candidate checkout and a separate interpreter with the
+previous Acquirium and Escapement layout 8 packages installed. The consumer
+check uses Acquirium's locked dependencies and replaces its Escapement
+package with the candidate wheel. It runs the unit suite and both migration
+rehearsals on disposable stores. Run the layout 8 rehearsal on Linux or macOS.
 
-## Each release
+```sh
+LEGACY_PYTHON=/path/to/legacy/bin/python make release-compat \
+  WHEEL=/path/to/candidate.whl ACQUIRIUM=/path/to/acquirium
+```
 
-1. Set the new version in `Cargo.toml` under `[workspace.package]`, then run
-   `cargo update -w` and `uv lock --project crates/python`.
-2. Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z`, and add a new empty
-   `## Unreleased` above it.
-3. Run `make lint test` and `python3 scripts/check_release.py --tag vX.Y.Z`,
-   then commit.
-4. Push the release commit to `main` and confirm it has a push-triggered CI run.
-5. Optional dry run: start *Actions → Release → Run workflow* on `main`. It
-   builds and smoke-tests every wheel and publishes nothing.
-6. Tag the release commit and push. Artifact builds can run while main CI finishes.
+The 0.5 package ships DuckDB. Clippy and the minimum Rust version job
+still compile the experimental PostgreSQL backend. To run its tests,
+use `make test-postgres` or select `postgres` in a manual CI run.
+
+## Prepare a release
+
+1. Set the version in the workspace section of `Cargo.toml`. Run
+   `cargo update -w` and `uv lock --project crates/python`. Add the matching
+   section to `CHANGELOG.md`.
+2. Run `make verify` and `make release-check`. Merge the versioned candidate
+   to `main` and confirm CI succeeds for that commit.
+3. Dispatch **Release** on `main` with operation **prepare**.
 
    ```sh
-   git tag -a vX.Y.Z -m "Escapement X.Y.Z"
-   git push origin vX.Y.Z
+   gh workflow run release.yml --ref main -f operation=prepare
    ```
 
-The workflow then works through these steps:
+4. The run builds seven `cp311-abi3` wheels for Linux (glibc and musl, x86_64 and
+   aarch64), macOS (Intel and Apple Silicon), and Windows x64. It smoke-tests
+   each wheel on Python 3.11 and 3.14. A wheel built from the exact source archive
+   must pass the smoke test too.
+5. Download `tested-release` from the preparation run and run the Acquirium
+   compatibility check on the Linux wheel. The bundle contains the seven wheels,
+   the source archive, release notes, SHA-256 hashes, and the source commit.
+   Use the preparation run ID printed in the workflow summary. Artifacts remain
+   available for the repository's configured retention period.
 
-1. Build `cp311-abi3` wheels from `crates/python` for Linux x86_64 and aarch64
-   (`manylinux_2_28` and `musllinux_1_2`), macOS arm64 and x86_64 (11.0+), and
-   Windows x64. Build the source distribution and verify that it builds a wheel.
-2. Install each wheel and its binary dependencies on the target platform under
-   CPython 3.11 and 3.14, and run `scripts/smoke_wheel.py`.
-3. Confirm that CI from a push to `main` passed for the tagged commit.
-   The publish gate waits if that exact run is still in progress.
-4. Publish the wheels and sdist to PyPI, with attestations.
-5. Create a GitHub release with the changelog section and every artifact.
+   ```sh
+   gh run download RUN_ID -n tested-release -D release-bundle
+   gh workflow run release.yml --ref main -f operation=verify -f prepared_run=RUN_ID
+   ```
 
-A tag with a suffix, such as `v0.2.0-rc.1`, becomes a GitHub pre-release and a
-PyPI pre-release (`0.2.0rc1`).
+The verification run downloads the bundle by artifact ID from the successful
+preparation run and checks its source commit, file inventory, and hashes.
+If changes land on `main` before publication, prepare again from the new
+commit. If preparation fails or the bundle expires, start a new preparation run.
+The same version can be prepared again while it remains unpublished.
 
-If a publish step fails, rerun the failed jobs after fixing the cause; nothing
-from a failed run needs to be cleaned up. PyPI never accepts the same version
-twice, so a bad release is fixed with a new version, not a re-tag.
+## Publish an approved bundle
+
+Once release approval is given, dispatch **publish** with the successful
+preparation run ID. The selected `main` commit must match the bundle.
+
+```sh
+gh workflow run release.yml --ref main -f operation=publish -f prepared_run=RUN_ID
+```
+
+The workflow uploads the verified files to PyPI with attestations. After the
+upload succeeds it creates the GitHub tag at the prepared commit and attaches
+the same files and checksums to the GitHub release. Tags by themselves do not
+trigger a release.
+
+If a wheel reaches PyPI and a later step fails, compare the published files
+with `SHA256SUMS` before retrying. Rerun just the GitHub release job if PyPI
+succeeded. PyPI files cannot be replaced. Published bytes that differ from the
+approved bundle require a new version.
+
+## Performance checks
+
+- Main and pull request CI run a small DuckDB fixture. It checks completion
+  and records timings without imposing a hosted-runner latency target.
+- The nightly **Store benchmark** measures the same operations on a larger
+  fixture and retains logs with the commit and runner hardware. Compare runs
+  on comparable hosts before attributing a latency change to code.
+- Run `make bench-sustained BENCH_PYTHON=/path/to/candidate/bin/python`
+  on a quiet host for the Acquirium 20,000-sample/s mixed workload. Use an
+  interpreter with the candidate wheel, Acquirium, NumPy and psutil installed.
+  This writes a summary and per-request trace under `target/benchmarks/sustained`.
+- Use the [full replay](benchmarks/layout10/README.md) for major storage changes
+  and release candidates. Record the compared inputs and commit with the evidence.

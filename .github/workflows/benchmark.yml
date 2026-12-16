@@ -1,0 +1,38 @@
+name: Store benchmark
+
+on:
+  schedule:
+    - cron: "20 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-benchmark
+  cancel-in-progress: false
+
+jobs:
+  duckdb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-store-benchmark
+      - name: Measure store operations on a populated fixture
+        shell: bash
+        run: |
+          mkdir -p benchmark
+          {
+            git rev-parse HEAD
+            lscpu
+            cargo run --locked --release -p escapement --bin escapement-store-bench -- --duckdb --streams 32 --days 30
+          } 2>&1 | tee benchmark/store.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: duckdb-store-benchmark
+          path: benchmark/store.log

@@ -2,9 +2,8 @@
 
     python scripts/smoke_wheel.py [EXPECTED_VERSION]
 
-A Python mean over two streams, one correction, and a reopen: the extension
-loads, DuckDB persists, and the worker pool starts with this interpreter on
-this platform.
+Start a Python worker, seal two streams, correct them, and reopen the store
+and a verified backup using this interpreter.
 """
 
 from datetime import timedelta
@@ -68,8 +67,9 @@ def mean(snapshot):
 
 
 def main():
+    """Check the installed package with its declared dependencies."""
     if len(sys.argv) > 1:
-        # The release workflow supplies the Cargo version from the tag.
+        # The release workflow supplies the Cargo version of the commit.
         expected = sys.argv[1]
         assert escapement._native.__version__ == expected, (escapement._native.__version__, expected)
         assert escapement.__version__ == expected.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc")
@@ -78,19 +78,30 @@ def main():
     with tempfile.TemporaryDirectory(prefix="escapement-smoke-") as directory:
         directory = pathlib.Path(directory)
         (directory / "smoke_function.py").write_bytes(FUNCTION)
-        database = str(directory / "smoke.duckdb")
+        database = directory / "store"
+        backup = directory / "backup"
+        policy = dict(seal_after=0, retention=None, module_paths=[str(directory)])
 
-        with Engine.open(database, module_paths=[str(directory)]) as engine:
+        with Engine.open(database, **policy) as engine:
             engine.activate("deploy", plan())
             first = engine.write("gateway", "initial", readings((A, 1 * SECOND, 20.0), (B, 2 * SECOND, 30.0)))
             # The activation and first write can be evaluated together.
             # Its new instance may still be backfilling at that epoch.
             assert mean(engine.snapshot(after=first, built=True, timeout=60)) == [25.0]
+            engine.flush()
+            assert engine.status()["sealed_files"] > 0
+            generation = engine.status()["generation"]
             corrected = engine.write("gateway", "correct", readings((B, 2 * SECOND, 10.0)))
             assert mean(engine.snapshot(after=corrected, built=True, timeout=60)) == [15.0]
 
-        with Engine.open(database, module_paths=[str(directory)]) as reopened:
-            assert mean(reopened.snapshot()) == [15.0]
+            engine.flush()
+            status = engine.status()
+            assert status["generation"] > generation and status["change_log"] == 0, status
+            engine.backup(backup)
+
+        for path in (database, backup):
+            with Engine.open(path, **policy) as reopened:
+                assert mean(reopened.snapshot()) == [15.0]
     print("smoke test passed")
 
 

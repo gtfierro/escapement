@@ -4,17 +4,43 @@ PACKAGE = --project crates/python --locked
 
 # The 0.5 release suite covers DuckDB. Use test-postgres to include
 # the experimental store and, when configured, TimescaleDB.
-.PHONY: test-postgres
+.PHONY: check verify test-postgres release-check release-compat bench-smoke bench-sustained
+DUCK_TEST_FEATURES = escapement/bench,escapement/replay-rebuild
+BENCH_PYTHON ?= python3
+BENCH_OUTPUT ?= target/benchmarks/sustained
 .DEFAULT_GOAL := test
 test-postgres:
 	uv sync $(PACKAGE)
 	cargo test --locked --release --workspace --all-features
 
+check: lint
+	python3 -m unittest discover -s scripts -p test_release_bundle.py
+	cargo test --locked --release -p escapement --test layout10_policy --test layout10_parquet
+
+verify: lint test
+
 test:
 	uv sync $(PACKAGE)
-	cargo test --locked --release --workspace --features escapement/bench,escapement/replay-rebuild
+	cargo test --locked --release --workspace --features $(DUCK_TEST_FEATURES)
 	uv run $(PACKAGE) pytest crates/python/tests
 	uv run $(PACKAGE) python examples/tanks/main.py
+
+# WHEEL may point to a locally built wheel or a downloaded CI artifact.
+release-check:
+	python3 scripts/validate_release.py $(if $(WHEEL),--wheel "$(WHEEL)")
+
+# Use a checkout of the Acquirium candidate and an isolated LEGACY_PYTHON
+# environment. This target runs the consumer suite against WHEEL.
+release-compat:
+	python3 scripts/validate_release.py --wheel "$(WHEEL)" --acquirium "$(ACQUIRIUM)"
+
+bench-smoke:
+	cargo run --locked --release -p escapement --bin escapement-store-bench -- --duckdb --streams 4 --days 2
+
+# BENCH_PYTHON must have the candidate wheel, Acquirium, NumPy and psutil.
+bench-sustained:
+	mkdir -p "$(BENCH_OUTPUT)"
+	"$(BENCH_PYTHON)" benchmarks/layout10/sampling.py C --seconds 120 --frames --derived --sustained --output "$(BENCH_OUTPUT)/20k"
 
 # The store benchmark on the full fixture. Name the servers with
 # BENCH_TIMESCALE and BENCH_POSTGRES (a database without the extension).
