@@ -29,13 +29,13 @@ the reading and the rounded mean is three units in the last place.
 Twice the computed deviation covers only two. The rule rejects every
 sample even though all 11 values are identical.
 
-**Recommended correction.** In both scalar and batched execution, keep
+**Correction in Acquirium `31c932ee`.** In both scalar and batched execution, keep
 an hour's readings whenever the minimum and maximum non-null numeric
 values are equal. Preserve all text, including in numeric hours.
 For varying signals retain the existing two-deviation test. A fixed
 epsilon would also classify real small changes as constant.
 
-A scratch version of this correction passed the two examples through
+The initial scratch version passed the two examples through
 the packaged Acquirium scalar and batch paths at one and four Polars
 threads, including a split input. It also kept the fault code mixed
 into a constant window and rejected the outlier in a window containing
@@ -78,6 +78,40 @@ prediction. The batch returned 71,382,869 readings compared with
 65,005,807 in Phase 2. The predicted result for every other stream
 matches Phase 2. This check did not publish results through Escapement
 or rerun the full scalar adapter.
+
+## Implementation verification
+
+Acquirium `31c932ee` shares `_hourly_stats` between scalar and batch
+execution. For a constant hour the helper returns the common value and
+zero deviation. For a text-only hour it returns a null mean and zero
+deviation. Both cases keep all input rows. Otherwise the helper uses
+the same contiguous Polars reductions as before.
+
+Both regression tests failed on `f5b8ca72`. The packaged batch omitted
+22 numeric samples and the reopen test lost all 11 numeric readings
+after a correction made the hour constant. Both now pass. All seven
+tests in `tests/unit/test_batch_transforms.py` passed with one and four
+Polars threads. The broader transform suite passed all 73 tests at
+four threads. Both archived plans compiled with the updated scripts.
+
+| Check on the implementation | Result |
+|---|---|
+| Packaged batch adapter on the 174 affected streams | All digests matched. 71,382,869 readings returned, an increase of 6,377,062 |
+| Shared statistics helper plus independent filtering and hashing across all 30,079 bindings | All predicted digests and empty outputs matched. 1,661,503,839 output readings across 28,734 nonempty streams |
+| Change relative to the Phase 2 trace | Exactly 174 streams changed. No constant reading was lost |
+
+The archive checks used the extracted inputs. Only the 174 affected
+streams went through the full packaged adapter in this validation.
+The correction has not been deployed or applied to the existing replay
+store. A new full engine run would be needed to measure end-to-end
+performance with the updated cleaner.
+
+The `implemented/` subdirectory of the audit holds `before.log`,
+`batch-1.log`, `batch-4.log`, `transform-suite.log`, `plan-check.log`, `packaged.log`,
+`control.jsonl`, `changed.jsonl`, `aggregate.log` and `verified.sha256`.
+The two JSONL files partition bindings by the original Phase 2
+discrepancy. Compare their new digests to `predicted.json`. The
+`after_ok` field compares with the uncorrected Phase 2 replay.
 
 ## Method and local evidence
 
