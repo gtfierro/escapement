@@ -115,19 +115,48 @@ export ESCAPEMENT_PYTHON=$(realpath ../../layout10-validation/stabilization/rele
 taskset -c 0-7 cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement engine::overlap::interrupted_build_replays_beside_a_committed_sibling -- --exact --nocapture
 ```
 
+### Additional concurrency checks
+
+At 19:33–19:35 MST on Neutra, the three new tests in `62968c9` passed
+ten focused runs each, including one serial run. The same cases passed
+again among 85 related tests. Six additional tests using the fault
+wrapper also passed. Formatting and Clippy with warnings denied passed.
+The test executable used CPUs 8–15, separate from the running source
+oracle. No production sources changed.
+
+| Test | Controlled ordering | Result |
+|---|---|---|
+| [Staggered builds](../../crates/escapement/tests/engine/staggered.rs) | One of two initial builds finishes, allowing a third build to start at a later eligible epoch. Release each remaining build first in separate trials | Settlement stopped at the oldest still-held epoch. Five changes remained with the older build held and four with the younger one held. Live corrections survived, all changes drained, and the delayed output had only one version |
+| [Historical reader](../../crates/escapement/tests/engine/lease_race.rs) | Pause after a version reader samples retention or after the writer chooses a new floor, then start the other operation | A reader admitted first kept the old version readable through lazy consumption. A prune admitted first caused an exact `BeforeRetention` error. Both paths retained the correct floor version |
+| [Plan replacement](../../crates/escapement/tests/engine/plan_change.rs) | Block the five-unit bucket build, then activate instant windows on the same output ID | The original ten-unit sum stayed readable until the instant build committed. No obsolete five-unit output appeared in history. Both receipts and all version boundaries survived reopening |
+
+The [test wrapper](../../crates/escapement/tests/common/faulty.rs)
+forwards upkeep and exposes the retention calls only when explicitly
+enabled. These checks exercise the engine's actual locks and a disk
+store. They use bounded waits for specific events. The logs under
+`phase1/concurrency/` are `initial.log`, `repeat-1.log` through
+`repeat-9.log`, `related.log`, `other-faulty.log`, and `clippy.log`.
+The SHA-256 of the separate release test executable was
+`37a970da37a1d7bfb8d735b771722861da3ffdef3579ba9d607b9c1bd5ee75b6`.
+
+```sh
+taskset -c 8-15 cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement -- engine::lease_race:: engine::staggered:: engine::plan_change:: --test-threads=3
+```
+
+### Remaining scope
+
 The candidate logs `rust/final.log` and `rust/fault.log` confirm the
 following coverage from the [durability review](durability-2026-12-14.md)
 and [stabilization run](stabilization-2026-12-15.md).
 
 - [Upkeep](../../crates/escapement/tests/engine/upkeep.rs) covers idle drain,
-  a pending no-op, and two builds protecting the same cut. The overlap
-  test also starts both roots at the same cut. A second root starting
-  strictly later, chained and self-reading variants, and the combined
-  revision-change and fault schedule still need controlled cases.
+  a pending no-op, and two builds protecting the same cut. The new tests
+  cover distinct cuts and a plan change. Chained and self-reading
+  variants and a plan revision combined with a fault remain open.
 - [Retention](../../crates/escapement/tests/engine/retention.rs) exercises
-  held snapshots and active readers. The named `lease.admit` event occurs
-  only in a mock callback test. A deterministic race inside lease admission
-  and the full cutoff, tied-clock and clock-regression matrix remain open.
+  held snapshots and active readers. The new test exercises version lease
+  admission against pruning. The full cutoff, tied-clock and
+  clock-regression matrix remains open.
 - [Directory durability](../../crates/escapement/tests/store/layout10/durability.rs)
   already exercises a backup held through concurrent admission, swap
   and pruning, then restores it with the original unavailable. It also
