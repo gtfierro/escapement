@@ -639,11 +639,27 @@ pub(crate) mod layout10 {
             Ok("extended") => (256, 100),
             bad => panic!("invalid ESCAPEMENT_LAYOUT10_PROFILE {bad:?}"),
         };
-        for seed in 0..seeds {
+        // Each seed owns fresh directories. Disjoint half-open ranges let
+        // a long validation run in parallel or resume at a failed seed.
+        let range = match std::env::var("ESCAPEMENT_LAYOUT10_SEEDS") {
+            Err(std::env::VarError::NotPresent) => 0..seeds,
+            Ok(spec) => {
+                let (lo, hi) = spec.split_once("..").expect("expected start..end");
+                let range = lo.parse::<u64>().unwrap()..hi.parse::<u64>().unwrap();
+                assert!(
+                    !range.is_empty() && range.end <= seeds,
+                    "invalid seed range {spec}"
+                );
+                range
+            }
+            Err(err) => panic!("invalid ESCAPEMENT_LAYOUT10_SEEDS: {err}"),
+        };
+        for seed in range {
             let trace = seeded_trace(seed, steps);
             for age in [None, Some(0), Some(8)] {
                 eprintln!("layout10 source replay seed={seed} steps={steps} seal_after={age:?}");
                 replay(&trace, age);
+                eprintln!("layout10 passed seed={seed} steps={steps} seal_after={age:?}");
             }
         }
     }
