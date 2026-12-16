@@ -2,6 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [Phase 1 validation report](phase1-2026-12-15.md) tracks the pinned
+release wheel, resource controls, crash and retry tests, extended seed
+coverage and open acceptance gates. It supersedes earlier gate summaries.
+
 The [sustained trials](sustained-2026-12-15.md) cover 20k and 100k samples/s during settlement and native retirement. Both drained and verified after reopen. The higher rate exposed longer waits for complete means.
 
 The [sampling study](sampling-2026-12-15.md) compares source throughput,
