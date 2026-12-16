@@ -2,6 +2,8 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [sustained trials](sustained-2026-12-15.md) cover 20k and 100k samples/s during settlement and native retirement. Both drained and verified after reopen. The higher rate exposed longer waits for complete means.
+
 The [sampling study](sampling-2026-12-15.md) compares source throughput,
 complete batched means and Acquirium driver timing on short fresh-store runs.
 

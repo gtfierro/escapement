@@ -518,3 +518,34 @@ run_sampling benchmarks/layout10/sampling_report.py "$OUT"/*.json > "$OUT/result
 Each summary has a matching JSONL trace with one row per receipt. The
 report independently recomputes p99 from those traces before emitting CSV.
 Run in Bash. The interval cases use 20 streams except E50, which uses 100.
+
+### Sustained sampling
+
+From the same Bash session, use the steps below with the driver changes
+in Acquirium `cdccba8a` and a new scratch directory. This requires DuckDB
+in the harness environment for the offline fixture. The optional plot uses
+Matplotlib. The smoke trial runs the same checks with four five-second
+phases. Allow time after the offered load for exact readback, a clean
+close, reopen and a second readback.
+
+```sh
+run_sampling benchmarks/layout10/sampling.py E --frames --derived --sustained \
+    --seconds 20 --output "$OUT/check-E"
+for c in C E; do
+    run_sampling benchmarks/layout10/sampling.py "$c" --frames --derived --sustained \
+        --seconds 600 --output "$OUT/$c"
+done
+run_sampling benchmarks/layout10/sampling_report.py --phases "$OUT/C.json" "$OUT/E.json" > "$OUT/phases.csv"
+run_sampling benchmarks/layout10/sampling_report.py --backlog "$OUT/backlog.png" "$OUT/C.json" "$OUT/E.json"
+for c in C E 50 E50; do sample_cell event "$c" --driver --derived; done
+sample_cell repeat E --driver --derived
+run_sampling benchmarks/layout10/sampling_report.py "$OUT"/{event,repeat}-*.json > "$OUT/events.csv"
+```
+
+The `.upkeep.jsonl` trace records status every second. Explicit flushes
+during live evaluation can settle a safe prefix. A final idle flush must
+drain the entire change log. Both the source and the derived readbacks
+must match independently generated values. The native retirement check
+compares two hashes and the surviving count with the original fixture.
+The phase report requires complete time coverage and a retention advance
+during the load. Each late publication stays in its scheduled input phase.

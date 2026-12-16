@@ -1,4 +1,4 @@
-"""Combine sampling summaries and receipt traces into a CSV on stdout."""
+"""Export sampling summaries, maintenance phases and queue age plots."""
 
 from collections import Counter
 import csv
@@ -81,8 +81,95 @@ def metrics(file):
     return row | warm_tail(data, records)
 
 
+def phases(file):
+    """Summarize aligned frame trials by scheduled time, even if commits slip.
+
+    The 1 kHz sensors all share a receipt at each tick. Keeping one copy
+    per tick gives each stream the same weight without expanding 60M rows.
+    """
+    data = json.loads(file.read_text())
+    seconds = data["seconds"]
+    if not (data["frames"] and data["ms"] == 100 and data["hz"] == 1000
+            and seconds % 4 == 0 and data.get("reopened")):
+        raise ValueError("expected a completed four-phase frame trial")
+    records = [json.loads(line) for line in file.with_suffix(".jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in file.with_suffix(".upkeep.jsonl").read_text().splitlines()]
+    if (len(records) != seconds * 10 or any(r["rows"] != data["streams"] * 100 for r in records)
+            or any(b["sequence"] != a["sequence"] + 1 for a, b in zip(records, records[1:]))):
+        raise ValueError("expected consecutive, complete 100 ms requests")
+    samples = [e["status"] for e in events if e["event"] == "sample"]
+    if [e["tick"] for e in events if e["event"] == "sample"] != list(range(seconds)):
+        raise ValueError("missing maintenance samples")
+    prunes = [e for e in events if e["event"] == "prune"]
+    if not any(e["actual"] >= 2 and e["at_s"] < seconds for e in prunes):
+        raise ValueError("retirement was never eligible during the load")
+    origin = records[0]["origin"]
+    for i, name in enumerate(("initial", "settlement", "pruning", "recovery")):
+        start, end = i * seconds // 4, (i + 1) * seconds // 4
+        chunk = records[start * 10:end * 10]
+        deadline = np.arange(start * 10 + 1, end * 10 + 1) * 100
+        row = dict(run=file.stem, phase=name, requests=len(chunk),
+                   epochs=len({r["epoch"] for r in chunk}),
+                   pending_peak=max(s["pending"] for s in samples[start:end]),
+                   log_peak=max(s["change_log"] for s in samples[start:end]))
+        for stage in ("admitted", "source", "derived"):
+            delay = (np.array([r[stage] for r in chunk]) - origin) / 1e6 - deadline
+            # Each 100 ms frame covers a complete set of mean buckets.
+            latency = delay[:, None] + np.arange(1, 101)
+            for key, values in (("deadline", delay), ("sample", latency)):
+                quantiles = np.percentile(values, [50, 90, 99, 100])
+                for q, value in zip(("p50", "p90", "p99", "max"), quantiles):
+                    row[f"{stage}_{key}_{q}_ms"] = round(float(value), 3)
+            row[stage + "_over_500ms_pct"] = round(float((latency > 500).mean() * 100), 3)
+            row[stage + "_oldest_peak_ms"] = max(data[stage]["oldest_ms"][start:end])
+        yield row
+
+
+def plot_backlog(files, destination):
+    """Show sampled queue ages on a common scale across both offered rates."""
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(len(files), 1, squeeze=False, sharex=True, sharey=True,
+                             figsize=(11, 2.35 * len(files) + 1.25))
+    peak = 0
+    for index, file in enumerate(files):
+        data = json.loads(Path(file).read_text())
+        ax = axes[index, 0]
+        seconds = data["seconds"]
+        x = np.arange(1, seconds + 1)
+        for i, phase in enumerate(("Normal upkeep", "Explicit settlement", "Pruning", "Normal upkeep")):
+            if i in (1, 2):
+                ax.axvspan(i * seconds / 4, (i + 1) * seconds / 4,
+                           color=("#eaf3f3" if i == 1 else "#fbf1e2"), lw=0)
+            if not index:
+                ax.text((i + 0.5) / 4, 1.07, phase, transform=ax.transAxes, ha="center", fontsize=10)
+        for stage, label, color in (("derived", "Awaiting evaluation", "#884b99"),
+                                    ("source", "Awaiting source publication", "#087b82")):
+            peak = max(peak, max(data[stage]["oldest_ms"]))
+            ax.step(x, data[stage]["oldest_ms"], where="pre", label=label, lw=1.2, color=color)
+        ax.set_xlim(0, seconds)
+        ax.set_ylabel(f'{data["rows"] // seconds:,} / s\nAge (ms)')
+        ax.grid(axis="y", color="#cdd5df", lw=0.5)
+        ax.spines[["top", "right", "left"]].set_visible(False)
+        ax.set_xticks(np.linspace(0, seconds, 9))
+    axes[0, 0].set_ylim(0, 1.06 * peak)
+    axes[-1, 0].set_xlabel("Elapsed time (seconds)")
+    fig.suptitle("Age of the oldest outstanding sample, measured once per second", fontsize=15, y=0.98)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), ncol=2, loc="upper center",
+               bbox_to_anchor=(0.5, 0.925), frameon=False)
+    fig.subplots_adjust(left=0.11, right=0.976, bottom=0.12, top=0.77, hspace=0.15)
+    fig.savefig(destination, dpi=150)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
-    rows = [metrics(Path(file)) for file in sys.argv[1:]]
+    if sys.argv[1:2] == ["--backlog"]:
+        plot_backlog(sys.argv[3:], sys.argv[2])
+        sys.exit(0)
+    if sys.argv[1:2] == ["--phases"]:
+        rows = [row for file in sys.argv[2:] for row in phases(Path(file))]
+    else:
+        rows = [metrics(Path(file)) for file in sys.argv[1:]]
     fields = list(dict.fromkeys(k for row in rows for k in row))
     writer = csv.DictWriter(sys.stdout, fieldnames=fields, lineterminator="\n")
     writer.writeheader()

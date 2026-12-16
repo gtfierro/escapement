@@ -572,7 +572,7 @@ The incident reports (`acquirium-issue-2026-12-08.md` and `acquirium-issue-2026-
 
 ## Open
 
-- [Sampling and buffering](layout-10/sampling-2026-12-15.md) reached the 100,000 readings/s offered load in a short frame trial. Validate sustained freshness under maintenance and test the event driver cadence separately.
+- [Sustained sampling](layout-10/sustained-2026-12-15.md) verified both ten-minute frame loads under native maintenance. Acquirium now batches callbacks by oldest age and row count. At 100k samples/s, 9.32% of inputs waited over 500 ms for their complete mean. Establish the application freshness budget and check the production transforms before choosing further optimizations.
 
 - [FIFO survivor rebuilds](layout-10/fifo-rebuild-2026-12-15.md) shortened
   dense retirement to 13 seconds but missed the live commit target.

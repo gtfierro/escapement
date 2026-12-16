@@ -245,7 +245,7 @@ class Run:
         receipt = self.core.engine.activate("install", plan, modules=modules)
         require(not self.core.failures(self.core.wait(receipt, built=True)), "activation failed")
 
-    def setup_driver(self, stack, root):
+    def setup_driver(self, stack, root, **options):
         """Use the real buffered driver, client, in-process HTTP routes and manager."""
         from acquirium.Drivers.Driver import EventIngestDriver
         from tests.epoch_helpers import epoch_server
@@ -256,7 +256,6 @@ class Run:
             def setup(self):
                 """Register all streams once, outside the timed interval."""
                 self.source_id = SOURCE
-                self.flush_delay = run.ms / 1000
                 for name in run.names:
                     self.declare(name, value_kind="numeric")
 
@@ -266,9 +265,10 @@ class Run:
                 run.flushes += 1
                 return super()._send_batch(batch, result)
 
-        manager, _, client = stack.enter_context(epoch_server(root / "data"))
+        manager, _, client = stack.enter_context(epoch_server(root / "data", **options))
         self.core = manager.core
-        self.driver = Sensor(client, {"server": {"data_dir": str(root)}})
+        self.driver = Sensor(client, {"server": {"data_dir": str(root)},
+                                      "driver": {"flush_delay": self.ms / 1000}})
         self.driver.setup()
         if self.args.frames:
             self.driver.register_declared()
@@ -317,13 +317,21 @@ def main():
     parser.add_argument("--derived", action="store_true")
     parser.add_argument("--driver", action="store_true", help="use individual event callbacks")
     parser.add_argument("--frames", action="store_true", help="use the driver bulk frame API")
+    parser.add_argument("--sustained", action="store_true", help="populate the store and run concurrent upkeep")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     require(not (args.driver and args.frames), "choose one driver path")
     args.driver = args.driver or args.frames
     require(args.seconds > 0, "duration must be positive")
     prefix = Path(args.output)
-    run = Run(args)
+    if args.sustained:
+        from sustained import Sustained
+
+        require(args.case in ("C", "E") and args.frames and args.derived and args.seconds >= 16,
+                "sustained trials require C or E, --frames --derived, and at least 16 seconds")
+        run = Sustained(args)
+    else:
+        run = Run(args)
     with benchmark_lock(), TemporaryDirectory(dir=prefix.parent) as root:
         result = run.run(Path(root))
     prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
