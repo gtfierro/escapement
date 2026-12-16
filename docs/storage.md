@@ -40,6 +40,41 @@ and each independent build protects the change history it needs. The
 worker stops at the oldest such boundary. `settled` records how far the
 worker has committed, even if an epoch changed no keys.
 
+### Sizing a rewrite
+
+DuckDB can spill temporary tables and sorts while preparing a correction.
+The old files stay readable until the entire replacement commits and
+earlier readers release them. Budget for all replacement files together,
+the spill directory, catalog growth and WAL. Free space in `staging/`
+alone tells only part of the story. A finished replacement moves to its
+final name in `segments/` before the transaction publishes the manifest.
+
+`Engine.open` takes three independent settings. Each accepts a positive
+byte count or a size string such as `"512MiB"`. They apply for one open.
+
+| Setting | Scope | When omitted |
+|---|---|---|
+| `memory_limit` | DuckDB buffer manager across connections. Process RSS also includes allocations outside that manager | `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` or DuckDB default |
+| `spill_limit` | DuckDB temporary directory across connections, including reads | DuckDB default |
+| `staging_reserve` | Minimum available bytes on the staging filesystem before and after each nonempty Parquet write on Linux and macOS | No reserve check |
+
+The compressed size is known only after writing. One output can
+temporarily cross the reserve and concurrent writers can consume free
+space. Use a filesystem quota if a hard storage ceiling is required.
+An empty replacement can still remove a group under pressure.
+
+A refused rewrite leaves the old manifest and pending changes readable.
+Check `upkeep_fault`, free disk space and retry with `flush()`, or reopen
+with a revised budget. Maintenance and recovery collect unpublished files
+using their recorded identities. Never remove files by hand.
+
+Use `engine.status()["upkeep"]["max_cut_rows"]` to spot a single epoch
+larger than the settlement target. `max_swap_bytes` counts the largest
+combined size of new Parquet files in a committed swap since open. It
+excludes failed attempts, older files, DuckDB spill and WAL. See the
+[large correction trial](layout-10/phase1-resources.md) for a measured
+example.
+
 ### Historical imports
 
 Use one coordinated loader per kind. Before admitting a known import,

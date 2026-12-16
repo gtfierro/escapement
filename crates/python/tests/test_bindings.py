@@ -990,6 +990,10 @@ def test_import_lifecycle_and_output_accounting(tmp_path):
         engine.advance_import("source", 2 * minute)
         engine.flush()
         assert engine.pending_import("source") is None
+        # Completing the import seals the second minute. Correcting the
+        # first minute below writes a separate file in a second swap.
+        first_swap = engine.status()["upkeep"]
+        assert first_swap["parquet_bytes"] == first_swap["max_swap_bytes"] > 0
         receipt = engine.write("sender", "correct", rows(("a", 1, 3.)))
         current = engine.snapshot(after=receipt)
         engine.flush()
@@ -997,7 +1001,9 @@ def test_import_lifecycle_and_output_accounting(tmp_path):
         assert stats["settled_rows"] == stats["max_group_rows"] == 1
         assert stats["parquet_rows"] == 2
         assert stats["max_cut_rows"] == 1
-        assert stats["parquet_bytes"] == stats["max_swap_bytes"] > 0
+        correction_bytes = stats["parquet_bytes"] - first_swap["parquet_bytes"]
+        assert correction_bytes > 0
+        assert stats["max_swap_bytes"] == max(first_swap["parquet_bytes"], correction_bytes)
         assert stats["settle_ns"] > 0 and stats["cuts"] >= 1
         assert stats["swap_hold_ns"] >= stats["max_swap_hold_ns"] > 0
         assert stats["swaps"] >= 2

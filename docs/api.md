@@ -35,7 +35,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, settlement_rows=1000000, max_request_bytes=4194304)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, spill_limit=None, staging_reserve=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, settlement_rows=1000000, max_request_bytes=4194304)
 ```
 
 Open the store at `target` and start the epoch driver and the
@@ -66,6 +66,14 @@ evaluator.
   `"8GB"` or `"512MiB"`. `None` checks the
   `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
   leaves DuckDB at its default (80% of host RAM).
+- `spill_limit`: DuckDB temporary spill budget shared by all
+  connections. Excludes the catalog, WAL and Parquet files.
+  Uses the same size syntax as `memory_limit`. `None` keeps the
+  DuckDB default.
+- `staging_reserve`: free space required before and after each
+  Parquet write on Linux and macOS. Uses the same size syntax.
+  A write can temporarily cross the threshold. Free space or
+  reopen with a smaller reserve to retry. `None` disables the check.
 - `pass_rows`: about how many rows one evaluation pass reads,
   inputs and the stored outputs it compares with together. What a
   pass writes, its differences, is reported but not counted: a

@@ -48,6 +48,16 @@ delete against all four retained snapshots before and after reopening.
 It covers both policies and crosses the DuckDB row group boundary that
 exposed the [first scale failure](../../docs/layout-10/validation-2026-12-13.md).
 
+To exercise reserve refusal and recovery with 4 million public readings
+across two sealed groups, run the [headroom check](check_headroom.py).
+It uses a temporary directory and an intentionally impossible reserve.
+It never fills a filesystem to provoke an error. See the
+[resource report](../../docs/layout-10/phase1-resources.md).
+
+```sh
+uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/check_headroom.py --wheel "$WHEEL"
+```
+
 Repeat the small replays with `--bulk-only` to finish the initial import and flush before
 starting the same live writes. Use `--width-days 28 --groups 4` for the
 narrower comparison, and `--seal-days 0` for immediate sealing. Keep
