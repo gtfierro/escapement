@@ -2,6 +2,7 @@ mod admission;
 mod backup;
 mod contracts;
 mod driver;
+mod duration;
 mod epochs;
 mod evaluator;
 mod isolation;

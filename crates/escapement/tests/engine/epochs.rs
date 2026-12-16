@@ -255,6 +255,14 @@ impl Executor for Gated {
 /// Executors whose first run of each instance key in `keys` waits for its
 /// sender: what entered each run, by key, and the senders.
 pub(super) fn gated(keys: &[&str]) -> (Executors, mpsc::Receiver<String>, Vec<mpsc::Sender<()>>) {
+    gated_with(keys, &Raising::default())
+}
+
+/// Use the same barrier while injecting an executor failure by instance.
+pub(super) fn gated_with(
+    keys: &[&str],
+    raising: &Raising,
+) -> (Executors, mpsc::Receiver<String>, Vec<mpsc::Sender<()>>) {
     let (entered, waiting) = mpsc::channel();
     let mut resumes = BTreeMap::new();
     let mut release = Vec::new();
@@ -263,7 +271,7 @@ pub(super) fn gated(keys: &[&str]) -> (Executors, mpsc::Receiver<String>, Vec<mp
         release.push(send);
         resumes.insert(key.to_owned(), receive);
     }
-    let inner = executors(&Raising::default()).live;
+    let inner = executors(raising).live;
     (
         Executors::shared(Arc::new(Gated {
             inner,

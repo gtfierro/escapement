@@ -17,10 +17,11 @@ The five earlier workers in its parent directory used the baseline
 engine at `b7e32e0` with test sharding. All five exited successfully
 by 19:26:57, covering 768 of 768 policy replays. Their binary hash was
 `c4dfc6052326b44562501146a5c527521522796c9807c0df85bf65ce30cf21e4`.
-Exclude those results from the candidate count. At 19:26:59, the
-pinned candidate had passed 88 of 768 policy replays.
+Exclude those results from the candidate count.
 
-**Pending.** Run this from the step-4 worktree to read current progress.
+**Passed.** The pinned run finished at 20:23:57 MST after 70 min 42 s.
+All eight workers passed, covering all 256 seeds and 768 policy replays.
+Run the following check from the step-4 worktree to verify the logs.
 The local checker validates the ordered policy completions for each
 half-open range, exact coverage of seeds 0 through 255, all eight zero
 exit statuses and a passing Rust test result from each worker. The
@@ -56,7 +57,7 @@ value, version intervals and changed times before and after flush.
 Reopens at steps 50 and 100 recheck every source checkpoint including
 epoch zero and the latest evaluator head.
 
-| Planned work | Count across the three policies |
+| Completed work | Count across the three policies |
 |---|---:|
 | 256 seeded traces with sealing disabled, immediate and delayed | 768 |
 | Source checkpoints | 76,800 |
@@ -143,24 +144,63 @@ The SHA-256 of the separate release test executable was
 taskset -c 8-15 cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement -- engine::lease_race:: engine::staggered:: engine::plan_change:: --test-threads=3
 ```
 
+### Retention and failures during plan changes
+
+The [duration test](../../crates/escapement/tests/engine/duration.rs)
+stamps six successive source and evaluator pairs at 100, 110, 110, 140,
+120 and 150. With expiry disabled, all history remains readable even
+at the maximum clock value. With a duration of 20, the floor advances
+to epoch 2 at time 120. At 130 the tied commits are eligible together.
+An open snapshot limits the floor to 3 until released, then it reaches
+6. The fifth write, stamped 120, cannot bypass the fourth, stamped 140.
+Restarting at time 119 leaves the floor at 6. At 160 and 170 it reaches
+10 and 11, respecting the evaluator cursor. The test reads every
+retained data epoch, checks the original version intervals and checks
+that the epoch below each positive floor is refused.
+
+The [plan tests](../../crates/escapement/tests/engine/plan_change.rs)
+exercise two distinct failures.
+
+- Fail the replacement swap immediately before catalog commit and keep
+  the fault active through shutdown. The generation and settlement
+  boundary stay fixed, both sealed files remain active and three changes
+  survive reopening. Retry drains them without changing version boundaries
+  or activation receipts.
+- Pause a running total over raw samples, then revise it to read the
+  output of a bucket sum. The scheduler excludes the upstream sum while
+  its downstream reader still owns the old build. Fail the sum when
+  it starts. The error and the hold on the total survive restart.
+  Retrying restores totals of 30 and 60. Correcting only the first
+  bucket gives 35 and 65, including propagation through the previous
+  total. A second reopen checks the failed snapshot and both versions
+  at each anchor. No raw-sample anchor was published.
+
+All four focused tests passed ten times and again in the related
+suite of 107 tests. Formatting and Clippy with warnings denied passed.
+The separate release test executable had SHA-256
+`221cbd57ccffb4119d575ebedc106509d6cb7bc68918b05e6b8196f5a8f92d8f`.
+The final logs are `phase1/edges/initial.log`, `repeat-1.log` through
+`repeat-9.log`, `related.log` and `clippy.log`. The earlier
+`unsupported-order.log` and `preview.log` document two fixture mistakes.
+The first expected dependent builds to run simultaneously. The second
+assumed the self-read would make a single call. The final fixture gates
+the parent by name after releasing the old reader.
+
+```sh
+cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement -- engine::duration:: engine::plan_change:: --test-threads=3
+```
+
 ### Remaining scope
 
-The candidate logs `rust/final.log` and `rust/fault.log` confirm the
-following coverage from the [durability review](durability-2026-12-14.md)
-and [stabilization run](stabilization-2026-12-15.md).
+The randomized source run still uses the fixed lifecycle schedule
+described above. The new races and fault cases cover specific orderings.
+Broader randomized lifecycle coverage and independent physical row
+enumeration remain open under H2.
 
-- [Upkeep](../../crates/escapement/tests/engine/upkeep.rs) covers idle drain,
-  a pending no-op, and two builds protecting the same cut. The new tests
-  cover distinct cuts and a plan change. Chained and self-reading
-  variants and a plan revision combined with a fault remain open.
-- [Retention](../../crates/escapement/tests/engine/retention.rs) exercises
-  held snapshots and active readers. The new test exercises version lease
-  admission against pruning. The full cutoff, tied-clock and
-  clock-regression matrix remains open.
-- [Directory durability](../../crates/escapement/tests/store/layout10/durability.rs)
-  already exercises a backup held through concurrent admission, swap
-  and pruning, then restores it with the original unavailable. It also
-  tests competing owners and cancelling a full channel. The Linux
-  failure probe exercises selected writes and WAL sync outcomes. Process
-  exits cannot establish power-loss durability, every filesystem failure
-  mode, or safe behavior against concurrent external directory mutations.
+[Directory durability](../../crates/escapement/tests/store/layout10/durability.rs)
+already exercises a backup held through concurrent admission, swap
+and pruning, then restores it with the original unavailable. It also
+tests competing owners and cancelling a full channel. The Linux
+failure probe exercises selected writes and WAL sync outcomes. Process
+exits cannot establish power-loss durability, every filesystem failure
+mode, or safe behavior against concurrent external directory mutations.

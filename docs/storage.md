@@ -284,6 +284,13 @@ age-based pruning. This controls the availability of earlier snapshots.
 The event time of a current reading never makes it expire. A 20-year-old
 measurement loaded today is part of today's commit.
 
+The retention point can advance to a commit exactly at the age cutoff.
+That epoch remains readable. DuckDB considers commits in epoch order
+and stops at the first commit newer than the cutoff. If the clock moves
+backwards, a later commit with an older timestamp cannot cause that
+newer commit to expire early. A clock change never moves the retention
+point backwards.
+
 Automatic pruning stops at the settled epoch and the evaluator cursor.
 An explicit prune can first settle a safe prefix to make progress.
 `engine.prune(before)` advances the **retention point** $H$ and deletes
