@@ -86,27 +86,26 @@ fn plan(text: &str) -> PyResult<Plan> {
     engine::plan_from_text(text).map_err(|e| Refused::new_err(e.to_string()))
 }
 
-/// Both normal open and offline repack use the same DuckDB byte limit.
-fn buffer_limit(memory_limit: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
-    Ok(match memory_limit {
+/// Use the same positive size syntax for all per-open resource controls.
+/// Python bool is an int subclass but never a meaningful byte count.
+fn byte_limit(name: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    let invalid = || {
+        Refused::new_err(format!(
+            "{name} must be a positive byte integer or size string"
+        ))
+    };
+    Ok(match value {
         None => None,
         Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
-            let bytes: u64 = value
-                .extract()
-                .map_err(|_| Refused::new_err("memory_limit must be a positive integer"))?;
+            let bytes: u64 = value.extract().map_err(|_| invalid())?;
             if bytes == 0 {
-                return Err(Refused::new_err("memory_limit must be positive"));
+                return Err(invalid());
             }
             Some(bytes)
         }
         Some(value) => {
-            let text: String = value.extract().map_err(|_| {
-                Refused::new_err("memory_limit must be a positive byte integer or size string")
-            })?;
-            Some(
-                engine::store::parse_memory_limit(&text)
-                    .map_err(|e| Refused::new_err(e.to_string()))?,
-            )
+            let text: String = value.extract().map_err(|_| invalid())?;
+            Some(engine::store::parse_memory_limit(&text).map_err(|_| invalid())?)
         }
     })
 }
@@ -264,7 +263,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, settlement_rows, max_request_bytes, history_epochs=None, memory_limit=None, pass_rows=None, build_workers=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, settlement_rows, max_request_bytes, history_epochs=None, memory_limit=None, spill_limit=None, staging_reserve=None, pass_rows=None, build_workers=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -285,6 +284,8 @@ impl NativeEngine {
         max_request_bytes: usize,
         history_epochs: Option<u64>,
         memory_limit: Option<&Bound<'_, PyAny>>,
+        spill_limit: Option<&Bound<'_, PyAny>>,
+        staging_reserve: Option<&Bound<'_, PyAny>>,
         pass_rows: Option<usize>,
         build_workers: Option<usize>,
     ) -> PyResult<Self> {
@@ -308,7 +309,7 @@ impl NativeEngine {
             .map_err(|e| Refused::new_err(e.to_string()))?;
         let retention = retention.map(|s| nanos(s, "retention")).transpose()?;
         let build_workers = build_workers.unwrap_or(workers);
-        let memory_limit = buffer_limit(memory_limit)?;
+        let memory_limit = byte_limit("memory_limit", memory_limit)?;
         let mut pool = engine::PythonSettings::new(python);
         pool.path = paths;
         pool.workers = workers;
@@ -337,6 +338,8 @@ impl NativeEngine {
             retention,
             schema,
             memory_limit,
+            spill_limit: byte_limit("spill_limit", spill_limit)?,
+            staging_reserve: byte_limit("staging_reserve", staging_reserve)?,
             ..engine::StoreOptions::default()
         };
         let inner = py
@@ -580,6 +583,8 @@ impl NativeEngine {
         let upkeep = PyDict::new(py);
         upkeep.set_item("cuts", status.upkeep.cuts)?;
         upkeep.set_item("settled_rows", status.upkeep.settled_rows)?;
+        upkeep.set_item("max_cut_rows", status.upkeep.max_cut_rows)?;
+        upkeep.set_item("max_swap_bytes", status.upkeep.max_swap_bytes)?;
         upkeep.set_item("cut_ns", status.upkeep.cut_ns)?;
         upkeep.set_item("settle_ns", status.upkeep.settle_ns)?;
         upkeep.set_item("swaps", status.upkeep.swaps)?;
@@ -710,7 +715,7 @@ impl NativeEngine {
         memory_limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let options = engine::StoreOptions {
-            memory_limit: buffer_limit(memory_limit)?,
+            memory_limit: byte_limit("memory_limit", memory_limit)?,
             ..Default::default()
         };
         let report = py

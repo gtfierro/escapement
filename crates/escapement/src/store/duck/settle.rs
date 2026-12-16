@@ -274,7 +274,14 @@ fn prepare_sealed(
             last_stream: StreamId(last),
             groups: 1,
         };
-        let prepared = segments::stage_sorted(db, &store.root, spec, &rows, &store.hooks)?;
+        let prepared = segments::stage_sorted(
+            db,
+            &store.root,
+            spec,
+            &rows,
+            &store.hooks,
+            store.staging_reserve,
+        )?;
         // The footer and the writer's weights both come from the same
         // SELECT. Check them against the manifest and net change counts
         // before allowing the swap to retire the only copy of old keys.
@@ -404,6 +411,7 @@ impl Directory {
         let mut stats = self.generations.stats();
         stats.cuts += 1;
         stats.settled_rows += removed as u64;
+        stats.max_cut_rows = stats.max_cut_rows.max(removed as u64);
         stats.settle_ns += started.elapsed().as_nanos() as u64;
         Ok((generation, removed as u64))
     }

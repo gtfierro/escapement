@@ -891,6 +891,19 @@ clean.__escapement_batch__ = clean_batch
             assert [x for x in out["text"].to_pylist() if x is not None] == ["FAULT", "CAL"]
 
 
+@pytest.mark.parametrize("name", ["spill_limit", "staging_reserve"])
+def test_duckdb_disk_limits(tmp_path, name):
+    """Reject invalid sizes before opening the directory or starting workers."""
+    path = tmp_path / name
+    for bad in (0, -1, "", "8XB", True, 2**64):
+        with pytest.raises(Refused, match=name):
+            Engine.open(path, workers=1, **{name: bad})
+        assert not path.exists()
+    for size in ("64MiB", 64 << 20):
+        with Engine.open(path, workers=1, **{name: size}) as engine:
+            engine.flush()
+
+
 def test_duckdb_memory_limit_option(tmp_path):
     with Engine.open(tmp_path / "mem_str.duckdb", workers=1, memory_limit="256MiB") as engine:
         engine.snapshot(after=engine.write("src", "w1", rows(("s0", 1, 1.0))))
@@ -983,7 +996,8 @@ def test_import_lifecycle_and_output_accounting(tmp_path):
         stats = engine.status()["upkeep"]
         assert stats["settled_rows"] == stats["max_group_rows"] == 1
         assert stats["parquet_rows"] == 2
-        assert stats["parquet_bytes"] > 0
+        assert stats["max_cut_rows"] == 1
+        assert stats["parquet_bytes"] == stats["max_swap_bytes"] > 0
         assert stats["settle_ns"] > 0 and stats["cuts"] >= 1
         assert stats["swap_hold_ns"] >= stats["max_swap_hold_ns"] > 0
         assert stats["swaps"] >= 2

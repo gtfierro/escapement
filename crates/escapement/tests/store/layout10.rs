@@ -3,6 +3,8 @@
 //! All changes go through the public DuckStore publication transaction.
 
 mod durability;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod resources;
 
 use super::layout10_oracle::{Datum, Oracle, Write, hand_trace};
 use crate::common::store::streams;

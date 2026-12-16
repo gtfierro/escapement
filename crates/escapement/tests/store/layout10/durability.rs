@@ -30,6 +30,72 @@ fn options() -> Options {
     }
 }
 
+/// Refuse a nonempty rewrite without losing its correction. Changing the
+/// reserve on reopen must allow exactly one swap. An empty replacement can
+/// still retire its old file even with no room for another Parquet output.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn staging_reserve_preserves_pending_corrections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options();
+    opts.storage.settlement_rows = 1;
+    let store = DuckStore::open(dir.path(), &opts).unwrap();
+    let mut oracle = Oracle::default();
+    let batch = |x| {
+        [
+            Write::Put(-2, Datum::Number(x)),
+            Write::Put(-1, Datum::Number(x)),
+        ]
+    };
+    publish(&store, &mut oracle, 1, &batch(1.));
+    store.settle(1).unwrap();
+    assert!(
+        store
+            .seal(StreamKind::Source, Interval::new(-100_000, 0), false)
+            .unwrap()
+    );
+    let original = segment(&store);
+    let generation = store.physical().unwrap().generation;
+    publish(&store, &mut oracle, 2, &batch(2.));
+    drop(store);
+
+    opts.staging_reserve = Some(u64::MAX);
+    let store = DuckStore::open(dir.path(), &opts).unwrap();
+    let error = store.maintain_once(2, true).unwrap_err();
+    assert!(error.to_string().contains("staging_reserve"), "{error}");
+    let status = store.physical().unwrap();
+    assert_eq!((status.settled, status.generation), (1, generation));
+    assert_eq!(status.upkeep.max_swap_bytes, 0);
+    assert_eq!(store.backlog().0, 2);
+    assert_eq!(segment(&store), original);
+    assert_eq!(dir.path().join("staging").read_dir().unwrap().count(), 0);
+    check(&store, &oracle, 1);
+    check(&store, &oracle, 2);
+    drop(store);
+
+    opts.staging_reserve = Some(1);
+    let store = DuckStore::open(dir.path(), &opts).unwrap();
+    assert!(store.maintain_once(2, true).unwrap());
+    let status = store.physical().unwrap();
+    assert_eq!((status.settled, status.generation), (2, generation + 1));
+    assert_eq!(status.upkeep.max_cut_rows, 2);
+    assert_eq!(
+        status.upkeep.max_swap_bytes,
+        segment(&store).metadata().unwrap().len()
+    );
+    assert_eq!(store.backlog().0, 0);
+    publish(&store, &mut oracle, 3, &[Write::Delete(-2, 0)]);
+    drop(store);
+
+    opts.staging_reserve = Some(u64::MAX);
+    let store = DuckStore::open(dir.path(), &opts).unwrap();
+    assert!(store.maintain_once(3, true).unwrap());
+    assert_eq!(store.physical().unwrap().sealed_files, 0);
+    for q in 1..=3 {
+        check(&store, &oracle, q);
+    }
+}
+
 /// Capture the immutable path before the concurrent operation starts.
 fn segment(store: &DuckStore) -> PathBuf {
     let path: String = store

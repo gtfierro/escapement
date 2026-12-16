@@ -189,11 +189,14 @@ impl Generations {
             stats.swap_wait_ns += (acquired - waiting).as_nanos() as u64;
             stats.swap_hold_ns += held;
             stats.max_swap_hold_ns = stats.max_swap_hold_ns.max(held);
+            let mut bytes = 0;
             for file in prepared.files() {
                 stats.parquet_rows += file.n as u64;
-                stats.parquet_bytes += file.bytes as u64;
+                bytes += file.bytes as u64;
                 stats.max_group_rows = stats.max_group_rows.max(file.n as u64);
             }
+            stats.parquet_bytes += bytes;
+            stats.max_swap_bytes = stats.max_swap_bytes.max(bytes);
         }
         let _ = hooks.at("swap.committed");
         Ok(next)

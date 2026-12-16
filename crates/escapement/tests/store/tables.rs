@@ -866,6 +866,7 @@ fn duckdb_memory_limit_applies_and_validates() {
     let dir = tempfile::tempdir().unwrap();
     let opts = Options {
         memory_limit: Some(256 << 20),
+        spill_limit: Some(512 << 20),
         ..Options::default()
     };
     let store = DuckStore::open(&dir.path().join("mem.duckdb"), &opts).unwrap();
@@ -874,6 +875,28 @@ fn duckdb_memory_limit_applies_and_validates() {
         .query_row("SELECT current_setting('memory_limit')", [], |r| r.get(0))
         .unwrap();
     assert_eq!(setting, "256.0 MiB");
+    let spill: String = conn
+        .query_row(
+            "SELECT current_setting('max_temp_directory_size')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(spill, "512.0 MiB");
+    for opts in [
+        Options {
+            spill_limit: Some(0),
+            ..Options::default()
+        },
+        Options {
+            staging_reserve: Some(0),
+            ..Options::default()
+        },
+    ] {
+        let path = dir.path().join("invalid");
+        assert!(DuckStore::open(&path, &opts).is_err());
+        assert!(!path.exists());
+    }
 
     let zero = Options {
         memory_limit: Some(0),

@@ -478,7 +478,7 @@ fn memory_limit(options: &Options) -> Result<Option<u64>> {
 }
 
 /// The bundled extensions need no network or shared extension cache.
-fn configure(conn: &Connection, memory_limit: Option<u64>) -> Result<()> {
+fn configure(conn: &Connection, memory_limit: Option<u64>, spill_limit: Option<u64>) -> Result<()> {
     // The JSON extension is linked in. Nothing is ever downloaded.
     conn.execute_batch(
         "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
@@ -488,6 +488,11 @@ fn configure(conn: &Connection, memory_limit: Option<u64>) -> Result<()> {
         // Applies database-wide across the owner, logger, and cloned reader
         // connections so DuckDB's buffer manager stays bounded on shared hosts.
         conn.execute_batch(&format!("SET memory_limit = '{bytes}B';"))
+            .map_err(Error::backend)?;
+    }
+    if let Some(bytes) = spill_limit {
+        // A single budget covers concurrent spill from reads and upkeep.
+        conn.execute_batch(&format!("SET max_temp_directory_size = '{bytes}B';"))
             .map_err(Error::backend)?;
     }
     Ok(())

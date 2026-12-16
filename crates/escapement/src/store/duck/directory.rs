@@ -23,6 +23,7 @@ pub(super) struct Directory {
     pub generations: Generations,
     pub hooks: Hooks,
     pub policy: StoragePolicy,
+    pub staging_reserve: Option<u64>,
     #[cfg(feature = "replay-profile")]
     pub catalog_open: crate::profile::Sample,
     /// None selects a survivor copy for the replay only.
@@ -218,6 +219,18 @@ impl Directory {
     fn acquire(path: &Path, options: &Options, offline: bool) -> Result<Self> {
         options.storage.validate()?;
         let memory_limit = super::memory_limit(options)?;
+        if options.spill_limit == Some(0) {
+            return Err(Error::Invalid("spill_limit must be positive".into()));
+        }
+        if options.staging_reserve == Some(0) {
+            return Err(Error::Invalid("staging_reserve must be positive".into()));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if options.staging_reserve.is_some() {
+            return Err(Error::Invalid(
+                "staging_reserve requires Linux or macOS".into(),
+            ));
+        }
         // A misspelled or unmounted parent must not silently create a
         // new store hierarchy. Only the store directory belongs to us.
         if !offline && !path.try_exists().map_err(Error::backend)? {
@@ -276,7 +289,7 @@ impl Directory {
         let mut db = Connection::open(&catalog).map_err(Error::backend)?;
         #[cfg(feature = "replay-profile")]
         let end = crate::profile::now();
-        super::configure(&db, memory_limit)?;
+        super::configure(&db, memory_limit, options.spill_limit)?;
         #[cfg(feature = "replay-profile")]
         let replay = replay_policy(&db)?;
         let mut policy = options.storage.clone();
@@ -313,6 +326,7 @@ impl Directory {
             root,
             generations,
             hooks: options.hooks.clone(),
+            staging_reserve: options.staging_reserve,
             policy,
             #[cfg(feature = "replay-profile")]
             catalog_open: ("catalog_open", replay.0, start, end),
@@ -357,6 +371,7 @@ impl Directory {
             spec,
             &format!("SELECT * FROM {name}"),
             &self.hooks,
+            self.staging_reserve,
         )?;
         tx.finish()?;
         self.generations

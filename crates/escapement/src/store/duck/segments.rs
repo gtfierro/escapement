@@ -262,6 +262,31 @@ fn split(spec: SegmentSpec, counts: &[(StreamId, i64)]) -> Vec<(SegmentSpec, i64
     parts
 }
 
+/// Check actual free blocks, including the effect of spill and every
+/// previously renamed output in this swap. The compressed size is unknown
+/// until COPY finishes, so a single file may temporarily cross the reserve.
+pub(super) fn check_reserve(staging: &Path, reserve: u64) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let fs = rustix::fs::statvfs(staging).map_err(Error::backend)?;
+        let available = fs.f_bavail.saturating_mul(fs.f_frsize);
+        if available < reserve {
+            return Err(Error::backend(format!(
+                "Parquet staging at {} has {available} available bytes, staging_reserve requires {reserve}. Free space or reopen with a smaller reserve and retry",
+                staging.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (staging, reserve);
+        Err(Error::Invalid(
+            "staging_reserve requires Linux or macOS".into(),
+        ))
+    }
+}
+
 /// Prepare one or more immutable files from an internal five-column SELECT.
 /// The caller holds the input snapshot through this call. No manifest rows
 /// are changed. An empty relation has no physical representation.
@@ -271,12 +296,14 @@ pub(super) fn stage_sorted(
     spec: SegmentSpec,
     rows: &str,
     hooks: &Hooks,
+    reserve: Option<u64>,
 ) -> Result<PreparedSet> {
     spec.validate()?;
     let counts = weights(db, spec, rows)?;
     let mut set = PreparedSet::default();
     for (part, n) in split(spec, &counts) {
-        set.0.push(stage_file(db, root, part, rows, n, hooks)?);
+        set.0
+            .push(stage_file(db, root, part, rows, n, hooks, reserve)?);
     }
     Ok(set)
 }
@@ -291,6 +318,7 @@ fn stage_file(
     rows: &str,
     n: i64,
     hooks: &Hooks,
+    reserve: Option<u64>,
 ) -> Result<PreparedFile> {
     let staging = root.join("staging");
     let dest = root.join(directory(spec.kind));
@@ -301,6 +329,9 @@ fn stage_file(
         .query_row("SELECT replace(uuid()::VARCHAR, '-', '')", [], |r| r.get(0))
         .map_err(Error::backend)?;
     let path = format!("{}/{id}.parquet", directory(spec.kind));
+    if let Some(bytes) = reserve {
+        check_reserve(&staging, bytes)?;
+    }
     hooks.at("stage.before").map_err(Error::backend)?;
     let temp = tempfile::Builder::new()
         .prefix(&id)
@@ -334,6 +365,10 @@ fn stage_file(
     let file = File::open(&temp).map_err(Error::backend)?;
     file.sync_all().map_err(Error::backend)?;
     hooks.at("stage.synced").map_err(Error::backend)?;
+    if let Some(bytes) = reserve {
+        // The identity journal still owns this file on a refusal.
+        check_reserve(&staging, bytes)?;
+    }
     let bytes =
         i64::try_from(file.metadata().map_err(Error::backend)?.len()).map_err(Error::backend)?;
     drop(file);
@@ -543,7 +578,7 @@ mod tests {
         let (mut db, root, spec) = fixture();
         let hooks = Hooks::default();
         let root = root.path();
-        let prepared = stage_sorted(&db, root, spec, ROWS, &hooks).unwrap();
+        let prepared = stage_sorted(&db, root, spec, ROWS, &hooks, None).unwrap();
         let files = prepared.files();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].spec.last_stream, StreamId(99));
@@ -592,7 +627,7 @@ mod tests {
         let (mut db, root, spec) = fixture();
         let hooks = Hooks::default();
         let root = root.path();
-        let staged = stage_sorted(&db, root, spec, ROWS, &hooks).unwrap();
+        let staged = stage_sorted(&db, root, spec, ROWS, &hooks, None).unwrap();
         let ids = staged
             .files()
             .iter()
@@ -603,7 +638,7 @@ mod tests {
         tx.commit().unwrap();
         let mut changed = PreparedSet::default();
         let merged = SegmentSpec { groups: 1, ..spec };
-        changed.extend(stage_sorted(&db, root, merged, ROWS, &hooks).unwrap());
+        changed.extend(stage_sorted(&db, root, merged, ROWS, &hooks, None).unwrap());
         assert_eq!(changed.files().len(), 1);
         let tx = db.transaction().unwrap();
         assert!(matches!(
@@ -641,7 +676,15 @@ mod tests {
         .unwrap();
         assert_eq!(grouped.candidate_groups, 1);
         assert_eq!(grouped.paths.len(), 1);
-        let empty = stage_sorted(&db, root, spec, &format!("{ROWS} WHERE false"), &hooks).unwrap();
+        let empty = stage_sorted(
+            &db,
+            root,
+            spec,
+            &format!("{ROWS} WHERE false"),
+            &hooks,
+            None,
+        )
+        .unwrap();
         let tx = db.transaction().unwrap();
         install(&tx, std::slice::from_ref(&changed.files()[0].id), &empty, 3).unwrap();
         tx.commit().unwrap();
@@ -688,7 +731,7 @@ mod tests {
             ROWS.replace("1.0,", "'Infinity'::DOUBLE,"),
         ] {
             assert!(
-                stage_sorted(&db, root.path(), spec, &rows, &hooks).is_err(),
+                stage_sorted(&db, root.path(), spec, &rows, &hooks, None).is_err(),
                 "{rows}"
             );
         }
@@ -696,7 +739,7 @@ mod tests {
             first_stream: StreamId(5),
             ..spec
         };
-        assert!(stage_sorted(&db, root.path(), invalid, ROWS, &hooks).is_err());
+        assert!(stage_sorted(&db, root.path(), invalid, ROWS, &hooks, None).is_err());
     }
 
     #[test]
@@ -742,7 +785,7 @@ mod tests {
                     Ok(())
                 }),
             );
-            let error = stage_sorted(&db, root.path(), spec, ROWS, &hooks).unwrap_err();
+            let error = stage_sorted(&db, root.path(), spec, ROWS, &hooks, None).unwrap_err();
             assert!(error.to_string().contains(fail), "{error}");
             assert!(scan(&db, root.path(), Interval::ALL, None).is_empty());
         }
@@ -769,6 +812,7 @@ mod tests {
             SegmentSpec { groups: 3, ..spec },
             "SELECT * FROM shuffled",
             &hooks,
+            None,
         )
         .unwrap();
         assert_eq!(set.files().len(), 3);

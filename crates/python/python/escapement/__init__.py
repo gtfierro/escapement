@@ -100,6 +100,8 @@ class Engine:
         batch_rows=65_536,
         history_epochs=None,
         memory_limit=None,
+        spill_limit=None,
+        staging_reserve=None,
         pass_rows=500_000,
         build_workers=None,
         partition_interval=56 * 86400,
@@ -138,6 +140,14 @@ class Engine:
           `"8GB"` or `"512MiB"`. `None` checks the
           `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable and otherwise
           leaves DuckDB at its default (80% of host RAM).
+        - `spill_limit`: DuckDB temporary spill budget shared by all
+          connections. Excludes the catalog, WAL and Parquet files.
+          Uses the same size syntax as `memory_limit`. `None` keeps the
+          DuckDB default.
+        - `staging_reserve`: free space required before and after each
+          Parquet write on Linux and macOS. Uses the same size syntax.
+          A write can temporarily cross the threshold. Free space or
+          reopen with a smaller reserve to retry. `None` disables the check.
         - `pass_rows`: about how many rows one evaluation pass reads,
           inputs and the stored outputs it compares with together. What a
           pass writes, its differences, is reported but not counted: a
@@ -178,6 +188,7 @@ class Engine:
             epoch_requests=epoch_requests, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
             history_epochs=history_epochs, memory_limit=memory_limit,
+            spill_limit=spill_limit, staging_reserve=staging_reserve,
             pass_rows=pass_rows, build_workers=build_workers,
             partition_interval=partition_interval, stream_groups=stream_groups,
             seal_after=seal_after, retention=retention,

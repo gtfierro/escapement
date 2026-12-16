@@ -94,6 +94,17 @@ impl Upkeep for DuckStore {
         if super::recovery::collect(&directory.db, &self.root, &self.hooks)? != 0 {
             return Ok(true);
         }
+        // A reader may have released old files since the last cut.
+        // Reclaim them before retrying a reserve-constrained rewrite.
+        if let Some(bytes) = directory.staging_reserve
+            && super::segments::check_reserve(&self.root.join("staging"), bytes).is_err()
+            && self
+                .generations
+                .collect_batch(&directory.db, &self.root, &self.hooks)?
+                != 0
+        {
+            return Ok(true);
+        }
         let settled: u64 = directory
             .db
             .query_row("SELECT settled FROM upkeep_state", [], |r| r.get(0))

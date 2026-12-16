@@ -65,6 +65,8 @@ pub struct UpkeepStats {
     pub cuts: u64,
     /// Key transitions consumed across those transactions.
     pub settled_rows: u64,
+    /// Largest committed prefix, including any single over-budget epoch.
+    pub max_cut_rows: u64,
     /// Time choosing whole-epoch boundaries for oversized prefixes.
     pub cut_ns: u64,
     /// Settlement time including staging and swap, excluding cut selection.
@@ -81,6 +83,8 @@ pub struct UpkeepStats {
     pub parquet_rows: u64,
     /// Compressed file lengths for those same outputs.
     pub parquet_bytes: u64,
+    /// Largest combined file length staged for one committed swap.
+    pub max_swap_bytes: u64,
     /// Largest published group in rows, even if subsequently retired.
     pub max_group_rows: u64,
 }
@@ -153,6 +157,13 @@ pub struct Options {
     /// `None` checks the `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` environment variable
     /// and otherwise leaves DuckDB at its default (80% of host RAM).
     pub memory_limit: Option<u64>,
+    /// DuckDB temporary spill budget, in positive bytes across all connections.
+    /// None leaves DuckDB's default. Excludes Parquet, the catalog and WAL.
+    pub spill_limit: Option<u64>,
+    /// Free bytes required on the staging filesystem before and after each
+    /// Parquet write. A single file can temporarily cross this threshold.
+    /// None disables the check. Reopen with a different reserve to retry.
+    pub staging_reserve: Option<u64>,
 }
 
 /// One day, in nanoseconds.
@@ -169,6 +180,8 @@ impl Default for Options {
             compress_after: Some(7 * DAY),
             run_gap: DAY / 24,
             memory_limit: None,
+            spill_limit: None,
+            staging_reserve: None,
         }
     }
 }

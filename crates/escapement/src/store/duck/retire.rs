@@ -141,6 +141,7 @@ impl Directory {
                     group.spec,
                     "SELECT * FROM survivors",
                     &self.hooks,
+                    self.staging_reserve,
                 )?
             } else {
                 PreparedSet::default()
