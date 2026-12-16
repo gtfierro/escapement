@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      postgres:
+        description: "Also test the experimental PostgreSQL and TimescaleDB stores"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -81,7 +86,7 @@ jobs:
           enable-cache: true
           python-version: "3.13"
       - name: Cache embedded PostgreSQL
-        if: matrix.suite != 'python'
+        if: matrix.suite != 'python' && inputs.postgres
         uses: actions/cache@v4
         with:
           path: ~/.theseus
@@ -94,12 +99,12 @@ jobs:
         if: matrix.suite != 'python'
         # Release: the store's tests run the bundled DuckDB, which is many
         # times slower unoptimised.
-        # The PostgreSQL tests start an embedded server; the token lifts the
-        # GitHub rate limit on its first download. The TimescaleDB tests are
-        # skipped here and run in their own job.
+        # The 0.5 wheels use DuckDB. Keep the Rust reference executor and
+        # replay features in the suite on every platform. A manual run can
+        # also exercise the experimental PostgreSQL and TimescaleDB stores.
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo test --locked --release --workspace --all-features
+        run: cargo test --locked --release --workspace ${{ inputs.postgres && '--all-features' || '--features escapement/bench,escapement/replay-rebuild' }}
       - name: Python package
         if: matrix.suite != 'rust'
         run: uv run --project crates/python --locked pytest crates/python/tests
@@ -108,6 +113,7 @@ jobs:
         run: uv run --project crates/python --locked python examples/tanks/main.py
 
   timescale:
+    if: inputs.postgres
     name: Store on TimescaleDB
     runs-on: ubuntu-latest
     services:

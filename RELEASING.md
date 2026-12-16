@@ -18,6 +18,14 @@ Do these steps before the first release.
    `macos-15` for Apple Silicon, and `macos-15-intel` for Intel macOS. The
    workflow dry run checks that these runners are available to the repository.
 
+## 0.5 backend scope
+
+The Python package ships the DuckDB directory store on all supported platforms.
+CI runs the DuckDB suite on Linux, macOS and Windows. Clippy and the minimum
+Rust version check still compile all features. PostgreSQL lacks stream
+retirement parity. Run its tests with `make test-postgres` or select
+`postgres` in a manual CI run to include the TimescaleDB service.
+
 ## Each release
 
 1. Set the new version in `Cargo.toml` under `[workspace.package]`, then run

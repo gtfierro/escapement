@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
+dunce = "1"
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
@@ -75,3 +76,7 @@ path = "src/bin/engine_bench.rs"
 [[example]]
 name = "import_lifecycle"
 required-features = ["bench"]
+
+[target.'cfg(windows)'.dependencies]
+# Same-volume publication, file identity and available disk space.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

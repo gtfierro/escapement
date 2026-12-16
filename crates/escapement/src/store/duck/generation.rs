@@ -9,7 +9,6 @@ use crate::series::{Error, Result, StreamKind};
 use crate::store::{Gate, Hooks, UpkeepStats, lock};
 use duckdb::{Connection, Transaction, params, params_from_iter};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -297,9 +296,7 @@ impl Generations {
             parents.insert(segments::directory(kind));
         }
         for parent in parents {
-            File::open(root.join(parent))
-                .and_then(|dir| dir.sync_all())
-                .map_err(Error::backend)?;
+            super::directory::sync_dir(&root.join(parent))?;
         }
         hooks.at("gc.dir_synced").map_err(Error::backend)?;
         let marks = vec!["?"; candidates.len()].join(",");

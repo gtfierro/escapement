@@ -56,7 +56,7 @@ byte count or a size string such as `"512MiB"`. They apply for one open.
 |---|---|---|
 | `memory_limit` | DuckDB buffer manager across connections. Process RSS also includes allocations outside that manager | `ESCAPEMENT_DUCKDB_MEMORY_LIMIT` or DuckDB default |
 | `spill_limit` | DuckDB temporary directory across connections, including reads | DuckDB default |
-| `staging_reserve` | Minimum available bytes on the staging filesystem before and after each nonempty Parquet write on Linux and macOS | No reserve check |
+| `staging_reserve` | Minimum available bytes on the staging filesystem before and after each nonempty Parquet write on Linux, macOS and Windows | No reserve check |
 
 The compressed size is known only after writing. One output can
 temporarily cross the reserve and concurrent writers can consume free

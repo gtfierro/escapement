@@ -673,6 +673,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -699,12 +705,13 @@ dependencies = [
 
 [[package]]
 name = "escapement"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "duckdb",
+ "dunce",
  "escapement",
  "libc",
  "postgres",
@@ -717,11 +724,12 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "escapement-bindings"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "arrow-array",
  "escapement",

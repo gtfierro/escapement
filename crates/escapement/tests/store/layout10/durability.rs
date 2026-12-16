@@ -33,7 +33,7 @@ fn options() -> Options {
 /// Refuse a nonempty rewrite without losing its correction. Changing the
 /// reserve on reopen must allow exactly one swap. An empty replacement can
 /// still retire its old file even with no room for another Parquet output.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn staging_reserve_preserves_pending_corrections() {
     let dir = tempfile::tempdir().unwrap();

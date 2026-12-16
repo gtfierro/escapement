@@ -2,12 +2,17 @@
 
 PACKAGE = --project crates/python --locked
 
-# The CI test job. The store's TimescaleDB tests run when
-# ESCAPEMENT_TEST_TIMESCALE names a database with the extension installed,
-# and print that they were skipped otherwise.
-test:
+# The 0.5 release suite covers DuckDB. Use test-postgres to include
+# the experimental store and, when configured, TimescaleDB.
+.PHONY: test-postgres
+.DEFAULT_GOAL := test
+test-postgres:
 	uv sync $(PACKAGE)
 	cargo test --locked --release --workspace --all-features
+
+test:
+	uv sync $(PACKAGE)
+	cargo test --locked --release --workspace --features escapement/bench,escapement/replay-rebuild
 	uv run $(PACKAGE) pytest crates/python/tests
 	uv run $(PACKAGE) python examples/tanks/main.py
 

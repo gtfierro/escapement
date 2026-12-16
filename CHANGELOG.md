@@ -8,15 +8,20 @@ release notes.
 
 ## Unreleased
 
-## 0.5.0-alpha.1
+## 0.5.0-alpha.2
 
-Install this preview with `pip install escapement-db==0.5.0a1`.
+Install this preview with `pip install escapement-db==0.5.0a2`.
 Use a fresh directory for testing. Preserve the previous store and its
 WAL, application configuration and binaries before migrating.
 
 - **Breaking.** DuckDB layout 10 uses a directory with a DuckDB catalog,
   native spans and immutable Parquet segments. Earlier single-file stores
   require external migration. The Python wheels use DuckDB only.
+- Support Windows x64 directory stores, write-through publication of
+  segments and backups, and free space checks. The first alpha tag failed
+  Windows validation before publication.
+- PostgreSQL and TimescaleDB remain experimental Rust features outside
+  the 0.5 release suite. Their catalogs can still list retired streams.
 - Apply corrections and reclaim retired streams by replacing sealed
   files atomically. Readers retain the old files until they finish.
   Configure partition width, sealing age, history retention and resource

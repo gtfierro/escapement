@@ -8,7 +8,9 @@ use super::segments;
 use crate::series::{Error, Result, StreamKind};
 use crate::store::Hooks;
 use duckdb::{Connection, params};
-use std::fs::{File, Metadata};
+use std::fs::File;
+#[cfg(not(windows))]
+use std::fs::Metadata;
 use std::path::Path;
 
 /// Keep the identity observed before reading the old group. Sampling it
@@ -32,10 +34,16 @@ impl Retirement {
             return Err(Error::Invalid(format!("invalid segment {id} at {path}")));
         }
         Ok(Self {
+            #[cfg(not(windows))]
+            token: identity(&meta),
+            #[cfg(windows)]
+            token: super::windows::identity(
+                &super::windows::open_leaf(Path::new(&path), false)?
+                    .ok_or_else(|| Error::Invalid(format!("missing segment {id}")))?,
+            )?,
             id,
             path,
             kind,
-            token: identity(&meta),
         })
     }
 }
@@ -55,7 +63,7 @@ fn identity(meta: &Metadata) -> String {
     format!("{}:{}:{birth}", meta.dev(), meta.ino())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn identity(meta: &Metadata) -> String {
     format!("{:?}", meta.created().ok())
 }
@@ -63,6 +71,9 @@ fn identity(meta: &Metadata) -> String {
 /// Commit independently of the pinned read transaction used for staging.
 /// A failed swap will roll back only the transfer to the manifest.
 pub(super) fn register(db: &Connection, id: &str, kind: StreamKind, file: &File) -> Result<String> {
+    #[cfg(windows)]
+    let token = super::windows::identity(file)?;
+    #[cfg(not(windows))]
     let token = identity(&file.metadata().map_err(Error::backend)?);
     let journal = db.try_clone().map_err(Error::backend)?;
     journal
@@ -78,7 +89,14 @@ pub(super) fn register(db: &Connection, id: &str, kind: StreamKind, file: &File)
 /// Never follow a replacement symlink, even one pointing into this store.
 pub(super) fn same_file(path: &Path, token: &str) -> Result<bool> {
     match path.symlink_metadata() {
-        Ok(meta) => Ok(meta.is_file() && identity(&meta) == token),
+        Ok(meta) if !meta.is_file() => Ok(false),
+        #[cfg(not(windows))]
+        Ok(meta) => Ok(identity(&meta) == token),
+        #[cfg(windows)]
+        Ok(_) => match super::windows::open_leaf(path, false)? {
+            Some(file) => Ok(super::windows::identity(&file)? == token),
+            None => Ok(false),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::backend(e)),
     }
@@ -111,7 +129,12 @@ pub(super) fn unlink_owned(root: &Path, path: &Path, token: &str) -> Result<()> 
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub(super) fn unlink_owned(_root: &Path, path: &Path, token: &str) -> Result<()> {
+    super::windows::unlink(path, token)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(super) fn unlink_owned(_root: &Path, path: &Path, token: &str) -> Result<()> {
     if same_file(path, token)? {
         std::fs::remove_file(path).map_err(Error::backend)?;
@@ -178,9 +201,7 @@ pub(super) fn collect(db: &Connection, root: &Path, hooks: &Hooks) -> Result<usi
         root.join("segments/derived"),
     ] {
         segments::checked_entry(&dir, true)?;
-        File::open(dir)
-            .and_then(|f| f.sync_all())
-            .map_err(Error::backend)?;
+        super::directory::sync_dir(&dir)?;
     }
     forget(db, tickets.iter().map(|(id, _, _)| id.as_str()))?;
     Ok(tickets.len())

@@ -17,6 +17,8 @@ mod retire;
 mod segments;
 mod settle;
 mod upkeep;
+#[cfg(windows)]
+mod windows;
 
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, InstanceId, Plan};

@@ -71,7 +71,7 @@ evaluator.
   Uses the same size syntax as `memory_limit`. `None` keeps the
   DuckDB default.
 - `staging_reserve`: free space required before and after each
-  Parquet write on Linux and macOS. Uses the same size syntax.
+  Parquet write on Linux, macOS and Windows. Uses the same size syntax.
   A write can temporarily cross the threshold. Free space or
   reopen with a smaller reserve to retry. `None` disables the check.
 - `pass_rows`: about how many rows one evaluation pass reads,

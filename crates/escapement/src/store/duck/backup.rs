@@ -16,7 +16,10 @@ fn publish(from: &Path, to: &Path) -> Result<()> {
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Error::backend)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+use super::windows::publish;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn publish(from: &Path, to: &Path) -> Result<()> {
     if to.try_exists().map_err(Error::backend)? {
         return Err(Error::Invalid("backup destination already exists".into()));
@@ -44,9 +47,7 @@ fn files(tx: &Connection, root: &Path, stage: &Path) -> Result<()> {
         let source = segments::checked_path(root, &id, &path, StreamKind::parse(&kind)?)?;
         let target = stage.join(path);
         fs::copy(source, &target).map_err(Error::backend)?;
-        File::open(target)
-            .and_then(|f| f.sync_all())
-            .map_err(Error::backend)?;
+        super::directory::sync_file(&target)?;
     }
     Ok(())
 }
@@ -92,12 +93,12 @@ pub(super) fn copy<T>(
     pinned: &mut dyn FnMut() -> Result<()>,
     verify: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(Epoch, T)> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()
-        .map_err(Error::backend)?;
+    let parent = dunce::canonicalize(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .map_err(Error::backend)?;
     if path.try_exists().map_err(Error::backend)?
         || wal_path(path).try_exists().map_err(Error::backend)?
     {
@@ -161,10 +162,9 @@ pub(super) fn copy<T>(
     // Offline verification may reattach the detached catalog read-only.
     // No fallible data check belongs after the final rename.
     let verified = verify(stage)?;
-    for entry in folders.into_iter().chain(["catalog.duckdb", ""]) {
-        File::open(stage.join(entry))
-            .and_then(|f| f.sync_all())
-            .map_err(Error::backend)?;
+    super::directory::sync_file(&catalog)?;
+    for entry in folders.into_iter().chain([""]) {
+        super::directory::sync_dir(&stage.join(entry))?;
     }
     store
         .hooks
@@ -174,9 +174,7 @@ pub(super) fn copy<T>(
     // The staging name disappeared. Never let TempDir remove a new entry
     // that someone else might create at that name.
     let _ = temp.keep();
-    File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(Error::backend)?;
+    super::directory::sync_dir(&parent)?;
     let _ = store.hooks.at("backup.published");
     Ok((epoch, verified))
 }

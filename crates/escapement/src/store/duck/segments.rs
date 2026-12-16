@@ -267,24 +267,23 @@ fn split(spec: SegmentSpec, counts: &[(StreamId, i64)]) -> Vec<(SegmentSpec, i64
 /// until COPY finishes, so a single file may temporarily cross the reserve.
 pub(super) fn check_reserve(staging: &Path, reserve: u64) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
+    let available = {
         let fs = rustix::fs::statvfs(staging).map_err(Error::backend)?;
-        let available = fs.f_bavail.saturating_mul(fs.f_frsize);
-        if available < reserve {
-            return Err(Error::backend(format!(
-                "Parquet staging at {} has {available} available bytes, staging_reserve requires {reserve}. Free space or reopen with a smaller reserve and retry",
-                staging.display()
-            )));
-        }
-        Ok(())
+        fs.f_bavail.saturating_mul(fs.f_frsize)
+    };
+    #[cfg(windows)]
+    let available = super::windows::available(staging)?;
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let available = Err::<u64, _>(Error::Invalid(
+        "staging_reserve requires Linux, macOS or Windows".into(),
+    ))?;
+    if available < reserve {
+        return Err(Error::backend(format!(
+            "Parquet staging at {} has {available} available bytes, staging_reserve requires {reserve}. Free space or reopen with a smaller reserve and retry",
+            staging.display()
+        )));
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (staging, reserve);
-        Err(Error::Invalid(
-            "staging_reserve requires Linux or macOS".into(),
-        ))
-    }
+    Ok(())
 }
 
 /// Prepare one or more immutable files from an internal five-column SELECT.
@@ -344,6 +343,10 @@ fn stage_file(
     // TempPath would unlink a replacement at this name on any early return.
     let mut temp = temp.into_temp_path();
     temp.disable_cleanup(true);
+    // Clear FILE_ATTRIBUTE_TEMPORARY before COPY. Windows publication
+    // uses our write-through move instead of TempPath::persist_noclobber.
+    #[cfg(windows)]
+    let temp = temp.keep().map_err(|e| Error::backend(e.error))?;
     hooks.at("stage.registered").map_err(Error::backend)?;
     let name = path_text(&temp)?;
     db.execute(
@@ -362,8 +365,7 @@ fn stage_file(
     if !super::recovery::same_file(&temp, &token)? {
         return Err(Error::Invalid(format!("staged file changed for {id}")));
     }
-    let file = File::open(&temp).map_err(Error::backend)?;
-    file.sync_all().map_err(Error::backend)?;
+    let file = super::directory::sync_file(&temp)?;
     hooks.at("stage.synced").map_err(Error::backend)?;
     if let Some(bytes) = reserve {
         // The identity journal still owns this file on a refusal.
@@ -378,19 +380,15 @@ fn stage_file(
         return Err(Error::Invalid(format!("staged file changed for {id}")));
     }
     let destination = root.join(&path);
+    #[cfg(windows)]
+    super::windows::publish(&temp, &destination)?;
+    #[cfg(not(windows))]
     temp.persist_noclobber(&destination)
         .map_err(|e| Error::backend(e.error))?;
     hooks.at("stage.renamed").map_err(Error::backend)?;
-    // This directory barrier is POSIX-specific. Before enabling Windows
-    // stores, use the shared durability layer's write-through rename.
-    // A directory that cannot be synced blocks manifest publication.
-    File::open(dest)
-        .and_then(|f| f.sync_all())
-        .map_err(Error::backend)?;
+    super::directory::sync_dir(&dest)?;
     hooks.at("stage.dest_synced").map_err(Error::backend)?;
-    File::open(staging)
-        .and_then(|f| f.sync_all())
-        .map_err(Error::backend)?;
+    super::directory::sync_dir(&staging)?;
     hooks.at("stage.dir_synced").map_err(Error::backend)?;
     Ok(PreparedFile {
         id,

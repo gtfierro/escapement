@@ -81,6 +81,32 @@ impl Drop for Ownership {
     }
 }
 
+/// Unix needs a separate barrier for each modified directory. Windows
+/// publishes with a write-through move instead. There is no equivalent
+/// directory flush for ordinary Windows callers after unlink. A lost
+/// unlink can leave unreferenced bytes, never a manifest reference.
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(Error::backend)?;
+    #[cfg(windows)]
+    check_entry(path, true)?;
+    Ok(())
+}
+
+/// Flush a completed output without truncation. FlushFileBuffers requires
+/// a writable handle on Windows.
+pub(super) fn sync_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
+        .map_err(Error::backend)?;
+    file.sync_all().map_err(Error::backend)?;
+    Ok(file)
+}
+
 /// Never accept a symlink as a catalog, staging folder or ownership file.
 fn check_entry(path: &Path, directory: bool) -> Result<()> {
     let kind = path.symlink_metadata().map_err(Error::backend)?.file_type();
@@ -225,10 +251,10 @@ impl Directory {
         if options.staging_reserve == Some(0) {
             return Err(Error::Invalid("staging_reserve must be positive".into()));
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         if options.staging_reserve.is_some() {
             return Err(Error::Invalid(
-                "staging_reserve requires Linux or macOS".into(),
+                "staging_reserve requires Linux, macOS or Windows".into(),
             ));
         }
         // A misspelled or unmounted parent must not silently create a
@@ -241,7 +267,7 @@ impl Directory {
                 path.display()
             )));
         }
-        let root = path.canonicalize().map_err(Error::backend)?;
+        let root = dunce::canonicalize(path).map_err(Error::backend)?;
         let fresh = !offline
             && fs::read_dir(&root)
                 .map_err(Error::backend)?
@@ -305,14 +331,10 @@ impl Directory {
         catalog::initialize(&mut db, &policy, fresh)?;
         if fresh {
             for path in [root.join("segments"), root.clone()] {
-                File::open(path)
-                    .and_then(|f| f.sync_all())
-                    .map_err(Error::backend)?;
+                sync_dir(&path)?;
             }
             if let Some(parent) = root.parent() {
-                File::open(parent)
-                    .and_then(|f| f.sync_all())
-                    .map_err(Error::backend)?;
+                sync_dir(parent)?;
             }
         }
         verify(&db, &root)?;
