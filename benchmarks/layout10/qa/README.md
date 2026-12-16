@@ -102,3 +102,60 @@ lists additional race and platform checks that remain open.
 
 A process exit exercises recovery from a dead owner. The durability
 review must still check file and directory sync ordering under power loss.
+
+### Physical rows under retention and retry
+
+The [physical replay](../../../crates/escapement/tests/store/layout10/physical.rs)
+uses the same seed selection as the logical replay. Every seed has five
+fixed epochs and five generated epochs. Keep the histories short here
+because each new cut, floor, successful seal and reopen triggers checks
+of every retained epoch. The inspector reads every active native table
+and manifest file directly, without filtering through the sparse index.
+It compares multiplicities, values and original version stamps. It also
+reconstructs both the history and the exact unsettled log, including
+deletions. A rolled-back prefix must survive reopen with its suffix.
+
+```sh
+ESCAPEMENT_LAYOUT10_PROFILE=short cargo test --locked --offline --release -p escapement --no-default-features --features bench --test escapement store::layout10::physical -- --nocapture
+```
+
+For eight workers, build the executable once, then run the same filter
+in eight processes with `ESCAPEMENT_LAYOUT10_PROFILE=short` and disjoint
+`ESCAPEMENT_LAYOUT10_SEEDS` ranges from `0..4` through `28..32`.
+Require a passing test and three distinct completion markers per seed.
+
+### Full packaged hourly comparison
+
+Use the two [audit exports and predictions](../../../docs/layout-10/hourly-audit-2026-12-16.md)
+from the completed mixed replay. Set `APP` to the matching Acquirium
+checkout and `PY` to the release environment. Use a fresh output path.
+The script loads trusted local transform code. The output records the
+digest or empty result of each output, plus its source row count.
+
+```sh
+export PYTHONPATH="$APP/src:$APP:$PWD/benchmarks/layout10"
+POLARS_MAX_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run --offline --no-project --python "$PY" python -B benchmarks/layout10/check_hourly.py \
+  --audit "$PHASE2/hourly-audit" --script "$APP/scripts/transforms/hourly_outliers.py" --output "$SCRATCH/all.jsonl"
+```
+
+This runs the packaged batch function outside the engine. A partial JSONL
+file can survive an error. Require exit code zero and the verified totals.
+
+### Recover a backup of the mixed replay
+
+Set `PHASE2` to the validation directory containing `full-hybrid` and
+`WHEEL` to the release artifact installed in `PY`. Keep the Python path
+from above. Allow space for two private copies plus at least 65 GB.
+The input must be a trusted, closed replay with a fully drained log.
+The backup command operates on a private copy under the benchmark lock.
+
+```sh
+uv run --offline --no-project --python "$PY" python -B benchmarks/layout10/qa/restore.py \
+  --source "$PHASE2/full-hybrid" --wheel "$WHEEL" --output "$SCRATCH/backup"
+```
+
+This script compares all table counts and order-independent fingerprints
+plus every segment's SHA-256. The source and backup change names before
+the restored engine opens. Retention is disabled for this rehearsal to
+keep the recorded historical epoch readable. Both private stores are
+temporary. Keep the two inventory JSON files and the command log.

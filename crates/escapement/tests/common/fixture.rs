@@ -628,11 +628,9 @@ pub(crate) mod layout10 {
         engine.close(false).unwrap();
     }
 
-    #[test]
-    fn disk_history_matches_hand_and_seeded_traces() {
-        // Exercise a mixed layout and all three sealing policies through
-        // engine flush, in addition to the raw-store crossing tests.
-        replay(&hand_trace(0), Some(8));
+    /// Share seed selection between the longer source histories and the
+    /// smaller lifecycle matrix. Both accept disjoint ranges for sharding.
+    pub(crate) fn profile() -> (std::ops::Range<u64>, usize) {
         let (seeds, steps) = match std::env::var("ESCAPEMENT_LAYOUT10_PROFILE").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("smoke") => (1, 8),
             Ok("short") => (32, 100),
@@ -654,6 +652,15 @@ pub(crate) mod layout10 {
             }
             Err(err) => panic!("invalid ESCAPEMENT_LAYOUT10_SEEDS: {err}"),
         };
+        (range, steps)
+    }
+
+    #[test]
+    fn disk_history_matches_hand_and_seeded_traces() {
+        // Exercise a mixed layout and all three sealing policies through
+        // engine flush, in addition to the raw-store crossing tests.
+        replay(&hand_trace(0), Some(8));
+        let (range, steps) = profile();
         for seed in range {
             let trace = seeded_trace(seed, steps);
             for age in [None, Some(0), Some(8)] {

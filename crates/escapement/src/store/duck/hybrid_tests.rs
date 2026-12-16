@@ -1055,3 +1055,122 @@ fn sealed_rewrite_rejects_inconsistent_input_count() {
     store.settle(2).unwrap();
     check(&store, 2);
 }
+
+/// Change two stream groups into three time ranges without changing an
+/// epoch. A correction published during preparation must use the new time
+/// boundaries on settlement. The old reader still owns both input files.
+#[test]
+fn pinned_reader_survives_regrouping_and_a_late_correction() {
+    use super::recovery::Retirement;
+    use super::segments::{PreparedSet, SegmentSpec, stage_sorted};
+
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("regroup");
+    let mut store = Directory::open(&path, &options()).unwrap();
+    append(&store.db, 1);
+    store
+        .db
+        .execute_batch("INSERT INTO change_log VALUES (1,-5,NULL,'middle',1)")
+        .unwrap();
+    store.settle(1).unwrap();
+    let kind = StreamKind::Source;
+    assert!(store.seal(kind, Interval::new(-10, 0), false).unwrap());
+    let reader = store.db.try_clone().unwrap();
+    let held = store.generations.snapshot(&reader, &store.hooks).unwrap();
+    let old = read::as_of(&held, &store.root, 1, Interval::ALL, None, &store.hooks).unwrap();
+    let inputs = held
+        .prepare("SELECT file_id,path FROM segments ORDER BY first_stream")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .map(|pair| {
+            let (id, path) = pair.unwrap();
+            Retirement::select(&store.root, id, &path, kind).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 2);
+    // Read the immutable inputs, never the mutable overlay. Use a separate
+    // staging connection so the paused reader opens its files after the swap.
+    let staging = store.db.try_clone().unwrap();
+    let snapshot = store.generations.snapshot(&staging, &store.hooks).unwrap();
+    snapshot.execute("CREATE TEMP TABLE regroup AS SELECT * FROM read_parquet([?,?],hive_partitioning=false)",
+        [&inputs[0].path,&inputs[1].path]).unwrap();
+    let mut prepared = PreparedSet::default();
+    for (lo, hi) in [(-10, -7), (-7, -3), (-3, 0)] {
+        let spec = SegmentSpec {
+            kind,
+            interval: Interval::new(lo, hi),
+            first_stream: StreamId(0),
+            last_stream: StreamId(i32::MAX as u32),
+            groups: 1,
+        };
+        prepared.extend(
+            stage_sorted(
+                &snapshot,
+                &store.root,
+                spec,
+                &format!("SELECT * FROM regroup WHERE event_time>={lo} AND event_time<{hi}"),
+                &store.hooks,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    assert_eq!(prepared.files().len(), 3);
+    let generation = snapshot.generation();
+    snapshot.finish().unwrap();
+    append(&store.db, 2);
+    store.generations.swap(&mut store.db,generation,&inputs,&prepared,&store.hooks,|tx| {
+        tx.execute_batch("DELETE FROM spans WHERE kind='source' AND lo=-10;
+            INSERT INTO spans VALUES ('source',-10,-7,NULL),('source',-7,-3,NULL),('source',-3,0,NULL)")
+            .map_err(crate::series::Error::backend)
+    }).unwrap();
+    assert_eq!(
+        super::count(&store.db, "SELECT settled FROM upkeep_state").unwrap(),
+        1
+    );
+    check(&store, 2);
+    store.settle(2).unwrap();
+    let collect = || {
+        store
+            .generations
+            .collect(&store.db, &store.root, &store.hooks)
+            .unwrap()
+    };
+    assert_eq!(collect(), 0);
+    let expected = [
+        (-8, Some(12.), None, 1),
+        (-5, None, Some("middle".into()), 1),
+        (-1, Some(90.), None, 1),
+        (0, Some(100.), None, 1),
+    ];
+    assert_eq!(rows(&held, &old), expected);
+    drop(held);
+    drop(reader);
+    assert_eq!(collect(), 3);
+    drop(staging);
+    drop(store);
+    let reopened = Directory::open(&path, &options()).unwrap();
+    check(&reopened, 1);
+    check(&reopened, 2);
+    let pin = reopened
+        .generations
+        .snapshot(&reopened.db, &reopened.hooks)
+        .unwrap();
+    let plan = read::as_of(
+        &pin,
+        &reopened.root,
+        1,
+        Interval::ALL,
+        None,
+        &reopened.hooks,
+    )
+    .unwrap();
+    assert_eq!(rows(&pin, &plan), expected);
+    // Both unchanged ranges retain their installed file IDs after the
+    // correction replaces only the range containing t=-1.
+    for file in &prepared.files()[..2] {
+        assert!(reopened.root.join(&file.path).is_file());
+    }
+    assert!(!reopened.root.join(&prepared.files()[2].path).exists());
+}

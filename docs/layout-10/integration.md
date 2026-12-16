@@ -2,6 +2,11 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Contract](contract.md) · [Gates](acceptance.md)
 
+The [December 16 readiness review](readiness-2026-12-16.md) records
+the layout and interface review, physical row checks, packaged hourly
+comparison, archive-scale restore and remaining release work. Its gate
+decisions supersede the earlier progress reports.
+
 The [Phase 2 mixed replay](phase2-2026-12-15.md) tracks the full hybrid
 workload and verification results. The [hourly audit](hourly-audit-2026-12-16.md)
 explains the digest change and the remaining constant-signal issue.

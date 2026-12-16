@@ -100,8 +100,9 @@ four threads. Both archived plans compiled with the updated scripts.
 | Shared statistics helper plus independent filtering and hashing across all 30,079 bindings | All predicted digests and empty outputs matched. 1,661,503,839 output readings across 28,734 nonempty streams |
 | Change relative to the Phase 2 trace | Exactly 174 streams changed. No constant reading was lost |
 
-The archive checks used the extracted inputs. Only the 174 affected
-streams went through the full packaged adapter in this validation.
+The archive checks used the extracted inputs. This first validation ran the full packaged adapter only for the 174
+affected streams. The [later readiness check](readiness-2026-12-16.md#hourly-and-application-checks)
+ran it for every archived binding and matched all predictions.
 The correction has not been deployed or applied to the existing replay
 store. A new full engine run would be needed to measure end-to-end
 performance with the updated cleaner.

@@ -2,9 +2,10 @@
 
 [Dispatch](../../IMPLEMENTATION.md) · [Owners](agents.md) · [Proof](acceptance.md)
 
-These are the working decisions for parallel implementation. The database
-layout, API names and numeric defaults below are proposals to freeze at H0.
-LEAD records any change once here and updates affected tests and owners.
+The [December 16 review](readiness-2026-12-16.md#layout-and-interfaces)
+records the DuckDB layout 10 schema and implemented interfaces for this
+candidate. The original design follows for context. Where the signature
+or placement differs, use the reviewed implementation.
 No backwards compatibility. Existing deployments migrate through Acquirium.
 Preserve the logical Store contract wherever this document does not
 explicitly change it.
@@ -107,7 +108,7 @@ existing IDs and the stream ID high water across activation and reopen.
 This order improves locality during builds. Readers must still support
 arbitrary ID gaps and the original ordering in existing catalogs.
 
-### Configuration to freeze
+### Configuration and proposed starting points
 
 | Knob | Proposed starting point | Meaning |
 |---|---|---|

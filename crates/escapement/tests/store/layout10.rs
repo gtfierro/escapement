@@ -3,6 +3,7 @@
 //! All changes go through the public DuckStore publication transaction.
 
 mod durability;
+mod physical;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod resources;
 
@@ -54,6 +55,12 @@ fn publish(store: &DuckStore, model: &mut Oracle, q: u64, writes: &[Write]) {
 
 /// No direct catalog query participates in the logical comparison.
 fn check(store: &DuckStore, model: &Oracle, q: u64) {
+    check_retained(store, model, 0, q);
+}
+
+/// Pruning drops closed versions but preserves the original start of
+/// every version still visible at the retention floor.
+fn check_retained(store: &DuckStore, model: &Oracle, floor: u64, q: u64) {
     let requests = [(StreamId(0), Interval::ALL)];
     let expected = model
         .rows(q)
@@ -93,6 +100,7 @@ fn check(store: &DuckStore, model: &Oracle, q: u64) {
         model
             .versions(q)
             .into_iter()
+            .filter(|(_, _, _, until)| until.is_none_or(|end| end > floor))
             .map(|(t, x, s, u)| (t, value(x), s, u))
             .collect::<Vec<_>>()
     );
