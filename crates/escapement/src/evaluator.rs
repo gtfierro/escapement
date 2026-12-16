@@ -538,6 +538,10 @@ fn commit(
         let mut state = shared.state();
         state.status.published = epoch;
         state.status.evaluated = through;
+        // A snapshot waiter can observe this cursor before retain() and
+        // report() finish. A successful retry must retire the previous
+        // fault in the same critical section as its visible progress.
+        state.status.evaluator_fault = None;
         // No source publication can slip past last_source while we own
         // the turn. A caught-up pass makes its own derived rows eligible.
         state.status.eligible = if through >= state.last_source {

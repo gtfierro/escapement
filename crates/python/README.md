@@ -9,7 +9,7 @@ to 30 days of commit age. Set `retention=None` for unlimited history.
 The default wheel build excludes PostgreSQL.
 
 ```sh
-pip install escapement-db==0.5.0a3
+pip install escapement-db==0.5.0a4
 ```
 
 ```python

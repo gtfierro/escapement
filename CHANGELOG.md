@@ -8,9 +8,9 @@ release notes.
 
 ## Unreleased
 
-## 0.5.0-alpha.3
+## 0.5.0-alpha.4
 
-Install this preview with `pip install escapement-db==0.5.0a3`.
+Install this preview with `pip install escapement-db==0.5.0a4`.
 Use a fresh directory for testing. Preserve the previous store and its
 WAL, application configuration and binaries before migrating.
 
@@ -22,6 +22,8 @@ WAL, application configuration and binaries before migrating.
   Windows validation before publication. The second tag exposed a race
   in the smoke test. Use `snapshot(after=receipt, built=True)` when a
   newly activated instance must finish building before the read.
+- Clear a recovered evaluator fault as soon as its successful retry
+  publishes the new cursor, including when retention is still running.
 - PostgreSQL and TimescaleDB remain experimental Rust features outside
   the 0.5 release suite. Their catalogs can still list retired streams.
 - Apply corrections and reclaim retired streams by replacing sealed
