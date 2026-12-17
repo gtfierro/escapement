@@ -2,7 +2,7 @@
 
 use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::model::{Binding, InstanceId, Plan, Template};
-use crate::plan::rows::Rows;
+use crate::plan::rows::{BindingRow, Rows};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a new plan does to one instance.
@@ -246,12 +246,23 @@ impl Comparison {
         type Key<'a> = (&'a str, &'a str, &'a str);
         let mut ended: BTreeMap<Key, IntervalSet> = BTreeMap::new();
         let mut added: BTreeMap<Key, IntervalSet> = BTreeMap::new();
+        // Rows sort by template and instance first, so `id`'s rows are one
+        // range: reading only it keeps a preview of many rebound instances
+        // linear in the rows that changed.
+        let first = BindingRow {
+            template: id.template.clone(),
+            instance: id.key.clone(),
+            role: String::new(),
+            stream: String::new(),
+            valid_from: None,
+            valid_to: None,
+            context: String::new(),
+        };
         for (rows, spans) in [(&self.ended, &mut ended), (&self.added, &mut added)] {
-            for row in &rows.bindings {
-                if row.template == id.template && row.instance == id.key {
-                    let key = (row.role.as_str(), row.stream.as_str(), row.context.as_str());
-                    spans.entry(key).or_default().insert(row.span());
-                }
+            let rows = rows.bindings.range(&first..);
+            for row in rows.take_while(|r| r.template == id.template && r.instance == id.key) {
+                let key = (row.role.as_str(), row.stream.as_str(), row.context.as_str());
+                spans.entry(key).or_default().insert(row.span());
             }
         }
         let keys: BTreeSet<Key> = ended.keys().chain(added.keys()).copied().collect();

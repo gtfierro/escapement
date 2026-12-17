@@ -61,9 +61,11 @@ pub struct InstancePreview {
     pub output_rows: u64,
     /// Where the `windows` are anchored.
     pub calculate: IntervalSet,
-    /// Where the windows whose stored output the activation retracts are
-    /// anchored: those that leave its activity bounds, and all of a removed
-    /// instance's. Only anchors that own stored output are included.
+    /// Where the windows whose stored output the activation removes, with
+    /// nothing calculated in their place, are anchored: those that leave
+    /// its activity bounds, dirty ones no driving reading reaches any more
+    /// (where a binding ended, say), and all of a removed instance's. Only
+    /// anchors that own stored output are included.
     pub retract: IntervalSet,
     /// Whether it reads, at any depth, an instance whose output the
     /// activation may change. Whether its own output changes then depends
@@ -157,7 +159,8 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
             }
             Class::Unchanged | Class::Removed => IntervalSet::new(),
         };
-        let (windows, input_rows, calculate) = counter.count(plan, id, &dirty)?;
+        let (windows, input_rows, anchors) = counter.count(plan, id, &dirty)?;
+        let calculate = ranges(&plan.templates[&id.template].window, &anchors);
         // What the dirty anchors own of the output, as the active plan
         // stored it.
         let output_rows = match change {
@@ -168,11 +171,23 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
                 counter.output(&active, id, &anchors::bodies(&window, &dirty))?
             }
         };
-        // A redefined instance replaces the output of the anchors it keeps,
-        // but those leaving its bounds are retracted as a rebound one's are.
+        // The output the activation deletes without calculating anew: that
+        // of anchors leaving the instance's bounds, and of dirty anchors no
+        // driving reading reaches any more, such as those whose bindings
+        // ended. Each has no window to replace its output, so the build
+        // only removes it. A redefined instance replaces the output of the
+        // anchors it keeps.
         let retract = match change {
-            Class::Redefined | Class::Rebound if !deactivated.is_empty() => {
-                counter.retract(&active, id, &deactivated)?
+            Class::Redefined | Class::Rebound => {
+                let unreached = dirty
+                    .intersect(&plan.instances[id].active.into())
+                    .subtract(&anchors);
+                let lost = deactivated.union(&unreached);
+                if lost.is_empty() {
+                    IntervalSet::new()
+                } else {
+                    counter.retract(&active, id, &lost)?
+                }
             }
             _ => IntervalSet::new(),
         };
@@ -282,8 +297,9 @@ impl Counter<'_> {
     }
 
     /// At most how many windows of `id` the times `dirty` hold, the rows
-    /// they read, and where they are anchored, as anchor ranges. Only
-    /// anchors in its active interval count.
+    /// they read, and the anchor times where driving readings reach them,
+    /// which hold every such window. Only anchors in its active interval
+    /// count.
     fn count(
         &self,
         plan: &Plan,
@@ -359,7 +375,7 @@ impl Counter<'_> {
             }
             rows += if b.latest { found.min(windows) } else { found };
         }
-        Ok((windows, rows, ranges(&window, &anchors)))
+        Ok((windows, rows, anchors))
     }
 }
 

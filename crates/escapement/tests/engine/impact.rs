@@ -382,3 +382,141 @@ fn a_sequential_instance_calculates_through_the_end_of_its_data() {
     assert_eq!(a.calculate, ranges(&[(70, 101)]));
     assert_eq!(numbers_of(&engine.snapshot(), "total")[0], (70, 1.));
 }
+
+/// Preview's cost and the size of what it reports on a large plan: `SCOPES`
+/// chains of four instances over `READINGS` readings each, against two
+/// changes. Redefining every first instance reaches every chain; rebinding
+/// each first instance on `GAPS` disjoint spans makes the most ranges one
+/// change can. Run with `cargo test --release --test escapement
+/// preview_of_a_large_plan -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement; prints timings"]
+fn preview_of_a_large_plan() {
+    use escapement::Settings;
+    use std::time::Instant;
+    const SCOPES: usize = 2000;
+    const READINGS: i64 = 500;
+    const GAPS: i64 = 50;
+    let engine = Engine::open(
+        Backend::memory().store(),
+        executors(&Raising::default()),
+        Settings {
+            manual: true,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let plan = |redefine: bool, gaps: bool| {
+        let stages = ["clean", "hourly", "score", "alarm"];
+        let mut b = stages.into_iter().fold(Builder::new(), |b, id| {
+            b.template(
+                id,
+                "sum",
+                Window::buckets(0, 10).unwrap(),
+                &[("x", RoleSpec::span(0, 0))],
+                &["p"],
+            )
+        });
+        if redefine {
+            b = b.version("clean", "sum-2");
+        }
+        for scope in 0..SCOPES {
+            let stream = |stage: usize| format!("{}-{scope}", stages[stage]);
+            let source = format!("src-{scope}");
+            let spans: Vec<(&str, &str, Interval)> = if gaps {
+                // `alt-*` holds nothing: each span only stops reading `src`.
+                (0..=GAPS)
+                    .map(|k| {
+                        let start = if k == 0 { i64::MIN } else { 100 * k };
+                        let end = if k == GAPS { i64::MAX } else { 100 * k + 10 };
+                        ("x", source.as_str(), Interval::new(start, end))
+                    })
+                    .collect()
+            } else {
+                vec![("x", source.as_str(), Interval::ALL)]
+            };
+            b = b.instance_over(
+                "clean",
+                &scope.to_string(),
+                &[("p", &stream(0))],
+                &spans,
+                Default::default(),
+            );
+            for (stage, template) in stages.iter().enumerate().skip(1) {
+                b = b.instance(
+                    template,
+                    &scope.to_string(),
+                    &[("p", &stream(stage))],
+                    &[("x", &stream(stage - 1))],
+                );
+            }
+        }
+        b.build()
+    };
+    for scope in 0..SCOPES {
+        let stream = format!("src-{scope}");
+        let rows = (0..READINGS).map(|k| put(&stream, 10 * k, 1.)).collect();
+        write(&engine, &stream, rows);
+    }
+    let started = Instant::now();
+    activate(&engine, "chains", plan(false, false));
+    while engine.step().unwrap().is_some() {}
+    let described = engine.snapshot().describe(None).unwrap();
+    assert!(described.iter().all(|d| d.behind.is_none()));
+    println!("build of {} instances: {:?}", 4 * SCOPES, started.elapsed());
+
+    for (name, next) in [
+        ("redefine every first instance", plan(true, false)),
+        ("rebind each on disjoint spans", plan(false, true)),
+    ] {
+        let started = Instant::now();
+        let preview = engine.preview(&next).unwrap();
+        let took = started.elapsed();
+        let ranges: usize = preview
+            .instances
+            .values()
+            .map(|p| p.calculate.iter().count() + p.retract.iter().count())
+            .sum();
+        // What the Python binding hands Acquirium, as JSON.
+        let document: Vec<_> = preview
+            .instances
+            .iter()
+            .map(|(id, p)| {
+                json!({
+                    "id": [id.template, id.key], "change": format!("{:?}", p.change),
+                    "reasons": p.reasons.iter().map(|r| r.name()).collect::<Vec<_>>(),
+                    "windows": p.windows, "input_rows": p.input_rows,
+                    "output_rows": p.output_rows, "may_change": p.may_change,
+                    "calculate": p.calculate.iter().map(|i| [i.start, i.end]).collect::<Vec<_>>(),
+                    "retract": p.retract.iter().map(|i| [i.start, i.end]).collect::<Vec<_>>(),
+                    "affected_by": p.affected_by.iter().map(|i| [&i.template, &i.key]).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&document).unwrap().len();
+        println!(
+            "{name}: {took:?}, {} instances, {ranges} ranges, {} KiB as JSON",
+            preview.instances.len(),
+            bytes / 1024
+        );
+    }
+}
+
+#[test]
+fn a_binding_that_ends_retracts_what_it_no_longer_reaches() {
+    let engine = manual();
+    readings(&engine, "src");
+    activate(&engine, "sums", sums());
+    engine.step().unwrap();
+    // `src` only over [20, 30): the other windows lose their only input,
+    // so the build deletes their output and calculates nothing in its place.
+    let mut plan = sums();
+    plan.bindings.clear();
+    plan.bindings.insert(binding("src", 20, 30));
+    let preview = preview_then_activate(&engine, "narrow", plan);
+    let a = of(&preview, &id("t", "a"));
+    assert_eq!((a.change, a.windows, a.output_rows), (Class::Rebound, 0, 9));
+    assert!(a.calculate.is_empty());
+    assert_eq!(a.retract, ranges(&[(0, 20), (30, 100)]));
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(20, 2.)]);
+}

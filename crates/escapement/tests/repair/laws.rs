@@ -12,6 +12,7 @@ use crate::support::repair::{
 use escapement::geometry::{Anchors, IntervalSet};
 use escapement::plan::{Class, InstanceId, Plan, compare};
 use escapement::repair::{Epoch, Evaluated, Preview, Settings, Status, preview};
+use escapement::series::RecordChanges;
 use escapement::series::Store;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -263,7 +264,7 @@ proptest! {
             );
             explains(&active, &next, &preview)?;
             let (built, n) = history.step(&store, &Step::Activate(edits.clone(), Vec::new())).unwrap();
-            retracts_within(&store, &active, &next, &preview, before)?;
+            retracts_within(&store, &active, &next, &preview, before, n, &built.records)?;
             for (id, p) in &preview.instances {
                 // Every window evaluated in the activation's own work lies in
                 // its ranges, held or not: a held instance's build may
@@ -428,6 +429,8 @@ fn retracts_within(
     next: &Plan,
     preview: &Preview,
     base: u64,
+    after: u64,
+    held: &RecordChanges,
 ) -> Result<(), TestCaseError> {
     for (id, p) in &preview.instances {
         let Some(instance) = active.instances.get(id) else {
@@ -435,12 +438,18 @@ fn retracts_within(
         };
         let window = active.templates[&id.template].window;
         let now = next.instances.get(id).map(|i| i.active);
+        // Whether the activation's own work explains what it deleted: not
+        // for an instance downstream of a change, or held behind one, whose
+        // build continues after this pass.
+        let settled = !p.may_change && !held.contains_key(id);
         for stream in instance.outputs.values() {
+            let kept = stored(store, after, stream);
             for t in stored(store, base, stream).keys() {
                 let Some(owner) = window.owner(*t) else {
                     continue;
                 };
-                if now.is_none_or(|a| !a.contains(owner)) {
+                let deleted = settled && !kept.contains_key(t) && !p.calculate.contains(owner);
+                if deleted || now.is_none_or(|a| !a.contains(owner)) {
                     prop_assert!(
                         p.retract.contains(owner),
                         "{} retracts {} outside {:?}",
