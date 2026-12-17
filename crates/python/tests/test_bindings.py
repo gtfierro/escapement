@@ -1118,3 +1118,46 @@ def test_offline_repack_preserves_retained_snapshots_and_measures_files(tmp_path
         with Engine.open(directory, **policy) as engine:
             assert value(engine.snapshot(before), "a") == 7.0
             assert value(engine.snapshot(after), "a") == 9.0
+
+
+SHIFTED = FUNCTIONS + '''
+import pathlib
+
+def shifted(frame, ctx):
+    shift = float((pathlib.Path(__file__).parent / "shift.txt").read_text())
+    return emit(ctx, frame["value"].sum() + shift)
+'''
+
+
+def test_recompute_previews_waits_and_reports_by_request_id(tmp_path):
+    (tmp_path / "shift.txt").write_text("0")
+    digest = install(tmp_path, SHIFTED)
+    step = 10 * SECOND
+    plan = graph("functions", digest, ("shifted", "shifted", step, ["src"]))
+    instance = ("shifted", "a")
+    with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
+        engine.write("probe", "seed", rows(*(("src", t * SECOND, 1) for t in range(60))))
+        built(engine, engine.activate("deploy", plan))
+        # The function's code changed outside the plan.
+        (tmp_path / "shift.txt").write_text("5")
+        wanted = [(10 * SECOND, 30 * SECOND)]
+        preview = engine.preview_recompute([instance], wanted)["instances"][instance]
+        assert preview["effective"] == wanted
+        assert preview["reevaluated"] == wanted
+        assert (preview["windows"], preview["skipped"], preview["sequential"]) == (2, None, False)
+        assert preview["output_rows"] == 2
+        with pytest.raises(Refused, match="leave ranges out"):
+            engine.recompute("r0", [instance], [])
+        with pytest.raises(Refused):
+            engine.recompute("r0", [instance], [(5, 5)])
+        engine.recompute("r1", [instance], wanted)
+        status = engine.wait_recomputation("r1", timeout=10)
+        assert status["state"] == "complete"
+        one = status["instances"][instance]
+        assert (one["state"], one["completed"], one["remaining"]) == ("complete", wanted, [])
+        assert one["windows"]["completed"] == 2
+        numbers = table(engine.snapshot().read(["shifted"]))["number"].to_pylist()
+        assert numbers == [10, 15, 15, 10, 10, 10]
+        assert engine.recomputation("r1")["sequence"] == status["sequence"]
+        with pytest.raises(NotFound):
+            engine.recomputation("never")

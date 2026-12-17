@@ -72,8 +72,8 @@ def _capture(name, digest, paths):
 class Engine:
     """The engine, open on one store.
 
-    Writers submit requests (`write`, `activate`, `retry`) and get a
-    `Receipt` once the request is durable. A background driver applies
+    Writers submit requests (`write`, `activate`, `retry`, `recompute`) and
+    get a `Receipt` once the request is durable. A background driver applies
     pending requests in order, a batch to a source epoch, and publishes each
     epoch whole. A background evaluator then brings the derived streams up
     to the source epochs in passes, each published as an epoch of its own:
@@ -295,6 +295,83 @@ class Engine:
         frontier.
         """
         return self._inner.retry(request_id, instances, source=source)
+
+    def recompute(self, request_id, instances, ranges=None, *, source="admin"):
+        """Admit a recomputation of `instances` over `ranges`, and return its
+        `Receipt`.
+
+        `instances` lists `(template, key)` pairs. `ranges` lists half-open
+        anchor ranges `(start, end)` in nanoseconds, either end `None` for no
+        bound; `None` recomputes all of each instance's history. The ranges
+        are merged and cut to each instance's activity bounds. Build passes
+        then evaluate every window anchored in them again, whether or not
+        its inputs changed, and repair readers where the outputs change.
+
+        Raises `Refused` for an empty list of ranges, a range whose end is
+        not after its start, an instance the plan does not have, or a
+        request naming only one instance that has failed: retry it, which
+        resumes its work. A failed instance named with others is skipped
+        and reported. Sent again under the same `request_id`, it is the same
+        request. Follow it with `recomputation` or `wait_recomputation`.
+        """
+        return self._inner.recompute(request_id, instances, ranges, source=source)
+
+    def preview_recompute(self, instances, ranges=None):
+        """What `recompute(instances, ranges)` would do now, without
+        admitting it or evaluating anything.
+
+        Returns a dictionary with `base`, the epoch it was counted at, and
+        `instances`, from each `(template, key)` to a dictionary of:
+
+        - `requested`: the ranges, merged;
+        - `effective`: the anchors it would force, cut to the activity
+          bounds;
+        - `skipped`: why nothing would be forced (the instance has failed,
+          or the ranges miss its bounds), or `None`;
+        - `reevaluated`, `windows`: anchor ranges of windows built now that
+          would be evaluated again, and at most how many;
+        - `pending`, `pending_windows`: those already due for evaluation
+          (being built, or in another recomputation), evaluated once for
+          every request;
+        - `input_rows`, `output_rows`: at most how many stored rows those
+          windows read, and how many output rows they own;
+        - `sequential`: whether it reads its own output, so that evaluation
+          continues past the ranges while results change;
+        - `downstream`: the instances reading it at any depth, evaluated
+          only where an output they read changes;
+        - `within_limits`: whether the counts fit one pass's limits.
+
+        Raises `Refused` as `recompute` would for the ranges or instances.
+        """
+        return self._inner.preview_recompute(instances, ranges)
+
+    def recomputation(self, request_id, *, source="admin"):
+        """How far the recomputation sent as `request_id` has got, as of the
+        latest epoch.
+
+        Returns a dictionary with `source`, `request_id`, `sequence`,
+        `applied` (the epoch that applied it, or `None`), `epoch`, `state`
+        and `instances`. `state` is `"admitted"`, `"pending"`, `"complete"`
+        (every requested window evaluated and published, superseded, or
+        skipped) or `"failed"` (only work a failure holds is left: retry
+        the failed instance to resume it). Each instance maps to `state`
+        (`"pending"`, `"complete"`, `"superseded"`, `"skipped"` or
+        `"failed"`), the anchor ranges `requested`, `completed`, `remaining`
+        and `superseded`, `reason`, `error` (its own failure), `held_by`
+        (failed instances upstream) and `windows`, counts of each set.
+
+        Raises `NotFound` for a request never sent, or one that finished
+        before the retention point passed the epoch that applied it.
+        """
+        return self._inner.recomputation(request_id, source=source)
+
+    def wait_recomputation(self, request_id, timeout=30.0, *, source="admin"):
+        """Wait up to `timeout` seconds for the recomputation sent as
+        `request_id` to finish, `"complete"` or `"failed"`, and return its
+        `recomputation` status. Raises `Timeout` when it has not; the work
+        goes on, and a later call can wait again.
+        """
+        return self._inner.wait_recomputation(request_id, timeout, source=source)
 
     def snapshot(self, epoch=None, *, after=None, derived=True, built=False, timeout=30.0):
         """A snapshot of the latest epoch, of epoch `epoch`, or of the first

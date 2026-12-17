@@ -501,6 +501,96 @@ impl NativeEngine {
             .map_err(error)
     }
 
+    #[pyo3(signature = (request_id, instances, ranges=None, *, source="admin"))]
+    fn recompute(
+        &self,
+        py: Python<'_>,
+        request_id: String,
+        instances: Vec<(String, String)>,
+        ranges: Option<Vec<Span>>,
+        source: &str,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        let instances = instance_ids(instances);
+        let ranges = ranges.map(|r| r.into_iter().map(interval).collect());
+        py.detach(|| inner.recompute(RequestId::new(source, request_id), instances, ranges))
+            .map(Into::into)
+            .map_err(error)
+    }
+
+    #[pyo3(signature = (instances, ranges=None))]
+    fn preview_recompute<'py>(
+        &self,
+        py: Python<'py>,
+        instances: Vec<(String, String)>,
+        ranges: Option<Vec<Span>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let instances = instance_ids(instances);
+        let ranges: Option<Vec<engine::Interval>> =
+            ranges.map(|r| r.into_iter().map(interval).collect());
+        let preview = py
+            .detach(|| inner.preview_recompute(&instances, ranges.as_deref()))
+            .map_err(error)?;
+        let result = PyDict::new(py);
+        result.set_item("base", preview.base)?;
+        let rows = PyDict::new(py);
+        for (id, info) in preview.instances {
+            let row = PyDict::new(py);
+            row.set_item("requested", spans(&info.requested))?;
+            row.set_item("effective", spans(&info.effective))?;
+            row.set_item("skipped", info.skipped)?;
+            row.set_item("reevaluated", spans(&info.reevaluated))?;
+            row.set_item("pending", spans(&info.pending))?;
+            row.set_item("windows", info.windows)?;
+            row.set_item("pending_windows", info.pending_windows)?;
+            row.set_item("input_rows", info.input_rows)?;
+            row.set_item("output_rows", info.output_rows)?;
+            row.set_item("sequential", info.sequential)?;
+            row.set_item(
+                "downstream",
+                info.downstream
+                    .into_iter()
+                    .map(|id| (id.template, id.key))
+                    .collect::<Vec<_>>(),
+            )?;
+            row.set_item("within_limits", info.within_limits)?;
+            rows.set_item((id.template, id.key), row)?;
+        }
+        result.set_item("instances", rows)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (request_id, *, source="admin"))]
+    fn recomputation<'py>(
+        &self,
+        py: Python<'py>,
+        request_id: String,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let id = RequestId::new(source, request_id);
+        let status = py.detach(|| inner.recomputation(&id)).map_err(error)?;
+        recomputation(py, status)
+    }
+
+    #[pyo3(signature = (request_id, timeout, *, source="admin"))]
+    fn wait_recomputation<'py>(
+        &self,
+        py: Python<'py>,
+        request_id: String,
+        timeout: f64,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let timeout = duration(timeout, "timeout")?;
+        let id = RequestId::new(source, request_id);
+        let status = py
+            .detach(|| inner.wait_recomputation(&id, timeout))
+            .map_err(error)?;
+        recomputation(py, status)
+    }
+
     #[pyo3(signature = (epoch=None, *, after=None, derived=true, built=false, timeout=30.0))]
     fn snapshot(
         &self,
@@ -1083,6 +1173,83 @@ impl Snapshot {
             .map_err(error)?,
         )
     }
+}
+
+/// `(start, end)` pairs, either `None` for no bound, as an interval.
+fn interval((start, end): Span) -> engine::Interval {
+    engine::Interval::new(start.unwrap_or(i64::MIN), end.unwrap_or(i64::MAX))
+}
+
+fn instance_ids(pairs: Vec<(String, String)>) -> std::collections::BTreeSet<InstanceId> {
+    pairs
+        .into_iter()
+        .map(|(template, key)| InstanceId::new(template, key))
+        .collect()
+}
+
+fn spans(set: &engine::geometry::IntervalSet) -> Vec<Span> {
+    set.iter().map(|i| span(*i)).collect()
+}
+
+/// A recomputation's status as a dictionary (`Engine.recomputation`).
+fn recomputation(py: Python<'_>, status: engine::Recomputation) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("source", &status.request.source)?;
+    result.set_item("request_id", &status.request.id)?;
+    result.set_item("sequence", status.sequence)?;
+    result.set_item("applied", status.applied)?;
+    result.set_item("epoch", status.epoch)?;
+    result.set_item("state", format!("{:?}", status.state).to_lowercase())?;
+    let rows = PyDict::new(py);
+    for (id, info) in status.instances {
+        let row = PyDict::new(py);
+        row.set_item("state", format!("{:?}", info.state).to_lowercase())?;
+        row.set_item("requested", spans(&info.requested))?;
+        row.set_item("completed", spans(&info.completed))?;
+        row.set_item("remaining", spans(&info.remaining))?;
+        row.set_item("superseded", spans(&info.superseded))?;
+        row.set_item("reason", info.reason)?;
+        let error = match info.error {
+            Some(engine::RecordError::Failed {
+                kind,
+                message,
+                windows,
+            }) => {
+                let e = PyDict::new(py);
+                e.set_item("kind", kind)?;
+                e.set_item("message", message)?;
+                e.set_item(
+                    "windows",
+                    windows.iter().map(|i| span(*i)).collect::<Vec<_>>(),
+                )?;
+                Some(e)
+            }
+            None => None,
+        };
+        row.set_item("error", error)?;
+        row.set_item(
+            "held_by",
+            info.held_by
+                .into_iter()
+                .map(|id| (id.template, id.key))
+                .collect::<Vec<_>>(),
+        )?;
+        let windows = match info.windows {
+            Some(w) => {
+                let counts = PyDict::new(py);
+                counts.set_item("requested", w.requested)?;
+                counts.set_item("completed", w.completed)?;
+                counts.set_item("remaining", w.remaining)?;
+                counts.set_item("superseded", w.superseded)?;
+                Some(counts)
+            }
+            None => None,
+        };
+        row.set_item("windows", windows)?;
+        rows.set_item((id.template, id.key), row)?;
+    }
+    result.set_item("instances", rows)?;
+    Ok(result)
 }
 
 fn span(interval: engine::Interval) -> Span {
