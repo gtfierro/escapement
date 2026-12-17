@@ -499,13 +499,20 @@ Branch `stream/lifecycle` in Escapement, from `7aa62ba`. Acquirium branch `escap
 
 **Departures from the design.**
 
-- Raw graph edits are not gated. `insert_graph` and `sparql_update` can still write a deleted stream's triples, as they can write any stream node. Writes stay refused: the gate checks the stream URI, whatever the graph holds.
+- Raw graph edits are checked by what they name, not access-controlled (see the correctness pass below). Before that pass they were not gated at all.
 - Experiment streams are refused like outputs. Experiments own their streams' lifetime.
 - Undelete restores the right to register, not a registration. A driver re-registers with its current declaration. A user without a driver registers again by hand.
 - A refused withdrawal keeps its row as `withdrawn` instead of deleting it, so the lifecycle revision never goes backwards.
 - A resent retirement after history pruned its epoch returned `Refused` from the snapshot wait. Acquirium now takes the latest snapshot in that case. Escapement documents the refusal, so nothing changed there.
 - The deletion preview needed staged base graphs. `_SelectionSnapshot` answered queries with staged transform sources from the published graph alone. It now keeps staged base sources too.
 - The driver health report is one JSON line per change on the existing status pipe. It adds no endpoint in the driver and no health history.
+
+**Correctness pass** (2026-12-17). Three driver and graph cases, reproduced against `a37a2d04`.
+
+- **A deletion and undelete between two driver checks.** Nothing was left to suspend, so the driver kept the registration the deletion had removed, and its next insert failed with 400 until the stream was registered by some other means. `GET /streams/deleted?since=<revision>` now also returns `changed`: every deletion record written after that revision, of any status. A refresh registers those streams again. The revisions are the ones the lifecycle already keeps per record, and the registration is ordinary. An insert that fails while the revision has moved refreshes and sends again once, so recovery does not wait for the next check. Readings the driver read in that window go to the new stream, because it never decided to drop them.
+- **A resend after undelete brought dropped readings back.** Each resend recomputed what to drop from the suspensions of the moment, so after an undelete the original request went out whole. Its earlier refusal had kept it out of Escapement's history, so it was accepted, and the new stream started with a reading from the deletion window (`[1.0, 2.0]` instead of `[2.0]`). Now each source's part of a pending delivery keeps the streams it dropped (`_Delivery.dropped`, which only grows) and the reply of a part already accepted. Every resend drops the same rows under the same derived ID, and an accepted part is not sent again. Entries live as long as the delivery and are removed when it is accepted whole. A file page whose insert failed is now kept and sent again as it was, under its request ID, where it used to be read again under a new UUID. A `collect()` frame is kept until accepted; it used to be lost on any failure, including `stream_deleting`, which loses healthy rows. Decisions stay in memory: after a driver restart, a page read again or a broker's redelivered messages start over. That is the same as a driver that missed the deletion, and no persistent driver state was added.
+- **Raw graph writes.** Importing a source graph exported before a deletion put the registration back. Queries listed the stream again while every write was refused, and repeating the delete returned `deleted` without touching the graph. `insert_graph` now passes the parsed triples, and `sparql_update` the ground terms of its `INSERT DATA` and `INSERT` templates, to the registration gate first (`Manager._refuse_held_streams`). A held stream or its `__point` refuses the whole write with the structured 409. Removals pass. A template variable bound by `WHERE`, or a `LOAD`, cannot be seen in advance; for those, a repeated `delete` of a completed deletion removes the registration again and reconciles. This is not access control: other graph content is unaffected.
+- The gate intersects the held set with the incoming terms before sorting, so checking a large model import costs a set intersection.
 
 **Measurements** (2026-12-17, laptop, DuckDB, in-process server unless noted). A stream with 5 million readings and a neighbour with 500,000 were sealed into two shared Parquet files. An unrelated source wrote 10 rows every 20 ms throughout.
 
@@ -524,6 +531,7 @@ Branch `stream/lifecycle` in Escapement, from `7aa62ba`. Acquirium branch `escap
 | Interruption and resend after expiry | Acquirium `e78ee966`, `1bfd4907` | `test_an_interrupted_deletion_keeps_the_block_across_restart_and_resumes`, failing after the graph, plan and retire steps in turn. The record is `failed` and writes are refused with `stream_deleting`, across a server restart; recovery finishes against the original ID, and the neighbour's readings are intact. A lost acknowledgment resends and returns the same record. Undelete, register again and write a new reading, then resend the old request: `undeleted`, nothing changed. The old retirement itself is resent while Escapement retains its receipt, after history is pruned past it, and as a request Escapement never saw. The new registration, readings and graph links stay intact each time. |
 | Drivers: mixed batches, suspension, health | Acquirium `6efcb3f5` | `tests/unit/test_driver_deletion.py`. Polling: a mixed tick keeps the other stream, acknowledges once, counts skips, survives a driver restart (suspended before registering) and resumes on refresh after undelete with an empty stream. Event: a network failure keeps both rows and runs no acknowledgment; the retry acknowledges after acceptance, and a batch of only the deleted stream is acknowledged without looping. A lost reply resent under the derived ID is deduplicated by the engine. A stream still being deleted is never dropped. File: the cursor holds on a network failure and advances after the rest is accepted, including for a page of only the deleted stream. The runner refreshes on a lifecycle change and reports health. `tests/integration/test_driver_deletion_runtime.py`: a driver child process under a real server goes `degraded`, `driver inspect` lists the suspension and skips, the other stream keeps reporting, and undelete resumes without a restart. |
 | Docs and changelog | Acquirium `a37a2d04` | `docs/explanation/stream-lifecycle.md` "Deleting a stream", `docs/explanation/drivers.md` "Deleted streams", the CLI, HTTP and client references. The client example's output was checked against a server. |
+| Correctness pass: missed deletions, resend decisions, raw graph writes | Acquirium `2dfad736`, `da0b5b48` | `tests/unit/test_driver_deletion.py`, seven tests, all failing at `a37a2d04`. A deletion and undelete missed between polls, recovered both by refresh and by the failing insert. A lost reply resent after undelete: the same receipt, the acknowledgment once, then `[2.0]`, not `[1.0, 2.0]`. Delete, undelete, delete and undelete again, keeping the first decision. The same for an event driver with its acknowledgment, and for a file page with its cursor. Two sources, where the accepted part is not sent again. A `collect()` frame kept while a stream is being deleted. `test_raw_graph_writes_cannot_register_a_deleted_stream_again`: an exported registration imported again and an `INSERT DATA` link are refused with nothing written; removals and unrelated edits pass; a `WHERE`-bound template's registration is removed by a repeated delete. Full Acquirium suite at `2dfad736`: 1933 passed, 48 skipped, the same 3 pre-existing failures. |
 | Full suites | — | Escapement at `0fc0cc4`: release build 413 passed, 5 ignored, and the other targets; `cargo fmt --check`, clippy with `-D warnings`, `scripts/check_release.py`; Python bindings 36 passed; `examples/tanks`. Acquirium at `a37a2d04`: 1925 passed, 48 skipped, 3 failed. All three also fail at `fb10d2d3`, before this work: `test_recording_commits_before_publication_and_reads_at_the_recorded_epoch[duckdb]`, `test_managed_runtime_refuses_legacy_store_before_making_runtime_dir`, and `test_config_installs_the_sine_driver_and_python_threshold`, a race between the driver's newest reading and its derived value (4 of 5 runs failed at `fb10d2d3`). pyflakes reports nothing new in the changed files. |
 
 ## D · Explicit recomputation
@@ -533,6 +541,76 @@ Branch `stream/lifecycle` in Escapement, from `7aa62ba`. Acquirium branch `escap
 **Decision** — Accept multiple half-open anchor ranges per request. Merge overlapping and touching ranges with `IntervalSet`, preserve gaps and intersect the result with each selected healthy instance's active interval. Omit `ranges` to request the entire eligible history. Mark the selected windows dirty even when their inputs are unchanged.
 
 Use the installed definition, normal input context and previous state. Preserve the instance bounds. Propagate actual differences normally, including sequential effects beyond the requested end. Keep speculative execution without publication in the read-only trial work.
+
+#### D1a · What can a user target?
+
+**Decision** — The transform instance is the smallest unit of recomputation. Evaluate all its output ports together. Users can select a named transform across all scopes or restrict it to specific scopes, with optional time ranges in either case. Acquirium resolves the selection to explicit Escapement instance identities.
+
+For example, `client.recompute("PCAScore")` selects all eligible history across all scopes. Adding `scopes=["urn:building:engineering"]` limits the request to Engineering Hall. The CLI exposes the same selection through `acquirium transform recompute PCAScore --scope urn:building:engineering`.
+
+#### D1b · How are time ranges supplied?
+
+**Decision** — Use a single optional Python argument, `ranges`, containing a sequence of `(start, end)` pairs. Use the same shape for one interval or several. Omit it to select all eligible history. There are no separate `start` and `end` keywords. The CLI uses one `--range START END` per interval.
+
+```python
+client.recompute("PCAScore", ranges=[("2025-03-01", "2025-03-08")])
+client.recompute("PCAScore", ranges=[
+    ("2025-03-01", "2025-03-08"),
+    ("2025-09-01", "2025-09-08"),
+])
+```
+
+#### D1c · How are open endpoints and invalid ranges handled?
+
+**Decision** — Reuse Section A's absolute timestamp parsing and half-open intervals. A start is inclusive and an end is exclusive. Use `None` for either open endpoint. Omitting `ranges` and passing `[(None, None)]` both select all eligible history.
+
+Reject `ranges=[]` and any pair with equal or reversed finite endpoints before merging. Merge overlapping or touching intervals, preserve gaps and clip to each instance's active bounds.
+
+#### D1d · What if there are no eligible windows?
+
+**Decision** — A valid selection with no eligible windows succeeds without running the transform. Report zero windows and explain when the request falls outside the instance's active bounds or lacks driving observations. If only some selected instances have eligible windows, recompute those and report the others separately. Preview may only have an estimate when input extents contain gaps.
+
+Reject an unknown transform, an unknown explicitly requested scope or an invalid range. Never silently broaden an invalid selection to all instances or all history.
+
+#### D1e · What if a selected instance has failed?
+
+**Decision** — Recompute healthy instances and report each skipped failure with its instance, reason and guidance to retry. Leave the existing failure in place. If the user explicitly targets only a failed instance, return an error directing them to retry it. Keep retry separate from recomputation.
+
+#### D1f · What if an instance is already backfilling?
+
+**Decision** — Apply the same recomputation semantics whether an instance is current or backfilling. Merge requested ranges into the existing work. Force reevaluation of previously completed eligible windows. Let pending work satisfy the request when it actually evaluates the requested windows against the applicable plan and inputs. Merely moving a frontier past an unchanged window cannot count as evaluation. Preserve unrelated backfill and avoid duplicate evaluation for overlapping work.
+
+**Reporting** — Preview and acknowledgment identify the requested ranges per instance and distinguish previously built windows that need reevaluation from work that overlaps a pending backfill. Label estimates. During execution, distinguish the request's remaining work from the instance's overall backfill. Report completed, skipped, failed and superseded work separately. Never report completion solely because a request was admitted or a pass finished.
+
+**Verification** — Request January through May while an hourly backfill has reached March. Verify January and February run again, pending March through May windows count once, and ordinary June work continues. Compare results to a fresh build and check that progress remains accurate across restart.
+
+#### D1g · How does a caller follow a request?
+
+**Decision** — Submit asynchronously by default. In Python, `request = client.recompute(...)` returns a handle with `request.status()` and `request.wait()`. The CLI returns the accepted request ID and a summary of scheduled work. Add `--wait` to wait for that request. Reuse Escapement receipts and Section B's live display where possible.
+
+Report completion against the requested work. A request can finish while unrelated backfill continues. Verify that status and waiting agree when this happens.
+
+#### D1h · Does completion include downstream repairs?
+
+**Decision** — Python `request.wait()` and CLI `--wait` wait for the requested instances' work only. Report successful completion once the requested eligible windows have been evaluated and their results published, including evaluations that yield no differences. A valid no-op can complete immediately. Normal value-change propagation continues independently.
+
+Show downstream freshness separately using Section B inspection data. A downstream instance can still be backfilling, waiting or failed when the request succeeds. Its current status alone does not establish which request caused its outstanding work.
+
+Verify that waiting for Cleaning returns after its requested results are visible even when HourlyMean is still repairing. Check that status and the CLI distinguish both outcomes.
+
+#### D1i · What happens when requests overlap?
+
+**Decision** — Share pending evaluations that satisfy both requests. Keep a separate receipt, progress and completion status for each request. An evaluation completed before a new request was submitted cannot satisfy that new request. Reuse interval and scheduling mechanisms to combine pending work while retaining each request's coverage.
+
+For example, one request covers January through March and another covers March through May. Evaluate pending March windows once for both. Reevaluate March windows already completed before the second request. The first request can finish without waiting for April or May. An April failure does not invalidate the first request.
+
+Verify both arrival orders, a partially completed overlap and a restart with shared work pending. Check each receipt against its own requested ranges.
+
+#### D1j · What happens if a requested evaluation fails?
+
+**Decision** — Preserve published results and outstanding forced ranges. Record the error and failed window when known. Let unrelated instances continue. If requested work fails, `request.wait()` raises an exception carrying the request ID and progress. Show completed, failed and remaining work in the CLI.
+
+Use the existing instance retry mechanism to resume unfinished work under the same request. Preserve progress across restart. Verify that a failure in July leaves completed January–June results intact and that retry finishes the request without repeating completed work solely because of the failure.
 
 ### D2 · What if the plan changes during recomputation?
 
@@ -649,3 +727,13 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | C4a · Show deletion status, resume interrupted work and allow undelete only after completion. | C4b · Retries after request history expires |
 | 2026-12-17 | C4b · Bind deletion retries to the original identity even after receipt expiry. | C5 · Verify feasibility and implement stream lifecycle |
 | 2026-12-17 | C6 · Section C implemented: source retirement by identity in Escapement; durable deletion with preview, write block, recovery and undelete in Acquirium; one driver policy for deleted streams with degraded health. PostgreSQL refuses retirement. | Coordinated release of A, B and C |
+| 2026-12-17 | D1a · Recompute all outputs of each selected instance together. | D1b · Specifying multiple ranges |
+| 2026-12-17 | D1b · Use one ranges argument for both single and multiple intervals. | D1c · Open endpoints and validation |
+| 2026-12-17 | D1c · Allow open endpoints and reject empty lists and invalid intervals. | D1d · Valid requests with no eligible windows |
+| 2026-12-17 | D1d · Valid selections with no eligible windows succeed without evaluation. Reject invalid targets. | D1e · Failed instances |
+| 2026-12-17 | D1e · Skip and report failed instances in mixed requests. Direct a single failed target to retry. | D1f · Instances already backfilling |
+| 2026-12-17 | D1f · Merge forced ranges into pending builds and report request progress separately from overall backfill. | D1g · Request status and waiting |
+| 2026-12-17 | D1g · Submit asynchronously by default and support request-specific status and waiting. | D1h · Downstream completion |
+| 2026-12-17 | D1h · Wait for requested results to publish and show downstream freshness separately. | D1i · Overlapping requests |
+| 2026-12-17 | D1i · Share pending evaluations across overlapping requests and track each receipt independently. | D1j · Failures during recomputation |
+| 2026-12-17 | D1j · Preserve partial progress and resume unfinished work through instance retry. | D1k · Timeouts and interrupted waits |
