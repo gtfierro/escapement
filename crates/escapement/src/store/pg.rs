@@ -283,11 +283,7 @@ impl PostgresStore {
             .map_err(Error::backend)?;
         let layout: i32 = row.get(0);
         if layout != LAYOUT {
-            return Err(wrong_layout(
-                &format!("schema {schema:?}"),
-                layout,
-                &LAYOUT.to_string(),
-            ));
+            return Err(wrong_layout(&format!("schema {schema:?}"), layout, LAYOUT));
         }
         let (published, retention): (i64, i64) = (row.get(1), row.get(2));
         let activated: i64 = client

@@ -316,9 +316,8 @@ struct InstanceRowWire {
     outputs: BTreeMap<String, String>,
     #[serde(default)]
     annotations: Json,
-    // Omitted when unbounded, so that a plan without bounds encodes, and
-    // digests, exactly as it did before they existed: a resent request
-    // from an older client keeps its receipt.
+    // Omitted when unbounded, so that `null` and an absent field, which
+    // read back as the same plan, encode and digest alike.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_from: Option<Time>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

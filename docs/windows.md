@@ -75,8 +75,8 @@ Output of windows that stay eligible is kept unless their inputs change.
 Readers see the difference like any other change to the instance's output.
 
 Bounds are checked before activation: `active_until` must be after
-`active_from`. A DuckDB store holds them from layout 11, and a PostgreSQL
-store refuses them (`docs/storage.md`, "DuckDB directory stores").
+`active_from`. A PostgreSQL store refuses them (`docs/storage.md`,
+"Publication").
 
 ## Triggers
 

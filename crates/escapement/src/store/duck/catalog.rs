@@ -9,7 +9,7 @@ use crate::series::{Error, Result, StreamKind};
 use crate::store::{PARTITION_ORIGIN, StoragePolicy};
 use duckdb::{Connection, params};
 
-use crate::store::{BOUNDED_LAYOUT, LAYOUT};
+use crate::store::LAYOUT;
 
 const TABLES: &str = "
 CREATE TABLE streams (
@@ -110,29 +110,8 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
     let layout: i32 = db
         .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
         .map_err(|e| Error::Invalid(format!("missing or invalid DuckDB store_state: {e}")))?;
-    if layout != LAYOUT && layout != BOUNDED_LAYOUT {
-        return Err(crate::store::wrong_layout(
-            "DuckDB catalog",
-            layout,
-            &format!("{LAYOUT} or {BOUNDED_LAYOUT}"),
-        ));
-    }
-    // Layout 11 is layout 10 with the activity columns, which the
-    // transaction that set it added. Without them every instance would
-    // read back unbounded.
-    let columns: i64 = db
-        .query_row(
-            "SELECT count(*) FROM information_schema.columns
-             WHERE table_schema='main' AND table_catalog=current_database()
-              AND table_name='instances' AND column_name IN ('active_from', 'active_until')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(Error::backend)?;
-    if columns != if layout == BOUNDED_LAYOUT { 2 } else { 0 } {
-        return Err(Error::Invalid(format!(
-            "a DuckDB catalog of layout {layout} with {columns} instance activity columns"
-        )));
+    if layout != LAYOUT {
+        return Err(crate::store::wrong_layout("DuckDB catalog", layout, LAYOUT));
     }
     // Do not silently recreate an absent table. In particular a missing
     // manifest would make recovery consider every sealed file unreferenced.

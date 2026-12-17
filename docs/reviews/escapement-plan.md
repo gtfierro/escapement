@@ -9,10 +9,10 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | Work | Review IDs | Release intent | Status and next step |
 |---|---|---|---|
 | A · Temporal control | 1.1, 1.4 | Target this release | **Implementation planned** · Start with A5 step 1 |
-| B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Design agreed** · Escapement preview changes and Acquirium presentation pending |
+| B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Design agreed** · Implementation and verification pending (B4) |
 | C · Stream lifecycle | 4.1, 4.2 | Investigate before committing | C1–C4 agreed · Verify feasibility of recovery across stores |
 | D · Explicit recomputation | 1.5 | Investigate before committing | D1–D2 agreed · Verify durable repair and plan changes |
-| Code identity | 2.1–2.4 | Keep automatic invalidation | Manual equivalence rejected · Improve fingerprint granularity in Acquirium |
+| Code identity | 2.1–2.4 | Keep automatic invalidation | Part of [B1c](#b1c--what-identifies-a-calculation) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Use Acquirium configuration · Setting name proposed below |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
 | Storage backends | 7.1, 7.2 | Keep local layout 10, defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
@@ -131,6 +131,48 @@ Rows passed to windows count each window's 30-day frame, so overlapping windows 
 
 **Decision** — Escapement reports all applicable structured reasons and affected ranges per instance. Preserve the existing change classification and distinguish direct work from possible downstream effects. Acquirium compares the proposed plan with the installed plan at the preview's base epoch to display old and new values, changed files and named bindings.
 
+#### B1a · How specific are the reasons?
+
+**Decision** — Escapement returns all applicable categories in `reasons`. A change to both a window and a parameter can produce `window_changed` and `parameters_changed` together. Acquirium shows the individual fields and their old and new values. Reserve `function_changed` for changes in calculation identity. A window change alone can alter the generated Python wrapper without changing the user's function.
+
+#### B1b · Which upstream changes could trigger work?
+
+**Decision** — Keep `may_change` and add `affected_by` with the immediate upstream instance IDs that could trigger work. For Cleaning → HourlyMean → PCAScore, an edit to Cleaning puts HourlyMean in PCAScore's `affected_by`. Acquirium can follow those links to Cleaning. Direct reasons and upstream exposure can coexist on one instance. Downstream execution still depends on actual output changes.
+
+#### B1c · What identifies a calculation?
+
+**Decision** — Design fingerprinting and preview together. Keep complete executable source separate from the per-transform computational fingerprint. This lets several transforms share a file without tying all their rebuilds to every edit.
+
+| Responsibility | Design |
+|---|---|
+| Execution | Acquirium captures complete, immutable source files and helpers. Keep the exact deployed code available to workers and verify its integrity. |
+| Rebuilds | Acquirium computes a deterministic fingerprint from the transform and its relevant dependencies. Escapement uses that identity alongside its existing definition checks when deciding what to rebuild. |
+| Explanation | Acquirium compares dependency manifests at the preview base to name the changed definitions behind `function_changed`. |
+
+**Acceptance cases** — Editing an unrelated transform in the same file leaves Cleaning's fingerprint unchanged. Editing an imported helper used by Cleaning, even through another helper, changes its fingerprint and preview names the dependency. Repeating capture in a fresh process with identical inputs gives the same result. A late correction must agree with a fresh build under the installed plan.
+
+#### B1d · What happens when unrelated source changes?
+
+**Decision** — Reuse the installed immutable wrapper and its captured source for each unchanged transform. If only PCAScore changes in a shared file, publish a new wrapper for PCAScore alone. Other transforms can keep earlier snapshots of that file. Keep their installed manifests paired with the code they actually run, including after restart and during late corrections.
+
+Acquirium should make this decision before generating a replacement wrapper. Preserve existing checks for runtime and wrapper configuration changes. Verify that an unrelated edit leaves the installed function reference intact and triggers no direct rebuild. Normal downstream propagation still applies.
+
+#### B1e · What if a dependency cannot be resolved?
+
+**Decision** — Preview and deployment use the same automatic rules, with no settings or overrides.
+
+1. Track individual definitions when their dependencies are clear.
+2. If the module is known but the definition is uncertain, track the whole module and its dependencies. Use existing full-source capture if that is the smallest safe fallback available. Preview names the expanded scope and explains why.
+3. If even full capture cannot establish a reproducible dependency set, reject deployment. Preview and deployment identify the unresolved reference and suggest a concrete fix.
+
+For example, `getattr(helpers, self.method)` tracks all of `helpers`. A dynamic import whose possible targets cannot be captured requires an explicit import. See the [historical correctness rule](#code-identity-and-historical-correctness).
+
+#### B1f · Which source edits trigger a rebuild?
+
+**Decision** — Fingerprint the normalized Python syntax trees of tracked definitions, excluding source locations. Ordinary comments, whitespace and formatter edits that leave the tree unchanged cause no rebuild. Moving an independent definition within a file is harmless if its dependencies and execution semantics stay the same. Preserve meaningful statement order, especially when tracking a whole module.
+
+Renaming a local variable, rewriting a loop as a comprehension or changing an expression triggers a rebuild. Do not attempt to prove equivalent behavior. Keep the original source bytes for execution and integrity checks.
+
 ### B2 · How much range detail should preview return?
 
 The [preview implementation](../../crates/escapement/src/repair/preview.rs) already computes disjoint dirty anchor intervals for binding changes. New and redefined instances start with an unbounded interval. The [public preview](../api.md#enginepreview) returns counts and a downstream flag.
@@ -139,14 +181,67 @@ The [preview implementation](../../crates/escapement/src/repair/preview.rs) alre
 
 Ranges describe potential work. The existing estimates use first and last readings, so gaps in the data can fall inside a range. A continuous six-year hourly rebuild can fit in one range. Separate binding changes can produce multiple ranges when the windows they affect remain disjoint. Measure response size on a large plan before considering limits.
 
+#### B2a · What should the deployment preview show?
+
+**Decision** — Acquirium leads with a summary, then shows direct changes by instance and lists possible downstream work separately. Show calculation and retraction ranges, upper bounds on windows and input rows, and existing output rows in scope. Omit execution-time estimates this release.
+
+Example layout for hourly windows in UTC. Ranges exclude the end timestamp. The counts describe direct work only.
+
+```text
+Deployment preview
+  1 redefined · 1 rebound · 2 potentially affected downstream · 8 unchanged
+
+Cleaning / Engineering Hall
+  Function changed     helpers.py → remove_outliers()
+  Recalculate          2025-01-01 – 2025-02-01
+  Windows              ≤ 744
+  Input rows           ≤ 8,928
+  Existing output rows   744
+
+PCAScore / Engineering Hall
+  active_from          2024-01-01 → 2025-01-01
+  Retract              2024-01-01 – 2025-01-01
+  Recalculate          None
+  Existing output rows   8,784
+
+Potential downstream work
+  HourlyMean           depends on Cleaning
+  FaultAlarm           depends on PCAScore
+```
+
+#### B2b · Should preview flag expensive individual windows?
+
+**Decision** — Keep per-instance estimates and existing limit diagnostics. Defer peak-window detection and additional historical scans. Treat `within_limits` as advisory. A large total can span many passes, and an individual window can exceed the soft `pass_rows` budget. Narrowing activity bounds reduces the number of eligible windows while preserving each window's full input context.
+
 ### B3 · How should Acquirium show live progress?
 
 **Decision** — Acquirium will use existing inspection data for the first release. Group outputs by instance at one snapshot. Show how many instances are current at the evaluated epoch, the first unbuilt anchor for each lagging instance and any upstream holds or failures. Keep engine-wide pass counts separate from sensor progress. A pass can finish while a sensor still has more history to build.
 
-### Remaining diagnostics
+#### B3a · How far along is a backfill?
 
-- Before deployment, explain the reason, affected instances and anchors, estimated inputs and existing outputs, expensive individual windows and possible downstream work.
-- During execution, show completed instances, next unbuilt anchor, last progress, blocking dependencies and remaining work where cheap to estimate. Label estimates and avoid full-history scans solely for progress reporting.
+**Decision** — Omit percentage completion. Show the next unbuilt window, the relevant time range when known and when progress was last observed. Gaps, new corrections and sequential work make elapsed time within a range an unreliable measure of work completed.
+
+**Implementation note** — [Snapshot.describe](../api.md#snapshotdescribe) exposes the first unbuilt anchor through `behind.frontier`. It supplies no wall-clock timestamp for the instance's last advance. Keep the window timestamp separate from the time a viewer observed progress. Leave unknown times blank.
+
+#### B3b · Where does live progress come from?
+
+**Decision** — Acquirium's live status display compares successive snapshots within one viewing session. The first snapshot establishes a baseline. Show “Last observed progress” only after an instance's frontier advances. Reset the baseline when the instance is replaced or its frontier moves backward. Closing the viewer discards this state. Escapement needs no new timestamps or storage.
+
+**CLI decision** — Keep the existing one-shot commands as the default. Add live viewing through both commands.
+
+```bash
+acquirium transform list --watch
+acquirium transform inspect PCAScore --watch
+```
+
+Refresh every two seconds. List all instances by transform and scope, or only the named transform's instances for `inspect`. Show status counts, next windows, last observed progress, blocking dependencies and failure messages where applicable. Ctrl+C stops only the viewer. Calculations continue on the server.
+
+### B4 · Implementation and verification checklist
+
+- [ ] **Acquirium** — Test B1c–f with two transforms in one file, a transitive helper edit, formatting changes and dynamic lookup. Verify wrapper reuse across restart and late correction.
+- [ ] **Escapement** — Extend preview and its Python bindings. Test simultaneous direct reasons and upstream effects, disjoint calculation ranges, activity retractions and conditional propagation. Check that preview runs no calculations and writes nothing.
+- [ ] **Acquirium** — Compare against the preview base epoch. Verify the B2a display separates direct and potential work and explains changed dependencies. Check preview against actual deployment on the same inputs.
+- [ ] **Acquirium** — Exercise both watch commands across successive snapshots, including a blocked instance, a failure and a frontier reset. Check Ctrl+C leaves the build running and existing one-shot commands still work.
 
 ## C · Stream lifecycle
 
@@ -249,7 +344,8 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 
 ## Follow-up decisions
 
-- **Application work** — Keep graph edits and canonical presentation (4.5, 6.2), version diagnostics (6.4), units, namespaces, model training and actor graph callbacks in Acquirium. Use existing engine interfaces where possible.
+- **Model training (1.3) · Acquirium** — Document a training actor that fits a model on its own schedule and an inference transform that scores readings independently. For example, train weekly and score hourly. Keep training policy and model handling in Acquirium. The proposed handoff uses timestamped, immutable model versions. How the transform accesses the applicable version remains open. Verify that correcting a March reading in December uses the model effective in March.
+- **Application work** — Keep graph edits and canonical presentation (4.5, 6.2), version diagnostics (6.4), units, namespaces and actor graph callbacks in Acquirium. Use existing engine interfaces where possible.
 
 ## Decision log
 
@@ -273,3 +369,13 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-16 | F · Support server-backed and fully offline DataFrame simulation. | Local frame schema and defaults |
 | 2026-12-16 | F1 · Accept pandas and Polars together. Use the pandas datetime index when `time` is absent, fill missing columns and return Polars frames. | Verify local and server results agree |
 | 2026-12-16 | 2.4 · Reject manual equivalence overrides to preserve reproducibility across historical repairs. | Resource isolation and execution costs |
+| 2026-12-16 | B1a–b · Return category-level reasons and immediate upstream causes in preview. | B1c · Code identity |
+| 2026-12-16 | B1c · Separate immutable executable source from the calculation fingerprint. Design dependency tracking and preview together. | B1d · Artifact reuse |
+| 2026-12-16 | B1d · Reuse the installed wrapper, source and manifest for unchanged transforms. | B1e · Unresolved dependencies |
+| 2026-12-16 | B1e · Widen tracking automatically when needed. Reject unresolved dependencies that full capture cannot cover. | Verify preview and deployment agree. |
+| 2026-12-17 | B1f · Ignore formatting and source locations. Rebuild when tracked syntax changes. | B2 · Presenting affected ranges |
+| 2026-12-17 | B2a · Show deployment impact by instance with ranges and work counts. Omit time estimates this release. | B2b · Limit warnings |
+| 2026-12-17 | B2b · Keep aggregate diagnostics and defer peak-window detection. Track actor training and transform inference under Acquirium 1.3. | B3 · Live progress display |
+| 2026-12-17 | B3a · Show the next window and known range without percentages. | B3b · Observing progress across refreshes |
+| 2026-12-17 | B3b · Track observed progress in the Acquirium viewer for the current session. | Confirm CLI watch behavior. |
+| 2026-12-17 | B3b · Add two-second watch mode to transform list and inspect. Ctrl+C stops the viewer only. | B4 · Implement and verify Section B |

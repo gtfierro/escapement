@@ -17,7 +17,7 @@
 //! (default 32).
 
 use crate::support::memory::MemoryStore;
-use crate::support::plan::{Edit, apply as edit_plan, edits, fit, plans};
+use crate::support::plan::{Edit, apply as edit_plan, bounded_plans, edits, fit, plans};
 use escapement::geometry::Window;
 use escapement::geometry::{Interval, IntervalSet, Time};
 use escapement::plan::{Binding, Function, Instance, InstanceId, Json, Plan, RoleSpec, Template};
@@ -217,7 +217,7 @@ fn instance() -> impl Strategy<Value = InstanceId> {
     (0..3u8, 0..3u8).prop_map(|(t, k)| InstanceId::new(format!("t{t}"), format!("k{k}")))
 }
 
-/// Requests of every kind.
+/// Requests of every kind, activations with activity bounds among them.
 pub fn requests() -> impl Strategy<Value = Request> {
     prop_oneof![
         4 => (
@@ -225,7 +225,7 @@ pub fn requests() -> impl Strategy<Value = Request> {
             prop::collection::vec(row(), 0..6),
         )
             .prop_map(|(deletes, rows)| Request::Write { deletes, rows }),
-        1 => plans().prop_map(Request::Activate),
+        1 => bounded_plans().prop_map(Request::Activate),
         1 => prop::collection::btree_set(instance(), 0..3).prop_map(Request::Retry),
     ]
 }

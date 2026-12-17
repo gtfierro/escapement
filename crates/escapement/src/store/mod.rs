@@ -48,19 +48,11 @@ use crate::series::{
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The DuckDB directory layout this build creates.
-pub const LAYOUT: i32 = 10;
-
-/// Layout 10 with instance activity bounds: two nullable `instances`
-/// columns, `active_from` and `active_until`. A layout 10 store becomes
-/// layout 11 in the transaction that first admits or publishes a bounded
-/// plan (`DuckStore`'s `hold_bounds`), and never goes back.
-///
-/// The number is what keeps an older build from opening such a store: it
-/// reads layout 10 only, and would otherwise evaluate every bounded
-/// instance over all of history. A store that never holds bounds stays at
-/// layout 10, readable by those builds.
-pub const BOUNDED_LAYOUT: i32 = 11;
+/// The DuckDB directory layout this build creates and reads: layout 10
+/// with instance activity bounds, two nullable `instances` columns
+/// `active_from` and `active_until`. Older layouts are refused, not
+/// upgraded.
+pub const LAYOUT: i32 = 11;
 
 /// The PostgreSQL schema remains independent of the directory layout.
 #[cfg(feature = "postgres")]
@@ -527,12 +519,11 @@ fn record_row(
     })
 }
 
-/// How a store of another layout is refused on open: `what` names it,
-/// and `expected` the layouts this build reads, such as "10 or 11".
-fn wrong_layout(what: &str, layout: i32, expected: &str) -> Error {
+/// How a store of another layout is refused on open: `what` names it.
+fn wrong_layout(what: &str, layout: i32, expected: i32) -> Error {
     Error::Invalid(format!(
         "{what} is a store of layout {layout}; this build reads layout {expected} only and \
-         does not upgrade older stores: copy the store's readings into a new store"
+         does not upgrade stores: copy the store's readings into a new store"
     ))
 }
 

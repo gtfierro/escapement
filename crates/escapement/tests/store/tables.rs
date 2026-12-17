@@ -221,8 +221,6 @@ fn plan_history(
                                 })
                                 .collect(),
                             annotations: json(&annotations),
-                            // The plans these tests store have no bounds,
-                            // so the catalog stays at layout 10.
                             active_from: None,
                             active_until: None,
                         },

@@ -1,10 +1,5 @@
-//! Instance activity bounds (`docs/windows.md`, "Existence"): how a DuckDB
-//! store holds them, and what bounded instances compute.
-//!
-//! A store keeps layout 10 until it first admits or publishes a bounded
-//! plan, which adds the `instances` activity columns and sets layout 11 in
-//! the same transaction, so that no build that reads only layout 10 ever
-//! runs a bounded instance over all of history.
+//! Instance activity bounds (`docs/windows.md`, "Activity bounds"): how a
+//! DuckDB store holds them, and what bounded instances compute.
 
 use crate::common::fixture::{Builder, Raising, activate, executors, numbers_of, put, sums, write};
 use crate::common::settings;
@@ -36,44 +31,12 @@ fn opened(dir: &Path) -> (Engine, Arc<DuckStore>) {
     (engine.unwrap(), store)
 }
 
-/// The catalog's layout and how many activity columns `instances` has,
-/// read once no engine holds the directory.
-fn layout(dir: &Path) -> (i32, i64) {
-    let db = duckdb::Connection::open(dir.join("catalog.duckdb")).unwrap();
-    let layout = db
-        .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
-        .unwrap();
-    let columns = db
-        .query_row(
-            "SELECT count(*) FROM information_schema.columns
-             WHERE table_name = 'instances' AND column_name LIKE 'active_%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    (layout, columns)
-}
-
 fn active_of(plan: &Plan) -> Interval {
     plan.instances[&InstanceId::new("t", "a")].active
 }
 
-/// A store whose plans have no bounds stays at layout 10, which the
-/// 0.5.0a4 candidate reads.
-#[test]
-fn an_unbounded_store_keeps_layout_10() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = manual(dir.path());
-    write(&engine, "w", vec![put("src", 1, 1.)]);
-    activate(&engine, "p", sums());
-    engine.step().unwrap();
-    engine.close(true).unwrap();
-    assert_eq!(layout(dir.path()), (10, 0));
-}
-
-/// Admitting a bounded plan moves the catalog to layout 11 before the
-/// request is durable. The bounds survive publication, plan history and
-/// reopening, and each epoch's plan keeps its own.
+/// The bounds survive publication, plan history and reopening, and each
+/// epoch's plan keeps its own.
 #[test]
 fn bounds_persist_across_epochs_and_reopening() {
     let dir = tempfile::tempdir().unwrap();
@@ -83,22 +46,12 @@ fn bounds_persist_across_epochs_and_reopening() {
     let unbounded = engine.step().unwrap().unwrap();
     let first = Interval::new(10, 30);
     activate(&engine, "p2", bounded(first));
-    let layout_now: i32 = store
-        .connection()
-        .unwrap()
-        .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(
-        layout_now, 11,
-        "upgraded at admission, before the driver applies it"
-    );
     drop(store);
     let narrow = engine.step().unwrap().unwrap();
     let later = Interval::new(UNBOUNDED_START, 20);
     activate(&engine, "p3", bounded(later));
     let last = engine.step().unwrap().unwrap();
     engine.close(true).unwrap();
-    assert_eq!(layout(dir.path()), (11, 2));
 
     let (engine, store) = opened(dir.path());
     let at = |epoch| active_of(&engine.snapshot_at(epoch).unwrap().plan().unwrap());
@@ -118,7 +71,7 @@ fn bounds_persist_across_epochs_and_reopening() {
     engine.close(true).unwrap();
 }
 
-/// A backup of a bounded store is a layout 11 store with the same plan.
+/// A backup of a bounded store has the same plan.
 #[test]
 fn a_backup_keeps_the_bounds() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,7 +83,6 @@ fn a_backup_keeps_the_bounds() {
     engine.step().unwrap();
     engine.backup(&target).unwrap();
     engine.close(true).unwrap();
-    assert_eq!(layout(&target), (11, 2));
     let engine = manual(&target);
     assert_eq!(
         active_of(&engine.snapshot().plan().unwrap()),
@@ -139,41 +91,29 @@ fn a_backup_keeps_the_bounds() {
     engine.close(true).unwrap();
 }
 
-/// A publication that bypasses admission, as a manual repair does,
-/// upgrades the catalog in its own transaction.
-#[test]
-fn a_bounded_publication_upgrades_the_catalog() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DuckStore::open(dir.path(), &Options::default()).unwrap();
-    let plan = bounded(Interval::new(5, 50));
-    let epoch = escapement::repair::Epoch::new(escapement::series::Changes::new(0))
-        .adding(vec![escapement::series::NewStream {
-            id: escapement::series::StreamId(0),
-            name: "src".into(),
-            kind: escapement::series::StreamKind::Source,
-        }])
-        .activating(&plan);
-    escapement::repair::publish_sources(&store, &epoch).unwrap();
-    assert_eq!(active_of(&store.plan(1).unwrap()), Interval::new(5, 50));
-    drop(store);
-    assert_eq!(layout(dir.path()), (11, 2));
-}
-
-/// A catalog whose layout and activity columns disagree is refused on
+/// A store of layout 10, which has no activity columns, is refused on
 /// open rather than read with every instance unbounded.
 #[test]
-fn a_layout_without_its_columns_is_refused() {
+fn a_layout_10_store_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     manual(dir.path()).close(true).unwrap();
     {
         let db = duckdb::Connection::open(dir.path().join("catalog.duckdb")).unwrap();
-        db.execute_batch("UPDATE store_state SET layout = 11")
-            .unwrap();
+        db.execute_batch(
+            "ALTER TABLE instances DROP COLUMN active_from;
+             ALTER TABLE instances DROP COLUMN active_until;
+             UPDATE store_state SET layout = 10",
+        )
+        .unwrap();
     }
     let err = DuckStore::open(dir.path(), &Options::default())
         .err()
         .expect("refused");
-    assert!(err.to_string().contains("activity columns"), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("layout 10;") && message.contains("reads layout 11 only"),
+        "{message}"
+    );
 }
 
 /// The running total of the readings at anchors in `active`, as the
