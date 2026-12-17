@@ -316,6 +316,13 @@ struct InstanceRowWire {
     outputs: BTreeMap<String, String>,
     #[serde(default)]
     annotations: Json,
+    // Omitted when unbounded, so that a plan without bounds encodes, and
+    // digests, exactly as it did before they existed: a resent request
+    // from an older client keeps its receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_from: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_until: Option<Time>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -366,6 +373,8 @@ fn to_instance_wire(i: &InstanceRow) -> InstanceRowWire {
         parameters: i.parameters.value(),
         outputs: i.outputs.clone(),
         annotations: i.annotations.value(),
+        active_from: i.active_from,
+        active_until: i.active_until,
     }
 }
 
@@ -406,6 +415,8 @@ fn from_plan_wire(wire: PlanWire) -> Result<Plan> {
             parameters: Canonical::new(&i.parameters),
             outputs: i.outputs,
             annotations: Canonical::new(&i.annotations),
+            active_from: i.active_from,
+            active_until: i.active_until,
         });
     }
     for b in wire.bindings {
@@ -515,6 +526,15 @@ impl Request {
                     .collect(),
             ),
         })
+    }
+
+    /// The plan an activation, or a catalog revision with one, activates.
+    pub fn plan(&self) -> Option<&Plan> {
+        match self {
+            Self::Activate(plan) => Some(plan),
+            Self::Catalog { plan, .. } => plan.as_ref(),
+            Self::Write { .. } | Self::Retry(_) => None,
+        }
     }
 
     /// The names of the streams a write writes or deletes in; for any

@@ -7,6 +7,14 @@ created by this build. A single process owns it until its connections and
 stream workers close. Migrate older single-file stores into a fresh location
 with the application migration tool. Keep the original for rollback.
 
+A store becomes layout 11 when it first admits or publishes a plan with
+[activity bounds](windows.md#activity-bounds). The same transaction adds
+the `instances` columns `active_from` and `active_until`. Builds that read
+only layout 10, including 0.5.0a4, refuse it rather than evaluate a bounded
+instance over all of history. A store that never holds bounds stays at
+layout 10 and remains readable by those builds. Removing every bound later
+does not change the layout back.
+
 ```text
 store/
   catalog.duckdb       published epochs, change log, history, native spans and manifest
@@ -210,7 +218,9 @@ holding an older generation can finish before collection removes the
 superseded files.
 
 PostgreSQL keeps layout 9 with current rows in `readings` and ended
-versions in `history`. The following example illustrates that representation.
+versions in `history`. It has no activity columns, so admission and
+preview refuse a plan with activity bounds. The following example
+illustrates that representation.
 
 ```{figure} _generated/diagrams/versions.svg
 :label: fig-versions

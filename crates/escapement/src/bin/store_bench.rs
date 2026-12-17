@@ -191,6 +191,7 @@ fn benicia_plan(shape: &Shape) -> Plan {
                     },
                     outputs: [("out".to_string(), format!("derived:{template}/group{k}"))].into(),
                     annotations: object(&[("group", Json::from(k))]),
+                    ..Default::default()
                 },
             );
             for j in 0..3 {

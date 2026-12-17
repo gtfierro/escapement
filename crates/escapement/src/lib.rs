@@ -1062,6 +1062,7 @@ impl Engine {
     /// refuse is refused.
     pub fn preview(&self, plan: &Plan) -> Result<Preview> {
         let store = &*self.shared.store;
+        crate::series::check_bounds(store, plan).map_err(|e| Error::Refused(e.to_string()))?;
         let known = store.streams()?;
         crate::series::plan_streams(
             plan,

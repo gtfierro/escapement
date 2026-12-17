@@ -120,6 +120,7 @@ impl Book {
             | Request::Catalog {
                 plan: Some(plan), ..
             } => {
+                crate::series::check_bounds(store, plan).map_err(|e| e.to_string())?;
                 // Ids do not matter to the check: only names and kinds.
                 let known = |name: &str| self.kinds.get(name).copied();
                 let new = plan_streams(plan, known, StreamId(1)).map_err(|e| e.to_string())?;

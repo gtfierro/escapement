@@ -250,6 +250,7 @@ fn build(
                     .map(|p| (p.clone(), format!("out:{key}/{p}")))
                     .collect(),
                 annotations: Json::Null,
+                ..Default::default()
             },
         );
         for (role, raws) in bound.iter().zip(bindings) {

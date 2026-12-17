@@ -20,5 +20,6 @@ mod retention;
 mod retirement;
 mod slow_reader;
 mod staggered;
+mod temporal;
 mod upkeep;
 mod windows;

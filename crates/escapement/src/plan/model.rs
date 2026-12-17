@@ -139,7 +139,7 @@ impl fmt::Display for InstanceId {
 }
 
 /// A template applied to one group.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
     /// A JSON object the function receives.
     pub parameters: Object,
@@ -147,6 +147,26 @@ pub struct Instance {
     pub outputs: BTreeMap<String, String>,
     /// Opaque to the engine. Not part of the definition.
     pub annotations: Json,
+    /// The anchors whose windows exist, `[active_from, active_until)`:
+    /// a window anchored outside it is never evaluated and owns no output
+    /// (`docs/windows.md`, "Existence"). It limits anchors only, so an
+    /// eligible window still reads its full look-back and look-ahead.
+    /// [`Interval::ALL`] when both bounds are omitted, as in every plan
+    /// before temporal control. Not part of the definition: changing it
+    /// rebinds the instance rather than redefining it.
+    pub active: Interval,
+}
+
+impl Default for Instance {
+    /// No parameters, outputs or annotations, active at every anchor.
+    fn default() -> Self {
+        Self {
+            parameters: Object::new(),
+            outputs: BTreeMap::new(),
+            annotations: Json::Null,
+            active: Interval::ALL,
+        }
+    }
 }
 
 /// A stream feeds an instance in a role over a span of event time.
@@ -190,6 +210,13 @@ impl Binding {
     }
 }
 
+impl Instance {
+    /// The same instance, active only at anchors in `active`.
+    pub fn during(self, active: Interval) -> Self {
+        Self { active, ..self }
+    }
+}
+
 impl Plan {
     /// The bindings of `id`.
     pub fn bindings_of<'a>(
@@ -208,6 +235,12 @@ impl Plan {
         let range = self.bindings.range(&start..);
         let id = start.instance;
         range.take_while(move |b| b.instance == id)
+    }
+
+    /// Whether an instance has an activity bound: a store must hold them to
+    /// activate the plan (`docs/storage.md`, "Tables").
+    pub fn bounded(&self) -> bool {
+        self.instances.values().any(|i| i.active != Interval::ALL)
     }
 
     /// Every stream an instance outputs, with its owner and port.

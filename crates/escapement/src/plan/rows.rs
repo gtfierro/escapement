@@ -31,6 +31,31 @@ pub struct InstanceRow {
     pub outputs: BTreeMap<String, String>,
     /// Its annotations.
     pub annotations: Canonical,
+    /// The first anchor it is active at, `None` when unbounded.
+    pub active_from: Option<Time>,
+    /// The first anchor after those it is active at, `None` when unbounded.
+    pub active_until: Option<Time>,
+}
+
+impl InstanceRow {
+    /// `[active_from, active_until)`.
+    pub fn active(&self) -> Interval {
+        interval(self.active_from, self.active_until)
+    }
+}
+
+/// `[from, to)`, an omitted end unbounded.
+fn interval(from: Option<Time>, to: Option<Time>) -> Interval {
+    Interval::new(from.unwrap_or(UNBOUNDED_START), to.unwrap_or(UNBOUNDED_END))
+}
+
+/// The ends of `i`, `None` where it is unbounded: what a row stores, and
+/// what canonical JSON omits.
+fn ends(i: Interval) -> (Option<Time>, Option<Time>) {
+    (
+        (i.start != UNBOUNDED_START).then_some(i.start),
+        (i.end != UNBOUNDED_END).then_some(i.end),
+    )
 }
 
 /// A row of `bindings`.
@@ -60,22 +85,20 @@ impl BindingRow {
 
     /// `[valid_from, valid_to)`.
     pub fn span(&self) -> Interval {
-        Interval::new(
-            self.valid_from.unwrap_or(UNBOUNDED_START),
-            self.valid_to.unwrap_or(UNBOUNDED_END),
-        )
+        interval(self.valid_from, self.valid_to)
     }
 }
 
 impl From<&Binding> for BindingRow {
     fn from(b: &Binding) -> Self {
+        let (valid_from, valid_to) = ends(b.span);
         Self {
             template: b.instance.template.clone(),
             instance: b.instance.key.clone(),
             role: b.role.clone(),
             stream: b.stream.clone(),
-            valid_from: (b.span.start != UNBOUNDED_START).then_some(b.span.start),
-            valid_to: (b.span.end != UNBOUNDED_END).then_some(b.span.end),
+            valid_from,
+            valid_to,
             context: b.context.clone(),
         }
     }
@@ -173,12 +196,17 @@ impl Plan {
             instances: self
                 .instances
                 .iter()
-                .map(|(id, i)| InstanceRow {
-                    template: id.template.clone(),
-                    key: id.key.clone(),
-                    parameters: Canonical::new(&Json::Object(i.parameters.clone())),
-                    outputs: i.outputs.clone(),
-                    annotations: Canonical::new(&i.annotations),
+                .map(|(id, i)| {
+                    let (active_from, active_until) = ends(i.active);
+                    InstanceRow {
+                        template: id.template.clone(),
+                        key: id.key.clone(),
+                        parameters: Canonical::new(&Json::Object(i.parameters.clone())),
+                        outputs: i.outputs.clone(),
+                        annotations: Canonical::new(&i.annotations),
+                        active_from,
+                        active_until,
+                    }
                 })
                 .collect(),
             bindings: self.bindings.iter().map(BindingRow::from).collect(),
@@ -208,6 +236,7 @@ impl Plan {
                 parameters,
                 outputs: row.outputs.clone(),
                 annotations: row.annotations.value(),
+                active: row.active(),
             };
             if plan.instances.insert(id, instance).is_some() {
                 return Err(DecodeError::new(what, "two rows"));
@@ -219,7 +248,9 @@ impl Plan {
 
     /// The definition of `id`: its template's function, window, roles and
     /// ports, and its own parameters and outputs. `None` when the plan has
-    /// no such instance or no such template.
+    /// no such instance or no such template. Its active interval is left
+    /// out: which anchors exist does not change what a window computes, so
+    /// a change of bounds alone rebuilds nothing it keeps.
     pub fn definition(&self, id: &InstanceId) -> Option<Canonical> {
         let instance = self.instances.get(id)?;
         let template = self.templates.get(&id.template)?;

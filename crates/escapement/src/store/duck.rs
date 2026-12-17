@@ -33,10 +33,10 @@ use crate::series::{
 use crate::store::current::Current;
 use crate::store::sql;
 use crate::store::{
-    Gate, Hooks, Names, Options, StoredBinding, StoredEpoch, active_at, bigint, binding_row,
-    changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row, forgotten,
-    instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced, record_row,
-    seen_through, stored_plan, template_row,
+    BOUNDED_LAYOUT, Gate, Hooks, Names, Options, StoredBinding, StoredEpoch, active_at, bigint,
+    binding_row, changed_sets, check_append_identities, dated, epoch_columns, epoch_of, epoch_row,
+    forgotten, instance_row, lock, mismatched, pending_row, plan_changes, plan_moved, raced,
+    record_row, seen_through, stored_plan, template_row,
 };
 use duckdb::arrow::array::{Array, AsArray, Float64Array, StringArray};
 use duckdb::arrow::datatypes::{Float64Type, Int64Type, UInt32Type, UInt64Type};
@@ -1113,6 +1113,31 @@ fn load_names(conn: &Connection, query: &str) -> Result<Names> {
     Ok(result)
 }
 
+/// Whether the catalog is of [`BOUNDED_LAYOUT`]: its `instances` have the
+/// activity columns.
+fn bounded_layout(conn: &Connection) -> Result<bool> {
+    let layout: i32 = conn
+        .query_row("SELECT layout FROM store_state", [], |r| r.get(0))
+        .map_err(Error::backend)?;
+    Ok(layout == BOUNDED_LAYOUT)
+}
+
+/// Makes the catalog hold activity bounds, in `tx`, if it does not yet: the
+/// `instances` columns and [`BOUNDED_LAYOUT`] together, so that no build
+/// that reads only layout 10 ever opens a store with a bounded plan. The
+/// caller has not yet written to `instances` in `tx`.
+fn hold_bounds(tx: &Connection) -> Result<()> {
+    if bounded_layout(tx)? {
+        return Ok(());
+    }
+    tx.execute_batch(&format!(
+        "ALTER TABLE instances ADD COLUMN active_from BIGINT;
+         ALTER TABLE instances ADD COLUMN active_until BIGINT;
+         UPDATE store_state SET layout = {BOUNDED_LAYOUT};"
+    ))
+    .map_err(Error::backend)
+}
+
 /// The plan active at `epoch`, read from the plan tables.
 fn load_plan(conn: &Connection, epoch: Epoch, names: &Names) -> Result<Plan> {
     stored_plan(&load_history(conn, &active_at(epoch), epoch, names)?.at(epoch))
@@ -1142,16 +1167,34 @@ fn load_history(
         );
         history.templates.push(dated(row, since, until, through));
     }
+    // A layout 10 catalog has no activity columns: every instance there is
+    // unbounded. The layout and the columns change in one transaction, and
+    // each statement here reads at least as late as the one before, so a
+    // layout of 11 means the columns are there.
+    let activity = match bounded_layout(conn)? {
+        true => "active_from, active_until",
+        false => "NULL::BIGINT, NULL::BIGINT",
+    };
     let mut statement = conn
         .prepare(&format!(
             "SELECT template, key, parameters::VARCHAR, outputs::VARCHAR, annotations::VARCHAR, \
-             since, until FROM instances WHERE {filter}"
+             since, until, {activity} FROM instances WHERE {filter}"
         ))
         .map_err(Error::backend)?;
     let mut found = statement.query([]).map_err(Error::backend)?;
     while let Some(r) = found.next().map_err(Error::backend)? {
         let text = |i| r.get::<_, String>(i).map_err(Error::backend);
-        let row = instance_row(names, text(0)?, text(1)?, [&text(2)?, &text(3)?, &text(4)?])?;
+        let active = (
+            r.get(7).map_err(Error::backend)?,
+            r.get(8).map_err(Error::backend)?,
+        );
+        let row = instance_row(
+            names,
+            text(0)?,
+            text(1)?,
+            [&text(2)?, &text(3)?, &text(4)?],
+            active,
+        )?;
         let (since, until) = (
             r.get(5).map_err(Error::backend)?,
             r.get(6).map_err(Error::backend)?,
@@ -1202,6 +1245,12 @@ fn write_plan(
     plan: &Plan,
     current: &Current,
 ) -> Result<Vec<StreamId>> {
+    // Before any plan row changes: DuckDB alters a table only before the
+    // transaction writes to it.
+    if plan.bounded() {
+        hold_bounds(tx)?;
+    }
+    let bounded = bounded_layout(tx)?;
     // An activation encodes only the current and incoming plans.
     // Historical IDs are needed only when decoding old plan rows.
     let names = live_names(tx)?;
@@ -1275,18 +1324,26 @@ fn write_plan(
         .map_err(Error::backend)?;
     }
     add.flush().map_err(Error::backend)?;
+    // An appender fills every column, so the row has the activity
+    // columns exactly when the layout does.
     let mut add = tx.appender("instances").map_err(Error::backend)?;
     for r in &added.instances {
-        add.append_row(params![
-            r.template,
-            r.key,
-            r.parameters.as_str(),
-            names.outputs_json(&r.outputs)?,
-            r.annotations.as_str(),
-            e,
-            none
-        ])
-        .map_err(Error::backend)?;
+        let (parameters, annotations) = (r.parameters.as_str(), r.annotations.as_str());
+        let outputs = names.outputs_json(&r.outputs)?;
+        let mut row: Vec<&dyn duckdb::ToSql> = vec![
+            &r.template,
+            &r.key,
+            &parameters,
+            &outputs,
+            &annotations,
+            &e,
+            &none,
+        ];
+        if bounded {
+            row.extend([&r.active_from as &dyn duckdb::ToSql, &r.active_until]);
+        }
+        add.append_row(duckdb::appender_params_from_iter(row))
+            .map_err(Error::backend)?;
     }
     add.flush().map_err(Error::backend)?;
     let mut add = tx.appender("bindings").map_err(Error::backend)?;
@@ -2128,6 +2185,20 @@ impl Store for DuckStore {
     ) -> Result<Sequence> {
         #[cfg(feature = "replay-profile")]
         let started = crate::profile::now();
+        if entries
+            .iter()
+            .any(|e| e.request().plan().is_some_and(Plan::bounded))
+        {
+            // Layout 11 before a bounded plan is durable: an older build
+            // must never find one in the log and apply it unbounded. The
+            // owner publishes and prunes, the only other writers of
+            // `store_state`, so holding it keeps this from conflicting;
+            // it is let go before the logger is taken.
+            let mut owner = lock(&self.owner);
+            let tx = owner.transaction().map_err(Error::backend)?;
+            hold_bounds(&tx)?;
+            tx.commit().map_err(Error::backend)?;
+        }
         let mut conn = lock(&self.logger);
         let tx = conn.transaction().map_err(Error::backend)?;
         #[cfg(feature = "replay-profile")]

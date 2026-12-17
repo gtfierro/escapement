@@ -31,6 +31,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The advisory lock class held by the store's owner; the key is derived
 /// from the database and schema.
+/// Why a bounded plan is refused: layout 9 cannot hold its bounds.
+const BOUNDS_REFUSED: &str =
+    "PostgreSQL stores cannot hold instance activity bounds: use a DuckDB store";
+
 const LOCK_CLASS: i32 = 0x4553_4341; // "ESCA"
 
 /// How often, at most, publication recompresses the chunks that corrections
@@ -279,7 +283,11 @@ impl PostgresStore {
             .map_err(Error::backend)?;
         let layout: i32 = row.get(0);
         if layout != LAYOUT {
-            return Err(wrong_layout(&format!("schema {schema:?}"), layout, LAYOUT));
+            return Err(wrong_layout(
+                &format!("schema {schema:?}"),
+                layout,
+                &LAYOUT.to_string(),
+            ));
         }
         let (published, retention): (i64, i64) = (row.get(1), row.get(2));
         let activated: i64 = client
@@ -731,7 +739,15 @@ fn load_history(
              since, until FROM instances WHERE {filter}"
         ),
     )? {
-        let row = instance_row(names, r.get(0), r.get(1), [r.get(2), r.get(3), r.get(4)])?;
+        // Layout 9 holds no activity bounds: plans that have them are
+        // refused before they reach it (`write_plan`).
+        let row = instance_row(
+            names,
+            r.get(0),
+            r.get(1),
+            [r.get(2), r.get(3), r.get(4)],
+            (None, None),
+        )?;
         history
             .instances
             .push(dated(row, r.get(5), r.get(6), through));
@@ -776,6 +792,11 @@ fn write_plan(
     plan: &Plan,
     current: &Current,
 ) -> Result<()> {
+    if plan.bounded() {
+        // Admission refuses such a plan; a publication that bypasses it
+        // must not store it unbounded.
+        return Err(Error::Invalid(BOUNDS_REFUSED.into()));
+    }
     let names = names(tx)?;
     let active = current.plan(epoch - 1, || load_plan(tx, epoch - 1, &names))?;
     let (ended, added) = plan_changes(&active, plan, &names)?;
@@ -1261,6 +1282,11 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
+    /// Layout 9 has no activity columns.
+    fn holds_bounds(&self) -> bool {
+        false
+    }
+
     fn published(&self) -> Result<Epoch> {
         Ok(self.published.load(Ordering::Acquire))
     }

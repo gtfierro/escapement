@@ -48,8 +48,19 @@ use crate::series::{
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The DuckDB directory layout read and written by this build.
+/// The DuckDB directory layout this build creates.
 pub const LAYOUT: i32 = 10;
+
+/// Layout 10 with instance activity bounds: two nullable `instances`
+/// columns, `active_from` and `active_until`. A layout 10 store becomes
+/// layout 11 in the transaction that first admits or publishes a bounded
+/// plan (`DuckStore`'s `hold_bounds`), and never goes back.
+///
+/// The number is what keeps an older build from opening such a store: it
+/// reads layout 10 only, and would otherwise evaluate every bounded
+/// instance over all of history. A store that never holds bounds stays at
+/// layout 10, readable by those builds.
+pub const BOUNDED_LAYOUT: i32 = 11;
 
 /// The PostgreSQL schema remains independent of the directory layout.
 #[cfg(feature = "postgres")]
@@ -407,12 +418,13 @@ fn template_row(id: String, definition: &str, annotations: &str) -> Result<Templ
     })
 }
 
-/// A stored instance row.
+/// A stored instance row, with its `(active_from, active_until)`.
 fn instance_row(
     names: &Names,
     template: String,
     key: String,
     texts: [&str; 3],
+    (active_from, active_until): (Option<Time>, Option<Time>),
 ) -> Result<InstanceRow> {
     let [parameters, outputs, annotations] = texts;
     Ok(InstanceRow {
@@ -421,6 +433,8 @@ fn instance_row(
         parameters: canonical(parameters)?,
         outputs: names.outputs(outputs)?,
         annotations: canonical(annotations)?,
+        active_from,
+        active_until,
     })
 }
 
@@ -513,11 +527,12 @@ fn record_row(
     })
 }
 
-/// How a store of another layout is refused on open: `what` names it.
-fn wrong_layout(what: &str, layout: i32, expected: i32) -> Error {
+/// How a store of another layout is refused on open: `what` names it,
+/// and `expected` the layouts this build reads, such as "10 or 11".
+fn wrong_layout(what: &str, layout: i32, expected: &str) -> Error {
     Error::Invalid(format!(
         "{what} is a store of layout {layout}; this build reads layout {expected} only and \
-         does not upgrade stores: copy the store's readings into a new store"
+         does not upgrade older stores: copy the store's readings into a new store"
     ))
 }
 

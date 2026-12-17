@@ -60,6 +60,12 @@ pub enum Invalid {
         /// The instance.
         instance: InstanceId,
     },
+    /// An instance whose active interval holds no anchor: `active_until`
+    /// is not after `active_from`.
+    EmptyActivity {
+        /// The instance.
+        instance: InstanceId,
+    },
     /// Two outputs naming one stream. Each derived series has exactly one
     /// owner.
     SharedOutput {
@@ -143,6 +149,10 @@ impl fmt::Display for Invalid {
             Self::OutputsMismatch { instance } => write!(
                 f,
                 "instance {instance}: outputs must map exactly the template's ports"
+            ),
+            Self::EmptyActivity { instance } => write!(
+                f,
+                "instance {instance}: active_until must be after active_from"
             ),
             Self::SharedOutput { stream, owners } => {
                 let [(a, a_port), (b, b_port)] = &**owners;
@@ -312,6 +322,11 @@ impl Plan {
             };
             if !instance.outputs.keys().eq(template.ports.iter()) {
                 return Err(Invalid::OutputsMismatch {
+                    instance: id.clone(),
+                });
+            }
+            if instance.active.is_empty() {
+                return Err(Invalid::EmptyActivity {
                     instance: id.clone(),
                 });
             }

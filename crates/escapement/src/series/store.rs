@@ -223,6 +223,14 @@ pub trait Store: Send + Sync {
         false
     }
 
+    /// Whether the store can hold instance activity bounds
+    /// ([`crate::plan::Instance::active`]). Admission and preview refuse a
+    /// bounded plan on a store that cannot, rather than let it run
+    /// unbounded.
+    fn holds_bounds(&self) -> bool {
+        true
+    }
+
     /// The latest published epoch. 0 for an empty store.
     fn published(&self) -> Result<Epoch>;
 
@@ -686,6 +694,17 @@ pub fn changed_buckets(times: &[Time]) -> IntervalSet {
         .into_values()
         .map(|(lo, hi)| Interval::new(lo, hi + 1))
         .collect()
+}
+
+/// Refuses a plan with activity bounds on a store that cannot hold them
+/// ([`Store::holds_bounds`]).
+pub fn check_bounds(store: &dyn Store, plan: &Plan) -> Result<()> {
+    match plan.bounded() && !store.holds_bounds() {
+        true => Err(Error::Invalid(
+            "this store cannot hold instance activity bounds (active_from, active_until)".into(),
+        )),
+        false => Ok(()),
+    }
 }
 
 /// Refuses a plan that is not valid, or that does not fit the streams:

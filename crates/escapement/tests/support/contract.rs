@@ -2110,6 +2110,7 @@ fn large_plan(n: usize, v: i64, bound: &str, note: &str) -> Plan {
                 parameters: [("v".to_string(), Json::from(v))].into_iter().collect(),
                 outputs: [("mean".to_string(), format!("out:{i}"))].into(),
                 annotations: Json::Null,
+                ..Default::default()
             },
         );
         plan.bindings.insert(Binding::new(id, "x", bound));

@@ -263,6 +263,13 @@ impl Builder {
         self
     }
 
+    /// Makes instance `template/key` active only at anchors in `active`.
+    pub fn active(mut self, template: &str, key: &str, active: Interval) -> Self {
+        let id = InstanceId::new(template, key);
+        self.0.instances.get_mut(&id).unwrap().active = active;
+        self
+    }
+
     /// Sets a parameter of instance `template/key`.
     pub fn parameter(mut self, template: &str, key: &str, name: &str, value: Json) -> Self {
         let id = InstanceId::new(template, key);

@@ -245,6 +245,7 @@ pub fn plans() -> impl Strategy<Value = Plan> {
                         parameters,
                         outputs,
                         annotations,
+                        ..Default::default()
                     },
                 );
                 made.push(id);
@@ -412,6 +413,7 @@ pub fn apply(plan: &Plan, edits: &[Edit]) -> Plan {
                             parameters: parameters.clone(),
                             outputs,
                             annotations: Json::Null,
+                            ..Default::default()
                         },
                     );
                     for (k, role) in bound_roles(&plan, &id).into_iter().enumerate() {

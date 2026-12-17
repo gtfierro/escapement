@@ -231,3 +231,28 @@ fn a_postgres_backup_is_refused_and_names_pg_dump() {
     assert!(!path.exists());
     engine.close(true).unwrap();
 }
+
+/// Layout 9 has no activity columns: admission and preview refuse a
+/// bounded plan, rather than let the instance run over all of history, and
+/// the store keeps the plan it had.
+#[test]
+fn postgres_refuses_activity_bounds() {
+    use crate::common::fixture::Builder;
+    use escapement::Error;
+    use escapement::geometry::Interval;
+    let pg = Backend::postgres();
+    let engine = open(pg.store(), settings(true));
+    write(&engine, "seed", vec![put("src", 1, 20.)]);
+    activate(&engine, "plan", sums());
+    engine.step().unwrap();
+    let bounded = Builder(sums())
+        .active("t", "a", Interval::new(0, 100))
+        .build();
+    let refused = engine.activate(RequestId::new("admin", "bounded"), bounded.clone(), vec![]);
+    assert!(
+        matches!(&refused, Err(Error::Refused(why)) if why.contains("activity bounds")),
+        "{refused:?}"
+    );
+    assert!(matches!(engine.preview(&bounded), Err(Error::Refused(_))));
+    assert_eq!(engine.snapshot().plan().unwrap(), sums());
+}

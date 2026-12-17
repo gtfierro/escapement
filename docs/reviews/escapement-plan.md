@@ -74,6 +74,24 @@ Work through these steps on one feature branch. Expose bounded activation only o
 - [ ] Both — compare bounded results with the matching slice of an unbounded independent calculation. Exercise exact endpoints, gaps, corrections, deletions, widening, narrowing, interrupted builds and reopen.
 - [ ] Both — demonstrate one building, 30 days of context and one day of scores. Record rows read, windows executed, time to first result and peak memory.
 
+### A6 · Implementation record
+
+Branch `temporal/control` in Escapement, from `main` at `66159de`. `main` differs from the 0.5.0a4 candidate `cf3ef9d` only in documentation and test comments. Acquirium work branches from `escapement-0.5-changes` at `d4be86b6`, which is `8bfc98ad` plus two migration fixes.
+
+**Design** (2026-12-16) — Eligibility joins window existence. A window anchored outside `[active_from, active_until)` does not exist, so the existing retraction, comparison and propagation rules apply unchanged.
+
+- **Plan** — `Instance.active` is an engine `Interval`, `ALL` when both bounds are omitted. Instance rows carry `active_from` and `active_until` like binding rows, and canonical JSON omits absent bounds. Bounds are outside the definition digest. Validation refuses an empty interval.
+- **Comparison** — An activity change with the same definition is `rebound`, alongside binding changes, so it keeps the existing classification. The comparison keeps each changed instance's old and new intervals. Their symmetric difference joins the dirty anchors.
+- **Repair** — Each turn intersects its dirty anchors with the active interval before enumerating or reading. Anchors that were eligible at the instance's cut and no longer are retract their old bodies without reading inputs, through the existing `gone` path of build slices. An instance that reads its own output enumerates from the first dirty or retracted anchor, so the existing carry repairs forward until outputs agree. Build slices start no earlier than `active_from` and stop at `active_until`. Caps consider only eligible anchors.
+- **Storage** — DuckDB keeps layout 10 until a bounded plan is first admitted or published. That transaction adds two nullable instance columns and sets the layout to 11. Older builds refuse layout 11 instead of running bounded instances over all history. Stores that never use bounds remain readable by 0.5.0a4. PostgreSQL refuses bounded plans at admission.
+
+**Storage format decision, flagged** — Layout 11 is a one-way change per store, made only when a bounded plan is first admitted. It is not a breaking change for existing stores: none is rewritten, and unbounded stores keep layout 10. It does mean a store that has used bounds cannot be rolled back to 0.5.0a4, even after its bounds are removed. Admission upgrades before the request is durable, so an older build never finds a bounded activation in the log either. The alternative, columns added on every open, would break 0.5.0a4's plan appender (it fills every column), and storing bounds in another JSON column would leave older builds silently unbounded.
+
+| Step | Status | Commit | Verification |
+|---|---|---|---|
+| 1 · Plan compatibility | Done | step 1–2 commit | Fixture from the 0.5.0a4 wheel (`deploy-1`, readings, retained epoch 5, `deploy-2`, a correction). The new bindings read both plans as identical text, return receipt 3 for `deploy-2`, preview every instance `unchanged` with zero windows, publish nothing on reopen and leave layout 10. Golden test pins the candidate's `deploy-2` digest `bd282ead…`. Null bounds encode as omitted bounds. |
+| 2 · Persist the interval | Done | step 1–2 commit | Layout stays 10 for unbounded plans. Admission moves it to 11 before the driver applies the request. Bounds survive reopening, plan history across three epochs and backup. A publication without admission upgrades too. A layout 11 catalog without its columns is refused. 0.5.0a4 reopens a store the new build has used unbounded and refuses it once bounded (`layout 11; this build reads layout 10 only`). PostgreSQL refuses bounded plans at admission and preview. Rust suite: 391 passed, 4 ignored. |
+
 ## B · Rebuild impact and progress
 
 ### B1 · Who explains a rebuild?
