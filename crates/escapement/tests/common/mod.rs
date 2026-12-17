@@ -206,11 +206,13 @@ pub fn sources_at(store: &dyn Store, epoch: Epoch) -> Model {
     )
 }
 
-/// Every stream with readings at `epoch`, and its readings.
+/// Every stream with readings at `epoch`, and its readings: the streams of
+/// the catalog then, a stream retired since among them.
 pub fn everything(store: &dyn Store, epoch: Epoch) -> BTreeMap<String, Series> {
     store
         .streams()
         .unwrap()
+        .at(epoch)
         .list()
         .into_iter()
         .map(|s| (s.name.clone(), stored(store, epoch, &s.name)))

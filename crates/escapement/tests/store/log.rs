@@ -14,7 +14,7 @@ use escapement::series::{
 };
 #[cfg(feature = "postgres")]
 use escapement::store::PostgresStore;
-use escapement::store::{BOUNDED_LAYOUT, DuckStore, LAYOUT, Options};
+use escapement::store::{DuckStore, LAYOUT, Options};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -154,9 +154,9 @@ const TO_LAYOUT_8: &str = "ALTER TABLE maintenance DROP COLUMN frontier;
      ALTER TABLE epochs DROP COLUMN evaluated;
      UPDATE store_state SET layout = 8;";
 
-/// The refusal names the layout found and the layouts read, such as
-/// "10 or 11", and says the build does not upgrade.
-fn check_refusal(error: escapement::series::Error, expected: &str) {
+/// The refusal names the layout found and the layout read, and says the
+/// build does not upgrade.
+fn check_refusal(error: escapement::series::Error, expected: i32) {
     let message = error.to_string();
     for part in [
         "layout 8",
@@ -177,7 +177,7 @@ fn duckdb_refuses_a_layout_8_store() {
     drop(conn);
     match DuckStore::open(&fixture.path, &Options::default()) {
         Ok(_) => panic!("a layout-8 store was opened"),
-        Err(e) => check_refusal(e, &format!("{LAYOUT} or {BOUNDED_LAYOUT}")),
+        Err(e) => check_refusal(e, LAYOUT),
     }
     // Refused, not changed: still layout 8.
     let conn = duckdb::Connection::open(fixture.path.join("catalog.duckdb")).unwrap();
@@ -197,7 +197,7 @@ fn postgres_refuses_a_layout_8_store() {
     client.batch_execute(TO_LAYOUT_8).unwrap();
     match PostgresStore::open(fixture.server.url(), &fixture.options) {
         Ok(_) => panic!("a layout-8 store was opened"),
-        Err(e) => check_refusal(e, &escapement::store::POSTGRES_LAYOUT.to_string()),
+        Err(e) => check_refusal(e, escapement::store::POSTGRES_LAYOUT),
     }
     let layout: i32 = client
         .query_one("SELECT layout FROM store_state", &[])
