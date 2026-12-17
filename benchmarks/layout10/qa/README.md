@@ -1,9 +1,10 @@
 # Layout 10 failure schedule
 
-Use [the acceptance matrix](../../../docs/layout-10/acceptance.md)
-for the complete gate criteria. These cases pin down the order of events
-and the durable side of each boundary. A callback unit test verifies the
-harness only. H1–H3 need the named events in the actual store.
+These cases pin down the order of events and the durable side of each
+boundary in a layout 10 store. A callback unit test verifies the harness
+only; a check needs the named events in an actual store. The
+[acceptance matrix](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/acceptance.md) used for Escapement 0.5
+is kept at commit `08a82cd`.
 
 ## Running the checks
 
@@ -86,7 +87,7 @@ Reopen twice **before** retry and assert a single complete state. Retry
 the original request, then make an unrelated write and physical rewrite.
 The publication test already drives this protocol for source commits.
 The replacement and backup tests in `tests/store/layout10.rs` exercise
-the file boundaries below. The [durability review](../../../docs/layout-10/durability-2026-12-14.md)
+the file boundaries below. The [durability review](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/durability-2026-12-14.md)
 lists additional race and platform checks that remain open.
 
 | Exact event | Expected recovery |
@@ -126,7 +127,7 @@ Require a passing test and three distinct completion markers per seed.
 
 ### Full packaged hourly comparison
 
-Use the two [audit exports and predictions](../../../docs/layout-10/hourly-audit-2026-12-16.md)
+Use the two [audit exports and predictions](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/hourly-audit-2026-12-16.md)
 from the completed mixed replay. Set `APP` to the matching Acquirium
 checkout and `PY` to the release environment. Use a fresh output path.
 The script loads trusted local transform code. The output records the

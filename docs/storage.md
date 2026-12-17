@@ -71,9 +71,7 @@ using their recorded identities. Never remove files by hand.
 Use `engine.status()["upkeep"]["max_cut_rows"]` to spot a single epoch
 larger than the settlement target. `max_swap_bytes` counts the largest
 combined size of new Parquet files in a committed swap since open. It
-excludes failed attempts, older files, DuckDB spill and WAL. See the
-[large correction trial](layout-10/phase1-resources.md) for a measured
-example.
+excludes failed attempts, older files, DuckDB spill and WAL.
 
 ### Historical imports
 

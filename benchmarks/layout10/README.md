@@ -1,8 +1,10 @@
 # Layout 10 workload replay
 
-Use [the acceptance ledger](../../docs/layout-10/acceptance.md) to sign
-off. These scripts collect evidence. A zero exit status alone cannot
-clear an implementation gate.
+These scripts replay production-shaped workloads against layout 10 and
+collect evidence: timings, disk use and output comparisons. They were
+written to validate layout 10 for Escapement 0.5. The reports linked
+below are that campaign's results, kept at commit `08a82cd`; the
+[storage chapter](../../docs/storage.md) describes current behavior.
 
 ## Check the harness first
 
@@ -46,13 +48,13 @@ uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/lay
 The rewrite check verifies three 100,000-key writes and a 250,000-key
 delete against all four retained snapshots before and after reopening.
 It covers both policies and crosses the DuckDB row group boundary that
-exposed the [first scale failure](../../docs/layout-10/validation-2026-12-13.md).
+exposed the [first scale failure](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/validation-2026-12-13.md).
 
 To exercise reserve refusal and recovery with 4 million public readings
 across two sealed groups, run the [headroom check](check_headroom.py).
 It uses a temporary directory and an intentionally impossible reserve.
 It never fills a filesystem to provoke an error. See the
-[resource report](../../docs/layout-10/phase1-resources.md).
+[resource report](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/phase1-resources.md).
 
 ```sh
 uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/check_headroom.py --wheel "$WHEEL"
@@ -80,7 +82,7 @@ The smaller [automatic engine trial](../../crates/escapement/examples/import_lif
 uses synthetic data, interleaved recent writes, deliberate mid-span flushes
 and full reopened value checks. Run it alone on a benchmark host with
 `cargo run --locked --release -p escapement --features bench --example import_lifecycle`.
-See the [first comparison](../../docs/layout-10/lifecycle-2026-12-13.md).
+See the [first comparison](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/lifecycle-2026-12-13.md).
 
 Full runs require the lead's go-ahead after integration, a prior small
 run, a checked disk budget and a single large scratch store at a time.
@@ -125,7 +127,7 @@ names and a 100k-row replace with one range delete.
 
 ## Investigating slower derived builds
 
-Use [the derived build analysis](../../docs/layout-10/derived-growth-2026-12-14.md)
+Use [the derived build analysis](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/derived-growth-2026-12-14.md)
 for commands and interpretation. `build_growth.py` reads a live or
 completed event trace in 15-minute intervals. `native_scans.py` reads
 only the archived plan JSON and compares DuckDB scan counts on synthetic
@@ -234,8 +236,8 @@ uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/lay
 uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/layout10/profile_ingest.py --archive-prefix "$SCRATCH/prefix.arrow" --batches 64 --live 50 --window 4 --wheel "$WHEEL" --output "$SCRATCH/mixed-4"
 ```
 
-For a 15–20 second retirement trial see the [native fixture](../../docs/layout-10/retirement-stabilization.md).
-The [checkpoint study](../../docs/layout-10/retirement-costs.md) shows how to
+For a 15–20 second retirement trial see the [native fixture](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/retirement-stabilization.md).
+The [checkpoint study](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/retirement-costs.md) shows how to
 time native DELETE, WAL, fsync and shared storage locks independently.
 
 The same analyzer accepts completed `replay.py` runs on an instrumented
@@ -311,7 +313,7 @@ Use the number of affected sealed files, the sum of per-table counts of
 100,000-row batches (round each table up), then the count of 4,096-ID
 batches rounded up. The analyzer rejects a mismatch in the total.
 Additional retirements, retries, or changing the batch sizes invalidate
-this breakdown. See the [pruning study](../../docs/layout-10/pruning-2026-12-15.md).
+this breakdown. See the [pruning study](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/pruning-2026-12-15.md).
 
 ### Compare retirement policies
 
@@ -346,7 +348,7 @@ With the archived fixture, pass `--turns 178 2 8` to `pruning.py` for
 the rebuild trial and `--turns 178 1211 8` for the bounded deletes.
 
 For the isolated SQL comparison, see the [selective retirement
-report](../../docs/layout-10/selective-retirement-2026-12-15.md#reproduce).
+report](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/selective-retirement-2026-12-15.md#reproduce).
 It varies span size, expired fraction and payload with a pinned reader.
 
 ### Compare checkpoint thresholds and deletion batches
@@ -501,7 +503,7 @@ uv run --no-cache --offline --no-project --python "$PY" python -B benchmarks/lay
 ```
 
 Choose a baseline and end generation from the actual trace. The example
-uses [the December 13 replay](../../docs/layout-10/backlog-2026-12-13.md).
+uses [the December 13 replay](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/backlog-2026-12-13.md).
 The capture may include older retired files. A directory listing alone
 cannot identify active versions. Use only a sequence of growing groups
 with stable minimum stream IDs and version starts, one replacement per
@@ -522,7 +524,7 @@ flock -n /home/gabe/data/escapement-bench.lock "${CARGO_TARGET_DIR:-target}/rele
 
 ## Sampling and buffering
 
-The [sampling study](../../docs/layout-10/sampling-2026-12-15.md) uses a fresh
+The [sampling study](https://github.com/gtfierro/escapement/blob/08a82cd4f276c1ada8eaea35054ccc90c9418333/docs/layout-10/sampling-2026-12-15.md) uses a fresh
 store for each 20-second cell. Use a release wheel in an environment with the
 Acquirium checkout's test dependencies, NumPy and psutil. Set `PY` to that
 Python interpreter, `APP` to the checkout and `OUT` to an empty scratch directory.
