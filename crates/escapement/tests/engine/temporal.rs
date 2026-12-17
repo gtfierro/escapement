@@ -491,8 +491,11 @@ fn a_bounded_build_survives_process_exit() {
     }
 }
 
+/// The readings of `out` and of `running`.
+type Both = (Vec<(Time, f64)>, Vec<(Time, f64)>);
+
 /// The two outputs of [`both`].
-fn outputs(engine: &Engine) -> (Vec<(Time, f64)>, Vec<(Time, f64)>) {
+fn outputs(engine: &Engine) -> Both {
     let snapshot = engine.snapshot();
     (
         numbers_of(&snapshot, "out"),
@@ -501,7 +504,7 @@ fn outputs(engine: &Engine) -> (Vec<(Time, f64)>, Vec<(Time, f64)>) {
 }
 
 /// [`outputs`] of a fresh store given [`evens`] and `plan`.
-fn fresh_all(plan: Plan) -> (Vec<(Time, f64)>, Vec<(Time, f64)>) {
+fn fresh_all(plan: Plan) -> Both {
     (
         fresh(plan.clone(), evens(), "out"),
         fresh(plan, evens(), "running"),
