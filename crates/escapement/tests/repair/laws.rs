@@ -9,9 +9,9 @@ use crate::support::repair::{
     bounded_steps, changes, check_maintenance, edit_with, epoch, failing_steps, functions,
     output_of, prepare_with, prepared_plans, recompute, run_history, sources, stored,
 };
-use escapement::geometry::IntervalSet;
-use escapement::plan::{Class, Plan, compare};
-use escapement::repair::{Epoch, Evaluated, Settings, Status, preview};
+use escapement::geometry::{Anchors, IntervalSet};
+use escapement::plan::{Class, InstanceId, Plan, compare};
+use escapement::repair::{Epoch, Evaluated, Preview, Settings, Status, preview};
 use escapement::series::Store;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -261,7 +261,24 @@ proptest! {
                 preview.instances.iter().map(|(id, p)| (id.clone(), p.change)).collect::<BTreeMap<_, _>>(),
                 classes
             );
+            explains(&active, &next, &preview)?;
             let (built, n) = history.step(&store, &Step::Activate(edits.clone(), Vec::new())).unwrap();
+            retracts_within(&store, &active, &next, &preview, before)?;
+            for (id, p) in &preview.instances {
+                // Every window evaluated in the activation's own work lies in
+                // its ranges, held or not: a held instance's build may
+                // evaluate more, but only after this pass.
+                let Some(report) = built.report.instances.get(id) else { continue };
+                if p.change == Class::Removed || p.may_change {
+                    continue;
+                }
+                let held = matches!(p.change, Class::Unchanged | Class::Rebound) && built.records.contains_key(id);
+                if !held {
+                    for anchor in &report.evaluated {
+                        prop_assert!(p.calculate.contains(*anchor), "{} evaluated {} outside {:?}", id, anchor, p.calculate);
+                    }
+                }
+            }
             for (id, p) in preview.instances.iter().filter(|(_, p)| !p.may_change) {
                 let Some(report) = built.report.instances.get(id) else { continue };
                 if p.change == Class::Removed {
@@ -346,4 +363,94 @@ fn failing_histories_reach_every_status() {
         );
     }
     assert!(errors > 0 && holds > 0);
+}
+
+/// What preview says about each instance agrees with the plans: the
+/// reasons with the class, the ranges with the counts, and `affected_by`
+/// with `may_change` and the instances read.
+fn explains(active: &Plan, next: &Plan, preview: &Preview) -> Result<(), TestCaseError> {
+    use escapement::plan::Reason::*;
+    let dag = next.validate().unwrap();
+    let removed: Vec<&InstanceId> = active
+        .instances
+        .keys()
+        .filter(|id| !next.instances.contains_key(*id))
+        .collect();
+    for (id, p) in &preview.instances {
+        let defines = p
+            .reasons
+            .iter()
+            .any(|r| matches!(r, Function | Window | Roles | Parameters | Outputs));
+        let rebinds = p.reasons.iter().any(|r| matches!(r, Bindings | Activity));
+        let expected = match p.change {
+            Class::Redefined => defines,
+            Class::Rebound => !defines && rebinds,
+            _ => p.reasons.is_empty(),
+        };
+        prop_assert!(expected, "{} is {:?} for {:?}", id, p.change, p.reasons);
+        prop_assert_eq!(p.windows == 0, p.calculate.is_empty(), "{} {:?}", id, p);
+        if let Some(t) = next.templates.get(&id.template)
+            && let Anchors::Grid { .. } = t.window.anchors()
+            && p.change != Class::Removed
+        {
+            let anchors: u64 = p
+                .calculate
+                .iter()
+                .map(|i| t.window.anchors_in(*i).unwrap().len())
+                .sum();
+            prop_assert_eq!(anchors, p.windows, "{} ranges {:?}", id, p.calculate);
+        }
+        prop_assert_eq!(p.may_change, !p.affected_by.is_empty());
+        for upstream in &p.affected_by {
+            prop_assert!(
+                dag.sources(id).contains(upstream) || removed.contains(&upstream),
+                "{} affected by {}, which it does not read",
+                id,
+                upstream
+            );
+            let cause = &preview.instances[upstream];
+            prop_assert!(
+                cause.windows > 0 || cause.output_rows > 0 || cause.may_change,
+                "{} affected by unchanged {}",
+                id,
+                upstream
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every output row the activation retracts by leaving an instance's
+/// activity bounds, or by removing it, lies in its `retract` ranges.
+fn retracts_within(
+    store: &MemoryStore,
+    active: &Plan,
+    next: &Plan,
+    preview: &Preview,
+    base: u64,
+) -> Result<(), TestCaseError> {
+    for (id, p) in &preview.instances {
+        let Some(instance) = active.instances.get(id) else {
+            continue;
+        };
+        let window = active.templates[&id.template].window;
+        let now = next.instances.get(id).map(|i| i.active);
+        for stream in instance.outputs.values() {
+            for t in stored(store, base, stream).keys() {
+                let Some(owner) = window.owner(*t) else {
+                    continue;
+                };
+                if now.is_none_or(|a| !a.contains(owner)) {
+                    prop_assert!(
+                        p.retract.contains(owner),
+                        "{} retracts {} outside {:?}",
+                        id,
+                        owner,
+                        p.retract
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }

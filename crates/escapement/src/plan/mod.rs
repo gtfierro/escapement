@@ -26,7 +26,7 @@ mod rows;
 mod validate;
 
 pub use active::{Active, Groups, compare_active};
-pub use compare::{Class, Comparison, compare};
+pub use compare::{Class, Comparison, Reason, compare};
 pub use json::{Canonical, DecodeError};
 pub use model::{Binding, Function, Instance, InstanceId, Plan, Reads, RoleSpec, Template};
 pub use rows::{BindingRow, InstanceRow, Rows, TemplateRow};

@@ -5,6 +5,7 @@ mod driver;
 mod duration;
 mod epochs;
 mod evaluator;
+mod impact;
 mod isolation;
 mod laws;
 pub(crate) mod layout10_crash;

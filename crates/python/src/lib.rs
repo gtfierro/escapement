@@ -552,10 +552,29 @@ impl NativeEngine {
         for (id, info) in preview.instances {
             let row = PyDict::new(py);
             row.set_item("change", format!("{:?}", info.change).to_lowercase())?;
+            row.set_item(
+                "reasons",
+                info.reasons.iter().map(|r| r.name()).collect::<Vec<_>>(),
+            )?;
             row.set_item("windows", info.windows)?;
             row.set_item("input_rows", info.input_rows)?;
             row.set_item("output_rows", info.output_rows)?;
+            row.set_item(
+                "calculate",
+                info.calculate.iter().map(|i| span(*i)).collect::<Vec<_>>(),
+            )?;
+            row.set_item(
+                "retract",
+                info.retract.iter().map(|i| span(*i)).collect::<Vec<_>>(),
+            )?;
             row.set_item("may_change", info.may_change)?;
+            row.set_item(
+                "affected_by",
+                info.affected_by
+                    .into_iter()
+                    .map(|id| (id.template, id.key))
+                    .collect::<Vec<_>>(),
+            )?;
             row.set_item("within_limits", info.within_limits)?;
             instances.set_item((id.template, id.key), row)?;
         }

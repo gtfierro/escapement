@@ -1,8 +1,24 @@
 //! What activating a plan would do, counted from the dirty rule and stored
 //! extents, without evaluating anything (engine build plan, decision 11).
+//!
+//! The preview walks the new plan in dependency order. Each instance the
+//! activation changes directly gets its reasons ([`Comparison::reasons`])
+//! and the anchors whose windows the activation makes dirty: all of them
+//! for a new or redefined instance, those whose bindings or eligibility
+//! changed for a rebound one. Those anchors are cut down to the instance's
+//! activity bounds and to where its driving streams have readings, then
+//! counted ([`Counter::count`]) and reported as ranges. Anchors that leave
+//! the bounds, and every anchor of a removed instance, are reported
+//! separately as the output they retract.
+//!
+//! An instance downstream of a change is only exposed to it: whether its
+//! output changes depends on what the functions return. The preview names
+//! the immediate upstream instances it is exposed through and counts none
+//! of that work, so it reads nothing beyond extents (`docs/execution.md`,
+//! "Other kinds of change").
 
-use crate::geometry::{Anchors, Interval, IntervalSet, Reach, UNBOUNDED_END, Window};
-use crate::plan::{Class, InstanceId, Plan, Reads, compare};
+use crate::geometry::{Anchors, Interval, IntervalSet, Reach, Role, Source, UNBOUNDED_END, Window};
+use crate::plan::{Class, InstanceId, Plan, Reads, Reason, compare};
 use crate::repair::{Limits, Number, Result, anchors};
 use crate::series::{Store, StreamId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,10 +34,20 @@ pub struct Preview {
 }
 
 /// What activating a plan would do to one instance.
+///
+/// `calculate` and `retract` are anchor ranges: intervals of anchor time,
+/// merged where they overlap or touch, each running from its first anchor
+/// to one grid step past its last, or one nanosecond past it for instant
+/// anchors. Every output row a window anchored in a range owns lies in that
+/// range. They describe potential work: a range can span gaps in the data,
+/// as the counts can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstancePreview {
     /// How the activation changes it.
     pub change: Class,
+    /// Every part of it the activation changes, for an instance of both
+    /// plans; empty otherwise.
+    pub reasons: BTreeSet<Reason>,
     /// At most how many windows the activation itself makes dirty: the
     /// anchors of the dirty times that driving readings can reach. A grid
     /// window with no driving reading does not exist, which only the
@@ -33,11 +59,22 @@ pub struct InstancePreview {
     /// what the activation replaces or retracts. All of it, for an instance
     /// redefined or removed.
     pub output_rows: u64,
+    /// Where the `windows` are anchored.
+    pub calculate: IntervalSet,
+    /// Where the windows whose stored output the activation retracts are
+    /// anchored: those that leave its activity bounds, and all of a removed
+    /// instance's. Only anchors that own stored output are included.
+    pub retract: IntervalSet,
     /// Whether it reads, at any depth, an instance whose output the
     /// activation may change. Whether its own output changes then depends
     /// on what the functions return; its `windows` and `input_rows` do not
     /// count that work.
     pub may_change: bool,
+    /// The instances it reads directly whose output the activation may
+    /// change, and the removed instances whose output it was bound to:
+    /// empty exactly when `may_change` is false. Following these links
+    /// upstream leads to the instances the activation changes directly.
+    pub affected_by: BTreeSet<InstanceId>,
     /// Whether the counts are within the epoch's limits. The counts are
     /// bounds, so an instance outside them may still succeed.
     pub within_limits: bool,
@@ -66,35 +103,43 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
         .filter_map(|n| Some((*n, known.id(n)?)))
         .collect();
     let counter = Counter { store, base, ids };
-
+    let mut reasons = comparison.reasons(&active, plan);
     let mut instances = BTreeMap::new();
-    for (id, class) in &comparison.instances {
-        if *class == Class::Removed {
-            let output_rows = counter.output(&active, id, &Interval::ALL.into())?;
-            instances.insert(
-                id.clone(),
-                InstancePreview {
-                    change: Class::Removed,
-                    windows: 0,
-                    input_rows: 0,
-                    output_rows,
-                    may_change: false,
-                    within_limits: true,
-                },
-            );
-        }
+
+    // A removed instance retracts its output from every anchor it had.
+    for id in comparison.of(Class::Removed) {
+        let output_rows = counter.output(&active, id, &Interval::ALL.into())?;
+        let retract = counter.retract(&active, id, &active.instances[id].active.into())?;
+        instances.insert(
+            id.clone(),
+            InstancePreview {
+                change: Class::Removed,
+                reasons: BTreeSet::new(),
+                windows: 0,
+                input_rows: 0,
+                output_rows,
+                calculate: IntervalSet::new(),
+                retract,
+                may_change: false,
+                affected_by: BTreeSet::new(),
+                within_limits: true,
+            },
+        );
     }
-    // An instance's output may change when the activation dirties it, when
-    // it is removed, or when it reads one whose output may change.
-    let removed: BTreeSet<&str> = active
-        .instances
-        .iter()
-        .filter(|(id, _)| !plan.instances.contains_key(*id))
-        .flat_map(|(_, i)| i.outputs.values().map(String::as_str))
+    // Readers of a removed instance's output lose that input.
+    let removed: BTreeMap<&str, &InstanceId> = active
+        .outputs()
+        .filter(|(_, id, _)| !plan.instances.contains_key(*id))
+        .map(|(stream, id, _)| (stream, id))
         .collect();
+    // The instances whose output may change: those the activation dirties,
+    // and those that read one whose output may change. The dependency
+    // order puts each instance after everything it reads, so its sources
+    // are settled by the time it is reached.
     let mut changing: BTreeSet<&InstanceId> = BTreeSet::new();
     for id in dag.order() {
         let change = comparison.instances[id];
+        let (activated, deactivated) = comparison.reactivated(id);
         let dirty = match change {
             Class::New | Class::Redefined => Interval::ALL.into(),
             Class::Rebound => {
@@ -108,12 +153,11 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
                 // Anchors whose eligibility changes: those newly eligible
                 // are counted as windows, those no longer eligible as the
                 // output they retract.
-                let (activated, deactivated) = comparison.reactivated(id);
                 dirty.union(&activated).union(&deactivated)
             }
             Class::Unchanged | Class::Removed => IntervalSet::new(),
         };
-        let (windows, input_rows) = counter.count(plan, id, &dirty)?;
+        let (windows, input_rows, calculate) = counter.count(plan, id, &dirty)?;
         // What the dirty anchors own of the output, as the active plan
         // stored it.
         let output_rows = match change {
@@ -124,10 +168,25 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
                 counter.output(&active, id, &anchors::bodies(&window, &dirty))?
             }
         };
-        let may_change = dag.sources(id).iter().any(|s| changing.contains(s))
-            || plan
-                .bindings_of(id)
-                .any(|b| removed.contains(b.stream.as_str()));
+        // A redefined instance replaces the output of the anchors it keeps,
+        // but those leaving its bounds are retracted as a rebound one's are.
+        let retract = match change {
+            Class::Redefined | Class::Rebound if !deactivated.is_empty() => {
+                counter.retract(&active, id, &deactivated)?
+            }
+            _ => IntervalSet::new(),
+        };
+        let affected_by: BTreeSet<InstanceId> = dag
+            .sources(id)
+            .iter()
+            .filter(|s| changing.contains(s))
+            .chain(
+                plan.bindings_of(id)
+                    .filter_map(|b| removed.get(b.stream.as_str()).copied()),
+            )
+            .cloned()
+            .collect();
+        let may_change = !affected_by.is_empty();
         if windows > 0 || output_rows > 0 || may_change {
             changing.insert(id);
         }
@@ -135,10 +194,14 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
             id.clone(),
             InstancePreview {
                 change,
+                reasons: reasons.remove(id).unwrap_or_default(),
                 windows,
                 input_rows,
                 output_rows,
+                calculate,
+                retract,
                 may_change,
+                affected_by,
                 within_limits: windows <= limits.windows && input_rows <= limits.input_rows,
             },
         );
@@ -156,7 +219,7 @@ struct Counter<'a> {
 
 /// A binding as the counts need it.
 struct Bound {
-    role: crate::geometry::Role,
+    role: Role,
     latest: bool,
     stream: Option<StreamId>,
     span: Interval,
@@ -192,11 +255,43 @@ impl Counter<'_> {
         Ok(rows)
     }
 
-    /// At most how many windows of `id` the times `dirty` hold, and the
-    /// rows they read. Only anchors in its active interval count.
-    fn count(&self, plan: &Plan, id: &InstanceId, dirty: &IntervalSet) -> Result<(u64, u64)> {
+    /// Where `id`'s windows in `plan` anchored in `anchors` own stored
+    /// output, as anchor ranges. Each output stream's first and last rows
+    /// bound where it has any, so the gaps between are not found.
+    fn retract(&self, plan: &Plan, id: &InstanceId, anchors: &IntervalSet) -> Result<IntervalSet> {
+        let window = plan.templates[&id.template].window;
+        // The anchors whose bodies meet a time are its readers in a role
+        // that reads just the body.
+        let body = Role {
+            reach: Reach::Span {
+                before: 0,
+                after: 0,
+            },
+            driving: true,
+            source: Source::Bound,
+        };
+        let mut owners = IntervalSet::new();
+        for stream in plan.instances[id].outputs.values() {
+            if let Some((_, hull)) =
+                self.extent(self.ids.get(stream.as_str()).copied(), Interval::ALL)?
+            {
+                owners.insert(window.readers(&body, hull));
+            }
+        }
+        Ok(ranges(&window, &anchors.intersect(&owners)))
+    }
+
+    /// At most how many windows of `id` the times `dirty` hold, the rows
+    /// they read, and where they are anchored, as anchor ranges. Only
+    /// anchors in its active interval count.
+    fn count(
+        &self,
+        plan: &Plan,
+        id: &InstanceId,
+        dirty: &IntervalSet,
+    ) -> Result<(u64, u64, IntervalSet)> {
         if dirty.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, 0, IntervalSet::new()));
         }
         let template = &plan.templates[&id.template];
         let window = template.window;
@@ -264,12 +359,29 @@ impl Counter<'_> {
             }
             rows += if b.latest { found.min(windows) } else { found };
         }
-        Ok((windows, rows))
+        Ok((windows, rows, ranges(&window, &anchors)))
     }
 }
 
+/// The anchors in `set` as anchor ranges ([`InstancePreview`]): on a grid,
+/// each interval runs from its first anchor to one step past its last, so
+/// neighbouring anchors in separate intervals merge and an interval with
+/// no anchor drops out. Instant anchors lie anywhere, so `set` is kept.
+fn ranges(window: &Window, set: &IntervalSet) -> IntervalSet {
+    let Anchors::Grid { step, .. } = window.anchors() else {
+        return set.clone();
+    };
+    set.iter()
+        .filter_map(|i| {
+            let anchors = window.anchors_in(*i)?;
+            let (first, last) = (anchors.first()?, anchors.last()?);
+            Some(Interval::new(first, last.saturating_add(step)))
+        })
+        .collect()
+}
+
 /// The times the windows anchored in `anchors` read for `role`.
-fn covered(window: &Window, role: &crate::geometry::Role, anchors: &IntervalSet) -> IntervalSet {
+fn covered(window: &Window, role: &Role, anchors: &IntervalSet) -> IntervalSet {
     anchors
         .iter()
         .filter_map(|i| {

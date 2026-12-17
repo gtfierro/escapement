@@ -319,8 +319,13 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         before = engine.status()
         preview = engine.preview(plan)
         assert preview["base"] == base.epoch
-        assert preview["instances"][("mean", "a")]["input_rows"] == 2
-        assert preview["instances"][("alarm", "a")]["may_change"]
+        mean, alarm = preview["instances"][("mean", "a")], preview["instances"][("alarm", "a")]
+        assert (mean["change"], mean["reasons"], mean["input_rows"]) == ("new", [], 2)
+        # One minute bucket holds both readings; nothing is retracted.
+        assert (mean["calculate"], mean["retract"]) == ([(0, MINUTE)], [])
+        # The alarm's own work waits on the mean's output, which it names.
+        assert alarm["may_change"] and alarm["affected_by"] == [("mean", "a")]
+        assert (alarm["windows"], alarm["calculate"]) == (0, [])
         assert engine.status() == before
         activated = engine.activate("deploy", json.dumps(plan))
         initial = built(engine, activated)
@@ -512,8 +517,10 @@ def test_activity_bounds_select_windows_and_round_trip(tmp_path):
         narrower = json.loads(json.dumps(plan))
         narrower["instances"][0]["active_until"] = 5
         preview = engine.preview(narrower)["instances"][("total", "a")]
-        assert preview["change"] == "rebound"
+        assert (preview["change"], preview["reasons"]) == ("rebound", ["activity_changed"])
         assert preview["output_rows"] == 2
+        # The totals at 5 and 6 are retracted, and nothing is calculated.
+        assert (preview["retract"], preview["calculate"]) == ([(5, 7)], [])
         snapshot = built(engine, engine.activate("narrow", narrower))
         assert table(snapshot.read(["total"]))["number"].to_pylist() == [3, 7]
 

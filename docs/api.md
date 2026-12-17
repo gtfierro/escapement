@@ -239,16 +239,62 @@ What activating `plan` now would do, without admitting it.
 Returns a dictionary with `base`, the epoch it was measured against,
 and `instances`, from each `(template, key)` to a dictionary of:
 
-- `change`: how the activation changes the instance;
+- `change`: how the activation changes the instance: `"new"`,
+  `"redefined"`, `"rebound"`, `"unchanged"` or `"removed"`;
+- `reasons`: for an instance of both plans, every part the
+  activation changes (below);
 - `windows`: at most how many windows it makes dirty;
 - `input_rows`: at most how many stored rows those windows read;
 - `output_rows`: how many rows of its stored output they own, which
   is at most what the activation replaces;
+- `calculate`: where those windows are anchored, as anchor ranges;
+- `retract`: where the windows whose stored output the activation
+  retracts are anchored: those that leave its activity bounds, and
+  all of a removed instance's;
 - `may_change`: whether it reads, at any depth, an instance whose
   output may change;
+- `affected_by`: the `(template, key)` of each instance it reads
+  directly whose output may change, and of each removed instance it
+  was bound to. It is empty exactly when `may_change` is false;
 - `within_limits`: whether the counts fit an epoch's limits.
 
-Nothing is evaluated and nothing is written.
+| Reason | What changed |
+|---|---|
+| `function_changed` | The template's function: its module, name or digest |
+| `window_changed` | The template's window |
+| `roles_changed` | The template's roles: one added or removed, or its reach, whether it drives, or what it reads |
+| `parameters_changed` | The instance's parameters |
+| `outputs_changed` | The template's ports, or the streams the instance outputs to |
+| `bindings_changed` | The instance's bindings |
+| `activity_changed` | The instance's `active_from` or `active_until` |
+
+Any of the first five makes the instance `"redefined"`; otherwise
+either of the last two makes it `"rebound"`. Several can apply at
+once, listed in this order, and a redefined instance lists binding
+and activity changes too. The engine compares what the plans hold:
+a caller that generates its function's module from the rest of the
+template, as Acquirium's wrapper embeds the window, changes
+`function_changed` along with what it embeds, and only the caller
+can tell those apart.
+
+An anchor range is a half-open `(start, end)` interval of anchor
+time that runs from a run's first anchor to one grid step past its
+last, or one nanosecond past it for instant anchors. Ranges merge
+where they overlap or touch and keep the gaps between them. Every
+output row a window anchored in a range owns lies in that range, so
+for buckets a range is also the time its output covers. `calculate`
+is cut to the activity bounds and to where driving streams have
+readings, by their first and last readings. An instance that reads
+its own output calculates every window from its first dirty one.
+`retract` is cut to where the instance's stored output lies, by its
+first and last rows.
+
+The ranges describe potential work, as the counts do: a range can
+span gaps in the data. A downstream instance's work is not counted
+and gets no ranges. Whether its output changes depends on what the
+functions return, so only `affected_by` names it. Following those
+links upstream leads to the instances the activation changes
+directly. Nothing is evaluated and nothing is written.
 
 ### `Engine.status`
 

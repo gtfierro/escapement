@@ -1,7 +1,7 @@
 //! Comparing a new plan with the active one.
 
 use crate::geometry::{Interval, IntervalSet, Time};
-use crate::plan::model::{Binding, InstanceId, Plan};
+use crate::plan::model::{Binding, InstanceId, Plan, Template};
 use crate::plan::rows::Rows;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +20,50 @@ pub enum Class {
     Unchanged,
     /// Only in the active plan.
     Removed,
+}
+
+/// One part of an instance that a new plan changes. An instance of both
+/// plans is [`Class::Redefined`] when any of the first five apply, and
+/// otherwise [`Class::Rebound`] when either of the last two does; several
+/// can apply at once ([`Comparison::reasons`]).
+///
+/// The engine compares what the plans hold and nothing more. A caller that
+/// generates its function's module from the rest of the template, as a
+/// wrapper that embeds the window, changes [`Reason::Function`] along with
+/// whatever it embeds; only the caller can tell those apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reason {
+    /// The template's function: its module, name or digest.
+    Function,
+    /// The template's window.
+    Window,
+    /// The template's roles: a role added or removed, or its reach, whether
+    /// it drives, or what it reads.
+    Roles,
+    /// The instance's parameters.
+    Parameters,
+    /// The template's ports, or the streams the instance outputs to.
+    Outputs,
+    /// The instance's bindings.
+    Bindings,
+    /// The instance's activity bounds.
+    Activity,
+}
+
+impl Reason {
+    /// The reason's name in the bindings and the documentation, such as
+    /// `"function_changed"`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Reason::Function => "function_changed",
+            Reason::Window => "window_changed",
+            Reason::Roles => "roles_changed",
+            Reason::Parameters => "parameters_changed",
+            Reason::Outputs => "outputs_changed",
+            Reason::Bindings => "bindings_changed",
+            Reason::Activity => "activity_changed",
+        }
+    }
 }
 
 /// How a new plan differs from the active one.
@@ -118,6 +162,59 @@ impl Comparison {
             .iter()
             .filter(move |(_, c)| **c == class)
             .map(|(id, _)| id)
+    }
+
+    /// Every reason that applies to each instance of both plans, given the
+    /// plans this comparison was made from. An instance left out, or with
+    /// no reasons, is unchanged, new or removed.
+    ///
+    /// The reasons follow the fields [`Plan::definition`] digests, so an
+    /// instance has a definition reason exactly when it is
+    /// [`Class::Redefined`], except that a plan with an instance but not
+    /// its template gives every template reason. Bindings and activity are
+    /// reported for a redefined instance too: activation applies them as
+    /// well, and a caller explaining the change needs them.
+    pub fn reasons(&self, active: &Plan, new: &Plan) -> BTreeMap<InstanceId, BTreeSet<Reason>> {
+        // One pass over the changed binding rows, rather than one per
+        // instance.
+        let rebound: BTreeSet<InstanceId> = self
+            .ended
+            .bindings
+            .iter()
+            .chain(&self.added.bindings)
+            .map(|row| row.instance_id())
+            .collect();
+        let mut reasons = BTreeMap::new();
+        for (id, was) in &active.instances {
+            let Some(now) = new.instances.get(id) else {
+                continue;
+            };
+            let (a, b) = (
+                active.templates.get(&id.template),
+                new.templates.get(&id.template),
+            );
+            // A missing template differs in every field.
+            let differ =
+                |f: fn(&Template, &Template) -> bool| a.zip(b).is_none_or(|(a, b)| f(a, b));
+            let changes = [
+                (Reason::Function, differ(|a, b| a.function != b.function)),
+                (Reason::Window, differ(|a, b| a.window != b.window)),
+                (Reason::Roles, differ(|a, b| a.roles != b.roles)),
+                (Reason::Parameters, was.parameters != now.parameters),
+                (
+                    Reason::Outputs,
+                    differ(|a, b| a.ports != b.ports) || was.outputs != now.outputs,
+                ),
+                (Reason::Bindings, rebound.contains(id)),
+                (Reason::Activity, self.activity.contains_key(id)),
+            ];
+            let found = changes
+                .into_iter()
+                .filter_map(|(reason, changed)| changed.then_some(reason))
+                .collect();
+            reasons.insert(id.clone(), found);
+        }
+        reasons
     }
 
     /// The anchors of `id` that the new plan makes eligible, and those it
