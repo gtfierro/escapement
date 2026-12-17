@@ -11,7 +11,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | A · Temporal control | 1.1, 1.4 | Target this release | **Implemented and verified** on local branches ([A6](#a6--implementation-record)) · Awaiting coordinated release |
 | B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Implemented and verified** on local branches ([B5](#b5--implementation-record)) · Awaiting coordinated release |
 | C · Stream lifecycle | 4.1, 4.2 | Target this release | **Implemented and verified** on local branches ([C6](#c6--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses source retirement (deferred with storage expansion) |
-| D · Explicit recomputation | 1.5 | Investigate before committing | D1–D2 agreed · Verify durable repair and plan changes |
+| D · Explicit recomputation | 1.5 | Investigate before committing | Design agreed · Verify durable repair and plan changes in D3 |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Use Acquirium configuration · Setting name proposed below |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
@@ -612,13 +612,52 @@ Verify both arrival orders, a partially completed overlap and a restart with sha
 
 Use the existing instance retry mechanism to resume unfinished work under the same request. Preserve progress across restart. Verify that a failure in July leaves completed January–June results intact and that retry finishes the request without repeating completed work solely because of the failure.
 
+#### D1k · What if the caller stops waiting?
+
+**Decision** — A timeout raises an exception and Ctrl+C ends the CLI wait. Neither action nor closing the client cancels server work. Keep the request ID available so callers can reconnect, inspect progress and wait again.
+
+**Future quality-of-life feature** — Defer explicit cancellation this release. A future design should let users stop an accidental large recomputation while preserving published results, work shared with other requests and ordinary backfill. Plan changes still follow D2.
+
+#### D1l · How do users preview and confirm recomputation?
+
+**Decision** — Reuse Section B's impact estimates and Section C's confirmation conventions. Show selected instances, requested and eligible ranges, overlap with pending work, estimated windows and input rows, skipped instances with reasons and potential downstream effects. Preview runs no calculations and submits no work.
+
+| Interface | Behavior |
+|---|---|
+| `acquirium transform recompute PCAScore --dry-run` | Preview only. |
+| `acquirium transform recompute PCAScore` | Preview and ask for confirmation before submitting. |
+| `--yes` | Submit without prompting. |
+| `--wait` | Wait after submission, with or without `--yes`. |
+| `client.preview_recompute(...)` | Preview the same selection accepted by `client.recompute(...)`. |
+| `client.recompute(...)` | Submit directly without prompting. |
+
 ### D2 · What if the plan changes during recomputation?
 
 **Decision** — The active plan takes precedence. Continue requested work for unchanged instances. A redefinition supersedes pending work for that instance with its normal rebuild. Removal ends that instance's work. Report superseded work separately from successful completion. Never transfer an old request to a new owner that reuses the name.
 
-### Durable repair checks
+#### D2a · What if bounds or bindings change during recomputation?
+
+**Decision** — The installed plan governs outstanding work. When bounds narrow, continue pending work that remains eligible and report newly ineligible pending ranges as superseded, with the reason. Apply ordinary retractions to outputs that leave the bounds. Keep completed evaluations distinct from work superseded before it ran.
+
+When bindings change, evaluate remaining windows against the new bindings. Ordinary reconciliation repairs any additional affected windows. Never retain an obsolete plan solely to finish a request.
+
+Verify a request for 2024 when the start moves to July 1 during processing. Check that pending anchors before July are superseded, earlier outputs retract and eligible work continues. Also test rebinding during a partially completed request.
+
+#### D2b · What if the plan changes between preview and confirmation?
+
+**Decision** — Reuse Section C's revision checks. Remember the preview's target identities, graph revision and installed plan revision or digest. Release the lock while the user reviews the preview. Revalidate before submission. Reject the stale request if a target was removed or replaced, even when a new instance has the same name. Otherwise, if the graph or plan changed, refresh the preview and ask again. Ordinary readings and backfill progress do not require another confirmation.
+
+For `--yes` and direct Python submissions, resolve against the current installed plan at submission. Once admitted, follow D2 and D2a.
+
+### D3 · Implementation and verification checklist
 
 The [build path](../../crates/escapement/src/repair/instance.rs) can skip independent windows when their inputs and definition are unchanged. A frontier alone loses which disjoint ranges were forced. Reuse the request log and receipts. Verify that unfinished ranges survive pass limits and restart, completed work stays complete, and concurrent corrections still propagate. Include a two-range case with an untouched gap and a restart after the first range.
+
+- [ ] **Escapement** — Verify forced evaluations with unchanged inputs, full look-back, disjoint and open ranges, active bounds and sequential propagation beyond the end. Compare results to a fresh build. Check that unchanged outputs trigger no downstream repairs.
+- [ ] **Escapement** — Exercise overlapping requests and pending backfill with small pass budgets. Restart between ranges and during shared work. Check independent receipt progress and completion, preserving gaps and completed work.
+- [ ] **Both** — Verify failure reporting, retry, waiting, timeout and reconnection. Check that requested results are visible at successful completion while unrelated backfill and downstream repairs can continue.
+- [ ] **Both** — Change bounds and bindings mid-request, redefine or remove an instance and reuse its name. Verify completed, pending and superseded ranges against each original selection.
+- [ ] **Acquirium** — Test scope selection, invalid inputs, no-ops and skipped failures. Verify read-only preview, cancellation at the prompt, direct submission and CLI waiting. Expand a previewed selection from 30 to 130 instances and require fresh confirmation. Test replacement under the same name separately.
 
 ## Code identity and historical correctness
 
@@ -737,3 +776,7 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | D1h · Wait for requested results to publish and show downstream freshness separately. | D1i · Overlapping requests |
 | 2026-12-17 | D1i · Share pending evaluations across overlapping requests and track each receipt independently. | D1j · Failures during recomputation |
 | 2026-12-17 | D1j · Preserve partial progress and resume unfinished work through instance retry. | D1k · Timeouts and interrupted waits |
+| 2026-12-17 | D1k · Interrupted waits leave server work running. Defer explicit cancellation as a quality-of-life feature. | D1l · Preview before submission |
+| 2026-12-17 | D1l · Preview and confirm CLI requests by default. Support dry runs, direct submission and optional waiting. | D2a · Bounds and binding changes during recomputation |
+| 2026-12-17 | D2a · Continue eligible pending work under current bounds and bindings. Report superseded ranges separately. | D2b · Changes between preview and confirmation |
+| 2026-12-17 | D2b · Reconfirm changed previews and reject replaced targets. Resolve direct requests at submission. | D3 · Implementation and verification |
