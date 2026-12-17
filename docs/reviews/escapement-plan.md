@@ -10,7 +10,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 |---|---|---|---|
 | A · Temporal control | 1.1, 1.4 | Target this release | **Implemented and verified** on local branches ([A6](#a6--implementation-record)) · Awaiting coordinated release |
 | B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Implemented and verified** on local branches ([B5](#b5--implementation-record)) · Awaiting coordinated release |
-| C · Stream lifecycle | 4.1, 4.2 | Investigate before committing | C1–C4 agreed · Verify feasibility of recovery across stores |
+| C · Stream lifecycle | 4.1, 4.2 | Investigate before committing | Design agreed · Verify cross-store recovery and retirement in C5 |
 | D · Explicit recomputation | 1.5 | Investigate before committing | D1–D2 agreed · Verify durable repair and plan changes |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Use Acquirium configuration · Setting name proposed below |
@@ -360,7 +360,7 @@ Acquirium removes the registration, stream metadata, external reference links an
 
 **Decision** — Retire the source identity when deletion completes. Current queries immediately lose access to the old readings and the name is available for reuse. Retained snapshots from before deletion still resolve the original identity and readings, even after the name is reused.
 
-Reuse Escapement's existing retention and reclamation mechanisms. Physical cleanup can proceed when retained history and open snapshots no longer need the data. Deletion promises no cleanup deadline. Verify that a pre-deletion snapshot, the current catalog and a newly registered stream with the same name each expose the expected data.
+Reuse Escapement's existing retention and reclamation mechanisms. Deletion removes all current readings. Ordinary maintenance reclaims the storage once retained history and open snapshots no longer need the data. Undelete never restores those readings. Deletion promises no cleanup deadline. Verify that a pre-deletion snapshot, the current catalog and a newly registered stream with the same name each expose the expected data.
 
 #### C1b · Can a derived stream be deleted directly?
 
@@ -404,17 +404,69 @@ If the graph or plan changed, even for unrelated metadata, refresh the interacti
 
 ### C3 · Concurrent writes and re-registration
 
-**Decision** — Process admitted writes before retirement. Acquirium rejects new writes and registrations for that stream during deletion. After completion, ordinary writes fail the existing registration check until a client or driver registers the stream again. A driver restart can therefore recreate the stream under a fresh identity. Preview should identify a configured driver that may recreate the stream when known.
+**Decision** — Process admitted writes before retirement. Acquirium rejects new writes and registrations for that stream during deletion. After completion, reject ordinary writes and suspend automatic driver registration for that source and stream until undelete. Preview should identify the affected driver when known.
 
-[Engine.write](../api.md#enginewrite) creates a source on first use. Test the race between Acquirium validating registration and submitting a write. Retrying the original deletion must return its original result and leave any new owner intact.
+[Engine.write](../api.md#enginewrite) creates a source on first use. Test the race between Acquirium validating registration and submitting a write. Apply the retry rules in C4b to protect any new owner.
+
+#### C3a · How do drivers handle mixed batches?
+
+**Decision** — Keep ingestion requests atomic. Apply one policy to polling, event and file drivers. Only a definitive rejection identifying a completed deletion authorizes discarding that stream's observations. Suspend collection for that registration, report the suspension and skipped observations, and retry the remaining rows of the rejected request with a fresh request ID. Advance file cursors and message acknowledgments only after all remaining observations have been accepted. Never treat a timeout, pending deletion or generic registration error as permission to discard data.
+
+Deletion preview must explain that observations skipped during suspension leave a gap. Replaying an external source is separate from undelete.
+
+#### C3b · What does undelete do?
+
+**Decision** — Undelete lifts the suspension so a driver can report observations again. The driver uses ordinary registration with its current declaration. A newly registered stream starts empty under a fresh identity. Never overwrite a new owner.
+
+Undelete does not restore historical readings, recover deleted graph metadata, rewind file cursors or replay skipped messages. It works independently of snapshot retention. Retained snapshots keep their original view under C1a.
+
+Verify that the driver can report again after undelete, that the current stream contains only newly submitted observations and that no automatic backfill occurs.
+
+#### C3c · Does suspension survive a restart?
+
+**Decision** — Acquirium persists the suspension by source and stream name across driver and server restarts. Restore it before drivers can register. Automatic registration must respect it until explicit undelete. Keep this record separate from the deleted graph registration and the temporary block during deletion.
+
+Verify deletion removes all readings from current queries and the registration from the graph. Restart both server and driver and confirm the stream stays absent. Undelete and submit one new reading. Current queries must return only that reading. An old deletion retry must never suspend a new owner.
+
+#### C3d · How do users discover suspended streams?
+
+**Decision** — Acquirium lists current suspensions directly from the persistent records in C3c. No separate trash catalog is needed.
+
+| Command | What it shows |
+|---|---|
+| `acquirium stream list --deleted` | Source, stream name, deletion time and driver when known, including suspensions with no running driver. |
+| `acquirium driver list` | Mark a running driver with suspended streams as degraded. |
+| `acquirium driver inspect NAME` | Identify suspended streams, the reason, when suspension began and skipped observations when known. Explain how to resume collection. |
+
+Verify the listing survives restart and ordinary history expiry. Undeleting removes the suspension from the listing independently of when the driver next reports data.
 
 ### C4 · Recovery after interruption
 
-**Decision** — Acquirium records the pending deletion and original stream identity durably before the first destructive step. On restart, restore the affected stream's write and registration block before accepting traffic. Check existing receipts and the published plan, then resume unfinished graph cleanup, reconciliation and retirement. Release the name once graph removal and retirement are confirmed. Let downstream repairs continue under ordinary freshness reporting.
+**Decision** — Acquirium records the pending deletion and original stream identity durably before the first destructive step. On restart, restore the affected stream's write and registration block before accepting traffic. Check existing receipts and the published plan, then resume unfinished graph cleanup, reconciliation and retirement. Lift the temporary deletion block once graph removal and retirement are confirmed. Keep the driver suspension in force until undelete. Let downstream repairs continue under ordinary freshness reporting.
 
 Verify restart between steps, lost acknowledgements and a retry after name reuse. Check how long the original result remains retrievable given the engine's finite request history.
 
 Keep the same-name restart check from 4.1 as a regression case. Consider exposing logical and physical storage usage.
+
+#### C4a · How do users see and retry interrupted deletions?
+
+**Decision** — Include pending and failed deletions alongside completed suspensions in `acquirium stream list --deleted`. Show `Deleting` while work is pending, `Failed` with the reason when recovery fails, and `Deleted` once graph removal and retirement are confirmed. Only `Deleted` allows undelete.
+
+Resume incomplete operations automatically on startup. Repeating `acquirium stream delete NAME` for a failed operation resumes its recorded steps against the original identity. Keep writes and registration blocked until completion. Verify recovery after graph removal but before retirement and a failed retry followed by success.
+
+#### C4b · What if a retry arrives after name reuse?
+
+**Decision** — Bind the deletion request ID to the stream name and original identity. A retry carries the same target through every step, including recovery. Return the original result for a matching completed request while its record is retained. Reject reuse of a request ID with different contents.
+
+If the result has expired, verify the original identity before making any change. Reject a stale retry if the target is gone, has changed or cannot be verified. Never resolve an old request to a new owner by name. Deleting the replacement requires a new request targeting its current identity. Completed receipts need no indefinite retention.
+
+### C5 · Implementation and verification checklist
+
+- [ ] **Escapement** — Verify raw source retirement, safe identity reuse and eventual reclamation across supported stores. Test retained snapshots, reopen, shared Parquet files and unrelated streams.
+- [ ] **Acquirium** — Preview graph cleanup and dependency impact using Section B. Cover cancellation, stale confirmations, canonical replacements, derived output rejection and a registration with no readings yet.
+- [ ] **Both** — Exercise concurrent writes and registration, including a write validated before deletion but submitted afterward. Check dependent retractions, waiting instances and automatic rebinding.
+- [ ] **Acquirium** — Test mixed batches for polling, event and file drivers. Verify retry IDs, acknowledgments, cursors, suspension reporting, restart and fresh collection after undelete.
+- [ ] **Both** — Interrupt deletion between steps and recover. Lose the completion acknowledgment, undelete, register again and write a new reading. Retry the old request before and after receipt expiry. Verify the new registration, readings, graph links and driver status remain intact.
 
 ## D · Explicit recomputation
 
@@ -533,3 +585,8 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | C1c · Delete the explicitly named stream. Show canonical replacements and affected transforms in preview. | C2a · Dependency impact in deletion previews |
 | 2026-12-17 | C2a–b · Reuse Section B for deletion preview. Confirm in the interactive CLI and support explicit noninteractive deletion. | C2c · Changes between preview and confirmation |
 | 2026-12-17 | C2c · Recheck target identity and graph and plan revisions before deletion. | C3a · Mixed-stream writes during deletion |
+| 2026-12-17 | C3a–b · Suspend deleted streams across driver types. Undelete allows reporting again without restoring history. | Driver restarts |
+| 2026-12-17 | C3c · Persist driver suspension across restarts. Deletion removes current readings and undelete starts empty. | C1a confirmed · Retain earlier snapshots until expiry and reclaim storage through ordinary maintenance. |
+| 2026-12-17 | C3d · List persistent suspensions and surface affected drivers in the CLI. | C4a · Visibility of interrupted deletions |
+| 2026-12-17 | C4a · Show deletion status, resume interrupted work and allow undelete only after completion. | C4b · Retries after request history expires |
+| 2026-12-17 | C4b · Bind deletion retries to the original identity even after receipt expiry. | C5 · Verify feasibility and implement stream lifecycle |
