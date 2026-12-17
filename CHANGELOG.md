@@ -47,6 +47,27 @@ release notes.
   engine.snapshot(after=receipt, derived=False)  # "probe/7" is gone here
   ```
 
+- `Engine.recompute(request_id, instances, ranges=None)` evaluates the
+  named instances' windows again over half-open anchor ranges, all history
+  when `ranges` is left out, whether or not their inputs changed. Ranges are
+  merged and cut to each instance's activity bounds. Build passes evaluate
+  exactly the requested windows, a gap between ranges included, without
+  moving frontiers. Readers are repaired where outputs change, and an
+  instance reading its own output carries on past the range while results
+  differ. Progress is durable per request in the new `recomputations`
+  table. It survives restarts, failures and retries. Plan changes
+  supersede what they must, with a reason. `Engine.recomputation`,
+  `wait_recomputation` and `preview_recompute` report, wait for and
+  count the work. A failed instance named alone is refused in favor of
+  `retry`; one named with others is skipped and reported. PostgreSQL
+  stores refuse recomputation. Development stores of layout 11 made before
+  this table are refused as incomplete.
+
+  ```python
+  engine.recompute("ops-1", [("pca", "engineering")], [(start, end)])
+  status = engine.wait_recomputation("ops-1", timeout=600)
+  ```
+
 ## 0.5.0-alpha.4
 
 Install this preview with `pip install escapement-db==0.5.0a4`.

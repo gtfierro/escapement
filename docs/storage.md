@@ -6,7 +6,9 @@ Layout 11 opens a new or empty directory, or reopens a complete directory
 created by this build. A single process owns it until its connections and
 stream workers close. Layout 11 is layout 10 with the `instances` columns
 `active_from` and `active_until`, which hold
-[activity bounds](windows.md#activity-bounds). Stores of earlier layouts,
+[activity bounds](windows.md#activity-bounds), and the `recomputations`
+table ([below](#recomputations)). A development store made before that table
+was added is refused as incomplete. Stores of earlier layouts,
 layout 10 included, are refused on open, not upgraded. Copy their readings
 into a fresh location; migrate older single-file stores with the
 application migration tool. Keep the original for rollback.
@@ -195,7 +197,7 @@ Data:    change_log (stream, event_time, value, text, since)
 Storage: spans, segments, stream_ranges, staged_segments, retired_segments,
          upkeep_state, pending_imports
 Plan:    templates, instances, bindings
-State:   maintenance
+State:   maintenance, recomputations
 Control: log, log_state, epochs, store_state
 Assets:  modules, catalogs
 ```
@@ -205,6 +207,28 @@ applied request and evaluator cursor `G`. Each `epochs` row records the
 cursor and the work done in that epoch. The settled epoch and physical
 generation live in `upkeep_state`. SQL uses `event_time` and `value` for the
 Arrow fields `time` and `number`.
+
+### Recomputations
+
+`recomputations` keeps each [recomputation](freshness.md#recomputation)'s
+progress, one row per request and instance:
+
+```text
+recomputations (seq, source, request_id, template, instance, applied, pending, detail)
+```
+
+`seq` and `(source, request_id)` name the request, so its status is found
+after the log forgets its identity. `applied` is the epoch that applied it,
+before which no evaluation counts toward it. `detail` is canonical JSON
+holding the `requested`, `remaining` and `superseded` anchor ranges, a
+`reason` and whether the instance was `skipped`. `pending` is true while
+anything remains. The source epoch that applies a request inserts its rows.
+A pass that evaluates remaining anchors, or a plan change that supersedes
+them, replaces the rows in the same transaction as the pass's records, so a
+crash keeps a request's progress exactly as far as the committed passes
+took it. Rows are current state, not versions: pruning deletes those of
+finished requests applied before the retention point, and never deletes a
+row with work remaining. PostgreSQL stores refuse recomputation.
 
 ## Queries on versions
 
@@ -225,8 +249,9 @@ Each DuckDB epoch commits the following changes together.
 
 1. Append one net change per changed key. Both payload columns are null
    for deletion. An unchanged key adds no row.
-2. Update plans, maintenance records, applied request identities and the
-   evaluator cursor as required. Clear the applied requests' payloads.
+2. Update plans, maintenance records, recomputation rows, applied request
+   identities and the evaluator cursor as required. Clear the applied
+   requests' payloads.
 3. Record the epoch and advance the published epoch, including for a no-op.
 
 Settlement takes a complete prefix of the change log, saves retained

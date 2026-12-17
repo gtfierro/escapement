@@ -173,6 +173,92 @@ then has ended: each of their instances is built, or stopped by a failure
 requests start. `status()["backfilling"]` counts the instances still to
 build, and `status()["evaluating"]` reports the pass in progress.
 
+## Recomputation
+
+Repair evaluates a window again only when something it reads, or its
+definition, changed. When something outside the plan changed, such as a
+library the function calls, a recomputation asks for it explicitly:
+
+```python
+receipt = engine.recompute("ops-1", [("pca", "engineering")], [(start, end)])
+status = engine.wait_recomputation("ops-1", timeout=600)
+```
+
+A request names instances and half-open anchor ranges, `None` for an open
+end; leaving `ranges` out means all history. Admission refuses an empty list
+of ranges, a range whose end is not after its start, and an instance the
+plan does not have. It also refuses a request naming only a failed instance:
+retry it, which resumes its work. A request is deduplicated by its ID like
+any other.
+
+**Applying it.** The source epoch that applies the request writes one row
+per instance to the `recomputations` table, resolved against the plan and
+records then ([Storage](storage.md#recomputations)). The anchors it
+**requested** are the ranges merged and cut to the instance's activity
+bounds; they start out **remaining**. An instance that had failed, or whose
+bounds the ranges miss, is **skipped** with the reason and nothing is
+forced. An epoch that applies a recomputation applies no activation after
+it, so the rows always resolve against the plan their request was admitted
+under.
+
+**Evaluating it.** Remaining anchors are evaluated whether or not their
+inputs changed:
+
+- before an instance's frontier, in [build passes](execution.md#build-passes),
+  as live work on its built side, a chunk at a time sized like a slice. The
+  frontier does not move, and a range is never widened to the gap between
+  two ranges;
+- from the frontier on, by the instance's own build slices, which evaluate
+  remaining anchors they pass instead of skipping unchanged ones: pending
+  backfill satisfies the request once, rather than running twice.
+
+An evaluation counts toward a row only if it read an epoch at or after the
+one that applied the request. Evaluations made earlier do not count, even
+when they covered the same windows. Each request keeps its own rows, so
+overlapping requests progress independently and share any evaluation made
+after both. Value-change gating is unchanged: readers are evaluated only
+where an output changed, and an instance that reads its own output carries
+on past the range while its results differ.
+
+**Failures and plan changes.** A failure leaves the remaining anchors in
+place. Once a retry lifts it, the build passes resume them. The status
+reports work held by the instance's own failure, or by a failed instance
+upstream, as `failed`. A plan that removes, replaces or redefines an
+instance **supersedes** what remains, with the reason; the redefinition's
+own rebuild evaluates every window anyway. New bounds supersede the remaining
+anchors outside them. Unrelated changes, rebinding and widening leave the
+work as it is. A new instance under an old name never takes up a removed
+one's request.
+
+**Following it.** `engine.recomputation(id)` reports the request's state:
+`admitted`, `pending`, `complete` (every requested window evaluated and
+published, superseded or skipped), or `failed` (only work a failure holds is
+left). For each instance it reports the requested, completed, remaining and
+superseded anchor ranges, with window counts. Completion covers the
+requested instances only; repairs downstream go on, as `describe` shows.
+`wait_recomputation` returns at completion or failure. A timeout raises and
+the work goes on. Rows with work remaining are kept as long as they need. A
+finished request's rows go when retention passes the epoch that applied it,
+and its status is then no longer found.
+
+`engine.preview_recompute(instances, ranges)` counts the work without
+evaluating or writing anything. Per instance it reports the requested and
+effective ranges, the built windows that would be evaluated again, the
+pending ones (backfill or other requests) that count once, input and output
+rows, whether evaluation carries past the range, and the instances
+downstream. Counts are upper bounds from stored extents, and no time
+estimate is made.
+
+What each way of running a function again does:
+
+| | Runs | Which windows | Downstream | Changes state |
+|---|---|---|---|---|
+| Repair | On its own, every pass | Windows whose inputs or definition changed | Where outputs change | Publishes |
+| Retry (`retry`) | When asked | A failed instance's windows from its frontier and failure | Where outputs change | Lifts the failure and publishes |
+| Recompute (`recompute`) | When asked | Every window anchored in the ranges, changed or not | Where outputs change | Publishes; keeps progress per request |
+| Preview (`preview`, `preview_recompute`) | When asked | None: counts what would run | Lists who could be affected | Nothing |
+| Simulation (read-only trials) | When asked | Chosen windows, against chosen inputs | Not evaluated | Nothing: results are returned, not published |
+
 ## Restarts and closing
 
 - **A crash mid-pass loses at most that pass.** Nothing of a pass is visible
@@ -180,7 +266,8 @@ build, and `status()["evaluating"]` reports the pass in progress.
   and starts the next pass from them; the same `(G, H]` gives the same
   results.
 - **A crash mid-build resumes at the committed frontiers.** Every build pass
-  commits its frontiers with its slices' differences.
+  commits its frontiers with its slices' differences, and the remaining
+  anchors of recomputations with them.
 - **Closing** with `drain=True` applies every pending request and runs live
   passes until `G` reaches the last source epoch, so derived values reflect
   every applied write. It does not wait for builds. A close without drain

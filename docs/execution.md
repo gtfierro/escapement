@@ -347,6 +347,18 @@ forward at a fixed `G`:
 4. It commits the differences and the new frontiers. A record whose frontier
    reaches the end of the instance's windows is cleared.
 
+A [recomputation](freshness.md#recomputation) adds forced anchors to this
+loop, the remaining anchors of requests applied at or before `G`. An
+instance with forced anchors before its frontier and cap is a root for
+those, failed or not, and its chunk is the forced anchors from the first,
+sized as a slice would be. Its turn evaluates them as live work on its built
+side, whether or not their inputs changed, and leaves its frontier where it
+is. A reader whose built side such a turn changed takes a live turn too,
+evaluating only where outputs changed. A slice evaluates the forced anchors
+it passes rather than skipping them as unchanged. Each turn reports the
+anchors it evaluated, and the pass's commit writes them off the requests'
+rows.
+
 ```{figure} _generated/diagrams/build.svg
 :label: fig-build
 :alt: A timeline of epochs 10 through 15 published by the epoch driver and the evaluator. A build pass reads at epoch 10 and evaluates its slices while writes and their live passes run. It reconciles any turns affected by the live passes and commits as epoch 15 at G = 13. Readers see the new frontiers at epoch 15.
@@ -375,7 +387,9 @@ concurrency**. It read sources at its own `G0` and derived streams at the
 epoch it started from. Before it commits, it **reconciles**, dropping the turn
 of every instance whose record a live pass changed, whose output or reads a
 live pass changed within the windows the turn claims, one of whose inputs'
-records changed, or that reads a dropped instance. A plan activated
+records changed, whose recomputation rows a live pass changed, or that reads
+a dropped instance. A turn claims the windows its frontier passed and the
+forced anchors it evaluated. A plan activated
 meanwhile drops the whole build. What is dropped the next build pass makes
 again, and the note counts it (`dropped`). Builds are usually far behind the
 newest readings that writes touch, so little is dropped. Only the
