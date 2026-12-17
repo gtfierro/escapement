@@ -7,8 +7,9 @@
 //!
 //! ```text
 //!   roots   records with no failure whose frontier is short of their cap,
-//!           those with the most readers first, then the deepest, then by
-//!           id
+//!           and instances with forced anchors before their frontier and
+//!           cap (a recomputation's), those with the most readers first,
+//!           then the deepest, then by id
 //!   size    for a batch of roots: how many input rows lie past each one's
 //!           frontier, from the extents the memory keeps of source streams
 //!           and, for a root that cannot take the rest at once, a count by
@@ -32,7 +33,9 @@
 //! average: a stream that got ten times denser in its last month gets
 //! slices a tenth as long there (findings 2.1).
 
-use crate::geometry::{Anchors, Interval, Role, Time, UNBOUNDED_END, UNBOUNDED_START, Window};
+use crate::geometry::{
+    Anchors, Interval, IntervalSet, Role, Time, UNBOUNDED_END, UNBOUNDED_START, Window,
+};
 use crate::plan::{Active, InstanceId};
 use crate::repair::instance::{self, Slice};
 use crate::repair::{Error, Result, Settings};
@@ -67,12 +70,15 @@ fn most_roots(settings: &Settings, first_batch: usize) -> usize {
 }
 
 /// A root of a build pass: an instance with a record and no failure, whose
-/// frontier is short of its cap.
+/// frontier is short of its cap; or one with anchors a recomputation forces
+/// before its frontier and cap, `forced`, which it evaluates as live work
+/// on its built side, a chunk at a time, before its frontier moves again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Root {
     pub id: InstanceId,
     pub frontier: Time,
     pub cap: Time,
+    pub forced: Option<IntervalSet>,
 }
 
 /// The roots among `records` under `plan`, in the order they build: most
@@ -87,7 +93,16 @@ pub(crate) struct Root {
 /// roots' slices usually spend the budget. Shallowest first, as it was,
 /// put the 75 `kwh-*` instances behind all 30,004 other cleaners on the
 /// Eichler replay: after 83 build passes none had built a window.
-pub(crate) fn roots(records: &Records, plan: &Active) -> Result<Vec<Root>> {
+///
+/// `forced` holds the anchors each instance's recomputation rows force. An
+/// instance with forced anchors before its frontier and cap is a root for
+/// those, even when failed, since its built side is current; the forced
+/// anchors from its frontier on are evaluated by its slices as they pass.
+pub(crate) fn roots(
+    records: &Records,
+    plan: &Active,
+    forced: &BTreeMap<InstanceId, IntervalSet>,
+) -> Result<Vec<Root>> {
     let dag = plan
         .dag()
         .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
@@ -95,8 +110,30 @@ pub(crate) fn roots(records: &Records, plan: &Active) -> Result<Vec<Root>> {
         .groups()
         .map_err(|e| Error::Invalid(format!("plan: {e}")))?;
     let mut roots = Vec::new();
+    let mut taken = BTreeSet::new();
+    for (id, anchors) in forced {
+        if !plan.instances.contains_key(id) {
+            continue;
+        }
+        let cap = instance::cap(plan, dag, id, |s| records.get(s).map(|r| r.frontier));
+        let frontier = records.get(id).map_or(UNBOUNDED_END, |r| r.frontier);
+        let built = anchors.intersect(&Interval::new(UNBOUNDED_START, frontier.min(cap)).into());
+        if let Some(hull) = built.hull() {
+            let order = (Reverse(dag.readers(id).len()), Reverse(groups.of[id]));
+            taken.insert(id);
+            roots.push((
+                order,
+                Root {
+                    id: id.clone(),
+                    frontier: hull.start,
+                    cap: frontier.min(cap),
+                    forced: Some(built),
+                },
+            ));
+        }
+    }
     for (id, r) in records {
-        if r.error.is_some() || !plan.instances.contains_key(id) {
+        if r.error.is_some() || !plan.instances.contains_key(id) || taken.contains(id) {
             continue;
         }
         let cap = instance::cap(plan, dag, id, |s| records.get(s).map(|r| r.frontier));
@@ -108,6 +145,7 @@ pub(crate) fn roots(records: &Records, plan: &Active) -> Result<Vec<Root>> {
                     id: id.clone(),
                     frontier: r.frontier,
                     cap,
+                    forced: None,
                 },
             ));
         }
@@ -215,12 +253,22 @@ struct Sized {
 impl Planner<'_> {
     /// The slices of the roots a pass builds, taken from `roots` in order
     /// until half of [`Settings::pass_rows`] is planned. The first root
-    /// always gets one.
-    pub fn plan(&self, roots: &[Root], sizes: &mut Sizes) -> Result<BTreeMap<InstanceId, Slice>> {
+    /// always gets one. A root for forced anchors gets the chunk of them
+    /// from its first that the same sizing allows, in the second map,
+    /// instead of a slice.
+    pub fn plan(
+        &self,
+        roots: &[Root],
+        sizes: &mut Sizes,
+    ) -> Result<(
+        BTreeMap<InstanceId, Slice>,
+        BTreeMap<InstanceId, IntervalSet>,
+    )> {
         let parallelism = self.parallelism.clamp(1, 16);
         let half = (self.settings.pass_rows / 2).max(1) as u64;
         let share = (half / parallelism as u64).max(1);
         let mut chosen = BTreeMap::new();
+        let mut chunks = BTreeMap::new();
         let mut planned = 0u64;
         let mut next = 0;
         let mut batch = 4 * parallelism;
@@ -248,15 +296,28 @@ impl Planner<'_> {
                 .map(|((root, inputs), &horizon)| self.size(root, inputs, &*sizes, horizon, share))
                 .collect::<Result<Vec<Sized>>>()?;
             for (root, s) in take.iter().zip(sized) {
-                if planned >= half && !chosen.is_empty() {
+                if planned >= half && !(chosen.is_empty() && chunks.is_empty()) {
                     break;
                 }
                 planned += s.rows;
                 sizes.horizons.insert(root.id.clone(), s.horizon);
-                chosen.insert(root.id.clone(), s.slice);
+                match &root.forced {
+                    // The forced anchors up to where the sizing stopped:
+                    // all of them when the rest fits, else at least one
+                    // bucket's. The rows between two forced ranges are
+                    // counted, never read, so a gap ends a chunk early.
+                    Some(forced) => {
+                        let end = s.slice.end.max(root.frontier.saturating_add(1));
+                        let upto = Interval::new(UNBOUNDED_START, end);
+                        chunks.insert(root.id.clone(), forced.intersect(&upto.into()));
+                    }
+                    None => {
+                        chosen.insert(root.id.clone(), s.slice);
+                    }
+                }
             }
         }
-        Ok(chosen)
+        Ok((chosen, chunks))
     }
 
     /// The bindings `id` reads.

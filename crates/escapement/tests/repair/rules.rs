@@ -725,7 +725,7 @@ fn a_live_pass_visits_only_what_a_change_reaches() {
         let pass = Pass::next(&*store).unwrap().unwrap();
         let mut evaluated = live_with(&*store, &functions, &settings, &pass, &mut memory).unwrap();
         let n = commit(&*store, &mut evaluated).unwrap();
-        memory.committed(&evaluated.records, n);
+        memory.committed(&evaluated.records, &evaluated.forced, n);
         evaluated
     };
     let e = Epoch::new(changes(&*store, &every_five(&[0, 1]))).activating(&plan);
@@ -740,7 +740,7 @@ fn a_live_pass_visits_only_what_a_change_reaches() {
         let pass = Pass::next(&*store).unwrap().unwrap();
         let mut evaluated = live_with(&*store, &functions, &settings, &pass, &mut memory).unwrap();
         let n = commit(&*store, &mut evaluated).unwrap();
-        memory.committed(&evaluated.records, n);
+        memory.committed(&evaluated.records, &evaluated.forced, n);
         evaluated
     };
     for t in [15, 25, 35] {

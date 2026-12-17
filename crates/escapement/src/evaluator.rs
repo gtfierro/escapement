@@ -505,7 +505,13 @@ fn commit(
     }
     if let Some(build) = build
         && last_source > build.pass().after
-        && !repair::reconcile(store, &mut evaluated, build, memory.records())?
+        && !repair::reconcile(
+            store,
+            &mut evaluated,
+            build,
+            memory.records(),
+            memory.forcing(),
+        )?
     {
         return Ok(None);
     }
@@ -517,10 +523,10 @@ fn commit(
         extra.insert("catalog_revision".into(), revision.into());
     }
     let epoch = repair::commit_noting(store, &mut evaluated, extra)?;
-    memory.committed(&evaluated.records, epoch);
-    if evaluated.pass.build && evaluated.records.is_empty() {
-        // A build pass always moves its first root's record; one that moved
-        // none would find the same roots again.
+    memory.committed(&evaluated.records, &evaluated.forced, epoch);
+    if evaluated.pass.build && evaluated.records.is_empty() && evaluated.forced.is_empty() {
+        // A build pass always moves its first root's record or rows; one
+        // that moved none would find the same roots again.
         memory.stuck();
     }
     // Reconciliation and publication are over. Release before exposing

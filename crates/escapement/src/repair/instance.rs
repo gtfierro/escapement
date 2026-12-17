@@ -81,6 +81,15 @@ pub(crate) struct Shared<'a> {
     /// In a build pass, the slice of each root it chose; `None` in a live
     /// pass.
     pub slices: Option<&'a BTreeMap<InstanceId, Slice>>,
+    /// In a build pass, the anchors each instance's recomputation rows
+    /// still force, those applied at or before the cursor: a slice
+    /// evaluates the ones it reaches whether or not anything changed.
+    /// Empty in a live pass.
+    pub forced: &'a BTreeMap<InstanceId, IntervalSet>,
+    /// In a build pass, the forced anchors before its frontier that each
+    /// root chosen for them evaluates, as live work on its built side
+    /// ([`live`]). Empty in a live pass.
+    pub chunks: &'a BTreeMap<InstanceId, IntervalSet>,
     /// Where the time goes.
     pub clock: &'a Clock,
     /// Optional live progress counters updated as instances finish.
@@ -126,6 +135,11 @@ pub(crate) struct Visited {
     /// Its record once its turn is over.
     pub record: Option<Record>,
     pub report: InstanceReport,
+    /// The anchors whose windows the turn brought to the read point:
+    /// evaluated, retracted, or found to have no window. What a
+    /// recomputation counts as done, and what a build pass claims on the
+    /// built side (`repair::reconcile`).
+    pub done: IntervalSet,
 }
 
 impl Visited {
@@ -136,6 +150,7 @@ impl Visited {
             owned: BTreeSet::new(),
             record,
             report: InstanceReport::new(status),
+            done: IntervalSet::new(),
         }
     }
 }
@@ -285,20 +300,69 @@ pub(crate) fn begin<'a>(
     caps: Caps,
     changes: Changes,
 ) -> Result<Begun<'a>> {
-    match shared.slices {
-        Some(slices) => slice(shared, store, id, caps, slices.get(id).copied(), changes),
-        None => live(shared, store, id, caps.now, changes),
+    let Some(slices) = shared.slices else {
+        return live(shared, store, id, caps.now, changes, IntervalSet::new());
+    };
+    // A build pass. A root chosen for forced anchors on its built side
+    // evaluates them as live work, and so does any instance whose inputs'
+    // turns changed its built side: forced work there changes output that
+    // readers before their frontiers read. Either turn leaves the frontier
+    // where it is, so an instance takes no slice in the same pass; it is a
+    // root again in the next.
+    if let Some(chunk) = shared.chunks.get(id) {
+        return live(shared, store, id, caps.now, changes, chunk.clone());
     }
+    if !changes.is_empty() && built_side_changed(shared, store, id, caps.now, &changes)? {
+        return live(shared, store, id, caps.now, changes, IntervalSet::new());
+    }
+    slice(shared, store, id, caps, slices.get(id).copied(), changes)
+}
+
+/// Whether what the build pass so far changed, `changes`, dirties a window
+/// of `id` before its frontier and `cap`. Changes to an input's stale side
+/// reach only windows past the reader's cap, so this is only forced work
+/// on an input's built side.
+fn built_side_changed(
+    shared: &Shared,
+    store: &dyn Store,
+    id: &InstanceId,
+    cap: Time,
+    changes: &Changes,
+) -> Result<bool> {
+    let template = &shared.plan.templates[&id.template];
+    let frontier = shared
+        .records
+        .get(id)
+        .map_or(UNBOUNDED_END, |r| r.frontier)
+        .min(cap);
+    let (reflects, definition) = shared.cut(id);
+    let work =
+        Work::new(shared, id, template, changes.clone(), reflects, definition)?.reading(store);
+    let before: IntervalSet = Interval::new(UNBOUNDED_START, frontier).into();
+    Ok(match work.dirty(shared.cursor)? {
+        Some(d) => !d
+            .intersect(&before)
+            .intersect(&work.active.into())
+            .is_empty(),
+        None => false,
+    })
 }
 
 /// A live turn (section 3): the live work since `G` before the frontier,
-/// which is the record's, or none, and at most `cap`.
+/// which is the record's, or none, and at most `cap`, and the forced
+/// anchors `forced` there, evaluated whether or not anything they read
+/// changed.
+///
+/// In a build pass this is the turn on an instance's built side: its
+/// cursor is `G` itself, so the live work is what the pass's own earlier
+/// turns changed, and `forced` the chunk the planner gave it.
 fn live<'a>(
     shared: &'a Shared<'a>,
     store: &'a dyn Store,
     id: &'a InstanceId,
     cap: Time,
     changes: Changes,
+    forced: IntervalSet,
 ) -> Result<Begun<'a>> {
     let template = &shared.plan.templates[&id.template];
     let record = shared.records.get(id);
@@ -347,20 +411,24 @@ fn live<'a>(
     // then. The plan left the instance's definition alone since the
     // cursor (that case is above), so this is never every window.
     let before: IntervalSet = Interval::new(UNBOUNDED_START, frontier).into();
-    let dirty = match work.dirty(shared.cursor)? {
+    let changed = match work.dirty(shared.cursor)? {
         Some(d) => d.intersect(&before),
-        None => before,
+        None => before.clone(),
     };
     // The windows before the frontier are current at the cursor, whatever
     // the record reflects: only those eligible then can own output.
-    let dirty = work.eligible(dirty, shared.cursor);
+    let changed = work.eligible(changed, shared.cursor);
+    let forced = forced.intersect(&before).intersect(&work.active.into());
+    let dirty = changed.union(&forced);
     if dirty.is_empty() && work.gone.is_empty() {
         return Ok(Begun::Done(work.untouched(frontier)));
     }
-    if shared.budget.spent() {
+    if shared.budget.spent() && shared.slices.is_none() {
         // Section 4: a turn that comes once the budget is spent reads
-        // nothing; its work builds instead.
-        return Ok(Begun::Done(work.postpone(&dirty)));
+        // nothing; its work builds instead, from a record reflecting the
+        // cursor, which `G` then passes. A build pass's turn on the built
+        // side runs whatever the budget ([`Dirty::built_side`]).
+        return Ok(Begun::Done(work.postpone(&changed)));
     }
     if work.kept {
         work.report.status = Status::Kept;
@@ -368,6 +436,7 @@ fn live<'a>(
     Ok(Begun::Dirty(Dirty {
         work,
         dirty,
+        changed,
         alone: false,
     }))
 }
@@ -445,9 +514,16 @@ fn slice<'a>(
         true => work.dirty(r.reflects)?.map(|d| d.intersect(&all.into())),
         false => None,
     };
+    // Anchors a recomputation forces, which the frontier must not pass
+    // without evaluating, whether or not their inputs changed.
+    let forced = shared
+        .forced
+        .get(id)
+        .map(|f| f.intersect(&all.into()))
+        .unwrap_or_default();
     let dirty = match (changed, work.own.is_empty()) {
-        (Some(changed), true) => changed,
-        (Some(changed), false) => changed.union(&evaluated),
+        (Some(changed), true) => changed.union(&forced),
+        (Some(changed), false) => changed.union(&evaluated).union(&forced),
         (None, _) => {
             // Where no window can exist, before the first reading, after
             // the last or outside the active interval, the old
@@ -463,6 +539,7 @@ fn slice<'a>(
     }
     Ok(Begun::Dirty(Dirty {
         work,
+        changed: dirty.clone(),
         dirty,
         alone: false,
     }))
@@ -482,6 +559,10 @@ pub(crate) enum Begun<'a> {
 pub(crate) struct Dirty<'a> {
     work: Work<'a>,
     dirty: IntervalSet,
+    /// The dirty windows whose postponement moves a live turn's frontier
+    /// back: all of them but the forced anchors of a build pass's turn on
+    /// the built side, which stay in their recomputation rows instead.
+    changed: IntervalSet,
     /// It reads by itself, not with a part of its group: in a live pass,
     /// what it reads is counted against the budget first ([`Work::fit`]).
     alone: bool,
@@ -501,11 +582,23 @@ impl<'a> Dirty<'a> {
         }
     }
 
+    /// Whether it is a build pass's turn on an instance's built side: a
+    /// recomputation's chunk, or a reader whose built side the pass
+    /// changed. Such a turn is never postponed. Postponing gives a record
+    /// that reflects the build's cursor, and a cursor a build pass never
+    /// moves hides the changes build epochs published from every later
+    /// slice, so the windows would never be evaluated. Its work is bounded
+    /// all the same: the planner sized the chunk, and a reader evaluates
+    /// only where an output the pass changed.
+    pub fn built_side(&self) -> bool {
+        self.work.shared.slices.is_some() && self.work.slice.is_none()
+    }
+
     /// Its turn when the pass's budget is spent before its part is read:
     /// in a live pass, a frontier at its earliest dirty window; in a build
     /// pass, its frontier where it was.
     pub fn postpone(self) -> Visited {
-        self.work.postpone(&self.dirty)
+        self.work.postpone(&self.changed)
     }
 
     /// Whether its reads can be made with others': it does not read its
@@ -595,9 +688,13 @@ impl<'a> Dirty<'a> {
             mut work,
             dirty,
             alone,
+            ..
         } = self;
         let mut reserved = 0;
-        if alone && work.slice.is_none() {
+        // A live pass's turn that reads alone runs what fits the budget and
+        // postpones the rest. A build pass's turn on the built side runs
+        // whole ([`Dirty::built_side`]).
+        if alone && work.slice.is_none() && work.shared.slices.is_none() {
             let (fit, rows) = work.fit(&dirty)?;
             reserved = rows;
             match fit {
@@ -1933,15 +2030,25 @@ impl<'a> Work<'a> {
         let owned = self.shared.owned(self.id)?;
         self.report.evaluated.sort_unstable();
         let below = self.limit.unwrap_or(UNBOUNDED_END);
+        // Every dirty window was evaluated or retracted, or found to have
+        // no window, up to where the turn stopped.
+        let processed = dirty.union(&self.gone);
+        let before = |t: Time| processed.intersect(&Interval::new(UNBOUNDED_START, t).into());
         let stop = match stopped {
             Ok(()) => {
-                let (frontier, changes) = match (self.slice, self.rewind) {
-                    (Some(slice), _) => (slice.end, self.changes.restrict(&owned)),
+                let (frontier, changes, done) = match (self.slice, self.rewind) {
+                    (Some(slice), _) => {
+                        (slice.end, self.changes.restrict(&owned), before(slice.end))
+                    }
                     (None, Some(at)) => {
                         let built = Interval::new(UNBOUNDED_START, self.window.body(at).start);
-                        (at.min(below), self.changes.restrict_within(&owned, built))
+                        (
+                            at.min(below),
+                            self.changes.restrict_within(&owned, built),
+                            before(at.min(below)),
+                        )
                     }
-                    (None, None) => (below, self.changes.restrict(&owned)),
+                    (None, None) => (below, self.changes.restrict(&owned), processed.clone()),
                 };
                 let record = self.record(frontier, self.kept_error());
                 self.report.status = self.status(record.as_ref(), true);
@@ -1950,6 +2057,7 @@ impl<'a> Work<'a> {
                     owned,
                     record,
                     report: self.report,
+                    done,
                 });
             }
             Err(stop) => stop,
@@ -1968,6 +2076,12 @@ impl<'a> Work<'a> {
                 .map_or(UNBOUNDED_START, |h| h.start),
         }
         .min(below);
+        // What the function named kept the windows before the first that
+        // failed, which is where the frontier stays or moves back to.
+        let done = match named {
+            true => before(frontier),
+            false => IntervalSet::new(),
+        };
         let error = match self.kept {
             true => union(
                 self.shared.records[self.id].error.as_ref(),
@@ -1993,6 +2107,7 @@ impl<'a> Work<'a> {
             owned,
             record,
             report,
+            done,
         })
     }
 

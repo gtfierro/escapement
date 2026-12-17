@@ -124,10 +124,21 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
 }
 
 /// The requests one epoch applies, from those pending, in order.
+///
+/// A recompute request is applied under the plan in force before its
+/// epoch, so that the rows it writes name the instances admission checked:
+/// an activation after it waits for the next epoch.
 fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
     let mut taken = Vec::new();
     for (seq, request) in pending {
         match request {
+            Request::Activate(_) | Request::Catalog { .. }
+                if taken
+                    .iter()
+                    .any(|(_, r)| matches!(r, Request::Recompute { .. })) =>
+            {
+                break;
+            }
             Request::Activate(_) | Request::Catalog { .. } => {
                 taken.push((seq, request));
                 break;
@@ -189,7 +200,8 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     let mut retry_failed = false;
     let mut retiring: Vec<StreamId> = Vec::new();
     let mut retired_names: Vec<&str> = Vec::new();
-    for (_, request) in &taken {
+    let mut recomputes = Vec::new();
+    for (seq, request) in &taken {
         match request {
             Request::Write { deletes, rows } => {
                 // A delete of a stream that does not exist deletes nothing.
@@ -254,6 +266,11 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
                     retired_names.push(name);
                 }
             }
+            Request::Recompute {
+                request,
+                instances,
+                ranges,
+            } => recomputes.push((*seq, request, instances, ranges.as_deref())),
         }
     }
     // A stream the epoch adds has nothing published to read.
@@ -281,6 +298,21 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     if !retired_names.is_empty() {
         report.insert("retired".into(), Json::from(retired_names.clone()));
     }
+    // Each recompute request's rows, resolved against the plan and records
+    // in force before the epoch. The note names the requests, so that the
+    // evaluator reads their rows ([`crate::repair::Memory`]).
+    let mut forced = crate::series::Recomputations::new();
+    if !recomputes.is_empty() {
+        let active = store.active(base)?;
+        let records = store.maintenance(base)?;
+        for (seq, request, instances, ranges) in &recomputes {
+            forced.extend(crate::recompute::apply(
+                &active, &records, next_epoch, *seq, request, instances, *ranges,
+            ));
+        }
+        let seqs: Vec<Sequence> = recomputes.iter().map(|(seq, ..)| *seq).collect();
+        report.insert("recompute".into(), Json::from(seqs));
+    }
     let note = EpochNote {
         committed: now(),
         report: Json::Object(report),
@@ -288,7 +320,8 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     let mut publication = Publication::new(&streams, &epoch.changes)
         .through(through)
         .noting(&note)
-        .retiring(&retiring);
+        .retiring(&retiring)
+        .forcing(&forced);
     if let Some(plan) = plan {
         publication = publication.activating(plan);
     }

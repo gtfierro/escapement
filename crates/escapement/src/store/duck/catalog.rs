@@ -121,7 +121,7 @@ fn validate_catalog(db: &Connection, policy: &StoragePolicy) -> Result<()> {
          FROM (VALUES ('streams'), ('retired_names'), ('stream_state'), ('storage_policy'),
           ('upkeep_state'), ('pending_imports'), ('spans'), ('change_log'), ('retired_segments'),
           ('segments'), ('staged_segments'), ('stream_ranges'), ('history'), ('templates'),
-          ('instances'), ('bindings'), ('maintenance'), ('store_state'),
+          ('instances'), ('bindings'), ('maintenance'), ('recomputations'), ('store_state'),
           ('log'), ('log_state'), ('epochs'), ('modules'), ('catalogs')) AS required(name)
          WHERE name NOT IN (
           SELECT table_name FROM information_schema.tables

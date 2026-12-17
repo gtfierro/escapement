@@ -351,7 +351,7 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
                     tally.spent.fetch_add(1, Ordering::Relaxed);
                 }
                 let n = commit(&store, &mut built).unwrap();
-                memory.committed(&built.records, n);
+                memory.committed(&built.records, &built.forced, n);
                 law(n)?;
             }
             Ok(())
@@ -409,7 +409,7 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
                 let turns: BTreeSet<&InstanceId> =
                     evaluated.changed.iter().chain(evaluated.records.keys()).collect();
                 let turns = turns.len();
-                let go = reconcile(&store, &mut evaluated, &build, memory.records()).unwrap();
+                let go = reconcile(&store, &mut evaluated, &build, memory.records(), memory.forcing()).unwrap();
                 if !round.epochs.is_empty() {
                     tally.overlapped.fetch_add(1, Ordering::Relaxed);
                     tally.turns.fetch_add(turns, Ordering::Relaxed);
@@ -422,8 +422,8 @@ fn the_laws_hold_while_live_passes_commit_under_a_build() {
                 }
                 if go {
                     let n = commit(&store, &mut evaluated).unwrap();
-                    memory.committed(&evaluated.records, n);
-                    if evaluated.records.is_empty() {
+                    memory.committed(&evaluated.records, &evaluated.forced, n);
+                    if evaluated.records.is_empty() && evaluated.forced.is_empty() {
                         memory.stuck();
                     }
                     if two && turns > 0 {

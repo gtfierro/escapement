@@ -2,7 +2,7 @@
 //! publishes them in epochs, and answers reads.
 //!
 //! - **Admission** ([`Engine::write`], [`Engine::activate`],
-//!   [`Engine::retry`]) checks a request against everything that could make
+//!   [`Engine::retry`], [`Engine::recompute`]) checks a request against everything that could make
 //!   it fail later and appends it to the log. A [`Receipt`] means it is
 //!   durable and will be applied. Concurrent callers share admission
 //!   transactions.
@@ -44,6 +44,7 @@ mod error;
 mod evaluator;
 mod leases;
 mod query;
+mod recompute;
 mod upkeep;
 
 pub use crate::exec::Settings as PythonSettings;
@@ -61,6 +62,9 @@ pub use error::{Error, Result};
 pub use query::{
     Batches, Behind, Description, Extent, PlanRows, Range, Read, Reason, Values, readings_schema,
     versions_schema,
+};
+pub use recompute::{
+    InstanceRecomputation, InstanceState, Recomputation, RecomputationState, Windows,
 };
 
 use crate::exec::{Executor, Held, Pool, Source, Sourced};
@@ -754,8 +758,9 @@ impl Engine {
                 .map(|r| r.reflects)
                 .min(),
             // A crash mid-build resumes at the stored frontiers: the first
-            // build pass finds the roots again from the records.
-            builds: records.values().any(|r| r.error.is_none()),
+            // build pass finds the roots again from the records, and the
+            // recomputation work left from the rows that keep it.
+            builds: records.values().any(|r| r.error.is_none()) || !store.forced()?.is_empty(),
             driving: !settings.manual,
             ..State::default()
         };
@@ -909,6 +914,133 @@ impl Engine {
     pub fn retry(&self, id: RequestId, instances: BTreeSet<InstanceId>) -> Result<Receipt> {
         self.shared
             .submit(id, Request::Retry(instances), Vec::new(), None)
+    }
+
+    /// Admits a recomputation: `instances` evaluated again over the anchor
+    /// ranges `ranges`, or over all of history for `None`, whether or not
+    /// anything they read changed (`docs/freshness.md`, "Recomputation").
+    ///
+    /// Each range is half-open, `[start, end)`, with open ends as
+    /// [`geometry::UNBOUNDED_START`] and [`geometry::UNBOUNDED_END`]. They
+    /// are merged where they overlap or touch, and gaps are kept. Every
+    /// window anchored in them and in an instance's active interval is
+    /// evaluated with the installed definition, its full input context and
+    /// its previous state, and the results are published like any other:
+    /// only values that differ change, and only those propagate.
+    ///
+    /// Refused, with nothing admitted, for no ranges, a range whose start is
+    /// not before its end, an instance not in the plan in force after the
+    /// requests admitted before it, a store that keeps no recomputations
+    /// (PostgreSQL), and a request for a single instance that has failed:
+    /// retry that instead. Among several instances a failed one is skipped
+    /// when the request is applied, and its failure stays. Resending the
+    /// same request returns its first receipt; the same ID with other
+    /// contents is refused. [`Engine::recomputation`] follows it.
+    pub fn recompute(
+        &self,
+        id: RequestId,
+        instances: BTreeSet<InstanceId>,
+        ranges: Option<Vec<geometry::Interval>>,
+    ) -> Result<Receipt> {
+        if let Some(ranges) = &ranges {
+            recompute::check_ranges(ranges).map_err(Error::Refused)?;
+        }
+        let store = &*self.shared.store;
+        let resent = store.identities(std::slice::from_ref(&id))?[0].is_some();
+        if let (false, [only]) = (resent, Vec::from_iter(&instances).as_slice()) {
+            let published = self.shared.state().status.published;
+            if let Some(series::RecordError::Failed { kind, message, .. }) = store
+                .maintenance(published)?
+                .get(*only)
+                .and_then(|r| r.error.as_ref())
+            {
+                return Err(Error::Refused(format!(
+                    "{only} has failed ({kind}: {message}): retry it, which resumes its \
+                     work, rather than recompute it"
+                )));
+            }
+        }
+        let request = Request::Recompute {
+            request: id.clone(),
+            instances,
+            ranges,
+        };
+        self.shared.submit(id, request, Vec::new(), None)
+    }
+
+    /// How far the recompute request sent as `id` has got, as of the
+    /// latest published epoch, with window counts: by its identity while
+    /// the log keeps it, then by the rows it left, which are kept while
+    /// work remains and until retention passes a finished request.
+    /// [`Error::NotFound`] when neither names it, or `id` is not a
+    /// recomputation.
+    pub fn recomputation(&self, id: &RequestId) -> Result<Recomputation> {
+        recompute::status(
+            &self.snapshot(),
+            &*self.shared.store,
+            self.sequence_of(id)?,
+            true,
+        )
+    }
+
+    /// [`Engine::recomputation`] by the request's receipt.
+    pub fn recomputation_of(&self, receipt: Receipt) -> Result<Recomputation> {
+        recompute::status(
+            &self.snapshot(),
+            &*self.shared.store,
+            receipt.sequence,
+            true,
+        )
+    }
+
+    /// Waits, up to `timeout`, until the recompute request sent as `id`
+    /// has finished: [`RecomputationState::Complete`], or
+    /// [`RecomputationState::Failed`] once nothing but failed work is
+    /// left. Returns its status then. Waiting changes nothing: a timeout
+    /// returns [`Error::Timeout`] and the work goes on, and a later call
+    /// waits again. Only the requested windows are waited for; downstream
+    /// repairs they start, and unrelated builds, may still be going on.
+    pub fn wait_recomputation(&self, id: &RequestId, timeout: Duration) -> Result<Recomputation> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
+        let sequence = self.sequence_of(id)?;
+        let store = &*self.shared.store;
+        loop {
+            let seen = self.shared.state().status.published;
+            let now = recompute::status(&self.snapshot(), store, sequence, false)?;
+            if matches!(
+                now.state,
+                RecomputationState::Complete | RecomputationState::Failed
+            ) {
+                return recompute::status(&self.snapshot(), store, sequence, true);
+            }
+            let (state, _) = self.shared.wait_until(Some(deadline), |s| {
+                s.status.published > seen || s.closed || s.closing == Some(false)
+            });
+            if state.closed || state.closing == Some(false) {
+                return Err(Error::Closed);
+            }
+            if state.status.published <= seen {
+                return Err(Error::Timeout);
+            }
+        }
+    }
+
+    /// The sequence of the recompute request sent as `id`: from the log
+    /// while it keeps the identity, else from the rows the request left.
+    fn sequence_of(&self, id: &RequestId) -> Result<Sequence> {
+        let store = &*self.shared.store;
+        if let Some((sequence, _)) = store.identities(std::slice::from_ref(id))?[0] {
+            return Ok(sequence);
+        }
+        store.recomputation_named(id)?.ok_or_else(|| {
+            Error::NotFound(format!(
+                "no recompute request {:?} from {:?} is known: never sent, or finished and \
+                 pruned",
+                id.id, id.source
+            ))
+        })
     }
 
     /// The latest published epoch, pinned against pruning until dropped.
@@ -1082,6 +1214,34 @@ impl Engine {
             leases: Arc::clone(&self.shared.leases),
             lease,
         }
+    }
+
+    /// What recomputing `instances` over `ranges` (all of history for
+    /// `None`) would do, on the latest published epoch, counted without
+    /// evaluating or writing anything (`docs/freshness.md`,
+    /// "Recomputation"). Ranges admission would refuse, and instances not
+    /// in the plan, are refused.
+    pub fn preview_recompute(
+        &self,
+        instances: &BTreeSet<InstanceId>,
+        ranges: Option<&[geometry::Interval]>,
+    ) -> Result<repair::RecomputePreview> {
+        if let Some(ranges) = ranges {
+            recompute::check_ranges(ranges).map_err(Error::Refused)?;
+        }
+        if instances.is_empty() {
+            return Err(Error::Refused("a recomputation names no instance".into()));
+        }
+        repair::preview_recompute(
+            &*self.shared.store,
+            &self.shared.settings.repair.limits,
+            instances,
+            ranges,
+        )
+        .map_err(|e| match e {
+            repair::Error::Invalid(why) => Error::Refused(why),
+            e => e.into(),
+        })
     }
 
     /// What activating `plan` now would do to each instance, counted

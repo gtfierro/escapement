@@ -224,6 +224,183 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
     Ok(Preview { base, instances })
 }
 
+/// What recomputing a selection would do to each instance it names
+/// (`docs/freshness.md`, "Recomputation"), counted without evaluating or
+/// writing anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecomputePreview {
+    /// The published epoch the preview was counted at.
+    pub base: Number,
+    /// Each instance named.
+    pub instances: BTreeMap<InstanceId, RecomputeInstance>,
+}
+
+/// What recomputing one instance would do. Sets are anchor ranges, as in
+/// [`InstancePreview`]; counts are at most what runs, from stored extents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecomputeInstance {
+    /// The ranges, merged, before the active interval cuts them.
+    pub requested: IntervalSet,
+    /// The anchors the request would force: the ranges within its active
+    /// interval. Empty when they miss it, with `skipped` saying so.
+    pub effective: IntervalSet,
+    /// Why nothing would be forced: it has failed (retry it), or the
+    /// ranges miss its active interval.
+    pub skipped: Option<String>,
+    /// Effective anchors before its frontier, which are built and would be
+    /// evaluated again.
+    pub reevaluated: IntervalSet,
+    /// Effective anchors already pending: past its frontier in a backfill,
+    /// or remaining in another recomputation. They are evaluated once, for
+    /// every request that wants them.
+    pub pending: IntervalSet,
+    /// At most how many windows of `reevaluated` exist.
+    pub windows: u64,
+    /// At most how many windows of `pending` exist.
+    pub pending_windows: u64,
+    /// At most how many stored rows all those windows read.
+    pub input_rows: u64,
+    /// How many rows of its stored output those windows own.
+    pub output_rows: u64,
+    /// It reads its own output: where a result differs, evaluation goes on
+    /// past the ranges until results stop changing.
+    pub sequential: bool,
+    /// The instances that read it, at any depth. Each is evaluated only
+    /// where an output it reads changes.
+    pub downstream: BTreeSet<InstanceId>,
+    /// Whether `windows` and `input_rows` are within one pass's limits.
+    /// Build passes split the work by rows, so an instance past them may
+    /// still succeed.
+    pub within_limits: bool,
+}
+
+/// What recomputing `instances` over `ranges` (all of history for `None`)
+/// would do, on the published epoch. It runs no function and writes
+/// nothing: not the plan, the log, the readings, nor any request's
+/// progress. Refused for an instance not in the plan.
+pub fn preview_recompute(
+    store: &dyn Store,
+    limits: &Limits,
+    instances: &BTreeSet<InstanceId>,
+    ranges: Option<&[Interval]>,
+) -> Result<RecomputePreview> {
+    let base = store.published()?;
+    let plan = store.active(base)?;
+    let dag = plan
+        .dag()
+        .map_err(|e| crate::repair::Error::Invalid(format!("plan: {e}")))?;
+    if let Some(id) = instances
+        .iter()
+        .find(|id| !plan.instances.contains_key(*id))
+    {
+        return Err(crate::repair::Error::Invalid(format!(
+            "{id} is not an instance of the plan"
+        )));
+    }
+    let records = store.maintenance(base)?;
+    let forced = store.forced()?;
+    let known = store.streams()?.at(base);
+    let names: BTreeSet<&str> = instances
+        .iter()
+        .flat_map(|id| {
+            plan.bindings_of(id)
+                .map(|b| b.stream.as_str())
+                .chain(plan.instances[id].outputs.values().map(String::as_str))
+        })
+        .collect();
+    let ids = names
+        .into_iter()
+        .filter_map(|n| Some((n, known.id(n)?)))
+        .collect();
+    let counter = Counter { store, base, ids };
+    let requested: IntervalSet = match ranges {
+        None => Interval::ALL.into(),
+        Some(r) => r.iter().copied().collect(),
+    };
+    let mut out = BTreeMap::new();
+    for id in instances {
+        let instance = &plan.instances[id];
+        let template = &plan.templates[&id.template];
+        let window = template.window;
+        let effective = requested.intersect(&instance.active.into());
+        let record = records.get(id);
+        let skipped = match record.and_then(|r| r.error.as_ref()) {
+            Some(crate::series::RecordError::Failed { kind, message, .. }) => Some(format!(
+                "it has failed ({kind}: {message}): retry it, then recompute it"
+            )),
+            None if effective.is_empty() => {
+                Some("the ranges are outside its active interval".to_owned())
+            }
+            None => None,
+        };
+        let frontier = record.map_or(UNBOUNDED_END, |r| r.frontier);
+        let others = forced
+            .iter()
+            .filter(|((_, i), _)| i == id)
+            .fold(IntervalSet::new(), |u, (_, r)| u.union(&r.remaining));
+        let stale: IntervalSet = Interval::new(frontier, UNBOUNDED_END).into();
+        let (reevaluated, pending) = match skipped {
+            Some(_) => (IntervalSet::new(), IntervalSet::new()),
+            None => {
+                let pending = effective.intersect(&stale.union(&others));
+                (effective.subtract(&pending), pending)
+            }
+        };
+        let (windows, rows, reached) = counter.count_carried(&plan, id, &reevaluated, false)?;
+        let (pending_windows, pending_rows, pending_reached) =
+            counter.count_carried(&plan, id, &pending, false)?;
+        let output_rows = counter.output(
+            &plan,
+            id,
+            &anchors::bodies(&window, &reached.union(&pending_reached)),
+        )?;
+        let sequential = template
+            .roles
+            .values()
+            .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
+        let downstream: BTreeSet<InstanceId> =
+            crate::repair::build::reachable([id], |i| dag.readers(i))
+                .into_iter()
+                .filter(|i| *i != id)
+                .cloned()
+                .collect();
+        let input_rows = rows + pending_rows;
+        out.insert(
+            id.clone(),
+            RecomputeInstance {
+                requested: requested.clone(),
+                effective: ranges_of(&window, &effective),
+                skipped,
+                reevaluated: ranges_of(&window, &reached),
+                pending: ranges_of(&window, &pending_reached),
+                windows,
+                pending_windows,
+                input_rows,
+                output_rows,
+                sequential,
+                downstream,
+                within_limits: windows + pending_windows <= limits.windows
+                    && input_rows <= limits.input_rows,
+            },
+        );
+    }
+    Ok(RecomputePreview {
+        base,
+        instances: out,
+    })
+}
+
+/// [`ranges`] for a set that may be unbounded: an open end stays open
+/// rather than being enumerated.
+fn ranges_of(window: &Window, set: &IntervalSet) -> IntervalSet {
+    match set.hull() {
+        Some(h) if h.start > crate::geometry::UNBOUNDED_START && h.end < UNBOUNDED_END => {
+            ranges(window, set)
+        }
+        _ => set.clone(),
+    }
+}
+
 /// Counts from stored extents at the base.
 struct Counter<'a> {
     store: &'a dyn Store,
@@ -306,6 +483,19 @@ impl Counter<'_> {
         id: &InstanceId,
         dirty: &IntervalSet,
     ) -> Result<(u64, u64, IntervalSet)> {
+        self.count_carried(plan, id, dirty, true)
+    }
+
+    /// [`Counter::count`], and with `carried` false, only the windows in
+    /// `dirty` even for an instance that reads its own output, whose
+    /// evaluation goes on past them only while outputs change.
+    fn count_carried(
+        &self,
+        plan: &Plan,
+        id: &InstanceId,
+        dirty: &IntervalSet,
+        carried: bool,
+    ) -> Result<(u64, u64, IntervalSet)> {
         if dirty.is_empty() {
             return Ok((0, 0, IntervalSet::new()));
         }
@@ -329,7 +519,7 @@ impl Counter<'_> {
             .roles
             .values()
             .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
-        let scope: IntervalSet = match (own, dirty.hull()) {
+        let scope: IntervalSet = match (own && carried, dirty.hull()) {
             (true, Some(h)) => Interval::new(h.start, UNBOUNDED_END).into(),
             _ => dirty.clone(),
         };

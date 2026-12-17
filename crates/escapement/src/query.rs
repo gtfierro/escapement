@@ -416,6 +416,35 @@ impl Snapshot {
             .collect())
     }
 
+    /// Why each of `ids` is behind at the snapshot, as `describe` gives it
+    /// for their outputs, under `plan` and `records`, the plan and records
+    /// at the snapshot. Instances that are current, or not in the plan,
+    /// are left out.
+    pub(crate) fn behind_of<'i>(
+        &self,
+        plan: &Active,
+        records: &Records,
+        ids: impl IntoIterator<Item = &'i InstanceId>,
+    ) -> Result<BTreeMap<InstanceId, Behind>> {
+        let owners: BTreeMap<&str, &InstanceId> =
+            plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
+        let cursor = self.evaluated()?;
+        let activating = self.activating(cursor, plan)?;
+        let behind_of = Behinds {
+            plan,
+            records,
+            reached: reached(plan, &activating),
+            activating: &activating,
+            owners: &owners,
+            cursor,
+        };
+        Ok(ids
+            .into_iter()
+            .filter(|id| plan.instances.contains_key(*id))
+            .filter_map(|id| Some((id.clone(), behind_of.behind(id)?)))
+            .collect())
+    }
+
     /// The instances of `plan`, the plan at the snapshot, that a plan
     /// activated after the cursor `cursor` adds, redefines or rebinds: the
     /// evaluator has not reached that activation (`docs/execution.md`,

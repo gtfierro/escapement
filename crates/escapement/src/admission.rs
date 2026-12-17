@@ -185,6 +185,25 @@ impl Book {
                 }
                 Ok(Vec::new())
             }
+            Request::Recompute {
+                instances, ranges, ..
+            } => {
+                if !store.recomputes() {
+                    return Err("this store cannot recompute instances".into());
+                }
+                if instances.is_empty() {
+                    return Err("a recomputation names at least one instance".into());
+                }
+                if let Some(id) = instances.iter().find(|id| !self.instances.contains(*id)) {
+                    return Err(format!(
+                        "{id} is not an instance of the plan it would be recomputed under"
+                    ));
+                }
+                if let Some(ranges) = ranges {
+                    crate::recompute::check_ranges(ranges)?;
+                }
+                Ok(Vec::new())
+            }
             Request::Catalog { plan: None, .. } => Ok(Vec::new()),
             Request::Retire(streams) => {
                 self.check_retire(store, streams)?;

@@ -8,7 +8,7 @@
 //! store replays nothing. Its identity stays until it ages out of the
 //! window the caller keeps.
 
-use crate::geometry::{Interval, Time};
+use crate::geometry::{Interval, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{
     BindingRow, Canonical, InstanceId, InstanceRow, Json, Plan, Rows, TemplateRow, sha256_hex,
 };
@@ -78,6 +78,22 @@ pub enum Request {
     /// identity, so a retry can never end a later stream that reused the
     /// name (`docs/model.md`, "Stream identity").
     Retire(BTreeMap<String, StreamId>),
+    /// Instances to evaluate again over anchor ranges, whether or not
+    /// anything they read changed (`docs/freshness.md`, "Recomputation").
+    Recompute {
+        /// The identity the request is sent under, kept with the work it
+        /// leaves so that it can be found by that identity after the log
+        /// forgets it.
+        request: RequestId,
+        /// The instances, each by its identity in the plan in force when
+        /// the request is applied.
+        instances: BTreeSet<InstanceId>,
+        /// Half-open anchor ranges, unbounded ends as
+        /// [`UNBOUNDED_START`](crate::geometry::UNBOUNDED_START) and
+        /// [`UNBOUNDED_END`](crate::geometry::UNBOUNDED_END), as given;
+        /// `None` for all of history. Applying merges them.
+        ranges: Option<Vec<Interval>>,
+    },
 }
 
 /// A request with the identity it was sent under and its encoded payload,
@@ -361,6 +377,11 @@ enum RequestWire {
     },
     Retry(Vec<[String; 2]>),
     Retire(Vec<(String, u32)>),
+    Recompute {
+        request: [String; 2],
+        instances: Vec<[String; 2]>,
+        ranges: Option<Vec<[Option<i64>; 2]>>,
+    },
 }
 
 fn to_template_wire(t: &TemplateRow) -> TemplateRowWire {
@@ -464,7 +485,7 @@ pub fn plan_from_text(text: &str) -> Result<Plan> {
 
 impl Request {
     /// The kind of request, as the log's tables name it: `write`,
-    /// `activate`, `catalog`, `retry` or `retire`.
+    /// `activate`, `catalog`, `retry`, `retire` or `recompute`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Write { .. } => "write",
@@ -472,6 +493,7 @@ impl Request {
             Self::Catalog { .. } => "catalog",
             Self::Retry(_) => "retry",
             Self::Retire(_) => "retire",
+            Self::Recompute { .. } => "recompute",
         }
     }
 
@@ -502,6 +524,25 @@ impl Request {
                     .map(|(name, id)| (name.clone(), id.0))
                     .collect(),
             ),
+            Self::Recompute {
+                request,
+                instances,
+                ranges,
+            } => RequestWire::Recompute {
+                request: [request.source.clone(), request.id.clone()],
+                instances: instances.iter().map(pair).collect(),
+                ranges: ranges.as_ref().map(|ranges| {
+                    ranges
+                        .iter()
+                        .map(|i| {
+                            [
+                                (i.start != UNBOUNDED_START).then_some(i.start),
+                                (i.end != UNBOUNDED_END).then_some(i.end),
+                            ]
+                        })
+                        .collect()
+                }),
+            },
         };
         let json = serde_json::to_value(wire).expect("request serializes to JSON");
         Ok(Canonical::new(&json).as_str().to_owned())
@@ -543,6 +584,25 @@ impl Request {
                     .map(|(name, id)| (name, StreamId(id)))
                     .collect(),
             ),
+            RequestWire::Recompute {
+                request: [source, id],
+                instances,
+                ranges,
+            } => Self::Recompute {
+                request: RequestId::new(source, id),
+                instances: instances
+                    .into_iter()
+                    .map(|[t, k]| InstanceId::new(t, k))
+                    .collect(),
+                ranges: ranges.map(|ranges| {
+                    ranges
+                        .into_iter()
+                        .map(|[a, b]| {
+                            Interval::new(a.unwrap_or(UNBOUNDED_START), b.unwrap_or(UNBOUNDED_END))
+                        })
+                        .collect()
+                }),
+            },
         })
     }
 
@@ -589,5 +649,34 @@ mod tests {
         assert_eq!(retire.encode().unwrap(), r#"{"retire":[["a",3],["b",7]]}"#);
         assert_eq!(Request::decode(&retire.encode().unwrap()).unwrap(), retire);
         assert_eq!(retire.kind(), "retire");
+
+        // Open ends are null; the request's own identity is in the payload.
+        let recompute = Request::Recompute {
+            request: RequestId::new("cli", "r1"),
+            instances: [InstanceId::new("t", "a")].into(),
+            ranges: Some(vec![
+                Interval::new(UNBOUNDED_START, 10),
+                Interval::new(20, UNBOUNDED_END),
+            ]),
+        };
+        assert_eq!(
+            recompute.encode().unwrap(),
+            r#"{"recompute":{"instances":[["t","a"]],"ranges":[[null,10],[20,null]],"request":["cli","r1"]}}"#
+        );
+        assert_eq!(
+            Request::decode(&recompute.encode().unwrap()).unwrap(),
+            recompute
+        );
+        let all = Request::Recompute {
+            request: RequestId::new("cli", "r2"),
+            instances: [InstanceId::new("t", "a")].into(),
+            ranges: None,
+        };
+        assert_eq!(
+            all.encode().unwrap(),
+            r#"{"recompute":{"instances":[["t","a"]],"ranges":null,"request":["cli","r2"]}}"#
+        );
+        assert_eq!(Request::decode(&all.encode().unwrap()).unwrap(), all);
+        assert_eq!(all.kind(), "recompute");
     }
 }

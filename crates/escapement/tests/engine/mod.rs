@@ -16,6 +16,7 @@ mod plan_change;
 mod postgres;
 mod python;
 mod queries;
+mod recompute;
 mod recovery;
 mod retention;
 mod retirement;

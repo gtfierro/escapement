@@ -353,6 +353,22 @@ impl Store for Prefetched<'_> {
         self.inner.maintenance(epoch)
     }
 
+    fn recomputes(&self) -> bool {
+        self.inner.recomputes()
+    }
+
+    fn forced(&self) -> Result<crate::series::Recomputations> {
+        self.inner.forced()
+    }
+
+    fn recomputation(&self, sequence: Sequence) -> Result<crate::series::Recomputations> {
+        self.inner.recomputation(sequence)
+    }
+
+    fn recomputation_named(&self, id: &crate::series::RequestId) -> Result<Option<Sequence>> {
+        self.inner.recomputation_named(id)
+    }
+
     fn accepted(&self) -> Result<Sequence> {
         self.inner.accepted()
     }

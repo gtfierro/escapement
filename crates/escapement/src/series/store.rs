@@ -10,6 +10,7 @@ use crate::series::log::{
     Catalog, Entry, EpochNote, EpochRecord, Module, Request, RequestId, Sequence,
 };
 use crate::series::maintenance::{RecordChanges, Records};
+use crate::series::recompute::Recomputations;
 use crate::series::streams::Streams;
 use crate::series::types::{Epoch, NewStream, StreamId, StreamInfo, StreamKind, Values};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,9 +115,14 @@ pub struct Publication<'a> {
     /// until maintenance reclaims them. No binding of the plan after the
     /// epoch may name one, and the publication may change none of their keys.
     pub retiring: &'a [StreamId],
+    /// Recomputation rows the epoch writes, each replacing the row with
+    /// its key: those a source epoch's recompute requests add, and those
+    /// a pass's work changes ([`crate::series::Forced`]).
+    pub forced: &'a Recomputations,
 }
 
 static NO_RECORDS: RecordChanges = BTreeMap::new();
+static NO_FORCED: Recomputations = BTreeMap::new();
 
 impl<'a> Publication<'a> {
     /// Adds `streams` and publishes `changes`, keeping the active plan.
@@ -130,6 +136,7 @@ impl<'a> Publication<'a> {
             evaluated: None,
             note: None,
             retiring: &[],
+            forced: &NO_FORCED,
         }
     }
 
@@ -174,6 +181,11 @@ impl<'a> Publication<'a> {
     /// The same publication, also ending the source streams `retiring`.
     pub const fn retiring(self, retiring: &'a [StreamId]) -> Self {
         Self { retiring, ..self }
+    }
+
+    /// The same publication, also writing the recomputation rows `forced`.
+    pub const fn forcing(self, forced: &'a Recomputations) -> Self {
+        Self { forced, ..self }
     }
 }
 
@@ -234,6 +246,31 @@ pub trait Store: Send + Sync {
     /// pending requests, and refuses a retirement on a store without them.
     fn retires_outputs(&self) -> bool {
         false
+    }
+
+    /// Whether the store keeps recomputations ([`Publication::forced`]).
+    /// Admission refuses a recompute request on a store without them.
+    fn recomputes(&self) -> bool {
+        false
+    }
+
+    /// Every recomputation row with work remaining, however old: what the
+    /// evaluator still owes. Empty for a store that keeps none.
+    fn forced(&self) -> Result<Recomputations> {
+        Ok(BTreeMap::new())
+    }
+
+    /// The recomputation rows of the request appended as `sequence`: none
+    /// before an epoch applies it, and none once retention has passed the
+    /// epoch that applied it and every row is finished.
+    fn recomputation(&self, _sequence: Sequence) -> Result<Recomputations> {
+        Ok(BTreeMap::new())
+    }
+
+    /// The sequence of the latest recompute request sent as `id` that
+    /// still has rows, whether or not the log keeps its identity.
+    fn recomputation_named(&self, _id: &RequestId) -> Result<Option<Sequence>> {
+        Ok(None)
     }
 
     /// Whether the store can hold instance activity bounds

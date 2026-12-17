@@ -245,7 +245,7 @@ impl Case {
         )
         .unwrap();
         let n = commit(&*self.store, &mut built).unwrap();
-        self.memory.committed(&built.records, n);
+        self.memory.committed(&built.records, &built.forced, n);
         self.check();
         Some(built)
     }
@@ -282,7 +282,7 @@ impl Case {
         .unwrap()?;
         assert!(!built.records.is_empty(), "a build pass that moved nothing");
         let n = commit(&*self.store, &mut built).unwrap();
-        self.memory.committed(&built.records, n);
+        self.memory.committed(&built.records, &built.forced, n);
         self.check();
         Some(built)
     }
@@ -475,7 +475,7 @@ fn the_frontier_law() {
             let pass = Pass::next(&store).unwrap().unwrap();
             let mut built = live_with(&store, &functions, &settings, &pass, memory).unwrap();
             let n = commit(&store, &mut built).unwrap();
-            memory.committed(&built.records, n);
+            memory.committed(&built.records, &built.forced, n);
             law(n)
         };
         let build = |memory: &mut Memory| -> Result<bool, TestCaseError> {
@@ -488,7 +488,7 @@ fn the_frontier_law() {
             };
             prop_assert!(!built.records.is_empty(), "a build pass moved nothing");
             let n = commit(&store, &mut built).unwrap();
-            memory.committed(&built.records, n);
+            memory.committed(&built.records, &built.forced, n);
             law(n)?;
             Ok(true)
         };
@@ -1009,7 +1009,7 @@ fn a_live_pass_costs_the_same_with_30000_building_records() {
         let started = Instant::now();
         let mut built = live_with(&*store, &functions, &settings, &pass, memory).unwrap();
         let n = commit(&*store, &mut built).unwrap();
-        memory.committed(&built.records, n);
+        memory.committed(&built.records, &built.forced, n);
         (built, started.elapsed())
     };
     let mut writes = ones(0, (0..100).map(|k| k * 5));
@@ -1025,7 +1025,7 @@ fn a_live_pass_costs_the_same_with_30000_building_records() {
             .unwrap()
             .unwrap();
         let n = commit(&*store, &mut built).unwrap();
-        memory.committed(&built.records, n);
+        memory.committed(&built.records, &built.forced, n);
         builds += 1;
         assert!(builds < 10);
     }

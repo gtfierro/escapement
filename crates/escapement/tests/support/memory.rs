@@ -5,10 +5,11 @@ use escapement::plan::{InstanceId, Plan, compare};
 use escapement::series::batch::{EdgeRow, Extent, Reading, Version};
 use escapement::series::{
     Catalog, Dated, Edge, End, Entry, Epoch, EpochRecord, Error, Key, Module, PlanHistory,
-    Publication, Record, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamInfo, Streams, Value, Values, altering, changed_buckets, changed_from_touched,
-    check_append, check_evaluated, check_plan, check_plan_read, check_plan_versions, check_prune,
-    check_publish, check_read, check_records, check_span, check_through, check_versions, epoch_of,
+    Publication, Recomputations, Record, RecordChanges, Records, Request, RequestId, Result,
+    Sequence, Store, StreamId, StreamInfo, Streams, Value, Values, altering, changed_buckets,
+    changed_from_touched, check_append, check_evaluated, check_plan, check_plan_read,
+    check_plan_versions, check_prune, check_publish, check_read, check_records, check_span,
+    check_through, check_versions, epoch_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -42,6 +43,8 @@ struct Inner {
     plan: PlanHistory,
     /// Each instance's records, oldest first.
     records: BTreeMap<InstanceId, Vec<Dated<Record>>>,
+    /// Recomputation rows, as the last epoch that wrote each left it.
+    forced: Recomputations,
     log: Log,
 }
 
@@ -437,6 +440,9 @@ impl Store for MemoryStore {
             inner.plan.apply(epoch, ended, added);
         }
         apply_records(&mut inner.records, epoch, &records);
+        for (key, row) in publication.forced {
+            inner.forced.insert(key.clone(), row.clone());
+        }
         for s in streams {
             inner.streams.insert(s.id, s.clone());
         }
@@ -489,6 +495,40 @@ impl Store for MemoryStore {
         let inner = self.read();
         check_plan_read(epoch, inner.published)?;
         Ok(inner.records_at(epoch))
+    }
+
+    fn recomputes(&self) -> bool {
+        true
+    }
+
+    fn forced(&self) -> Result<Recomputations> {
+        Ok(self
+            .read()
+            .forced
+            .iter()
+            .filter(|(_, row)| row.pending())
+            .map(|(k, row)| (k.clone(), row.clone()))
+            .collect())
+    }
+
+    fn recomputation(&self, sequence: Sequence) -> Result<Recomputations> {
+        Ok(self
+            .read()
+            .forced
+            .iter()
+            .filter(|((seq, _), _)| *seq == sequence)
+            .map(|(k, row)| (k.clone(), row.clone()))
+            .collect())
+    }
+
+    fn recomputation_named(&self, id: &RequestId) -> Result<Option<Sequence>> {
+        Ok(self
+            .read()
+            .forced
+            .iter()
+            .filter(|(_, row)| row.request == *id)
+            .map(|((seq, _), _)| *seq)
+            .max())
     }
 
     fn accepted(&self) -> Result<Sequence> {
@@ -631,6 +671,9 @@ impl Store for MemoryStore {
             held.retain(|h| h.until.is_none_or(|u| u > before));
         }
         inner.versions.retain(|_, held| !held.is_empty());
+        inner
+            .forced
+            .retain(|_, row| row.pending() || row.applied >= before);
         inner.retention = before;
         Ok(())
     }

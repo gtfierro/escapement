@@ -68,6 +68,14 @@ CREATE TABLE bindings (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
 CREATE TABLE maintenance (template VARCHAR NOT NULL, instance VARCHAR NOT NULL,
                           definition VARCHAR NOT NULL, reflects BIGINT NOT NULL,
                           frontier BIGINT, error JSON, since BIGINT NOT NULL, until BIGINT);
+-- Recomputations: each recompute request's forced work on each instance it
+-- names, written by the epoch that applies the request and by the passes
+-- whose work changes it. `pending` is false once nothing remains; such rows
+-- go when retention passes `applied`.
+CREATE TABLE recomputations (seq BIGINT NOT NULL, source VARCHAR NOT NULL,
+                             request_id VARCHAR NOT NULL, template VARCHAR NOT NULL,
+                             instance VARCHAR NOT NULL, applied BIGINT NOT NULL,
+                             pending BOOLEAN NOT NULL, detail JSON NOT NULL);
 -- One row: the layout version, the published epoch, the retention point,
 -- the last request applied, and the cursor G.
 CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
@@ -549,7 +557,8 @@ impl DuckStore {
                                                role VARCHAR, stream INTEGER,
                                                valid_from BIGINT, valid_to BIGINT,
                                                context VARCHAR);
-             CREATE TEMP TABLE record_ids (template VARCHAR, instance VARCHAR);",
+             CREATE TEMP TABLE record_ids (template VARCHAR, instance VARCHAR);
+             CREATE TEMP TABLE forced_keys (seq BIGINT, template VARCHAR, instance VARCHAR);",
         )
         .map_err(Error::backend)?;
         Ok(Self {
@@ -794,6 +803,9 @@ impl DuckStore {
                 }
             };
             write_records(&tx, epoch, publication, plan)?;
+        }
+        if !publication.forced.is_empty() {
+            write_forced(&tx, publication.forced)?;
         }
         let altered = changes.streams();
         if !altered.is_empty() {
@@ -1431,6 +1443,66 @@ fn records_where(conn: &Connection, filter: &str) -> Result<Records> {
         );
     }
     Ok(records)
+}
+
+/// Writes recomputation rows, each replacing the row with its key: the
+/// keys go to the temporary table `forced_keys`, one `DELETE` removes the
+/// rows they replace, and the new rows are appended.
+fn write_forced(tx: &Connection, rows: &crate::series::Recomputations) -> Result<()> {
+    tx.execute_batch("DELETE FROM forced_keys")
+        .map_err(Error::backend)?;
+    {
+        let mut keys = tx
+            .appender_to_catalog_and_db("forced_keys", "temp", "main")
+            .map_err(Error::backend)?;
+        for (seq, id) in rows.keys() {
+            keys.append_row(params![bigint(*seq)?, id.template, id.key])
+                .map_err(Error::backend)?;
+        }
+        keys.flush().map_err(Error::backend)?;
+    }
+    tx.execute_batch(
+        "DELETE FROM recomputations r USING forced_keys k \
+         WHERE r.seq = k.seq AND r.template = k.template AND r.instance = k.instance",
+    )
+    .map_err(Error::backend)?;
+    let mut add = tx.appender("recomputations").map_err(Error::backend)?;
+    for ((seq, id), row) in rows {
+        add.append_row(params![
+            bigint(*seq)?,
+            row.request.source,
+            row.request.id,
+            id.template,
+            id.key,
+            bigint(row.applied)?,
+            row.pending(),
+            row.detail_text(),
+        ])
+        .map_err(Error::backend)?;
+    }
+    add.flush().map_err(Error::backend)
+}
+
+/// The recomputation rows that satisfy `filter`.
+fn forced_where(conn: &Connection, filter: &str) -> Result<crate::series::Recomputations> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT seq, source, request_id, template, instance, applied, detail::VARCHAR \
+             FROM recomputations WHERE {filter}"
+        ))
+        .map_err(Error::backend)?;
+    let mut found = statement.query([]).map_err(Error::backend)?;
+    let mut rows = crate::series::Recomputations::new();
+    while let Some(r) = found.next().map_err(Error::backend)? {
+        let get = |i| r.get::<_, String>(i).map_err(Error::backend);
+        let seq = epoch_of(r.get(0).map_err(Error::backend)?)?;
+        let request = RequestId::new(get(1)?, get(2)?);
+        let id = InstanceId::new(get(3)?, get(4)?);
+        let applied = epoch_of(r.get(5).map_err(Error::backend)?)?;
+        let row = crate::series::Forced::from_detail(request, applied, &get(6)?)?;
+        rows.insert((seq, id), row);
+    }
+    Ok(rows)
 }
 
 /// Replaces the rows of the temporary table `record_ids` with `ids`.
@@ -2166,6 +2238,29 @@ impl Store for DuckStore {
         load_records(&*self.reader()?, epoch)
     }
 
+    fn recomputes(&self) -> bool {
+        true
+    }
+
+    fn forced(&self) -> Result<crate::series::Recomputations> {
+        forced_where(&*self.reader()?, "pending")
+    }
+
+    fn recomputation(&self, sequence: Sequence) -> Result<crate::series::Recomputations> {
+        forced_where(&*self.reader()?, &format!("seq = {}", bigint(sequence)?))
+    }
+
+    fn recomputation_named(&self, id: &RequestId) -> Result<Option<Sequence>> {
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare("SELECT max(seq) FROM recomputations WHERE source = ? AND request_id = ?")
+            .map_err(Error::backend)?;
+        let found: Option<i64> = statement
+            .query_row(params![id.source, id.id], |r| r.get(0))
+            .map_err(Error::backend)?;
+        found.map(epoch_of).transpose()
+    }
+
     fn accepted(&self) -> Result<Sequence> {
         epoch_of(count(&*self.reader()?, "SELECT accepted FROM log_state")?)
     }
@@ -2446,6 +2541,13 @@ impl Store for DuckStore {
         let tx = conn.transaction().map_err(Error::backend)?;
         tx.execute_batch(&sql::prune(before))
             .map_err(Error::backend)?;
+        // Finished recomputations go with the history of the epoch that
+        // applied them; unfinished ones are kept however old.
+        tx.execute_batch(&format!(
+            "DELETE FROM recomputations WHERE NOT pending AND applied < {}",
+            bigint(before)?
+        ))
+        .map_err(Error::backend)?;
         tx.commit().map_err(Error::backend)?;
         #[cfg(feature = "replay-profile")]
         self.profile

@@ -78,6 +78,9 @@ pub(crate) struct Board {
     /// The instances whose turn changed their output or their record.
     pub changed: BTreeSet<InstanceId>,
     pub report: BTreeMap<InstanceId, InstanceReport>,
+    /// The anchors each turn brought to the read point, for the turns
+    /// that brought any ([`Visited::done`]).
+    pub done: BTreeMap<InstanceId, crate::geometry::IntervalSet>,
     /// The instances that take a turn: grows as turns change things.
     candidates: BTreeSet<InstanceId>,
     error: Option<Error>,
@@ -148,6 +151,7 @@ pub(crate) fn run(
             records: RecordChanges::new(),
             changed: BTreeSet::new(),
             report: BTreeMap::new(),
+            done: BTreeMap::new(),
             candidates,
             error: None,
         }),
@@ -300,11 +304,18 @@ impl Job<'_> {
             }
             if shared.budget.spent() {
                 // Section 4: nothing more is read once the budget is
-                // spent, and the work left builds instead.
+                // spent, and the work left builds instead; except a build
+                // pass's turns on built sides, which run alone
+                // ([`Dirty::built_side`]).
                 let rest = part.into_iter().chain(alone.take().into_iter().flatten());
-                let visited = rest.map(|d| (d.id(), d.postpone())).collect();
+                let (run, later): (Vec<Dirty>, Vec<Dirty>) = rest.partition(Dirty::built_side);
+                let visited = later.into_iter().map(|d| (d.id(), d.postpone())).collect();
                 self.merge_all(visited)?;
-                continue;
+                if run.is_empty() {
+                    continue;
+                }
+                part = Vec::new();
+                alone = Some(run.into_iter().map(Dirty::alone).collect());
             }
             prefetched.clear();
             self.read(&prefetched, &part)?;
@@ -500,6 +511,9 @@ impl Job<'_> {
                 self.shared.budget.charged(),
                 board.changes.len() as u64,
             );
+        }
+        if !visited.done.is_empty() {
+            board.done.insert(id.clone(), visited.done);
         }
         board.after.insert(id.clone(), visited.record);
         board.report.insert(id.clone(), visited.report);

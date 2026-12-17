@@ -515,6 +515,13 @@ impl PostgresStore {
                 "PostgreSQL stores cannot retire source streams".into(),
             ));
         }
+        // Layout 9 has no recomputations table. Admission refuses the
+        // request first.
+        if !publication.forced.is_empty() {
+            return Err(Error::Invalid(
+                "PostgreSQL stores cannot keep recomputations".into(),
+            ));
+        }
         let (streams, changes) = (publication.streams, publication.changes);
         let e = i64::try_from(epoch).map_err(|_| Error::Invalid("epoch exceeds BIGINT".into()))?;
         // Compressed before the transaction: a failure leaves the epoch

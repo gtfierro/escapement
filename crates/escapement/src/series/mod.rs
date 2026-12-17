@@ -13,6 +13,7 @@
 //! - [`Store`]: the interface every backend implements;
 //! - [`Streams`]: the streams a store holds, kept in memory;
 //! - [`Record`]: maintenance records;
+//! - [`Forced`]: the work a recompute request forces on an instance;
 //! - [`Request`] and [`EpochRecord`]: the log, and what it keeps about each
 //!   epoch;
 //! - [`view`]: reads of the epoch being built, laid over any `Store`.
@@ -23,6 +24,7 @@ mod error;
 mod history;
 mod log;
 mod maintenance;
+mod recompute;
 mod store;
 mod streams;
 mod types;
@@ -41,6 +43,7 @@ pub use maintenance::{
     Record, RecordChanges, RecordError, Records, altering, check_records, intervals_from_json,
     intervals_from_text, intervals_json, intervals_text,
 };
+pub use recompute::{Forced, Recomputations};
 pub use store::{
     CHANGED_POINTS, Count, Edge, End, LatestRequest, Publication, ReadingPages, Store, by_stream,
     changed_buckets, changed_from_touched, changed_width, check_bounds, check_evaluated,

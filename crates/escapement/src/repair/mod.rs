@@ -36,16 +36,19 @@ mod prefetch;
 mod preview;
 mod schedule;
 
-pub use pass::{Memory, Pass};
-pub use preview::{InstancePreview, Preview, preview};
+pub use pass::{Forcing, Memory, Pass};
+pub use preview::{
+    InstancePreview, Preview, RecomputeInstance, RecomputePreview, preview, preview_recompute,
+};
 
 use crate::exec::Executor;
+use crate::geometry::IntervalSet;
 use crate::geometry::{Interval, Time, UNBOUNDED_END, UNBOUNDED_START};
 use crate::plan::{Active, Class, Comparison, InstanceId, Json, Object, Plan, Rows as PlanRows};
 use crate::series::view::View;
 use crate::series::{
-    Changes, EpochNote, NewStream, Publication, RecordChanges, RecordError, Records, Store,
-    StreamId, StreamKind, plan_streams,
+    Changes, EpochNote, NewStream, Publication, Recomputations, RecordChanges, RecordError,
+    Records, Store, StreamId, StreamKind, plan_streams,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -529,6 +532,13 @@ pub struct Evaluated {
     /// those it read, at every level. The differences it holds, which the
     /// budget does not bound, are in [`Evaluated::changes`].
     pub rows: Charged,
+    /// The recomputation rows the pass writes: those a plan change
+    /// supersedes, and those whose anchors it evaluated, each with those
+    /// anchors taken out of what remains ([`crate::series::Forced`]).
+    pub forced: Recomputations,
+    /// The anchors each instance's turn brought to the read point. A
+    /// build pass claims them on the built side ([`reconcile`]).
+    pub(crate) done: BTreeMap<InstanceId, IntervalSet>,
 }
 
 /// The rows a pass charged to its budget ([`Evaluated::rows`]). How many
@@ -943,6 +953,7 @@ pub(crate) fn live_on(
     }
     let budget = Budget::new(settings.pass_rows as u64);
     let reads = pass::PassStore::new(store, pass, Arc::clone(&known), changed, &budget);
+    let none = BTreeMap::new();
     let shared = instance::Shared {
         store: &reads,
         executor,
@@ -957,6 +968,8 @@ pub(crate) fn live_on(
         streams: &known,
         comparisons: &comparisons,
         slices: None,
+        forced: &none,
+        chunks: &none,
         clock,
         progress,
         budget: &budget,
@@ -964,6 +977,19 @@ pub(crate) fn live_on(
     };
     let board = schedule::run(&shared, Changes::new(through), candidates)?;
     report.instances.extend(board.report);
+    // Recomputation rows: what the plan at the read point supersedes, then
+    // the anchors this pass evaluated at `H`, which count toward every
+    // request applied by then.
+    let mut forced = match replanned {
+        true => superseded(store, memory, cursor, through, &plan, &comparisons[&cursor])?,
+        false => Recomputations::new(),
+    };
+    forced.extend(evaluated_rows(
+        memory.forcing(),
+        &forced,
+        &board.done,
+        through,
+    ));
     Ok(Evaluated {
         pass: pass.clone(),
         changes: board.changes,
@@ -972,7 +998,104 @@ pub(crate) fn live_on(
         report,
         dropped: BTreeSet::new(),
         rows: Charged(budget.charged()),
+        forced,
+        done: board.done,
     })
+}
+
+/// The recomputation rows in `memory` that the plan at the read point
+/// `through`, `plan`, supersedes, with what they lose taken out of what
+/// remains (`docs/freshness.md`, "Recomputation"): every anchor of an
+/// instance removed, redefined or replaced by a new one under its name,
+/// and the anchors of a rebound one that left its active interval. A
+/// widened interval, or other bindings, leave a row as it is: the work
+/// goes on under the plan in force.
+///
+/// A row is compared from the plan when it was applied, or from the plan
+/// at the cursor `G`, `at_cursor`, for one applied at or before it, whose
+/// earlier changes earlier passes saw. Only passes over an activation call
+/// this, so a pass that only writes costs nothing per row.
+fn superseded(
+    store: &dyn Store,
+    memory: &mut Memory,
+    cursor: Number,
+    through: Number,
+    plan: &Arc<Active>,
+    at_cursor: &Comparison,
+) -> Result<Recomputations> {
+    let later: BTreeSet<Number> = memory
+        .forcing()
+        .values()
+        .flat_map(|rows| rows.values().map(|r| r.applied))
+        .filter(|&e| e > cursor && e <= through)
+        .collect();
+    let mut since: BTreeMap<Number, Comparison> = BTreeMap::new();
+    for e in later {
+        let then = memory.plan(store, e, plan)?;
+        since.insert(e, compare_at(store, e, &then, through, plan)?);
+    }
+    let everything: IntervalSet = Interval::ALL.into();
+    let mut out = Recomputations::new();
+    for (id, rows) in memory.forcing() {
+        for (seq, row) in rows.iter().filter(|(_, r)| r.applied <= through) {
+            let comparison = match row.applied <= cursor {
+                true => at_cursor,
+                false => &since[&row.applied],
+            };
+            let lost = match (plan.instances.get(id), comparison.instances.get(id)) {
+                (None, _) | (_, Some(Class::Removed)) => {
+                    Some((everything.clone(), "it was removed from the plan"))
+                }
+                (_, Some(Class::New)) => Some((
+                    everything.clone(),
+                    "a new instance under the same name replaced it",
+                )),
+                (_, Some(Class::Redefined)) => Some((
+                    everything.clone(),
+                    "it was redefined, and its rebuild evaluates every window",
+                )),
+                (Some(instance), Some(Class::Rebound)) => Some((
+                    everything.subtract(&instance.active.into()),
+                    "it is outside the instance's active interval now",
+                )),
+                _ => None,
+            };
+            if let Some((lost, reason)) = lost {
+                let mut row = row.clone();
+                if row.supersede(&lost, reason) {
+                    out.insert((*seq, id.clone()), row);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rows of `forcing`, as `written` leaves them, whose remaining
+/// anchors the pass's turns brought to the read point `read`, as `done`
+/// gives them, with those anchors taken out. A row applied after `read`
+/// is left as it is: an evaluation of older inputs does not count toward
+/// a newer request.
+fn evaluated_rows(
+    forcing: &pass::Forcing,
+    written: &Recomputations,
+    done: &BTreeMap<InstanceId, IntervalSet>,
+    read: Number,
+) -> Recomputations {
+    let mut out = Recomputations::new();
+    for (id, done) in done {
+        let Some(rows) = forcing.get(id) else {
+            continue;
+        };
+        for (seq, row) in rows {
+            let key = (*seq, id.clone());
+            let mut row = written.get(&key).unwrap_or(row).clone();
+            if row.evaluated(done, read) {
+                out.insert(key, row);
+            }
+        }
+    }
+    out
 }
 
 /// Runs the build pass `pass` ([`Pass::build`]) on `store`, with the
@@ -1043,6 +1166,17 @@ pub struct Build {
     records: Records,
     known: Arc<crate::series::Streams>,
     slices: BTreeMap<InstanceId, instance::Slice>,
+    /// The forced anchors each root chosen for them evaluates on its built
+    /// side.
+    chunks: BTreeMap<InstanceId, IntervalSet>,
+    /// The anchors each instance's recomputation rows force, of the rows
+    /// applied at or before the cursor: what an evaluation here counts
+    /// toward.
+    forced: BTreeMap<InstanceId, IntervalSet>,
+    /// Those rows, as they were when the pass was planned, for the
+    /// instances it may visit. [`reconcile`] drops the turn of an instance
+    /// whose rows a live pass changed meanwhile.
+    rows: pass::Forcing,
 }
 
 impl Build {
@@ -1076,8 +1210,30 @@ impl Build {
         let unlimited = Budget::unlimited();
         let reads =
             pass::PassStore::new(store, pass, Arc::clone(&known), BTreeMap::new(), &unlimited);
+        // Rows applied after the cursor wait for a pass that reads their
+        // epoch: an evaluation of older inputs does not count toward them.
+        let mut rows = pass::Forcing::new();
+        for (id, all) in memory.forcing() {
+            let eligible: BTreeMap<_, _> = all
+                .iter()
+                .filter(|(_, r)| r.applied <= cursor)
+                .map(|(seq, r)| (*seq, r.clone()))
+                .collect();
+            if !eligible.is_empty() {
+                rows.insert(id.clone(), eligible);
+            }
+        }
+        let forced: BTreeMap<InstanceId, IntervalSet> = rows
+            .iter()
+            .map(|(id, rows)| {
+                let union = rows
+                    .values()
+                    .fold(IntervalSet::new(), |u, r| u.union(&r.remaining));
+                (id.clone(), union)
+            })
+            .collect();
         let (records, sizes) = memory.sizing();
-        let mut roots = build::roots(records, &plan)?;
+        let mut roots = build::roots(records, &plan, &forced)?;
         if roots.is_empty() {
             memory.stuck();
             return Ok(None);
@@ -1103,11 +1259,13 @@ impl Build {
             settings,
             parallelism: executor.parallelism(),
         };
-        let slices = planner.plan(&roots, sizes)?;
-        let reach = build::reachable(slices.keys(), |id| dag.readers(id))
-            .into_iter()
-            .cloned()
-            .collect();
+        let (slices, chunks) = planner.plan(&roots, sizes)?;
+        let reach: BTreeSet<InstanceId> =
+            build::reachable(slices.keys().chain(chunks.keys()), |id| dag.readers(id))
+                .into_iter()
+                .cloned()
+                .collect();
+        rows.retain(|id, _| reach.contains(id));
         Ok(Some(Build {
             pass: pass.clone(),
             reach,
@@ -1117,6 +1275,9 @@ impl Build {
             records: memory.records().clone(),
             known,
             slices,
+            chunks,
+            forced,
+            rows,
         }))
     }
 
@@ -1171,7 +1332,12 @@ impl Build {
             BTreeMap::new(),
             &budget,
         );
-        let candidates: BTreeSet<InstanceId> = self.slices.keys().cloned().collect();
+        let candidates: BTreeSet<InstanceId> = self
+            .slices
+            .keys()
+            .chain(self.chunks.keys())
+            .cloned()
+            .collect();
         let retry = BTreeSet::new();
         let shared = instance::Shared {
             store: &reads,
@@ -1187,12 +1353,15 @@ impl Build {
             streams: &self.known,
             comparisons: &self.comparisons,
             slices: Some(&self.slices),
+            forced: &self.forced,
+            chunks: &self.chunks,
             clock,
             progress,
             budget: &budget,
             gate: Some(gate),
         };
         let board = schedule::run(&shared, Changes::new(cursor), candidates)?;
+        let forced = evaluated_rows(&self.rows, &Recomputations::new(), &board.done, cursor);
         Ok(Evaluated {
             pass: self.pass.clone(),
             changes: board.changes,
@@ -1203,6 +1372,8 @@ impl Build {
             },
             dropped: BTreeSet::new(),
             rows: Charged(budget.charged()),
+            forced,
+            done: board.done,
         })
     }
 }
@@ -1233,7 +1404,14 @@ impl Build {
 ///   from those records: a live pass that gave an input a frontier, by a
 ///   failure, a carry or the budget, may have changed no output at all,
 ///   and only the input's record says that the reader's new frontier is
-///   now past its cap.
+///   now past its cap;
+/// - its recomputation rows, those applied by the build's cursor, are the
+///   ones the build started from: a live pass that evaluated its forced
+///   anchors, or a plan that superseded them, changed them.
+///
+/// A turn on the built side ([`Evaluated::done`]: a recomputation's
+/// forced anchors, or windows reading what one changed) claims the
+/// windows it evaluated, as a slice claims those its frontier passes.
 ///
 /// Every other instance's changes and record change are dropped, and the
 /// instance is added to [`Evaluated::dropped`]; its record stays as the
@@ -1248,6 +1426,7 @@ pub fn reconcile(
     evaluated: &mut Evaluated,
     build: &Build,
     records: &Records,
+    forcing: &pass::Forcing,
 ) -> Result<bool> {
     let published = store.published()?;
     let cursor = store.evaluated()?;
@@ -1283,12 +1462,35 @@ pub fn reconcile(
                 .filter(|(s, _)| known.kind(*s) == Some(StreamKind::Source)),
         );
     }
+    // An instance whose forced anchors evaluated to the stored values
+    // changed neither output nor record, and is checked all the same: its
+    // turn counts toward its rows.
     let touched: BTreeSet<InstanceId> = evaluated
         .changed
         .iter()
         .chain(evaluated.records.keys())
+        .chain(evaluated.done.keys())
         .cloned()
         .collect();
+    let read = build.pass.after;
+    let rows_now = |id: &InstanceId| -> BTreeMap<crate::series::Sequence, &crate::series::Forced> {
+        forcing
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| r.applied <= read)
+            .map(|(seq, r)| (*seq, r))
+            .collect()
+    };
+    let rows_then = |id: &InstanceId| -> BTreeMap<crate::series::Sequence, &crate::series::Forced> {
+        build
+            .rows
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|(seq, r)| (*seq, r))
+            .collect()
+    };
     let dag = build
         .plan
         .dag()
@@ -1306,14 +1508,19 @@ pub fn reconcile(
             Some(None) => UNBOUNDED_END,
             None => from,
         };
+        let mut claims: IntervalSet = Interval::new(from, to.max(from)).into();
+        if let Some(done) = evaluated.done.get(id) {
+            claims = claims.union(done);
+        }
         let stale = records.get(id) != build.records.get(id)
             || held
+            || rows_now(id) != rows_then(id)
             || instance
                 .outputs
                 .values()
                 .filter_map(|s| known.id(s))
                 .any(|s| changed.contains_key(&s))
-            || read_since(&build.plan, id, (from, to.max(from)), known, &changed);
+            || read_since(&build.plan, id, &claims, known, &changed);
         if stale {
             dropped.insert(id.clone());
         }
@@ -1357,6 +1564,8 @@ pub fn reconcile(
         evaluated.changes = evaluated.changes.restrict(&kept);
         evaluated.records.retain(|id, _| !dropped.contains(id));
         evaluated.changed.retain(|id| !dropped.contains(id));
+        evaluated.forced.retain(|(_, id), _| !dropped.contains(id));
+        evaluated.done.retain(|id, _| !dropped.contains(id));
         for id in &dropped {
             evaluated.report.instances.remove(id);
         }
@@ -1367,17 +1576,19 @@ pub fn reconcile(
     evaluated.pass.through = cursor;
     Ok(evaluated.dropped.is_empty()
         || !evaluated.records.is_empty()
-        || !evaluated.changed.is_empty())
+        || !evaluated.changed.is_empty()
+        || !evaluated.forced.is_empty())
 }
 
 /// Whether a stream `id` reads changed, in `changed`, within what the
-/// windows from frontier `from` to frontier `to` read: the range its turn
-/// claims as built, whether it evaluated a window there or found that
+/// windows anchored in `claims` read: the anchors its turn claims as
+/// built, from its old frontier to its new one and those it evaluated
+/// before its frontier, whether it evaluated a window there or found that
 /// none could exist.
 fn read_since(
     plan: &Active,
     id: &InstanceId,
-    (from, to): (Time, Time),
+    claims: &IntervalSet,
     known: &crate::series::Streams,
     changed: &BTreeMap<StreamId, (u64, crate::geometry::IntervalSet)>,
 ) -> bool {
@@ -1388,15 +1599,17 @@ fn read_since(
             return false;
         };
         let role = template.roles[&b.role].role();
-        let start = match from > UNBOUNDED_START {
-            true => window.reads(&role, from).start,
-            false => UNBOUNDED_START,
-        };
-        let end = match to < UNBOUNDED_END {
-            true => window.reads(&role, to).end,
-            false => UNBOUNDED_END,
-        };
-        set.meets(&Interval::new(start, end).intersect(&b.span))
+        claims.iter().any(|claim| {
+            let start = match claim.start > UNBOUNDED_START {
+                true => window.reads(&role, claim.start).start,
+                false => UNBOUNDED_START,
+            };
+            let end = match claim.end < UNBOUNDED_END {
+                true => window.reads(&role, claim.end).end,
+                false => UNBOUNDED_END,
+            };
+            set.meets(&Interval::new(start, end).intersect(&b.span))
+        })
     })
 }
 
@@ -1502,6 +1715,9 @@ pub fn commit_noting(
             evaluated.changes = evaluated.changes.restrict(&kept);
             evaluated.records.retain(|id, _| !removed.contains(id));
             evaluated.changed.retain(|id| !removed.contains(id));
+            // What they evaluated is not published, so it counts toward
+            // no request; the next pass supersedes their rows.
+            evaluated.forced.retain(|(_, id), _| !removed.contains(id));
         }
     }
     evaluated.changes.rebase(published)?;
@@ -1517,7 +1733,8 @@ pub fn commit_noting(
     let publication = Publication::new(&[], &evaluated.changes)
         .recording(&evaluated.records)
         .evaluating(through)
-        .noting(&note);
+        .noting(&note)
+        .forcing(&evaluated.forced);
     store.publish(published + 1, &publication)?;
     Ok(published + 1)
 }

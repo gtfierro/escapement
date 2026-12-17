@@ -663,7 +663,7 @@ pub fn epoch(
     let pass = Pass::next(store)?.expect("a source epoch after the cursor");
     let mut evaluated = live_with(store, executor, settings, &pass, &mut memory)?;
     let mut n = escapement::repair::commit(store, &mut evaluated)?;
-    memory.committed(&evaluated.records, n);
+    memory.committed(&evaluated.records, &evaluated.forced, n);
     for (_, built) in builds(store, executor, settings, &mut memory)? {
         evaluated.report.instances.extend(built.report.instances);
         evaluated.records.extend(built.records);
@@ -688,8 +688,8 @@ pub fn builds(
             break;
         };
         let n = escapement::repair::commit(store, &mut built)?;
-        memory.committed(&built.records, n);
-        if built.records.is_empty() {
+        memory.committed(&built.records, &built.forced, n);
+        if built.records.is_empty() && built.forced.is_empty() {
             memory.stuck();
         }
         done.push((n, built));

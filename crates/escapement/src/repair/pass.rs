@@ -34,9 +34,9 @@ use super::build::Sizes;
 use crate::geometry::{Interval, IntervalSet};
 use crate::plan::{Active, Comparison, InstanceId, Plan};
 use crate::series::{
-    Catalog, Edge, EdgeRow, Entry, Epoch, EpochRecord, Extent, Module, PlanHistory, Publication,
-    Reading, ReadingPages, RecordChanges, Records, Request, RequestId, Result, Sequence, Store,
-    StreamId, StreamKind, Streams, Values, Version,
+    Catalog, Edge, EdgeRow, Entry, Epoch, EpochRecord, Extent, Forced, Module, PlanHistory,
+    Publication, Reading, ReadingPages, Recomputations, RecordChanges, Records, Request, RequestId,
+    Result, Sequence, Store, StreamId, StreamKind, Streams, Values, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -195,20 +195,38 @@ pub struct Memory {
     /// The last build pass found no root, and no record has changed since:
     /// a build pass now would find none either.
     stuck: bool,
+    /// Each instance's recomputation rows with work remaining, by the
+    /// request's sequence (`crate::series::Forced`); `None` until first
+    /// read. Read again when an epoch the memory has not seen applied a
+    /// recompute request, and follows the passes it commits otherwise.
+    forced: Option<Forcing>,
 }
+
+/// Recomputation rows with work remaining, by instance and request.
+pub type Forcing = BTreeMap<InstanceId, BTreeMap<Sequence, Forced>>;
+
+/// The note key of a source epoch that applied recompute requests.
+pub(crate) const RECOMPUTE_KEY: &str = "recompute";
 
 impl Memory {
     /// Brings the records to `published`: unchanged when every epoch after
     /// the last one seen is a source epoch that activated no plan, read
     /// from the store otherwise.
+    ///
+    /// The recomputation rows are read again with the records, and when one
+    /// of those epochs applied a recompute request, whose rows only the
+    /// store holds until then.
     pub(crate) fn sync(&mut self, store: &dyn Store, published: Epoch) -> Result<()> {
+        let mut forced = self.forced.is_none();
         if self.records.is_some() && self.at < published {
             let mut stale = false;
             for record in store.epochs(self.at, usize::MAX)? {
                 if record.epoch > published {
                     break;
                 }
-                let pass = (record.note.as_ref()).is_some_and(|n| n.report.get(PASS_KEY).is_some());
+                let report = record.note.as_ref().map(|n| &n.report);
+                forced |= report.is_some_and(|r| r.get(RECOMPUTE_KEY).is_some());
+                let pass = report.is_some_and(|r| r.get(PASS_KEY).is_some());
                 if record.activated || pass {
                     stale = true;
                     break;
@@ -220,8 +238,26 @@ impl Memory {
         }
         if self.records.is_none() || self.at != published {
             self.load(store.maintenance(published)?, published);
+            forced = true;
+        }
+        if forced {
+            let mut by_instance = Forcing::new();
+            for ((seq, id), row) in store.forced()? {
+                by_instance.entry(id).or_default().insert(seq, row);
+            }
+            self.forced = Some(by_instance);
+            self.stuck = false;
         }
         Ok(())
+    }
+
+    /// The recomputation rows with work remaining, as of the last
+    /// [`Memory::sync`] or commit.
+    pub fn forcing(&self) -> &Forcing {
+        static NONE: std::sync::OnceLock<Forcing> = std::sync::OnceLock::new();
+        self.forced
+            .as_ref()
+            .unwrap_or_else(|| NONE.get_or_init(Forcing::new))
     }
 
     fn load(&mut self, records: Records, at: Epoch) {
@@ -258,7 +294,7 @@ impl Memory {
     /// of the last pass or [`Memory::refresh`]: a new memory knows no
     /// record.
     pub fn may_build(&self) -> bool {
-        self.unfailed > 0 && !self.stuck
+        (self.unfailed > 0 || !self.forcing().is_empty()) && !self.stuck
     }
 
     /// Brings the records to the store's published epoch, reading them
@@ -310,14 +346,26 @@ impl Memory {
         self.building.keys().next().copied()
     }
 
-    /// Takes the record changes `records` that a pass published as epoch
-    /// `epoch`, after [`commit`](super::commit) dropped those of removed
-    /// instances.
-    pub fn committed(&mut self, records: &RecordChanges, epoch: Epoch) {
+    /// Takes the record changes `records` and the recomputation rows
+    /// `forced` that a pass published as epoch `epoch`, after
+    /// [`commit`](super::commit) dropped those of removed instances.
+    pub fn committed(&mut self, records: &RecordChanges, forced: &Recomputations, epoch: Epoch) {
+        if let Some(kept) = self.forced.as_mut() {
+            for ((seq, id), row) in forced {
+                let rows = kept.entry(id.clone()).or_default();
+                match row.pending() {
+                    true => rows.insert(*seq, row.clone()),
+                    false => rows.remove(seq),
+                };
+                if rows.is_empty() {
+                    kept.remove(id);
+                }
+            }
+        }
         let Some(kept) = self.records.as_mut() else {
             return;
         };
-        if !records.is_empty() {
+        if !records.is_empty() || !forced.is_empty() {
             self.stuck = false;
         }
         for (id, change) in records {
@@ -780,6 +828,22 @@ impl Store for PassStore<'_> {
 
     fn maintenance(&self, epoch: Epoch) -> Result<Records> {
         self.inner.maintenance(epoch)
+    }
+
+    fn recomputes(&self) -> bool {
+        self.inner.recomputes()
+    }
+
+    fn forced(&self) -> Result<crate::series::Recomputations> {
+        self.inner.forced()
+    }
+
+    fn recomputation(&self, sequence: Sequence) -> Result<crate::series::Recomputations> {
+        self.inner.recomputation(sequence)
+    }
+
+    fn recomputation_named(&self, id: &crate::series::RequestId) -> Result<Option<Sequence>> {
+        self.inner.recomputation_named(id)
     }
 
     fn accepted(&self) -> Result<Sequence> {

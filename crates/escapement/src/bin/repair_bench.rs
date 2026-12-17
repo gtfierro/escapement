@@ -420,6 +420,18 @@ impl Store for Counting<'_> {
     fn maintenance(&self, epoch: u64) -> R<escapement::series::Records> {
         self.count("maintenance", || self.inner.maintenance(epoch))
     }
+    fn recomputes(&self) -> bool {
+        self.inner.recomputes()
+    }
+    fn forced(&self) -> R<escapement::series::Recomputations> {
+        self.inner.forced()
+    }
+    fn recomputation(&self, sequence: u64) -> R<escapement::series::Recomputations> {
+        self.inner.recomputation(sequence)
+    }
+    fn recomputation_named(&self, id: &escapement::series::RequestId) -> R<Option<u64>> {
+        self.inner.recomputation_named(id)
+    }
     fn accepted(&self) -> R<u64> {
         self.inner.accepted()
     }
