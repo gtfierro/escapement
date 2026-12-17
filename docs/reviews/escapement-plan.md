@@ -1,6 +1,6 @@
 # Escapement work plan
 
-**Current work · A, B and C implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record) and [the stream lifecycle](#c6--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. A–D design decisions are recorded. E uses Acquirium configuration. F covers server readings and local DataFrames. D still needs feasibility checks before a release commitment.
+**Current work · A, B, C and D implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record) and [explicit recomputation](#d4--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. E uses Acquirium configuration. F covers server readings and local DataFrames.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -11,7 +11,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | A · Temporal control | 1.1, 1.4 | Target this release | **Implemented and verified** on local branches ([A6](#a6--implementation-record)) · Awaiting coordinated release |
 | B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Implemented and verified** on local branches ([B5](#b5--implementation-record)) · Awaiting coordinated release |
 | C · Stream lifecycle | 4.1, 4.2 | Target this release | **Implemented and verified** on local branches ([C6](#c6--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses source retirement (deferred with storage expansion) |
-| D · Explicit recomputation | 1.5 | Investigate before committing | Design agreed · Verify durable repair and plan changes in D3 |
+| D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses recomputation (deferred with storage expansion) |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Use Acquirium configuration · Setting name proposed below |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
@@ -653,11 +653,94 @@ For `--yes` and direct Python submissions, resolve against the current installed
 
 The [build path](../../crates/escapement/src/repair/instance.rs) can skip independent windows when their inputs and definition are unchanged. A frontier alone loses which disjoint ranges were forced. Reuse the request log and receipts. Verify that unfinished ranges survive pass limits and restart, completed work stays complete, and concurrent corrections still propagate. Include a two-range case with an untouched gap and a restart after the first range.
 
-- [ ] **Escapement** — Verify forced evaluations with unchanged inputs, full look-back, disjoint and open ranges, active bounds and sequential propagation beyond the end. Compare results to a fresh build. Check that unchanged outputs trigger no downstream repairs.
-- [ ] **Escapement** — Exercise overlapping requests and pending backfill with small pass budgets. Restart between ranges and during shared work. Check independent receipt progress and completion, preserving gaps and completed work.
-- [ ] **Both** — Verify failure reporting, retry, waiting, timeout and reconnection. Check that requested results are visible at successful completion while unrelated backfill and downstream repairs can continue.
-- [ ] **Both** — Change bounds and bindings mid-request, redefine or remove an instance and reuse its name. Verify completed, pending and superseded ranges against each original selection.
-- [ ] **Acquirium** — Test scope selection, invalid inputs, no-ops and skipped failures. Verify read-only preview, cancellation at the prompt, direct submission and CLI waiting. Expand a previewed selection from 30 to 130 instances and require fresh confirmation. Test replacement under the same name separately.
+- [x] **Escapement** — Verify forced evaluations with unchanged inputs, full look-back, disjoint and open ranges, active bounds and sequential propagation beyond the end. Compare results to a fresh build. Check that unchanged outputs trigger no downstream repairs. ([D4](#d4--implementation-record), stages 1–2)
+- [x] **Escapement** — Exercise overlapping requests and pending backfill with small pass budgets. Restart between ranges and during shared work. Check independent receipt progress and completion, preserving gaps and completed work. ([D4](#d4--implementation-record), stage 2)
+- [x] **Both** — Verify failure reporting, retry, waiting, timeout and reconnection. Check that requested results are visible at successful completion while unrelated backfill and downstream repairs can continue. ([D4](#d4--implementation-record), stages 2–4)
+- [x] **Both** — Change bounds and bindings mid-request, redefine or remove an instance and reuse its name. Verify completed, pending and superseded ranges against each original selection. ([D4](#d4--implementation-record), stage 2)
+- [x] **Acquirium** — Test scope selection, invalid inputs, no-ops and skipped failures. Verify read-only preview, cancellation at the prompt, direct submission and CLI waiting. Expand a previewed selection from 30 to 130 instances and require fresh confirmation. Test replacement under the same name separately. ([D4](#d4--implementation-record), stage 4)
+
+### D4 · Implementation record
+
+Branch `transform/recompute` in Escapement, from `9d7bc94`. Acquirium branch `escapement-integration`, from `da0b5b48`.
+
+**Stage 1 · The Escapement request** (2026-12-17).
+
+- **Request** — `Engine.recompute(request_id, instances, ranges)` appends `Request::Recompute`. Ranges are half-open anchor intervals with either end open, and leaving them out means all of history. The request is deduplicated like any other.
+- **Admission** — Refused whole: an empty list of ranges, an empty or reversed range, no instance, an instance the plan in force after the requests before it does not have, and a store that cannot recompute (PostgreSQL, layout 9). The engine refuses a request that names only a failed instance and points to retry.
+- **Epoch** — The source epoch that applies the request writes one row per instance to the new `recomputations` table (layout 11): the request, the applying epoch, and the requested, remaining and superseded anchors, with a reason. Ranges are merged and cut to the instance's active interval. An instance that has failed, or whose active interval the ranges miss, is skipped with the reason and leaves no work. An epoch ends before an activation that follows a recompute request, so the request resolves against the plan it was admitted under. The note key `recompute` makes the evaluator reload its rows.
+
+**Stage 2 · Forced execution** (2026-12-17).
+
+- **Where it runs** — In build passes, the existing path for work at a fixed cursor. Remaining anchors before an instance's frontier form a forced root. The planner gives it a chunk sized like a slice, which is evaluated as live work on the built side without moving the frontier. Anchors at or past the frontier are evaluated by the slices that pass them, so a request over a backfill evaluates each window once.
+- **Values** — A forced window that returns the same values publishes nothing, and nothing downstream runs. A reader whose built side changed takes a turn where outputs changed. A sequential instance goes on past the range while its results change.
+- **Read point** — An evaluation counts toward a row only if it read the applying epoch or a later one (`Forced::evaluated`). An evaluation made before a request was applied never satisfies it. One made after counts for every request that wants the window.
+- **Commit** — Rows change in the pass's own transaction. Reconcile claims the anchors a turn evaluated and drops turns whose rows a concurrent live pass changed.
+- **Failures** — Rows keep their remaining anchors. A request is `failed` while remaining work sits behind a failed instance's frontier, or is held by failed upstream instances. Retry resumes the work without repeating completed anchors.
+- **Plan changes** — Replanned live passes apply D2:
+
+  | Change | Result |
+  |---|---|
+  | Unrelated change | Continue |
+  | Rebinding | Continue |
+  | Widened bounds | Continue |
+  | Narrowed bounds | Supersede the anchors that left them, with the reason |
+  | Redefinition | Supersede the rest; its rebuild evaluates every window |
+  | Removal | Supersede the rest |
+  | A new instance under the name | Never takes up the old rows |
+- **Budgets** — A build pass's turns on built sides are never postponed or fitted to the budget (`Dirty::built_side`). The randomized laws found the problem this rule fixes. Postponed, such a turn made a record that reflected the build's cursor, which hides build epochs' changes from later slices. A reader under a four-row budget then passed every window without evaluating one. The turn is still bounded by the planned chunk and the outputs that changed.
+- **Restart** — Opening resumes build passes while forced rows remain. Before this fix, forced work stopped at reopen.
+
+**Stage 3 · Status, waiting and preview** (2026-12-17).
+
+- **Status** — `Engine.recomputation(id)` and `recomputation_of(receipt)` report `admitted` while the request is in the log, then `pending`, `complete` or `failed`. Each instance is `pending`, `complete`, `superseded`, `skipped` or `failed`, with requested, completed, remaining and superseded anchors and window counts, a reason, an error and the instances holding it. Status reads the rows, then the log, then the rows again, because the driver can apply the request between the first two reads. Acquirium's CLI test found that race.
+- **Waiting** — `wait_recomputation(id, timeout)` waits on publications. `Timeout` leaves the work running, and any caller can wait again by ID.
+- **Retention** — Prune keeps rows with work remaining. A finished request's rows go once retention passes the epoch that applied it, and status then says so.
+- **Preview** — `preview_recompute(instances, ranges)` reads one snapshot and evaluates nothing. Per instance, it reports:
+  - requested and effective ranges;
+  - anchors evaluated again, and anchors already pending;
+  - windows and pending windows;
+  - input and output rows;
+  - what was skipped, and why;
+  - whether the instance is sequential;
+  - downstream instances;
+  - whether the work fits one pass's limits.
+
+  Counts are upper bounds from stored extents. There are no time estimates or percentages.
+- **Bindings** — Python `Engine.recompute`, `preview_recompute`, `recomputation` and `wait_recomputation`.
+
+**Stage 4 · Acquirium** (2026-12-17).
+
+- **Selection** — `Server/recompute.py` resolves a transform name and optional scopes to instances of the adopted plan. An unknown transform or scope is refused, and so are empty scopes.
+- **Confirmation** — `expect` holds the graph revision, the plan digest and an identity per instance: a digest of its template's definition and its own row, without annotations. Under the transforms lock, an instance that was removed or replaced under the same name refuses the request with 409 `recompute_target_changed`, and nothing is admitted. Any other graph or plan change returns 409 `recompute_preview_stale` with a fresh preview.
+- **Interfaces** — Python: `client.recompute(name, scopes=, ranges=)` returns a `Recomputation` with `status()` and `wait(timeout=)`; `preview_recompute` and `recomputation(request_id)`. CLI: `transform recompute NAME --scope --range START END --dry-run --yes --wait --json` and `transform recompute-status ID`. HTTP: `POST /transforms/recompute/preview`, `POST /transforms/recompute`, `GET /transforms/recompute/{request_id}?wait=`.
+- **Waiting** — The server waits at most 30 s per call, and the client calls again. `RecomputationTimeout` and `RecomputationFailed` carry the request ID and progress. Ctrl+C ends only the CLI's wait.
+
+**Departures from the design.**
+
+- An instance whose active interval the ranges miss is reported as `skipped`, with the reason, rather than as a zero-window success. The request still completes.
+- Reconnection by request ID lasts until retention passes a finished request's applying epoch. Unfinished requests are always kept.
+- Acquirium's per-instance identity is its own digest of the installed definition. Escapement's instance identity is the name, which a replacement keeps.
+- PostgreSQL refuses recomputation, deferred with storage expansion. Cancellation is deferred, as D1k planned.
+- Built-side turns run whatever the pass budget. This changes Section 4's budget rule for build passes.
+
+**Measurements** (2026-12-17, laptop, DuckDB). An hourly instance over two years of readings (17,520 windows), with two 7-day ranges, measured through the Python bindings.
+
+| Measure | Result |
+|---|---|
+| Initial build | 1.48 s |
+| Preview | 130 ms: 336 windows |
+| Recompute and wait | 326 ms: 336 windows completed, state `complete` |
+| Status | 53 ms |
+| Rust test `two_weeks_of_hourly_windows_force_336` | 1.2 s including the build; the function runs exactly 336 times |
+
+| Item | Commit | Verification |
+|---|---|---|
+| Request, rows, forced execution, status, preview | `47d2710`, `e0196b7` | `tests/engine/recompute.rs`, 20 tests and a crash worker. Two disjoint ranges force exactly their windows and none between, with default and small budgets, and unchanged values change nothing downstream. Changed results repair the reader where they changed. Omitted ranges cover all history. A sequential instance propagates past the range. Ranges are cut to the active interval, and a miss is skipped. Refusals. Deduplication, and status after reopening. A failure holds work, `wait` times out, and retry resumes it. Plan changes per D2, rebinding mid-request, and redefinition. Overlapping requests in either order, and partly completed overlap across a restart with shared work pending. A request over a backfill evaluates each window once and matches a fresh build. Real process exits before and after a commit at three points, and between two ranges with the gap untouched. A four-row budget. 336 windows. `recomputation_laws`: random ranges with open ends, overlaps and gaps, against random budgets. The request-log golden test includes `Recompute`. |
+| Python bindings | `18194df` | `test_recompute_previews_waits_and_reports_by_request_id` |
+| Docs | `e4cafb4` | `docs/freshness.md` "Recomputation", with a table comparing repair, retry, recompute, preview and simulation. `docs/execution.md` "Build passes". `docs/storage.md` "Recomputations". `docs/api.md` regenerated. Changelog. |
+| Acquirium selection, confirmation, client, CLI, HTTP | Acquirium `b91ab1b9` | `tests/unit/test_recompute.py`, 7 tests. A preview changes nothing, then evaluates only the requested window of one scope, and the request is followed and resent by ID. All scopes and all history by default. A preview of 30 instances refused once the selection grows to 130, then confirmed fresh. Replacement under the same name and removal are refused, while an unrelated graph change asks again. Refusals. `wait` raises with the request and its progress. CLI dry run, decline, `--yes --wait --json` and `recompute-status`. |
+| Acquirium docs | Acquirium `9391c165` | The how-to "Recompute history", and the CLI, client and HTTP references. Changelog. |
+| Full suites | — | Escapement: release build 434 passed, 5 ignored, 74 unit and the other targets; `cargo fmt --check`, clippy with `-D warnings`, `scripts/check_release.py`, a type check with the `postgres` feature; Python bindings 37 passed; `examples/tanks`. Acquirium at `9391c165`: 1940 passed, 48 skipped, 3 failed in 31 min. Two are the known failures recorded in C6 (`test_recording_commits_before_publication_and_reads_at_the_recorded_epoch[duckdb]`, `test_managed_runtime_refuses_legacy_store_before_making_runtime_dir`). The third was the new CLI test: in the full suite a log handler another test left on a closed stream wrote to stderr, which `CliRunner` mixes into `output`. It now parses `stdout` (`75f8fdf3`), and the module passes, 7 tests. The sine driver race recorded in C6 passed this run. pyflakes reports nothing new in the changed files. |
 
 ## Code identity and historical correctness
 
@@ -780,3 +863,4 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | D1l · Preview and confirm CLI requests by default. Support dry runs, direct submission and optional waiting. | D2a · Bounds and binding changes during recomputation |
 | 2026-12-17 | D2a · Continue eligible pending work under current bounds and bindings. Report superseded ranges separately. | D2b · Changes between preview and confirmation |
 | 2026-12-17 | D2b · Reconfirm changed previews and reject replaced targets. Resolve direct requests at submission. | D3 · Implementation and verification |
+| 2026-12-17 | D4 · Section D implemented: recompute requests with durable per-instance rows, forced build work counted by the read-point rule, status, waiting and preview in Escapement; selection, confirmation with per-instance identities, client, CLI and HTTP in Acquirium. Built-side turns in build passes run whatever the budget. PostgreSQL refuses recomputation. | Coordinated release of A, B, C and D |
