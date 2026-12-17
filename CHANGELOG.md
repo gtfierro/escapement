@@ -8,6 +8,19 @@ release notes.
 
 ## Unreleased
 
+- **Breaking.** DuckDB layout 11 is the only layout this build creates or
+  opens. It adds each instance's activity bounds to the catalog. Stores of
+  layout 10 (0.5.0a4) are refused on open; copy their readings into a new
+  store. Request encodings and digests differ from 0.5.0a4's.
+- Instances have activity bounds, `active_from` and `active_until`: a
+  half-open interval of anchor time outside which no window exists. Builds
+  and live passes evaluate only eligible windows and read only the input
+  they need, so a short interval over years of history does not scan it.
+  Narrowing the bounds retracts the outputs of windows that leave them,
+  widening evaluates those that enter, and an instance that reads its own
+  output restarts at its first eligible window. A bounds change with the
+  same definition is `rebound`. PostgreSQL stores refuse bounded plans.
+
 - `Engine.preview` explains each instance's change. `reasons` lists every
   field that differs (`function_changed`, `window_changed`, `roles_changed`,
   `parameters_changed`, `outputs_changed`, `bindings_changed`,
