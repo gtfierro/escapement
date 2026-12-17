@@ -151,9 +151,9 @@ pub struct Instance {
     /// a window anchored outside it is never evaluated and owns no output
     /// (`docs/windows.md`, "Existence"). It limits anchors only, so an
     /// eligible window still reads its full look-back and look-ahead.
-    /// [`Interval::ALL`] when both bounds are omitted, as in every plan
-    /// before temporal control. Not part of the definition: changing it
-    /// rebinds the instance rather than redefining it.
+    /// [`Interval::ALL`] when both bounds are omitted. Not part of the
+    /// definition: changing it rebinds the instance rather than redefining
+    /// it.
     pub active: Interval,
 }
 
@@ -210,13 +210,6 @@ impl Binding {
     }
 }
 
-impl Instance {
-    /// The same instance, active only at anchors in `active`.
-    pub fn during(self, active: Interval) -> Self {
-        Self { active, ..self }
-    }
-}
-
 impl Plan {
     /// The bindings of `id`.
     pub fn bindings_of<'a>(
@@ -237,8 +230,8 @@ impl Plan {
         range.take_while(move |b| b.instance == id)
     }
 
-    /// Whether an instance has an activity bound: a store must hold them to
-    /// activate the plan (`docs/storage.md`, "Tables").
+    /// Whether an instance has an activity bound, which a PostgreSQL store
+    /// cannot hold ([`crate::series::check_bounds`]).
     pub fn bounded(&self) -> bool {
         self.instances.values().any(|i| i.active != Interval::ALL)
     }

@@ -351,6 +351,8 @@ fn live<'a>(
         Some(d) => d.intersect(&before),
         None => before,
     };
+    // The windows before the frontier are current at the cursor, whatever
+    // the record reflects: only those eligible then can own output.
     let dirty = work.eligible(dirty, shared.cursor);
     if dirty.is_empty() && work.gone.is_empty() {
         return Ok(Begun::Done(work.untouched(frontier)));

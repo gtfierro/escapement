@@ -697,11 +697,14 @@ pub fn changed_buckets(times: &[Time]) -> IntervalSet {
 }
 
 /// Refuses a plan with activity bounds on a store that cannot hold them
-/// ([`Store::holds_bounds`]).
+/// ([`Store::holds_bounds`]): admission and preview, before the plan is
+/// logged, and the store itself, before it is published.
 pub fn check_bounds(store: &dyn Store, plan: &Plan) -> Result<()> {
     match plan.bounded() && !store.holds_bounds() {
         true => Err(Error::Invalid(
-            "this store cannot hold instance activity bounds (active_from, active_until)".into(),
+            "this store cannot hold instance activity bounds (active_from, active_until): \
+             use a DuckDB store"
+                .into(),
         )),
         false => Ok(()),
     }

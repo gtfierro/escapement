@@ -527,15 +527,6 @@ impl Request {
         })
     }
 
-    /// The plan an activation, or a catalog revision with one, activates.
-    pub fn plan(&self) -> Option<&Plan> {
-        match self {
-            Self::Activate(plan) => Some(plan),
-            Self::Catalog { plan, .. } => plan.as_ref(),
-            Self::Write { .. } | Self::Retry(_) => None,
-        }
-    }
-
     /// The names of the streams a write writes or deletes in; for any
     /// other request, none.
     pub fn streams_written(&self) -> BTreeSet<&str> {
