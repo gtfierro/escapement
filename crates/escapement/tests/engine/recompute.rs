@@ -659,6 +659,17 @@ fn overlapping_requests_keep_their_own_progress() {
     assert_eq!(probe.take("u/b"), [100, 110, 120, 130, 140]);
     let later = engine.recomputation(&id("later")).unwrap();
     assert_eq!(later.instances[&b()].remaining, set(&[(141, 200)]));
+    // A restart with the shared work pending keeps both requests' rows.
+    engine.close(false).unwrap();
+    let engine = open(dir.path(), &probe, settings(true));
+    for name in ["r", "later"] {
+        let status = engine.recomputation(&id(name)).unwrap();
+        assert_eq!(
+            status.instances[&b()].remaining,
+            set(&[(141, 200)]),
+            "{name}"
+        );
+    }
     // Once the failure is retried, one evaluation of [150, 200) finishes
     // both.
     probe.raise("a", false);
@@ -677,6 +688,31 @@ fn overlapping_requests_keep_their_own_progress() {
         assert_eq!(status.state, RecomputationState::Complete, "{name}");
     }
     engine.close(true).unwrap();
+}
+
+/// Two overlapping requests applied together, in either order: each window
+/// they share is evaluated once, and each completes with its own ranges.
+#[test]
+fn overlapping_requests_in_either_order_share_their_windows() {
+    for order in [["first", "second"], ["second", "first"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::default();
+        let engine = built(dir.path(), &probe, small(), 200);
+        probe.offset(1.);
+        for name in order {
+            let r = if name == "first" { (0, 100) } else { (50, 150) };
+            recompute(&engine, name, &[a()], ranges(&[r]));
+        }
+        drain(&engine);
+        let every: Vec<Time> = (0..15).map(|k| 10 * k).collect();
+        assert_eq!(probe.take("t/a"), every, "{order:?}");
+        for (name, r) in [("first", (0, 100)), ("second", (50, 150))] {
+            let status = engine.recomputation(&id(name)).unwrap();
+            assert_eq!(status.state, RecomputationState::Complete, "{order:?}");
+            assert_eq!(status.instances[&a()].completed, set(&[r]), "{order:?}");
+        }
+        engine.close(true).unwrap();
+    }
 }
 
 /// Waiting returns once the request finishes, and times out while it has
@@ -796,6 +832,56 @@ fn crash_after(dir: &Path, at: usize) {
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
+}
+
+/// Two ranges with an untouched gap, and a process that exits after the
+/// first range is done (the plan's D3): reopened, the store keeps the
+/// first range complete and evaluates the second only. Every request
+/// window ends with the new code, the gap and the rest with the old.
+#[test]
+fn a_restart_between_two_ranges_keeps_the_first_and_the_gap() {
+    let mut between = false;
+    for at in 1..=6 {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::default();
+        let engine = built(dir.path(), &probe, small(), 200);
+        recompute(&engine, "r", &[a()], ranges(&[(20, 40), (120, 140)]));
+        engine.close(false).unwrap();
+        crash_after(dir.path(), at);
+
+        probe.offset(1.);
+        let engine = open(dir.path(), &probe, small());
+        let before = engine.recomputation(&id("r")).unwrap().instances[&a()].clone();
+        drain(&engine);
+        // The reopened engine evaluates only what the request still needed.
+        let ran = probe.take("t/a");
+        let wanted: Vec<Time> = [20, 30, 120, 130]
+            .into_iter()
+            .filter(|t| before.remaining.contains(*t))
+            .collect();
+        assert_eq!(ran, wanted, "at {at}: {before:?}");
+        if before.completed == set(&[(20, 40)]) {
+            between = true;
+        }
+        let status = engine.recomputation(&id("r")).unwrap();
+        assert_eq!(status.state, RecomputationState::Complete, "at {at}");
+        let out: Vec<(Time, f64)> = (0..20)
+            .map(|k| 10 * k)
+            .map(|t| {
+                (
+                    t,
+                    if [20, 30, 120, 130].contains(&t) {
+                        11.
+                    } else {
+                        10.
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(numbers(&engine, "out"), out, "at {at}");
+        engine.close(true).unwrap();
+    }
+    assert!(between, "no exit fell between the two ranges");
 }
 
 /// A request over a backfill under way (the plan's D1f): the windows
