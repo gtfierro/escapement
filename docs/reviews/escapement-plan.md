@@ -8,14 +8,14 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 
 | Work | Review IDs | Release intent | Status and next step |
 |---|---|---|---|
-| A · Temporal control | 1.1, 1.4 | Target this release | **Implementation planned** · Start with A5 step 1 |
-| B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Design agreed** · Implementation and verification pending (B4) |
+| A · Temporal control | 1.1, 1.4 | Target this release | **Implemented and verified** on local branches ([A6](#a6--implementation-record)) · Awaiting coordinated release |
+| B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Implemented and verified** on local branches ([B5](#b5--implementation-record)) · Awaiting coordinated release |
 | C · Stream lifecycle | 4.1, 4.2 | Investigate before committing | C1–C4 agreed · Verify feasibility of recovery across stores |
 | D · Explicit recomputation | 1.5 | Investigate before committing | D1–D2 agreed · Verify durable repair and plan changes |
-| Code identity | 2.1–2.4 | Keep automatic invalidation | Part of [B1c](#b1c--what-identifies-a-calculation) · Manual equivalence rejected |
+| Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Use Acquirium configuration · Setting name proposed below |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
-| Storage backends | 7.1, 7.2 | Keep local layout 10, defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
+| Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
 
@@ -284,7 +284,7 @@ Branch `rebuild/impact` in Escapement, from `temporal/control` at `4eac4ff`. Acq
 - **Escapement reasons** — `Comparison::reasons` compares each instance's template and instance fields between the two plans: function, window, roles, parameters, outputs, bindings and activity. Escapement compares only what the plans hold. A caller that generates its function module from the rest of the template sees `function_changed` beside what it embeds, and refines it itself.
 - **Escapement ranges** — `calculate` is the anchor set preview already counted (`scope ∩ reached`), turned into anchor ranges: on a grid, each run is `[first, last + step)`; instant anchors keep their extent intervals. `retract` is the output owners, the body readers of each output stream's stored hull, within the anchors that leave the bounds, the dirty anchors that no driving reading reaches any more, or a removed instance's old interval. Both are `IntervalSet`s, so overlapping and touching ranges merge and gaps remain. Nothing is truncated, and everything comes from extents, without scans.
 - **Escapement upstream causes** — `affected_by` is the DAG sources of an instance that are themselves changing, plus removed instances it was bound to. It reuses the traversal that set `may_change`, so `may_change ⇔ affected_by ≠ ∅`.
-- **Acquirium identity** — Capture still bundles the whole file and local modules, which the worker runs byte for byte. A separate fingerprint (`acquirium/fingerprint.py`) hashes the normalized ASTs of the definitions the class reaches, together with the names of the distributions those definitions use. The wrapper, bundle and runtime manifest stay installed while the fingerprint and wrapper settings (window, roles, outputs) are unchanged. The runtime manifest now pins only the distributions the calculation uses. The fingerprint manifest is stored in the template annotations (`code`), with per-definition digests for preview.
+- **Acquirium identity** — Capture still bundles the whole file and local modules, which the worker runs byte for byte. A separate fingerprint (`acquirium/fingerprint.py`) hashes the normalized ASTs of the definitions the class reaches, together with the names of the distributions those definitions use. Load-time code counts conservatively (see the correctness review below): top-level statements other than a plain `__main__` guard count for every transform that loads the module. A definition whose load-time code can reach bundle objects counts for every transform that tracks something it reaches. Order counts once a tracked name is rebound or a tracked statement has load-time effects. The wrapper, bundle and runtime manifest stay installed while the fingerprint and wrapper settings (window, roles, outputs) are unchanged. The runtime manifest now pins only the distributions the calculation uses. The fingerprint manifest is stored in the template annotations (`code`), with per-definition digests for preview.
 - **Acquirium preview** — It reads the plan at Escapement's preview base epoch. `function_changed` is kept only when the fingerprint or runtime changed; window, role and output changes are named as themselves. Each instance gets old and new parameters and bounds. Each transform gets changed fields, changed definitions (`file → name`), distribution versions and widening notes. `views.deployment_preview` renders the B2a layout.
 - **Acquirium watch** — `views.Progress` compares successive frontiers in the viewer. The first sight is a baseline. A new instance version or a frontier that moves back resets it, and becoming current counts as progress. Statuses come from the inspection's `failure` (Escapement's `describe().behind`).
 
@@ -304,21 +304,45 @@ Branch `rebuild/impact` in Escapement, from `temporal/control` at `4eac4ff`. Acq
 | Acquirium watch | Acquirium `3b867fa2` | `test_cli_watch.py`: three snapshots through the real CLI with a held instance, a failure with its windows, advancing frontiers, a frontier moving back, a replaced instance, Ctrl+C after three reads with no write requests, `inspect --watch` with bounds, and one-shot `transform list` unchanged. |
 | Acquirium docs | Acquirium `b21a474e` | Transform class "What a calculation is", deploying "Previewing a change", the how-to (a helper edit across transforms sharing a file, a dry-run example, `--watch`), CLI references, HTTP API, CHANGELOG. |
 
+**Fingerprint correctness review** (2026-12-17). An independent review reproduced three changes in behavior with an unchanged fingerprint:
+- an assignment moved past a rebinding (`X = 1; VALUE = X; X = 2`);
+- code under `if __name__ != "__main__":`, which `_main_guard` matched without checking the operator or the `else` branch;
+- an assignment whose value mutates another object (`other = X.append(2)`).
+
+Six related cases collided too: a mutation through an alias, a registering decorator, a load-time call to a function assigning a `global`, a mutating class body, a mutating default argument, and a construction hook. The cause was shared. Statements were tracked only when they bound a name a transform reads, and grouped by name, so neither what load-time code changes nor statement order reached the fingerprint.
+
+The fix keeps to conservative rules rather than deeper analysis:
+
+| Rule | Effect |
+|---|---|
+| Main guard | Only `if __name__ == "__main__":` without `else` is excluded; every other `if` is an ordinary top-level statement, tracked for every transform that loads the module. |
+| Load-time reach | A definition's load-time code (value, class body, decorators, defaults, annotations) reaches the objects passed to calls in it, the receivers of its method calls, what local functions, decorators and constructors it calls can reach (`global` declarations count as uses), and what it stores into. That reach is found by running the same tracker from those starting points. The definition is tracked for a transform when its reach shares a statement other than an import with the transform's tracked set, repeated to a fixed point. Library calls are assumed to change only their arguments. Constructing a local class reaches nothing unless it or a local base has a construction hook, a decorator or a class keyword. |
+| Order | When a transform tracks a rebound name, a top-level effect or a definition with load-time reach, its modules hash their tracked statements in source order, with the imports that load its local modules. Otherwise each definition is hashed alone, so moving it changes nothing. The manifest adds `(statement order)` so a preview can name a reordering. |
+| Side-effect imports | A non-runtime library imported but never read anywhere in its module (nor listed in `__all__`) is pinned for every transform that loads the module. A library some definition reads stays pinned only where it is read. |
+| Namespace reads | `vars()`, `locals()`, `__dict__` and `sys.modules` widen to the module, like `globals()`. |
+
+Regression tests cover all nine cases, reordering with and without a rebound name, the side-effect import, and namespace reads. A file with two classes sharing numpy and a constant, windows in class bodies, a query and instance declarations still rebuilds only the edited class. Editing an instance declaration or the query rebuilds neither. All earlier acceptance cases pass unchanged. Acquirium commit `f82a691d`.
+
+Remaining boundaries, by design:
+- State a library call made from a definition changes inside the library is not followed; such calls belong in statements of their own, which count everywhere.
+- Files read at load time (`joblib.load("model.pkl")`) are environment assets, as before.
+- A class reached twice through bases counts as having hooks.
+
 **Measured.**
 
 - Preview, 8,000 instances (2,000 four-stage chains, 500 readings each, in-memory store, release build). Redefining every head takes 219 ms and gives 2,000 ranges and 1.4 MiB of JSON. Rebinding every head on 50 disjoint spans takes 455 ms (3.0 s before the `rebound_spans` fix) and gives 100,000 ranges and 2.5 MiB. Re-run with `cargo test --release --test escapement preview_of_a_large_plan -- --ignored --nocapture`.
-- Fingerprint, one 1,663-line module with 300 helpers and constants and 40 transforms: 73 ms cold for all 40, of which parsing is about 22 ms; then about 1.3 ms per transform. Each transform tracks only its own six definitions.
+- Fingerprint, one 1,663-line module with 300 helpers and constants and 40 transforms: 165 ms cold for all 40, then about 3.1 ms per transform once parsed (73 ms and 1.3 ms before the correctness review; the difference is the scan for load-time reach). Each transform tracks only its own six definitions.
 
 **Verification** (2026-12-17).
 
 - Rust: `cargo test --locked --release --workspace --features escapement/bench,escapement/replay-rebuild` gives 403 passed and 5 ignored in the main target (the measurement plus Section A's four), and 71, 1 and 4 in the others. Clippy with all targets and features under `-D warnings` is clean, and `cargo fmt --check` is clean. In a debug build, `revised_self_read_waits_for_failed_parent_across_restart` times out. It does the same at `4eac4ff`, and it passes three times out of three in release, the profile the suite is verified in.
 - Python bindings: 35 passed on a wheel built from `af46185`.
-- Acquirium (`rebuild/impact` at `b21a474e`, with a wheel built from `af46185`): 1,886 passed, 48 skipped, 2 failed. Both failures predate this work and match A6: the ledger transaction test, and the legacy-store test that fails only in a full run. The wall-clock `sine_driver` test passed this run. ruff's pyflakes rules are clean on the changed files.
+- Acquirium (`rebuild/impact` at `b21a474e`, with a wheel built from `af46185`): 1,886 passed, 48 skipped, 2 failed. Both failures predate this work and match A6: the ledger transaction test, and the legacy-store test that fails only in a full run. The wall-clock `sine_driver` test passed this run. ruff's pyflakes rules are clean on the changed files. After the fingerprint review, at `7205a532` with the same wheel: 1,908 passed, 48 skipped, and the same 2 failed. The 22 added tests are the new fingerprint cases.
 
 **Remaining limitations.**
 
 - The first reload after upgrading redefines every Python transform once. Installed templates have no `code` manifest, and their runtime pins every imported distribution rather than those used.
-- The analysis does not run code. A distribution imported only for its side effects is not pinned, and neither is state one distribution changes in another. A module looked up dynamically counts as a whole.
+- The analysis does not run code. State that a library call inside a definition changes within the library, and state one distribution changes in another, are not followed. A module looked up dynamically counts as a whole. Reordering a module that has load-time effects or rebound names rebuilds the transforms that track them.
 - `client.preview` returns reports only for the declarations passed. The server's report also covers removed and downstream transforms, which `reload --dry-run` shows.
 - Preview counts are upper bounds from extents. Watch progress is local to one viewer and has no rate or ETA, by design.
 
@@ -330,11 +354,53 @@ Branch `rebuild/impact` in Escapement, from `temporal/control` at `4eac4ff`. Acq
 
 **Decision** — One Acquirium delete operation removes the source stream from the knowledge graph and retires its active Escapement identity. After completion, current queries and the catalog contain no stream or readings under that identity. Recreating the same name starts empty with a fresh engine ID.
 
-Acquirium removes the registration, stream metadata, external reference links and any generated point used only by that stream. Preserve independently modeled plant properties and other streams attached to them. Escapement should reuse the existing retirement and reclamation mechanisms. The proposed retention policy keeps prior snapshots readable until ordinary expiry.
+Acquirium removes the registration, stream metadata, external reference links and any generated point used only by that stream. Preserve independently modeled plant properties and other streams attached to them.
+
+#### C1a · What happens to historical readings?
+
+**Decision** — Retire the source identity when deletion completes. Current queries immediately lose access to the old readings and the name is available for reuse. Retained snapshots from before deletion still resolve the original identity and readings, even after the name is reused.
+
+Reuse Escapement's existing retention and reclamation mechanisms. Physical cleanup can proceed when retained history and open snapshots no longer need the data. Deletion promises no cleanup deadline. Verify that a pre-deletion snapshot, the current catalog and a newly registered stream with the same name each expose the expected data.
+
+#### C1b · Can a derived stream be deleted directly?
+
+**Decision** — Reject direct deletion of an output owned by a transform. Identify the owning transform and tell the user to modify or remove it to retire the output. Leave the transform, all its outputs, readings and graph registrations intact. Recalculation belongs to Section D.
+
+Verify that attempting to delete one output of a multi-output transform leaves every output and its downstream bindings unchanged.
+
+#### C1c · How do canonical replacements affect deletion?
+
+**Decision** — Preview and delete target the explicitly identified stream. Never follow a canonical or raw read mapping to choose a different deletion target. Preview identifies the raw source, the canonical replacement chain and the affected transforms.
+
+Deleting the raw source triggers normal dependency reconciliation. Direct deletion of a replacement output follows C1b. Removing its owning transform restores the raw measurement as the canonical view if no other replacement stages remain.
+
+Verify that the same source ID is previewed and retired when a replacement is active. Attempting to delete the replacement output must leave the raw source intact.
 
 ### C2 · What happens to dependent sensors?
 
 **Decision** — Acquirium previews deletion and uses ordinary graph reconciliation to recompile bindings with the stream removed. Keep transform declarations. Collections with remaining inputs recalculate, missing required inputs leave the instance waiting and scopes that disappear lose their outputs. Escapement retires the source only once the resulting plan has no bindings to it. Test downstream retractions, continued operation of unrelated sensors and automatic rebinding on re-registration.
+
+#### C2a · What does deletion preview show?
+
+**Decision** — Acquirium previews the graph without the source, compiles the resulting plan and reuses Section B's Escapement preview. Leave the live graph, plan and readings untouched. Show source identity, reading count and history, graph removals and preserved properties, changed bindings, missing required inputs, calculation and retraction ranges, and conditional downstream work.
+
+#### C2b · How does a user confirm deletion?
+
+**Decision** — The interactive CLI displays the preview before asking for confirmation. Declining or cancelling leaves the source intact.
+
+| Command | Behavior |
+|---|---|
+| `acquirium stream delete temperature-01 --dry-run` | Show the preview only. |
+| `acquirium stream delete temperature-01` | Show the preview and ask for confirmation. |
+| `acquirium stream delete temperature-01 --yes` | Delete without prompting, including in scripts. |
+
+The Python API provides a separate read-only preview method. An explicit deletion call executes directly without prompting.
+
+#### C2c · What if the preview becomes stale?
+
+**Decision** — Record the target stream identity, graph revision and installed plan revision or digest with the preview. Release the lock while the user reviews it. Under Acquirium's existing semantic lock, recheck all three before establishing the pending deletion and write block. A different stream under the same name invalidates the request. Never redirect it to the new owner.
+
+If the graph or plan changed, even for unrelated metadata, refresh the interactive preview and ask again. Ordinary readings and backfill progress do not invalidate confirmation. Avoid comparing impact reports or using an engine epoch as a metadata revision. Noninteractive deletion uses current impact and the same identity protection without prompting.
 
 ### C3 · Concurrent writes and re-registration
 
@@ -461,3 +527,9 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | B3b · Track observed progress in the Acquirium viewer for the current session. | Confirm CLI watch behavior. |
 | 2026-12-17 | B3b · Add two-second watch mode to transform list and inspect. Ctrl+C stops the viewer only. | B4 · Implement and verify Section B |
 | 2026-12-17 | B5 · Section B implemented: reasons, ranges and upstream causes in Escapement; fingerprinted identity, the deployment preview and watch mode in Acquirium. An ended binding's windows count as retracted. | Coordinated release of A and B |
+| 2026-12-17 | Fingerprint review · Load-time code that can reach what a transform reads counts for it, order counts where it can matter, only a plain `__main__` guard is excluded, and libraries imported for their effect are pinned everywhere. Library-internal state from calls in definitions stays out. | Coordinated release of A and B |
+| 2026-12-17 | C1a · Retire sources immediately on completion and reclaim storage through ordinary maintenance. Preserve retained snapshots. | C1b · Deleting transform outputs |
+| 2026-12-17 | C1b · Reject direct deletion of derived streams and identify the owning transform. | C1c · Raw source deletion and canonical replacements |
+| 2026-12-17 | C1c · Delete the explicitly named stream. Show canonical replacements and affected transforms in preview. | C2a · Dependency impact in deletion previews |
+| 2026-12-17 | C2a–b · Reuse Section B for deletion preview. Confirm in the interactive CLI and support explicit noninteractive deletion. | C2c · Changes between preview and confirmation |
+| 2026-12-17 | C2c · Recheck target identity and graph and plan revisions before deletion. | C3a · Mixed-stream writes during deletion |
