@@ -2,12 +2,11 @@
 //! resent request return its first receipt, a record of each published
 //! epoch, and the bytes of the modules plans name.
 //!
-//! The design is "The log and epochs" in
-//! `docs/plans/data-processing-model.md`. A request is durable once it is
-//! appended, and is applied by the epoch that publishes it. That epoch
-//! deletes its payload in the same transaction, so opening a store replays
-//! nothing. Its identity stays until it ages out of the window the caller
-//! keeps.
+//! `docs/execution.md` ("The log") describes the design. A request is
+//! durable once it is appended, and is applied by the epoch that publishes
+//! it. That epoch deletes its payload in the same transaction, so opening a
+//! store replays nothing. Its identity stays until it ages out of the
+//! window the caller keeps.
 
 use crate::geometry::{Interval, Time};
 use crate::plan::{

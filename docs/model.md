@@ -113,6 +113,11 @@ high_alarm`). Instances therefore form a DAG; plans with cycles are refused.
 Plans activate via requests in an epoch, and past plans remain readable by
 epoch.
 
+A source stream is readable at every epoch. A derived stream is readable at
+an epoch only while that epoch's plan has an instance that outputs it. A
+snapshot at an earlier epoch still reads it under that epoch's plan, and a
+later plan that reuses the name never exposes the earlier owner's readings.
+
 ## Notation
 
 | Symbol | Meaning |

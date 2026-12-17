@@ -1,4 +1,4 @@
-//! Building (section 5 of `docs/evaluator-design.md`): records with
+//! Building (`docs/freshness.md`, "Builds"): records with
 //! frontiers brought forward in build passes, a slice at a time, between
 //! live passes; readers held at their caps; running totals that build in
 //! order and rewind; failures that keep the frontier.

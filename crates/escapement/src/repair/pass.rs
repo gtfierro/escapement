@@ -2,7 +2,7 @@
 //! at the published epoch `P`, and what changed after the cursor `G`.
 //!
 //! A pass brings every instance from the cursor `G` to a later source epoch
-//! `H` (section 3 of `docs/evaluator-design.md`). The instance code reads
+//! `H` (`docs/execution.md`, "Live passes"). The instance code reads
 //! the epoch it builds through [`View::building`] at one epoch, the base of
 //! its changes, and knows nothing of two read points. [`PassStore`] sits
 //! underneath and splits every read at `H` by the kind of each stream:

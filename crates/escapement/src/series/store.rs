@@ -312,7 +312,7 @@ pub trait Store: Send + Sync {
     ///
     /// A build pass sizes its slices from these: how many rows each
     /// stretch of time really holds, rather than a stream's average
-    /// (section 5 of `docs/evaluator-design.md`). By default it counts what
+    /// (`docs/execution.md`, "Build passes"). By default it counts what
     /// [`Store::range`] returns; the SQL stores count in one query, which
     /// costs what reading `interval`'s row groups costs, so callers keep
     /// `interval` short.

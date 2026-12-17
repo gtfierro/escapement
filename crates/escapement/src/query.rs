@@ -411,8 +411,8 @@ impl Snapshot {
 
     /// The instances of `plan`, the plan at the snapshot, that a plan
     /// activated after the cursor `cursor` adds, redefines or rebinds: the
-    /// evaluator has not reached that activation (section 2 of
-    /// `docs/evaluator-design.md`). Empty unless an epoch in
+    /// evaluator has not reached that activation (`docs/execution.md`,
+    /// "Two kinds of epoch"). Empty unless an epoch in
     /// `(cursor, snapshot]` activated a plan, which costs one read of the
     /// epoch rows; only then is the plan at the cursor loaded and compared.
     /// A plan activated and then put back before the evaluator reached
@@ -1125,8 +1125,8 @@ impl Behinds<'_> {
 
 /// Whether a stream of `kind` named `name` can be read at an epoch whose
 /// plan is `plan`: a source stream always, and a derived stream only while
-/// the plan has an instance that outputs it (section 6 of
-/// `docs/evaluator-design.md`). Resolve the lifetime first so a later
+/// the plan has an instance that outputs it (`docs/model.md`,
+/// "The graph"). Resolve the lifetime first so a later
 /// plan reusing the name cannot expose readings from its former owner.
 fn readable(plan: &crate::plan::Active, name: &str, kind: StreamKind) -> bool {
     match kind {

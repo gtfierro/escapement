@@ -24,8 +24,8 @@
 //!              state: published, evaluated, builds ─► retain ─► notify
 //! ```
 //!
-//! A write does not wait for a build (section 5 of
-//! `docs/evaluator-design.md`, alternation). Live and build passes run on
+//! A write does not wait for a build (`docs/execution.md`,
+//! "Build passes"). Live and build passes run on
 //! Python workers of their own (`Executors`), so while build passes run,
 //! the evaluator's thread runs and commits a live pass for each source
 //! epoch, and the builds go on beside it. A build then commits on top of

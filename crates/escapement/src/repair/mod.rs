@@ -17,7 +17,7 @@
 //! [`pass::PassStore`], hands runs to an executor, compares what comes back
 //! with what is stored, and keeps the records that say how far behind each
 //! instance is. [`commit`] publishes what the pass changed as an epoch of
-//! its own that moves `G` to `H` (section 3 of `docs/evaluator-design.md`).
+//! its own that moves `G` to `H` (`docs/execution.md`, "Live passes").
 //!
 //! A pass visits only the instances a change reaches: those bound to a
 //! source stream that changed after `G`, those a plan activated after `G`

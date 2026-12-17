@@ -139,8 +139,8 @@ impl Default for Settings {
 /// Builds have workers of their own, so that a live pass never waits for a
 /// build's runs and a build can use more workers than live work needs. A
 /// live pass evaluates a write's few windows; a build evaluates every
-/// window of the instances it builds, hours of Python at Eichler
-/// (`docs/scaling-plan.md`, step 5). With one pool for both, a live pass
+/// window of the instances it builds, hours of Python for a
+/// large plan. With one pool for both, a live pass
 /// waited behind a build run on every worker, which bounded how long a
 /// build run could be, and a build could use no more workers than live
 /// work was given.

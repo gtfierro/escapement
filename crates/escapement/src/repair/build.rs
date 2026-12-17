@@ -1,4 +1,4 @@
-//! Build passes (section 5 of `docs/evaluator-design.md`): which instances
+//! Build passes (`docs/execution.md`, "Build passes"): which instances
 //! build, and how far each one's slice goes.
 //!
 //! A build pass reads sources at the cursor `G` and derived streams at the

@@ -366,7 +366,7 @@ fn high() -> PerWindow {
     })
 }
 
-/// The tank example (docs/evaluator-design.md, section 3). A late probe
+/// The tank example (docs/execution.md, "Example"). A late probe
 /// reading is a source epoch that holds only that reading and leaves the
 /// cursor where it was; one pass after it evaluates the tank mean's window
 /// and the alarm's, commits the new mean, writes nothing for the alarm,

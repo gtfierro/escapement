@@ -27,8 +27,8 @@
 //! of what it would read before it reads it ([`Work::fit`]).
 //!
 //! The cap ([`cap`]) keeps a reader behind its inputs' frontiers: no
-//! window before it reads an input's stale side (section 1 of
-//! `docs/evaluator-design.md`, holds). A failure moves the frontier back,
+//! window before it reads an input's stale side (`docs/freshness.md`,
+//! "Holds"). A failure moves the frontier back,
 //! or in a slice keeps it: to the first anchor that failed when the
 //! function named its windows, keeping the windows before it, and
 //! otherwise to the first dirty anchor (a live turn) or the slice's start,

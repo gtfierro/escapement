@@ -1,10 +1,8 @@
 //! Maintenance records: what storage keeps about how far each instance's
 //! output is behind.
 //!
-//! The design is "Freshness and failure" in
-//! `docs/plans/data-processing-model.md`, and section 1 of
-//! `docs/evaluator-design.md` for the frontier. A record splits an
-//! instance's stored output at its frontier, an anchor:
+//! `docs/freshness.md` ("Maintenance records") describes the design. A
+//! record splits an instance's stored output at its frontier, an anchor:
 //!
 //! ```text
 //!   event time ─────────────────────────┬─────────────────────────────►

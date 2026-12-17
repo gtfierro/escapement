@@ -1,5 +1,5 @@
-//! Build passes that commit on top of live passes (section 5 of
-//! `docs/evaluator-design.md`): the evaluator plans a build pass, runs it
+//! Build passes that commit on top of live passes (`docs/execution.md`,
+//! "Build passes"): the evaluator plans a build pass, runs it
 //! on a thread of its own, and commits a live pass for every source epoch
 //! published meanwhile; `repair::reconcile` then drops the turns that the
 //! live passes made stale, and the rest of the build commits at the cursor

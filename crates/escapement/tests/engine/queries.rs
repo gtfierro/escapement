@@ -811,7 +811,7 @@ fn feed_integrates(backend: &dyn Fn() -> Backend, cases: u32) {
             );
             // The feed holds the history of the streams readable where it
             // was pulled: a derived stream no plan outputs then is not in it
-            // (docs/evaluator-design.md, the read rule), and its readings
+            // (docs/model.md, "The graph"), and its readings
             // at earlier epochs are the leader's alone.
             let pulled: BTreeSet<String> = leader
                 .describe(None)
