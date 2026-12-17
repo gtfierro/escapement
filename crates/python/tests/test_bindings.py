@@ -497,6 +497,32 @@ def test_python_function_with_own_output_repairs_later_windows(tmp_path):
         assert table(engine.snapshot(after=correct).read(["total"]))["number"].to_pylist() == [20, 24]
 
 
+def test_activity_bounds_select_windows_and_round_trip(tmp_path):
+    digest = install(tmp_path)
+    plan = graph("functions", digest, ("total", "total", None, ["src"]))
+    plan["instances"][0]["active_from"] = 3
+    with Engine.open(tmp_path / "data", module_paths=[tmp_path]) as engine:
+        engine.write("probe", "seed", rows(*(("src", t, t) for t in range(1, 7))))
+        snapshot = built(engine, engine.activate("deploy", plan))
+        # The running total starts from nothing at its first eligible window.
+        assert table(snapshot.read(["total"]))["number"].to_pylist() == [3, 7, 12, 18]
+        assert snapshot.plan()["instances"][0]["active_from"] == 3
+        assert "active_until" not in snapshot.plan()["instances"][0]
+
+        narrower = json.loads(json.dumps(plan))
+        narrower["instances"][0]["active_until"] = 5
+        preview = engine.preview(narrower)["instances"][("total", "a")]
+        assert preview["change"] == "rebound"
+        assert preview["output_rows"] == 2
+        snapshot = built(engine, engine.activate("narrow", narrower))
+        assert table(snapshot.read(["total"]))["number"].to_pylist() == [3, 7]
+
+        empty = json.loads(json.dumps(narrower))
+        empty["instances"][0]["active_until"] = 3
+        with pytest.raises(Exception, match="active_until must be after active_from"):
+            engine.activate("empty", empty)
+
+
 def gated_plan(directory):
     started, release = directory / "started", directory / "release"
     digest = install(directory, FUNCTIONS + f'''

@@ -93,6 +93,19 @@ Branch `temporal/control` in Escapement, from `main` at `66159de`. `main` differ
 | 2 · Persist the interval | Done | step 1–2 commit | Layout stays 10 for unbounded plans. Admission moves it to 11 before the driver applies the request. Bounds survive reopening, plan history across three epochs and backup. A publication without admission upgrades too. A layout 11 catalog without its columns is refused. 0.5.0a4 reopens a store the new build has used unbounded and refuses it once bounded (`layout 11; this build reads layout 10 only`). PostgreSQL refuses bounded plans at admission and preview. Rust suite: 391 passed, 4 ignored. |
 | 3 · Compare plans | Done | eligibility commit | A bounds change with the same definition is `rebound`. `Comparison::activity` keeps both intervals and `reactivated` gives the anchors made eligible and ineligible, which join the dirty set. Preview counts them. |
 | 4 · Apply eligibility | Done | eligibility commit | `Work::eligible` splits every turn's dirty anchors (live, slice, retry) into evaluated windows and retractions. Own-port carry scopes from the first dirty or retracted anchor. Slices start at `active_from` and stop at `active_until`. Caps count eligible readers only. Live retractions are counted against the budget or postponed to builds. The memory and DuckDB laws (function, maintenance, frontier, concurrent builds with a new `Bound` change, runs and shared reads invisible, preview bounds) now generate bounds; five reruns pass. Mutation check: removing retraction fails four laws. The own-port scope and the cap mutants survived the laws, so targeted tests now catch them (`a_running_total_follows_its_bounds`, `a_reader_is_held_only_from_its_bounds`). Dropping the filter in `eligible` alone changes no value, since `prepare` also intersects its scope. Rust suite: 394 passed, 4 ignored; clippy clean. |
+| 5 · Bindings, docs, evidence | Done | docs commit | Python: bounds round-trip through plan JSON, `preview` reports a narrowing as `rebound` with the output it retracts, and an empty interval is refused (`test_activity_bounds_select_windows_and_round_trip`). Chapters: `docs/windows.md` "Activity bounds", `docs/model.md` Instance relation and definition rules, `docs/storage.md` layout 11, `docs/python.md` plan fields. |
+
+**Bounded historical evaluation, measured.** DuckDB store through the Python bindings, one source stream at five-minute intervals from 2022 to 2026 (420,768 readings), an hourly bucket mean. Each variant runs in its own process on a copy of the seeded store.
+
+| Variant | `pass_rows` | Passes | Windows | Input rows | Built | First result | Peak RSS |
+|---|---|---|---|---|---|---|---|
+| Unbounded | 500,000 | — | 35,064 | 420,768 | 2.91 s | 0.27 s | 202 MB |
+| March 2024 only | 500,000 | — | 744 | 8,928 | 0.42 s | 0.28 s | 149 MB |
+| Unbounded | 20,000 | 184 | 35,064 | 420,768 | 13.1 s | 0.27 s | 293 MB |
+| March 2024 only | 20,000 | 5 | 744 | 8,928 | 0.44 s | 0.28 s | 151 MB |
+| Narrow built unbounded → March 2024 | 20,000 | 5 | 0 | 0 | 0.31 s | — | — |
+
+The bounded build reads exactly the month's 744 × 12 readings, however small the pass budget. Narrowing evaluates and reads nothing and leaves exactly the month's 744 outputs; with the small budget, its retraction of 34,320 rows is postponed from the live pass to build passes. A correction in June 2022 evaluates nothing and reads nothing; one inside March evaluates one window and reads its 12 rows.
 
 ## B · Rebuild impact and progress
 

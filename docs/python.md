@@ -67,6 +67,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
 | `role.reach` | `{"span": {"before", "after"}}` or `{"latest": {"max_age"}}` (`max_age` may be `None`) |
 | `role.reads` | `"bound"` or `{"own_ports": [...]}` |
 | `valid_from`, `valid_to` | UTC nanoseconds or `None` (unbounded) |
+| instance `active_from`, `active_until` | optional UTC nanoseconds: only windows anchored in `[active_from, active_until)` exist ([windows](windows.md#activity-bounds)); omitted when unbounded, and on canonical export |
 
 ## Lifecycle
 
