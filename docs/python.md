@@ -101,7 +101,11 @@ Key calls:
   each template module's SHA-256 digest and stores its source bytes from
   `modules` (tuples of `(name, digest, file, is_package, source_bytes)`) or
   `module_paths`. Workers load stored bytes, so later edits on disk cannot
-  mutate a running plan. Use `preview(plan)` to inspect blast radius first.
+  mutate a running plan. Use `preview(plan)` to inspect blast radius first:
+  for each instance it gives every reason it changes, the anchor ranges it
+  would calculate and those whose output it would retract, at most how much
+  work that is, and, for an instance downstream of a change, the instances
+  it reads that change ([API reference](api.md)).
   The activation evaluates nothing; its new and redefined instances are
   built in the background, and `snapshot(after=receipt, built=True)` waits
   for them.

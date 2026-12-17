@@ -333,8 +333,10 @@ class Engine:
           is at most what the activation replaces;
         - `calculate`: where those windows are anchored, as anchor ranges;
         - `retract`: where the windows whose stored output the activation
-          retracts are anchored: those that leave its activity bounds, and
-          all of a removed instance's;
+          removes with nothing calculated in their place are anchored:
+          those that leave its activity bounds, those no driving reading
+          reaches any more (say, where a binding ended), and all of a
+          removed instance's;
         - `may_change`: whether it reads, at any depth, an instance whose
           output may change;
         - `affected_by`: the `(template, key)` of each instance it reads

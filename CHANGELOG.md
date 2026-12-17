@@ -8,6 +8,15 @@ release notes.
 
 ## Unreleased
 
+- `Engine.preview` explains each instance's change. `reasons` lists every
+  field that differs (`function_changed`, `window_changed`, `roles_changed`,
+  `parameters_changed`, `outputs_changed`, `bindings_changed`,
+  `activity_changed`). `calculate` and `retract` give the merged anchor
+  ranges whose windows are calculated and whose stored output is removed
+  with nothing in its place, kept apart, including where a binding ended.
+  `affected_by` names the changing instances a downstream instance reads
+  directly, or the removed ones it was bound to.
+
 ## 0.5.0-alpha.4
 
 Install this preview with `pip install escapement-db==0.5.0a4`.
