@@ -342,3 +342,34 @@ fn a_reader_is_held_only_from_its_bounds() {
     drop(store);
     engine.close(true).unwrap();
 }
+
+/// Bounds with no readings in them, or wholly in the future, build at
+/// once and leave no record; readings that later arrive inside them are
+/// evaluated by live passes like any other.
+#[test]
+fn bounds_without_readings_finish_and_wait_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, store) = opened(dir.path());
+    write(&engine, "w", vec![put("src", 1, 1.), put("src", 15, 2.)]);
+    for (n, active) in [Interval::new(100, 200), Interval::new(1_000, UNBOUNDED_END)]
+        .into_iter()
+        .enumerate()
+    {
+        activate(&engine, &format!("p{n}"), bounded(active));
+        let epoch = engine.step().unwrap().unwrap();
+        assert!(store.maintenance(epoch).unwrap().is_empty(), "{active:?}");
+        assert!(
+            numbers_of(&engine.snapshot(), "out").is_empty(),
+            "{active:?}"
+        );
+    }
+    write(
+        &engine,
+        "late",
+        vec![put("src", 1_005, 3.), put("src", 995, 4.)],
+    );
+    engine.step().unwrap();
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(1_000, 3.)]);
+    drop(store);
+    engine.close(true).unwrap();
+}
