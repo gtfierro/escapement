@@ -1,6 +1,6 @@
 # Escapement work plan
 
-**Current work · A — Temporal control.** Start with [plan compatibility](#a5--implementation-order). A–D design decisions are recorded. E uses Acquirium configuration. F covers server readings and local DataFrames. Implementation and verification are pending. C and D still need feasibility checks before release commitments.
+**Current work · A and B implemented.** [Temporal control](#a6--implementation-record) and [rebuild impact and progress](#b5--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. A–D design decisions are recorded. E uses Acquirium configuration. F covers server readings and local DataFrames. C and D still need feasibility checks before release commitments.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -270,10 +270,59 @@ Refresh every two seconds. List all instances by transform and scope, or only th
 
 ### B4 · Implementation and verification checklist
 
-- [ ] **Acquirium** — Test B1c–f with two transforms in one file, a transitive helper edit, formatting changes and dynamic lookup. Verify wrapper reuse across restart and late correction.
-- [ ] **Escapement** — Extend preview and its Python bindings. Test simultaneous direct reasons and upstream effects, disjoint calculation ranges, activity retractions and conditional propagation. Check that preview runs no calculations and writes nothing.
-- [ ] **Acquirium** — Compare against the preview base epoch. Verify the B2a display separates direct and potential work and explains changed dependencies. Check preview against actual deployment on the same inputs.
-- [ ] **Acquirium** — Exercise both watch commands across successive snapshots, including a blocked instance, a failure and a frontier reset. Check Ctrl+C leaves the build running and existing one-shot commands still work.
+- [x] **Acquirium** — Test B1c–f with two transforms in one file, a transitive helper edit, formatting changes and dynamic lookup. Verify wrapper reuse across restart and late correction.
+- [x] **Escapement** — Extend preview and its Python bindings. Test simultaneous direct reasons and upstream effects, disjoint calculation ranges, activity retractions and conditional propagation. Check that preview runs no calculations and writes nothing.
+- [x] **Acquirium** — Compare against the preview base epoch. Verify the B2a display separates direct and potential work and explains changed dependencies. Check preview against actual deployment on the same inputs.
+- [x] **Acquirium** — Exercise both watch commands across successive snapshots, including a blocked instance, a failure and a frontier reset. Check Ctrl+C leaves the build running and existing one-shot commands still work.
+
+### B5 · Implementation record
+
+Branch `rebuild/impact` in Escapement, from `temporal/control` at `4eac4ff`. Acquirium branch `rebuild/impact`, from `temporal/control` at `96253e03`.
+
+**Design** (2026-12-17).
+
+- **Escapement reasons** — `Comparison::reasons` compares each instance's template and instance fields between the two plans: function, window, roles, parameters, outputs, bindings and activity. Escapement compares only what the plans hold. A caller that generates its function module from the rest of the template sees `function_changed` beside what it embeds, and refines it itself.
+- **Escapement ranges** — `calculate` is the anchor set preview already counted (`scope ∩ reached`), turned into anchor ranges: on a grid, each run is `[first, last + step)`; instant anchors keep their extent intervals. `retract` is the output owners, the body readers of each output stream's stored hull, within the anchors that leave the bounds, the dirty anchors that no driving reading reaches any more, or a removed instance's old interval. Both are `IntervalSet`s, so overlapping and touching ranges merge and gaps remain. Nothing is truncated, and everything comes from extents, without scans.
+- **Escapement upstream causes** — `affected_by` is the DAG sources of an instance that are themselves changing, plus removed instances it was bound to. It reuses the traversal that set `may_change`, so `may_change ⇔ affected_by ≠ ∅`.
+- **Acquirium identity** — Capture still bundles the whole file and local modules, which the worker runs byte for byte. A separate fingerprint (`acquirium/fingerprint.py`) hashes the normalized ASTs of the definitions the class reaches, together with the names of the distributions those definitions use. The wrapper, bundle and runtime manifest stay installed while the fingerprint and wrapper settings (window, roles, outputs) are unchanged. The runtime manifest now pins only the distributions the calculation uses. The fingerprint manifest is stored in the template annotations (`code`), with per-definition digests for preview.
+- **Acquirium preview** — It reads the plan at Escapement's preview base epoch. `function_changed` is kept only when the fingerprint or runtime changed; window, role and output changes are named as themselves. Each instance gets old and new parameters and bounds. Each transform gets changed fields, changed definitions (`file → name`), distribution versions and widening notes. `views.deployment_preview` renders the B2a layout.
+- **Acquirium watch** — `views.Progress` compares successive frontiers in the viewer. The first sight is a baseline. A new instance version or a frontier that moves back resets it, and becoming current counts as progress. Statuses come from the inspection's `failure` (Escapement's `describe().behind`).
+
+**Departures from the design.**
+
+- An ended binding retracts. B2 named retractions for bounds and removal only, but narrowing a binding deletes the output of windows left without a driving reading. Preview had reported zero windows and no retraction for that. Those anchors now join `retract`, and the preview law checks that every row an activation deletes lies in `calculate ∪ retract`.
+- `rebound_spans` was quadratic. It scanned every changed binding row for each instance. It now reads the instance's own sorted range. This was found by the large-plan measurement and predates Section B.
+- Fallback ladder. "Track the definition, else the module, else full capture, else reject." In practice, a whole module of the bundle is the widest unit: the bundle *is* the full capture, so "widen to the module" and "full capture" coincide for local code. A computed dynamic import is refused, because no capture can know its target. A literal `import_module("x")` is captured and followed.
+
+| Item | Commit | Verification |
+|---|---|---|
+| Escapement reasons, ranges, upstream causes | `364df1a` | `tests/engine/impact.rs`: a chain where the redefined head and a rebound third stage name their immediate upstream; every applicable reason together; disjoint and touching rebinds; widening and narrowing bounds in memory and DuckDB; a removed instance; a sequential instance. Each checks that preview publishes nothing and leaves the plan unchanged, then activates. The `preview_bounds_what_an_activation_evaluates` law checks reasons against the class, `windows ↔ calculate`, `may_change ↔ affected_by`, that every evaluated anchor lies in `calculate`, and retractions. Python bindings expose the fields (`test_bindings.py`). |
+| Ended bindings retract; linear `rebound_spans` | `ea09a53` | `a_binding_that_ends_retracts_what_it_no_longer_reaches`. The law now requires every deleted row to lie in `calculate ∪ retract`; without the fix it fails within 512 cases (`t0/k1 retracts 0 outside {}`). |
+| Escapement docs | `af46185` | Docstring and generated `docs/api.md`, `docs/python.md`, CHANGELOG. |
+| Acquirium fingerprint and wrapper reuse | Acquirium `d1627ac3` | `test_fingerprint.py`: 13 edits against the acceptance table, the manifest contents, a fresh subprocess, `getattr` and `globals()` widening, a refused computed import, and top-level effects. `test_transform_identity.py`: three transforms in one file and a helper module. An unrelated edit keeps the others' plan function and file digest, which then survive a restart. A late correction after the edits equals a fresh calculation. A helper edit redefines only its user, with the reader as potential downstream work. A window change is `window_changed` only. A numpy version change redefines only the transform that uses numpy. |
+| Acquirium deployment preview | Acquirium `27ece0ad` | In `test_transform_identity.py`, preview's `calculate`, windows and output rows match the deployment that follows, and the rendered text is checked. `test_transforms_api.py` checks the bounds-change preview (retract and calculate per scope, old and new bounds, rendering) before installing the same declarations. `test_cli_preview.py` checks the B2a text and `--json`. |
+| Acquirium watch | Acquirium `3b867fa2` | `test_cli_watch.py`: three snapshots through the real CLI with a held instance, a failure with its windows, advancing frontiers, a frontier moving back, a replaced instance, Ctrl+C after three reads with no write requests, `inspect --watch` with bounds, and one-shot `transform list` unchanged. |
+| Acquirium docs | Acquirium `b21a474e` | Transform class "What a calculation is", deploying "Previewing a change", the how-to (a helper edit across transforms sharing a file, a dry-run example, `--watch`), CLI references, HTTP API, CHANGELOG. |
+
+**Measured.**
+
+- Preview, 8,000 instances (2,000 four-stage chains, 500 readings each, in-memory store, release build). Redefining every head takes 219 ms and gives 2,000 ranges and 1.4 MiB of JSON. Rebinding every head on 50 disjoint spans takes 455 ms (3.0 s before the `rebound_spans` fix) and gives 100,000 ranges and 2.5 MiB. Re-run with `cargo test --release --test escapement preview_of_a_large_plan -- --ignored --nocapture`.
+- Fingerprint, one 1,663-line module with 300 helpers and constants and 40 transforms: 73 ms cold for all 40, of which parsing is about 22 ms; then about 1.3 ms per transform. Each transform tracks only its own six definitions.
+
+**Verification** (2026-12-17).
+
+- Rust: `cargo test --locked --release --workspace --features escapement/bench,escapement/replay-rebuild` gives 403 passed and 5 ignored in the main target (the measurement plus Section A's four), and 71, 1 and 4 in the others. Clippy with all targets and features under `-D warnings` is clean, and `cargo fmt --check` is clean. In a debug build, `revised_self_read_waits_for_failed_parent_across_restart` times out. It does the same at `4eac4ff`, and it passes three times out of three in release, the profile the suite is verified in.
+- Python bindings: 35 passed on a wheel built from `af46185`.
+- Acquirium (`rebuild/impact` at `b21a474e`, with a wheel built from `af46185`): 1,886 passed, 48 skipped, 2 failed. Both failures predate this work and match A6: the ledger transaction test, and the legacy-store test that fails only in a full run. The wall-clock `sine_driver` test passed this run. ruff's pyflakes rules are clean on the changed files.
+
+**Remaining limitations.**
+
+- The first reload after upgrading redefines every Python transform once. Installed templates have no `code` manifest, and their runtime pins every imported distribution rather than those used.
+- The analysis does not run code. A distribution imported only for its side effects is not pinned, and neither is state one distribution changes in another. A module looked up dynamically counts as a whole.
+- `client.preview` returns reports only for the declarations passed. The server's report also covers removed and downstream transforms, which `reload --dry-run` shows.
+- Preview counts are upper bounds from extents. Watch progress is local to one viewer and has no rate or ETA, by design.
+
+**Coordinated release requirements.** The same as A6, with one addition: the Acquirium preview needs an Escapement build that has `reasons`, `calculate`, `retract` and `affected_by`, that is, this branch or later.
 
 ## C · Stream lifecycle
 
@@ -411,3 +460,4 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | B3a · Show the next window and known range without percentages. | B3b · Observing progress across refreshes |
 | 2026-12-17 | B3b · Track observed progress in the Acquirium viewer for the current session. | Confirm CLI watch behavior. |
 | 2026-12-17 | B3b · Add two-second watch mode to transform list and inspect. Ctrl+C stops the viewer only. | B4 · Implement and verify Section B |
+| 2026-12-17 | B5 · Section B implemented: reasons, ranges and upstream causes in Escapement; fingerprinted identity, the deployment preview and watch mode in Acquirium. An ended binding's windows count as retracted. | Coordinated release of A and B |
