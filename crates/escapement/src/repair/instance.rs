@@ -1924,7 +1924,9 @@ impl<'a> Work<'a> {
     /// keeps nothing: a live turn's frontier is then the first dirty
     /// anchor, and a slice's stays where it was. A frontier only moves
     /// back in a live turn, never past where it worked below, and a kept
-    /// failure adds its windows to those already failed.
+    /// failure adds its windows to those already failed. A live turn that
+    /// keeps nothing moves its frontier back to its first retraction too,
+    /// so windows that left the active interval are not left behind it.
     fn finish(mut self, stopped: Stopped<()>, dirty: IntervalSet) -> Result<Visited> {
         let owned = self.shared.owned(self.id)?;
         self.report.evaluated.sort_unstable();
@@ -1956,7 +1958,12 @@ impl<'a> Work<'a> {
             (Some(_), Some(at)) if named => at.max(old.unwrap_or(at)),
             (Some(_), _) => old.unwrap_or(UNBOUNDED_START),
             (None, Some(at)) if named => at,
-            (None, _) => dirty.hull().map_or(UNBOUNDED_START, |h| h.start),
+            // Nothing kept, the retractions included: they are done again
+            // from the first of them.
+            (None, _) => dirty
+                .union(&self.gone)
+                .hull()
+                .map_or(UNBOUNDED_START, |h| h.start),
         }
         .min(below);
         let error = match self.kept {

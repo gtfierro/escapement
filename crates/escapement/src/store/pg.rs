@@ -29,12 +29,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The advisory lock class held by the store's owner; the key is derived
-/// from the database and schema.
 /// Why a bounded plan is refused: layout 9 cannot hold its bounds.
 const BOUNDS_REFUSED: &str =
     "PostgreSQL stores cannot hold instance activity bounds: use a DuckDB store";
 
+/// The advisory lock class held by the store's owner; the key is derived
+/// from the database and schema.
 const LOCK_CLASS: i32 = 0x4553_4341; // "ESCA"
 
 /// How often, at most, publication recompresses the chunks that corrections

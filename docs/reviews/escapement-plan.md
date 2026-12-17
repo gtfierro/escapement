@@ -67,12 +67,12 @@ Work through these steps on one feature branch. Expose bounded activation only o
 
 ### Delivery checklist
 
-- [ ] Acquirium — define timestamp parsing, defaults and scope overrides. Show resolved bounds in preview and inspection.
-- [ ] Both — check omitted and one-sided bounds, a future start, an interval without readings and equal or reversed endpoints. Verify Acquirium rejects relative expressions and absolute bounds survive reload and restart.
-- [ ] Escapement — specify [instance](../../crates/escapement/src/plan/model.rs) representation, validation, persisted plan round trips and [comparison](../../crates/escapement/src/plan/compare.rs). Check that loading an older unbounded plan causes no rebuild.
-- [ ] Escapement — apply eligibility before enumerating historical work and consistently in preview, live repair, builds and retries. Verify a short look-back over years of data avoids scanning unrelated history.
-- [ ] Both — compare bounded results with the matching slice of an unbounded independent calculation. Exercise exact endpoints, gaps, corrections, deletions, widening, narrowing, interrupted builds and reopen.
-- [ ] Both — demonstrate one building, 30 days of context and one day of scores. Record rows read, windows executed, time to first result and peak memory.
+- [x] Acquirium — define timestamp parsing, defaults and scope overrides. Show resolved bounds in preview and inspection.
+- [x] Both — check omitted and one-sided bounds, a future start, an interval without readings and equal or reversed endpoints. Verify Acquirium rejects relative expressions and absolute bounds survive reload and restart. (`engine::temporal`, the Python bindings test, and Acquirium's `test_activity_bounds_*`.)
+- [x] Escapement — specify [instance](../../crates/escapement/src/plan/model.rs) representation, validation, persisted plan round trips and [comparison](../../crates/escapement/src/plan/compare.rs). Check that loading an older unbounded plan causes no rebuild.
+- [x] Escapement — apply eligibility before enumerating historical work and consistently in preview, live repair, builds and retries. Verify a short look-back over years of data avoids scanning unrelated history.
+- [x] Both — compare bounded results with the matching slice of an unbounded independent calculation. Exercise exact endpoints, gaps, corrections, deletions, widening, narrowing, interrupted builds and reopen. (The repair laws compare every epoch with the oracle under random bounds, writes, deletes and bound edits, including during builds and across DuckDB reopens. `engine::temporal` compares with fresh builds. No test kills the process mid-build of a bounded plan; reopen is covered between passes.)
+- [x] Both — demonstrate one building, 30 days of context and one day of scores. Record rows read, windows executed, time to first result and peak memory.
 
 ### A6 · Implementation record
 
@@ -106,6 +106,24 @@ Branch `temporal/control` in Escapement, from `main` at `66159de`. `main` differ
 | Narrow built unbounded → March 2024 | 20,000 | 5 | 0 | 0 | 0.31 s | — | — |
 
 The bounded build reads exactly the month's 744 × 12 readings, however small the pass budget. Narrowing evaluates and reads nothing and leaves exactly the month's 744 outputs; with the small budget, its retraction of 34,320 rows is postponed from the live pass to build passes. A correction in June 2022 evaluates nothing and reads nothing; one inside March evaluates one window and reads its 12 rows.
+
+| Step | Status | Commit | Verification |
+|---|---|---|---|
+| Review fix | Done | failure-frontier commit | Review found that a live turn which retracts windows leaving the bounds and also fails without naming a window (a limit, crash or timeout) kept nothing but set its frontier after the retraction, leaving stale outputs on the built side. `finish` now moves the frontier back to the first dirty or retracted anchor, as `postpone` does. `a_failed_turn_keeps_its_retraction_to_do` reproduced it (outputs at 0, 10, 20 survived a retry) and now passes. |
+| 6 · Connect Acquirium | Done | Acquirium `temporal/control`: `a02d7563`, `96253e03` (from `d4be86b6`) | `aq.Transform(active_from=, active_until=, scope_active=)` takes ISO text, datetimes or nanoseconds and refuses relative text. Declarations validate every resolved interval, omit unbounded fields (stored 0.4.3 declarations read back unchanged), and refuse bounds on replacement ports. Compilation puts resolved bounds on plan rows, and preview reports an `active` change. Inspection shows each instance's bounds. New tests: per-scope bounds with a sequential restart, validation and declaration compatibility, restart and reload without a rebuild. Full Acquirium suite on the branch wheel: 1,858 passed, 48 skipped, 2 failed. Both failures predate this work: the ledger transaction test fails identically on `d4be86b6` with the published 0.5.0a4 wheel, and the legacy-store test passes alone with either wheel. |
+
+**Design adjustment.** Acquirium refuses bounds on replacement (canonical) ports. A canonical stage stands in for its measurement for every reader, so a bounded one would hide the measurement outside its bounds.
+
+**Building PCA, measured.** Acquirium in process, branch wheel. One building, four sensors at fifteen minutes from 2024 through 2025 (280,704 readings), an hourly rolling PCA score over 30 days of look-back, bounded to 1 October 2025 (`examples/building_pca`). Data loaded first, then the transform installed.
+
+| Variant | Windows | Rows passed to windows | First result | All results |
+|---|---|---|---|---|
+| Bounded to one day | 24 | 276,576 | 1.0 s | 1.0 s |
+| Unbounded | 18,264 | 198,386,536 | 0.9 s | 345.9 s |
+
+Rows passed to windows count each window's 30-day frame, so overlapping windows count shared rows again. Peak RSS of the bounded server process was 787 MB, of which 701 MB was already reached by loading the data. The unbounded run's peak was not captured, because the measuring script's wait never ended and it was stopped after its last result. The 24 bounded scores rise from about 0.03 before the injected noon fault to above 1 after it.
+
+**Known limitations.** PostgreSQL stores refuse bounds (layout 9 has no columns for them). Once a DuckDB store admits a bounded plan it is layout 11 and cannot be reopened by 0.5.0a4, even after its bounds are removed. Bounds are absolute; relative expressions are deferred. The Acquirium pin still names `escapement-db==0.5.0a4`; the tests installed a wheel built from this branch over it, and a release must publish a new version and update the pin.
 
 ## B · Rebuild impact and progress
 

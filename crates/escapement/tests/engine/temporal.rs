@@ -8,11 +8,11 @@
 
 use crate::common::fixture::{Builder, Raising, activate, executors, numbers_of, put, sums, write};
 use crate::common::settings;
-use escapement::Engine;
 use escapement::geometry::{Interval, Time, UNBOUNDED_END, UNBOUNDED_START, Window};
 use escapement::plan::{InstanceId, Plan, RoleSpec};
 use escapement::series::Store;
 use escapement::store::{DuckStore, Options};
+use escapement::{Engine, RequestId};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -371,5 +371,60 @@ fn bounds_without_readings_finish_and_wait_for_them() {
     engine.step().unwrap();
     assert_eq!(numbers_of(&engine.snapshot(), "out"), [(1_000, 3.)]);
     drop(store);
+    engine.close(true).unwrap();
+}
+
+/// A live turn that retracts windows that left the bounds, and fails
+/// without naming a window, keeps its frontier before the retraction: the
+/// retry removes them, and the result equals a fresh build.
+#[test]
+fn a_failed_turn_keeps_its_retraction_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = || {
+        (0..8)
+            .map(|k| put("src", k * 10 + 5, 1.))
+            .collect::<Vec<_>>()
+    };
+    let open = |windows| {
+        let mut settings = settings(true);
+        settings.repair.limits.windows = windows;
+        let store = Arc::new(DuckStore::open(dir.path(), &Options::default()).unwrap());
+        Engine::open(store, executors(&Raising::default()), settings).unwrap()
+    };
+    let engine = open(u64::MAX);
+    write(&engine, "w", rows());
+    activate(&engine, "p1", sums());
+    engine.step().unwrap();
+    engine.close(true).unwrap();
+
+    // One activation narrows the start and changes the binding's context,
+    // which dirties every eligible window: more than the epoch's
+    // one-window limit, a failure that names no window.
+    let narrow = Interval::new(30, UNBOUNDED_END);
+    let mut plan = bounded(narrow);
+    let binding = plan.bindings.iter().next().unwrap().clone();
+    plan.bindings.remove(&binding);
+    plan.bindings.insert(binding.with_context("recalibrated"));
+    let engine = open(1);
+    activate(&engine, "p2", plan.clone());
+    engine.step().unwrap();
+    let failed = engine.snapshot().epoch();
+    engine.close(true).unwrap();
+
+    let engine = open(u64::MAX);
+    let status = &engine.epochs(failed - 1, 1).unwrap()[0];
+    let report = &status.note.as_ref().unwrap().report["instances"]["t/a"];
+    assert_eq!(report["status"], "failed", "{report}");
+    engine
+        .retry(
+            RequestId::new("admin", "retry"),
+            [InstanceId::new("t", "a")].into(),
+        )
+        .unwrap();
+    engine.step().unwrap();
+    assert_eq!(
+        numbers_of(&engine.snapshot(), "out"),
+        fresh(plan, rows(), "out")
+    );
     engine.close(true).unwrap();
 }
