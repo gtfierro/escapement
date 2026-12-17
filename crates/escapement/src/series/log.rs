@@ -13,7 +13,7 @@ use crate::plan::{
     BindingRow, Canonical, InstanceId, InstanceRow, Json, Plan, Rows, TemplateRow, sha256_hex,
 };
 use crate::series::error::{Error, Result};
-use crate::series::types::{Epoch, Value};
+use crate::series::types::{Epoch, StreamId, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,6 +73,11 @@ pub enum Request {
     },
     /// Failed instances to retry, or every one when empty.
     Retry(BTreeSet<InstanceId>),
+    /// Source streams to retire, each named with the identity the caller
+    /// means. The request applies only while every name still has that
+    /// identity, so a retry can never end a later stream that reused the
+    /// name (`docs/model.md`, "Stream identity").
+    Retire(BTreeMap<String, StreamId>),
 }
 
 /// A request with the identity it was sent under and its encoded payload,
@@ -355,6 +360,7 @@ enum RequestWire {
         plan: Option<PlanWire>,
     },
     Retry(Vec<[String; 2]>),
+    Retire(Vec<(String, u32)>),
 }
 
 fn to_template_wire(t: &TemplateRow) -> TemplateRowWire {
@@ -458,13 +464,14 @@ pub fn plan_from_text(text: &str) -> Result<Plan> {
 
 impl Request {
     /// The kind of request, as the log's tables name it: `write`,
-    /// `activate`, `catalog` or `retry`.
+    /// `activate`, `catalog`, `retry` or `retire`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Write { .. } => "write",
             Self::Activate(_) => "activate",
             Self::Catalog { .. } => "catalog",
             Self::Retry(_) => "retry",
+            Self::Retire(_) => "retire",
         }
     }
 
@@ -489,6 +496,12 @@ impl Request {
                 plan: plan.as_ref().map(to_plan_wire),
             },
             Self::Retry(ids) => RequestWire::Retry(ids.iter().map(pair).collect()),
+            Self::Retire(streams) => RequestWire::Retire(
+                streams
+                    .iter()
+                    .map(|(name, id)| (name.clone(), id.0))
+                    .collect(),
+            ),
         };
         let json = serde_json::to_value(wire).expect("request serializes to JSON");
         Ok(Canonical::new(&json).as_str().to_owned())
@@ -522,6 +535,12 @@ impl Request {
             RequestWire::Retry(ids) => Self::Retry(
                 ids.into_iter()
                     .map(|[t, k]| InstanceId::new(t, k))
+                    .collect(),
+            ),
+            RequestWire::Retire(streams) => Self::Retire(
+                streams
+                    .into_iter()
+                    .map(|(name, id)| (name, StreamId(id)))
                     .collect(),
             ),
         })
@@ -563,5 +582,12 @@ mod tests {
             Request::decode(&catalog.encode().unwrap()).unwrap(),
             catalog
         );
+
+        // The identity is part of the payload, so the retry digest binds a
+        // request ID to the stream lifetime it names.
+        let retire = Request::Retire([("b".into(), StreamId(7)), ("a".into(), StreamId(3))].into());
+        assert_eq!(retire.encode().unwrap(), r#"{"retire":[["a",3],["b",7]]}"#);
+        assert_eq!(Request::decode(&retire.encode().unwrap()).unwrap(), retire);
+        assert_eq!(retire.kind(), "retire");
     }
 }

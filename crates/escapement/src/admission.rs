@@ -11,7 +11,8 @@
 
 use crate::plan::{InstanceId, Plan, sha256_hex};
 use crate::series::{
-    Catalog, Entry, Key, Module, Request, RequestId, Store, StreamId, StreamKind, plan_streams,
+    Catalog, Entry, Key, Module, Request, RequestId, Sequence, Store, StreamId, StreamKind,
+    plan_streams,
 };
 use crate::{Error, Receipt, Result, Shared};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -46,10 +47,23 @@ type Answers = Vec<(u64, Result<Receipt>)>;
 
 /// What the requests accepted so far settled.
 struct Book {
-    /// Output names still owned after all pending activations.
-    outputs: BTreeSet<String>,
+    /// Output names still owned after all pending activations, with the
+    /// instance that owns each.
+    outputs: BTreeMap<String, InstanceId>,
+    /// Stream names the plan in force after all pending activations binds,
+    /// with one instance that binds each, for messages.
+    bound: BTreeMap<String, InstanceId>,
     /// Every stream name a request has settled, with its kind.
     kinds: BTreeMap<String, StreamKind>,
+    /// Names whose lifetime a request ends, a retirement or an activation
+    /// that releases an output, with that request's sequence. While the
+    /// request is pending the name's published identity is already doomed,
+    /// even if a later write recreates the name; once it is applied the
+    /// published catalog says so itself. Entries for applied requests are
+    /// dropped at each admission.
+    ended: BTreeMap<String, Sequence>,
+    /// The last request the driver had applied when this admission began.
+    applied: Sequence,
     /// The instances of the plan the last accepted activation activates,
     /// or of the published one: all a retry is checked against. Only the
     /// ids are kept, read through [`Store::active`], which shares the
@@ -57,41 +71,58 @@ struct Book {
     instances: BTreeSet<InstanceId>,
 }
 
+/// The owner of each output of `plan`, and one instance binding each stream.
+fn uses(plan: &Plan) -> (BTreeMap<String, InstanceId>, BTreeMap<String, InstanceId>) {
+    let outputs = plan
+        .outputs()
+        .map(|(name, id, _)| (name.to_owned(), id.clone()))
+        .collect();
+    let mut bound = BTreeMap::new();
+    for b in &plan.bindings {
+        bound
+            .entry(b.stream.clone())
+            .or_insert_with(|| b.instance.clone());
+    }
+    (outputs, bound)
+}
+
 impl Book {
     /// What the store's streams, its published plan and its pending
     /// requests settle.
     fn load(store: &dyn Store) -> Result<Self> {
         let active = store.active(store.published()?)?;
+        let (outputs, bound) = uses(active.plan());
         let mut book = Self {
-            outputs: active
-                .outputs()
-                .map(|(name, _, _)| name.to_owned())
-                .collect(),
+            outputs,
+            bound,
             kinds: store
                 .streams()?
                 .list()
                 .into_iter()
                 .map(|s| (s.name, s.kind))
                 .collect(),
+            ended: BTreeMap::new(),
+            applied: store.applied()?,
             instances: active.instances.keys().cloned().collect(),
         };
-        for (seq, request) in store.pending(store.applied()?, usize::MAX)? {
+        for (seq, request) in store.pending(book.applied, usize::MAX)? {
             // Accepted requests passed these checks; module bytes were
             // stored with them.
-            book.settle(store, false, &request, &[])
+            book.settle(store, false, &request, &[], seq)
                 .map_err(|e| Error::Fault(format!("pending request {seq}: {e}")))?;
         }
         Ok(book)
     }
 
-    /// Settles what `request` names, or says why it would fail and settles
-    /// nothing. The modules to store with it.
+    /// Settles what `request`, appended as `seq`, names, or says why it
+    /// would fail and settles nothing. The modules to store with it.
     fn settle(
         &mut self,
         store: &dyn Store,
         loads_modules: bool,
         request: &Request,
         given: &[Module],
+        seq: Sequence,
     ) -> std::result::Result<Vec<Module>, String> {
         match request {
             Request::Write { rows, .. } => {
@@ -129,15 +160,17 @@ impl Book {
                 } else {
                     Vec::new()
                 };
+                let (outputs, bound) = uses(plan);
                 // Only successful activations release ownership. A write
                 // queued immediately behind one may claim a released name.
                 if store.retires_outputs() {
-                    let outputs = plan.outputs().map(|(name, _, _)| name.to_owned()).collect();
-                    for name in self.outputs.difference(&outputs) {
+                    for name in self.outputs.keys().filter(|n| !outputs.contains_key(*n)) {
                         self.kinds.remove(name);
+                        self.ended.insert(name.clone(), seq);
                     }
-                    self.outputs = outputs;
                 }
+                self.outputs = outputs;
+                self.bound = bound;
                 for s in new {
                     self.kinds.insert(s.name, s.kind);
                 }
@@ -153,7 +186,78 @@ impl Book {
                 Ok(Vec::new())
             }
             Request::Catalog { plan: None, .. } => Ok(Vec::new()),
+            Request::Retire(streams) => {
+                self.check_retire(store, streams)?;
+                for name in streams.keys() {
+                    self.kinds.remove(name);
+                    self.ended.insert(name.clone(), seq);
+                }
+                Ok(Vec::new())
+            }
         }
+    }
+
+    /// Why retiring `streams` would fail, if it would: each must be a
+    /// source that still has the identity named, and that no instance of
+    /// the plan in force binds.
+    ///
+    /// The identity is checked against the published catalog, which no
+    /// pending request can have changed for a name outside `ended`. The
+    /// catalog is read after `applied`, so it is at least as new: a name
+    /// whose ending request is applied by then shows its new state. A put
+    /// pending for a name with no published stream creates a new stream
+    /// whose identity no caller can know yet, so it cannot be retired until
+    /// it publishes. This is what keeps a resent retirement, whose receipt
+    /// has expired, from ending a later stream that reused the name.
+    fn check_retire(
+        &self,
+        store: &dyn Store,
+        streams: &BTreeMap<String, StreamId>,
+    ) -> std::result::Result<(), String> {
+        if !store.retires_outputs() {
+            return Err("this store cannot retire streams".into());
+        }
+        if streams.is_empty() {
+            return Err("a retirement names at least one stream".into());
+        }
+        let catalog = store.streams().map_err(|e| e.to_string())?;
+        for (name, id) in streams {
+            if let Some(owner) = self.outputs.get(name) {
+                return Err(format!(
+                    "{name:?} is an output of {owner}: change or remove that instance \
+                     to retire it"
+                ));
+            }
+            if let Some(user) = self.bound.get(name) {
+                return Err(format!(
+                    "{name:?} is bound by {user}: activate a plan without its bindings \
+                     before retiring it"
+                ));
+            }
+            let published = catalog.get(name);
+            let doomed = self.ended.get(name).is_some_and(|&end| end > self.applied);
+            if doomed || !self.kinds.contains_key(name) {
+                return Err(format!(
+                    "no current source {name:?} is stream {id}: it was retired, \
+                     or never published"
+                ));
+            }
+            match published {
+                Some((current, StreamKind::Source)) if current == *id => {}
+                Some((current, kind)) => {
+                    return Err(format!(
+                        "{name:?} is {} stream {current}, not stream {id}",
+                        kind.as_str()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{name:?} has no published stream yet, so it is not stream {id}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -385,6 +489,8 @@ impl Shared {
             }
         };
         let book = slot.as_mut().expect("loaded");
+        book.applied = applied;
+        book.ended.retain(|_, end| *end > applied);
         let mut answers = Answers::new();
         // Requests this group appends, by identity: their index in
         // `entries`.
@@ -432,7 +538,9 @@ impl Shared {
                 _ => None,
             };
             let loads = self.executors.loads_modules;
-            match book.settle(store, loads, w.entry.request(), &w.modules) {
+            // The sequence the append gives this request if it is accepted.
+            let seq = accepted + entries.len() as u64 + 1;
+            match book.settle(store, loads, w.entry.request(), &w.modules, seq) {
                 Ok(stored) => {
                     if let Some(catalog) = catalog_to_store {
                         seen_catalogs.insert(catalog.digest.clone());

@@ -772,10 +772,14 @@ impl DuckStore {
         if !streams.is_empty() {
             add_streams(&tx, self.streams()?.as_ref(), streams, epoch)?;
         }
-        let retired = match publication.plan {
+        let mut retired = match publication.plan {
             Some(plan) => write_plan(&tx, epoch, plan, &self.current)?,
             None => Vec::new(),
         };
+        if !publication.retiring.is_empty() {
+            retire_sources(&tx, epoch, publication.retiring)?;
+            retired.extend_from_slice(publication.retiring);
+        }
         if !publication.records.is_empty() {
             // Checked against the plan after the epoch: the one activated,
             // or the active one, which the store keeps.
@@ -1353,6 +1357,48 @@ fn write_plan(
         }
     }
     Ok(retired)
+}
+
+/// End the lifetimes of the source streams `ids` at `epoch`, after the
+/// epoch's plan is written. Like an output's retirement this touches only
+/// the catalog: no reading is read, copied or tombstoned, however many
+/// sealed files hold the stream. Readers at earlier epochs still resolve
+/// the IDs; maintenance reclaims the rows once no retained epoch can
+/// (`retire.rs`). Refuses an ID that is not a current source, or that a
+/// binding of the plan after the epoch still names.
+fn retire_sources(tx: &Connection, epoch: Epoch, ids: &[StreamId]) -> Result<()> {
+    let e = i64::try_from(epoch).map_err(|_| Error::Invalid("epoch exceeds BIGINT".into()))?;
+    let list = sql::streams_in("id", ids.iter().copied());
+    let bound: usize = tx
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM bindings WHERE until IS NULL AND {}",
+                sql::streams_in("stream", ids.iter().copied())
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::backend)?;
+    if bound != 0 {
+        return Err(Error::Invalid(format!(
+            "epoch {epoch} retires a stream the active plan still binds"
+        )));
+    }
+    let count = tx
+        .execute(
+            &format!(
+                "UPDATE streams SET until = ? WHERE {list} AND kind='source' AND until IS NULL"
+            ),
+            [e],
+        )
+        .map_err(Error::backend)?;
+    if count != ids.len() {
+        return Err(Error::Conflict(format!(
+            "epoch {epoch} retires {} source streams, and only {count} are current",
+            ids.len()
+        )));
+    }
+    Ok(())
 }
 
 /// The records active at `epoch`.

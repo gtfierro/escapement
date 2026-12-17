@@ -306,6 +306,35 @@ def test_retired_catalog_output_can_become_a_source(tmp_path):
         assert value(old, "mean") == 21.0
 
 
+def test_retired_source_starts_again_and_stale_retirement_is_refused(tmp_path):
+    """A retirement names the ID it means: the name restarts empty, an
+    earlier snapshot keeps the old readings, and a request naming the old ID
+    cannot end the new stream."""
+    digest = install(tmp_path)
+    with Engine.open(tmp_path / "sources", module_paths=[tmp_path]) as engine:
+        first = engine.snapshot(after=engine.write("src", "seed", rows(("probe", 10, 21.0))))
+        old = first.describe(["probe"])[0]["id"]
+        assert isinstance(old, int)
+        receipt = engine.retire("retire", {"probe": old})
+        assert engine.retire("retire", {"probe": old}) == receipt
+        gap = engine.snapshot(after=receipt, derived=False)
+        with pytest.raises(NotFound):
+            gap.describe(["probe"])
+        assert table(gap.read(["probe"])).num_rows == 0
+        assert value(first, "probe") == 21.0
+        again = engine.snapshot(after=engine.write("src", "again", rows(("probe", 20, 5.0))))
+        assert again.describe(["probe"])[0]["id"] > old
+        assert table(again.read(["probe"]))["number"].to_pylist() == [5.0]
+        with pytest.raises(Refused, match="not stream"):
+            engine.retire("stale", {"probe": old})
+        plan = graph("functions", digest, ("mean", "mean", MINUTE, ["probe"]))
+        built(engine, engine.activate("deploy", plan))
+        with pytest.raises(Refused, match="output of mean"):
+            engine.retire("output", {"mean": engine.snapshot().describe(["mean"])[0]["id"]})
+        with pytest.raises(Refused, match="bound by"):
+            engine.retire("bound", {"probe": again.describe(["probe"])[0]["id"]})
+
+
 def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
     digest = install(tmp_path)
     plan = graph(
@@ -351,9 +380,9 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         assert final.applied == corrected.sequence
         assert engine.snapshot(second.epoch).applied == late.sequence
 
-        assert final.describe(["mean"]) == [
-            {"stream": "mean", "kind": "derived", "instance": ("mean", "a"), "behind": None},
-        ]
+        (described,) = final.describe(["mean"])
+        assert isinstance(described.pop("id"), int)
+        assert described == {"stream": "mean", "kind": "derived", "instance": ("mean", "a"), "behind": None}
         # Each request's source epoch comes before the pass that reflects it;
         # the activation's pass is followed by the build pass.
         receipts = [seed, activated, late, corrected]

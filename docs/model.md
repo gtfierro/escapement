@@ -116,10 +116,49 @@ high_alarm`). Instances therefore form a DAG; plans with cycles are refused.
 Plans activate via requests in an epoch, and past plans remain readable by
 epoch.
 
-A source stream is readable at every epoch. A derived stream is readable at
-an epoch only while that epoch's plan has an instance that outputs it. A
-snapshot at an earlier epoch still reads it under that epoch's plan, and a
-later plan that reuses the name never exposes the earlier owner's readings.
+A source stream is readable from the epoch that creates it until one
+retires it. A derived stream is readable at an epoch only while that
+epoch's plan has an instance that outputs it. A snapshot at an earlier
+epoch still reads it under that epoch's plan, and a later plan that reuses
+the name never exposes the earlier owner's readings.
+
+## Stream identity
+
+A name and a stream are different things. Each stream has an integer
+**ID**, fixed for its lifetime and never reused. A name points to at most
+one current stream; over time it can point to several, one after another.
+`describe` reports the ID a name has at a snapshot.
+
+```text
+epoch:    1 ────────── 5 ──────────── 9 ──────────────►
+"temp":   stream 4 ────┤  (no stream)  stream 11 ──────►
+          put creates   retire(4)       put creates
+```
+
+A lifetime ends in one of two ways:
+
+- **An activation drops an output.** The instance's plan no longer names it.
+- **A retirement ends a source.** `retire` names each source with the ID the
+  caller means. It is refused, and changes nothing, if a name is an output
+  (the message names its instance), if the plan in force binds it, or if it
+  no longer has that ID. Activate a plan without the bindings first; the
+  retirement may queue right behind it.
+
+Ending a lifetime touches only the catalog. At later epochs the name has no
+stream, current reads return nothing, and the next put, or a binding in a
+later plan, creates a new, empty stream with a new ID. Snapshots of earlier
+epochs still resolve the old ID and read its readings, and `changed_since`
+reports the whole timeline of the name as changed. Writes admitted before
+the retirement are applied first, under the old ID; the retirement gets an
+epoch of its own.
+
+Because the ID is part of the request, a retirement cannot outlive its
+target. Sent again while the log keeps its identity, it returns its first
+receipt. Sent again after that, it names an ID the name no longer has and
+is refused, so it can never end a later stream that reused the name. The
+readings of an ended ID are reclaimed once retention passes the end
+([Storage](storage.md#retired-streams)). PostgreSQL stores keep no
+lifetimes and refuse retirements.
 
 ## Notation
 

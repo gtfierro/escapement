@@ -5,7 +5,10 @@
 //!
 //! An epoch takes up to `epoch_requests` requests. An activation ends the
 //! epoch's requests, so that the writes after it are checked against the
-//! plan it activates; retries join, as names in the epoch's note. A fault
+//! plan it activates; retries join, as names in the epoch's note. A
+//! retirement takes an epoch of its own: the writes admitted before it
+//! publish first, under the identity it ends, and a put after it creates a
+//! new stream in a later epoch (`docs/model.md`, "Stream identity"). A fault
 //! publishes nothing: the requests stay pending, and the driver tries
 //! again after a pause that doubles up to `fault_backoff`, or sooner when
 //! a request is accepted.
@@ -129,6 +132,11 @@ fn compose(pending: Vec<(Sequence, Request)>) -> Vec<(Sequence, Request)> {
                 taken.push((seq, request));
                 break;
             }
+            Request::Retire(_) if !taken.is_empty() => break,
+            Request::Retire(_) => {
+                taken.push((seq, request));
+                break;
+            }
             _ => taken.push((seq, request)),
         }
     }
@@ -179,6 +187,8 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     let mut plan: Option<&Plan> = None;
     let mut retry: BTreeSet<InstanceId> = BTreeSet::new();
     let mut retry_failed = false;
+    let mut retiring: Vec<StreamId> = Vec::new();
+    let mut retired_names: Vec<&str> = Vec::new();
     for (_, request) in &taken {
         match request {
             Request::Write { deletes, rows } => {
@@ -229,6 +239,21 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
             }
             Request::Retry(instances) if instances.is_empty() => retry_failed = true,
             Request::Retry(instances) => retry.extend(instances.iter().cloned()),
+            Request::Retire(streams) => {
+                // Admission checked each identity against what the requests
+                // before it settle, and nothing applied since can change it.
+                // Check again rather than end some other lifetime.
+                for (name, id) in streams {
+                    if known.get(name) != Some((*id, StreamKind::Source)) {
+                        return Err(Error::Fault(format!(
+                            "request {through} retires source {name:?} as stream {id}, \
+                             which is no longer that stream"
+                        )));
+                    }
+                    retiring.push(*id);
+                    retired_names.push(name);
+                }
+            }
         }
     }
     // A stream the epoch adds has nothing published to read.
@@ -253,13 +278,17 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     if let Some(catalog) = &catalog {
         report.insert("catalog_revision".into(), Json::from(catalog.as_str()));
     }
+    if !retired_names.is_empty() {
+        report.insert("retired".into(), Json::from(retired_names.clone()));
+    }
     let note = EpochNote {
         committed: now(),
         report: Json::Object(report),
     };
     let mut publication = Publication::new(&streams, &epoch.changes)
         .through(through)
-        .noting(&note);
+        .noting(&note)
+        .retiring(&retiring);
     if let Some(plan) = plan {
         publication = publication.activating(plan);
     }

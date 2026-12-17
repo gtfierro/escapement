@@ -76,6 +76,7 @@ A plan is a dict (or JSON string) with `templates`, `instances`, and
      ├── activate(id, plan, modules=...)        deploy plan + store module bytes
      ├── publish_catalog(id, bytes, plan=...)   store opaque catalog (+ optional plan)
      ├── write / write_group                    admit readings -> Receipt
+     ├── retire(id, {name: stream_id})          end source streams -> Receipt
      ├── snapshot(epoch | after=receipt)        pin epoch -> read / versions / describe
      ├── preview / status / epochs / retry / prune
      ├── backup(path)                           copy a DuckDB store at one epoch
@@ -116,6 +117,13 @@ Key calls:
 - **`write_group(source, request_id, rows)` / `acknowledge_group(...)`**:
   admits up to 100,000 rows atomically with a retry identity pinned across log
   compaction until acknowledged.
+- **`retire(request_id, streams, *, source="admin")`**: ends the lifetimes
+  of source streams. `streams` maps each name to the ID `describe` reported
+  for it. Current reads lose the stream and its readings at once; a later
+  write starts a new stream. Earlier snapshots keep both until retention
+  passes, and maintenance reclaims the storage after that. A derived stream,
+  a bound source and a name that no longer has the ID given are refused
+  ([Stream identity](model.md#stream-identity)).
 - **`publish_catalog(request_id, catalog, plan=None, ...)`**: stores opaque
   `bytes` content-addressed by SHA-256 (optionally alongside a plan
   activation), readable via `snapshot.catalog()` and `snapshot.catalog_revision`.

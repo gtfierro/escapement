@@ -67,7 +67,7 @@ use crate::exec::{Executor, Held, Pool, Source, Sourced};
 use crate::plan::sha256_hex;
 use crate::series::{Catalog, Request, Store};
 use leases::{Lease, Leases};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -876,6 +876,33 @@ impl Engine {
             }
         }
         Ok(missing)
+    }
+
+    /// Admits a retirement of source streams, each named with the stream
+    /// ID it had when the caller looked ([`query::Description::id`]).
+    ///
+    /// Once applied, the streams leave the catalog: current reads find no
+    /// stream and no readings under those names, and a later put creates a
+    /// new, empty stream with a new ID. Snapshots of earlier epochs still
+    /// resolve the old IDs and their readings until retention moves past
+    /// the retirement, after which maintenance reclaims their storage.
+    /// Retirement reads and rewrites no readings itself.
+    ///
+    /// Requests admitted before it apply first, in their own epochs; the
+    /// retirement takes an epoch of its own. Admission refuses it, and
+    /// nothing changes, if a name is a derived stream (naming its instance),
+    /// is bound by the plan in force after the requests admitted before it,
+    /// or no longer has the ID given: already retired, never published, or
+    /// a later stream that reused the name. A resent request returns its
+    /// first receipt while its identity is kept; after that the ID check
+    /// refuses it. Stores without stream lifetimes (PostgreSQL) refuse it.
+    pub fn retire(
+        &self,
+        id: RequestId,
+        streams: BTreeMap<String, crate::series::StreamId>,
+    ) -> Result<Receipt> {
+        self.shared
+            .submit(id, Request::Retire(streams), Vec::new(), None)
     }
 
     /// Admits a retry of failed instances, or of every one when empty.

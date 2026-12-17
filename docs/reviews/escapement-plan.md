@@ -462,11 +462,29 @@ If the result has expired, verify the original identity before making any change
 
 ### C5 · Implementation and verification checklist
 
-- [ ] **Escapement** — Verify raw source retirement, safe identity reuse and eventual reclamation across supported stores. Test retained snapshots, reopen, shared Parquet files and unrelated streams.
+- [x] **Escapement** — Verify raw source retirement, safe identity reuse and eventual reclamation across supported stores. Test retained snapshots, reopen, shared Parquet files and unrelated streams. ([C6](#c6--implementation-record), stage 1)
 - [ ] **Acquirium** — Preview graph cleanup and dependency impact using Section B. Cover cancellation, stale confirmations, canonical replacements, derived output rejection and a registration with no readings yet.
 - [ ] **Both** — Exercise concurrent writes and registration, including a write validated before deletion but submitted afterward. Check dependent retractions, waiting instances and automatic rebinding.
 - [ ] **Acquirium** — Test mixed batches for polling, event and file drivers. Verify retry IDs, acknowledgments, cursors, suspension reporting, restart and fresh collection after undelete.
 - [ ] **Both** — Interrupt deletion between steps and recover. Lose the completion acknowledgment, undelete, register again and write a new reading. Retry the old request before and after receipt expiry. Verify the new registration, readings, graph links and driver status remain intact.
+
+### C6 · Implementation record
+
+Branch `stream/lifecycle` in Escapement, from `7aa62ba`. Acquirium branch `escapement-integration`, from `fb10d2d3`.
+
+**Stage 1 · Escapement source retirement** (2026-12-17).
+
+- **Request** — `Engine.retire(request_id, {name: stream_id})` appends `Request::Retire`. Each name carries the ID the caller means, as `Snapshot.describe` reports it in `id`. The request is deduplicated like any other: resending it returns its receipt, and the same request ID with other contents is refused.
+- **Admission** — The request is refused whole, and nothing changes, if a name is an output (naming the instance, `"out" is an output of t/a: change or remove that instance to retire it`), if the plan in force after the requests before it binds the name, or if the name does not have that ID. Admission tracks names whose lifetime a pending request ends, with that request's sequence, and drops entries once the driver applies them. This lets an unbinding activation queue directly ahead of the retirement, and it refuses a second retirement of the same ID while the first is pending. A put queued after a pending retirement creates a new stream with no published ID, so nothing can retire it until it publishes.
+- **Epoch** — A retirement takes a source epoch of its own, like an activation. Writes admitted before it publish first, under the old ID. The epoch note lists `retired`.
+- **Store** — DuckDB ends the catalog row (`streams.until`) after checking again that no binding is active and the stream is a current source. Reads, `changed_since` and settlement already work on IDs, so the old ID stays readable at earlier epochs and the name is free afterwards. The test memory store follows the same rules. PostgreSQL (layout 9) keeps no lifetimes and refuses at admission (`this store cannot retire streams`).
+- **Reclamation** — `retire.rs` reclaimed only derived streams. It now reclaims any ended stream, of either kind, through the same steps: rewrite a shared sealed file one at a time, delete native rows in batches, then drop the catalog row and keep the ID in `retired_names`. No new maintenance, purge or trash.
+
+**Departures from the design.** None in behavior. "Retry after the receipt expired" needs no expiry tracking: once the name has another ID, or none, the identity check refuses the request.
+
+| Item | Commit | Verification |
+|---|---|---|
+| Source retirement, reclamation, bindings, docs | (this commit) | `tests/engine/retirement/sources.rs`. Native, sealed and mixed sources in a file shared with an unrelated stream: catalog, current reads and `extent` lose the stream; `changed_since` reports the whole timeline; an earlier snapshot keeps the ID and readings across reopen and maintenance; the name restarts empty with a higher ID; once the snapshot is released, maintenance removes every old row (counted from the native tables and Parquet files directly) and rewrites the shared file with the other stream intact; the reclaimed ID is never reassigned after reopen. Also: an emptied source; stale and resent retirements after name reuse; refused outputs and bound sources with nothing changed, then an unbinding activation queued ahead of the retirement and automatic rebinding to a new, empty source; writes admitted before and after in separate epochs; four threads writing 200 requests around a retirement, each landing wholly under the old or the new ID by admission order; the memory store; crashes before and after the retirement commits and a failed file rewrite retried by the next flush. `retirement_law`: seeded writes, retirements, resent and stale requests, held snapshots, flushes, prunes and reopens on native and sealed layouts, checked against an oracle and against the physical rows. `postgres_refuses_source_retirement`. The request-log proptest includes `Retire`, and a golden test fixes its encoding. Python: `test_retired_source_starts_again_and_stale_retirement_is_refused`. |
 
 ## D · Explicit recomputation
 

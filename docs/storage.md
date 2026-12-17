@@ -159,6 +159,30 @@ Native-only data and deletes can lower that ratio. Compare
 `swap_hold_ns` and `max_swap_hold_ns` with live latency. A lock hold
 shows potential blocking time, not how long a particular request waited.
 
+### Retired streams
+
+Ending a stream's lifetime, by dropping an output from the plan or by
+retiring a source, updates one catalog row. No reading is read, copied or
+tombstoned, so a retirement costs the same for an empty stream and for one
+with years of readings in shared sealed files.
+
+The rows stay where they are while any retained epoch can name the stream.
+Once the retention point and the settled epoch both pass the end,
+maintenance reclaims them one step at a time, oldest work first:
+
+- A sealed file whose rows all belong to ended streams is dropped.
+- A file shared with live streams is rewritten with the survivors and
+  swapped atomically, like a correction. The old file goes once earlier
+  readers release it.
+- Native tables lose the rows in batches of 100,000. Each batch searches the
+  span's table, so a large native span takes several turns.
+
+Last, the stream's catalog row goes. Its name stays in `retired_names` for
+`plan_versions`, and the ID is never assigned again. A snapshot held open
+before the retirement keeps the rows readable for as long as it is held.
+The engine makes no promise about when the space returns. Watch
+`retired_files` and the store's size. Nothing has to be purged by hand.
+
 ## Tables
 
 DuckDB keeps these tables in the catalog. A sealed span has a manifest
@@ -272,7 +296,7 @@ caller's dataframe library, reusable calculations in a template.
 | Call | Returns |
 | --- | --- |
 | `extent(streams, start, end)` | Per-stream `count`, `first`, and `last` time (omits empty/unknown streams) |
-| `describe(streams)` | `kind`, owning `instance`, and staleness `behind` (`NotFound` on unknown stream) |
+| `describe(streams)` | Stream `id`, `kind`, owning `instance`, and staleness `behind` (`NotFound` on unknown stream) |
 | `plan()` | Active plan JSON as of the snapshot |
 | `changed_since(epoch, streams)` | Event-time intervals differing between `epoch` and this snapshot |
 | `versions(streams, start, end, after)` | Visible versions (`since`, `until`); with `after`, only versions that began or ended after `after` |

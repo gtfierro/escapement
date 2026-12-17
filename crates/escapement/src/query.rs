@@ -251,6 +251,9 @@ pub struct Extent {
 pub struct Description {
     /// The stream.
     pub stream: String,
+    /// The stream's ID at the snapshot: what names this lifetime of the
+    /// name, and what [`crate::Engine::retire`] checks.
+    pub id: StreamId,
     /// Source or derived.
     pub kind: StreamKind,
     /// The instance that outputs a derived stream, if one does at the
@@ -356,7 +359,7 @@ impl Snapshot {
         // Shared with the store, not copied: a copy of Eichler's plan cost
         // 90 ms in every call.
         let plan = self.store.active(self.epoch)?;
-        let named: Vec<(String, StreamKind)> = match streams {
+        let named: Vec<(String, StreamId, StreamKind)> = match streams {
             Some(names) => {
                 let unique: BTreeSet<&str> = names.iter().copied().collect();
                 let found: Vec<(&str, Option<(StreamId, StreamKind)>)> =
@@ -371,12 +374,15 @@ impl Snapshot {
                 }
                 found
                     .into_iter()
-                    .filter_map(|(n, f)| Some((n.to_owned(), f?.1)))
+                    .filter_map(|(n, f)| f.map(|(id, kind)| (n.to_owned(), id, kind)))
                     .collect()
             }
             None => {
-                let mut all: Vec<(String, StreamKind)> =
-                    known.list().into_iter().map(|s| (s.name, s.kind)).collect();
+                let mut all: Vec<(String, StreamId, StreamKind)> = known
+                    .list()
+                    .into_iter()
+                    .map(|s| (s.name, s.id, s.kind))
+                    .collect();
                 all.sort_by(|a, b| a.0.cmp(&b.0));
                 all
             }
@@ -396,11 +402,12 @@ impl Snapshot {
         };
         Ok(named
             .into_iter()
-            .map(|(name, kind)| {
+            .map(|(name, id, kind)| {
                 let instance = owners.get(name.as_str()).map(|i| (*i).clone());
                 let behind = instance.as_ref().and_then(|i| behind_of.behind(i));
                 Description {
                     stream: name,
+                    id,
                     kind,
                     instance,
                     behind,

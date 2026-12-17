@@ -2,6 +2,7 @@
 //! and immutable files from its previous lifetime still exist.
 
 mod lifecycle;
+mod sources;
 
 use super::epochs::gated;
 use super::layout10_crash::fail_once;

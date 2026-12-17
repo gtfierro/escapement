@@ -264,6 +264,28 @@ class Engine:
             for name, digest in self._inner.missing_modules(text)
         ]
 
+    def retire(self, request_id, streams, *, source="admin"):
+        """Admit a retirement of source streams, and return its `Receipt`.
+
+        `streams` maps each stream name to the ID it had when the caller
+        looked, the `id` that `Snapshot.describe` reports. Once applied the
+        streams leave the catalog: current reads return no stream and no
+        readings for those names, and a later write creates a new, empty
+        stream with a new ID. Snapshots of earlier epochs keep the old
+        streams and readings until retention passes the retirement; then
+        maintenance reclaims their storage. Retirement itself reads and
+        rewrites no readings.
+
+        Writes admitted before the retirement apply first. Raises `Refused`,
+        and changes nothing, for a derived stream (the message names its
+        instance), for a stream the plan binds, and for a name that no
+        longer has the ID given, which is how a resent retirement whose
+        identity has expired is kept from ending a later stream that reused
+        the name. Within the identity window, sending the same request again
+        returns its first receipt. PostgreSQL stores refuse retirements.
+        """
+        return self._inner.retire(source, request_id, dict(streams))
+
     def retry(self, request_id, instances=None, *, source="admin"):
         """Admit a retry of failed instances, and return its `Receipt`.
 

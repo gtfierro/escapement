@@ -465,6 +465,23 @@ impl NativeEngine {
         })
     }
 
+    fn retire(
+        &self,
+        py: Python<'_>,
+        source: String,
+        request_id: String,
+        streams: std::collections::BTreeMap<String, u32>,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        let streams = streams
+            .into_iter()
+            .map(|(name, id)| (name, engine::series::StreamId(id)))
+            .collect();
+        py.detach(|| inner.retire(RequestId::new(source, request_id), streams))
+            .map(Into::into)
+            .map_err(error)
+    }
+
     #[pyo3(signature = (request_id, instances=None, *, source="admin"))]
     fn retry(
         &self,
@@ -917,6 +934,8 @@ impl Snapshot {
     /// `streams` is `None`:
     ///
     /// - `stream`: the name;
+    /// - `id`: the stream's ID at the snapshot, which names this lifetime
+    ///   of the name and is what `Engine.retire` checks;
     /// - `kind`: `"source"` or `"derived"`;
     /// - `instance`: the `(template, key)` that outputs a derived stream at
     ///   the snapshot, or `None`;
@@ -939,7 +958,7 @@ impl Snapshot {
     ///     built, in build passes.
     ///
     /// Raises `NotFound` for a name absent at this snapshot. On DuckDB
-    /// this includes an output between retirement and reuse.
+    /// this includes an output or a source between retirement and reuse.
     #[pyo3(signature = (streams=None))]
     fn describe<'py>(
         &self,
@@ -954,6 +973,7 @@ impl Snapshot {
         for description in descriptions {
             let row = PyDict::new(py);
             row.set_item("stream", description.stream)?;
+            row.set_item("id", description.id.0)?;
             row.set_item("kind", description.kind.as_str())?;
             row.set_item(
                 "instance",

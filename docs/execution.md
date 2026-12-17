@@ -81,6 +81,10 @@ The driver takes up to `epoch_requests` pending requests in order:
   and the live pass's budget, not the epoch's size, bounds what it reads.
 - A plan activation or a catalog publish ends the batch, so later writes
   validate against the new plan.
+- A retirement takes a source epoch of its own. The writes admitted before
+  it publish first, under the identity it ends, and a put admitted after it
+  creates a new stream in a later epoch
+  ([Stream identity](model.md#stream-identity)).
 
 An activation writes the plan rows that differ and ends the records of the
 instances it removes. It evaluates nothing: the evaluator's next pass finds

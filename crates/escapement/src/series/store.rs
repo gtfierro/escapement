@@ -109,6 +109,11 @@ pub struct Publication<'a> {
     pub evaluated: Option<Epoch>,
     /// What the publisher notes in the epoch's record.
     pub note: Option<&'a EpochNote>,
+    /// Source streams whose lifetimes end at this epoch. Their names leave
+    /// the catalog and their readings stay readable only at earlier epochs,
+    /// until maintenance reclaims them. No binding of the plan after the
+    /// epoch may name one, and the publication may change none of their keys.
+    pub retiring: &'a [StreamId],
 }
 
 static NO_RECORDS: RecordChanges = BTreeMap::new();
@@ -124,6 +129,7 @@ impl<'a> Publication<'a> {
             through: None,
             evaluated: None,
             note: None,
+            retiring: &[],
         }
     }
 
@@ -163,6 +169,11 @@ impl<'a> Publication<'a> {
             note: Some(note),
             ..self
         }
+    }
+
+    /// The same publication, also ending the source streams `retiring`.
+    pub const fn retiring(self, retiring: &'a [StreamId]) -> Self {
+        Self { retiring, ..self }
     }
 }
 
@@ -217,8 +228,10 @@ pub trait Store: Send + Sync {
         None
     }
 
-    /// Whether an activation releases the names of outputs it removes.
-    /// Admission projects the same rule across pending requests.
+    /// Whether the store keeps stream lifetimes: an activation releases the
+    /// names of outputs it removes, and a publication can end source streams
+    /// ([`Publication::retiring`]). Admission projects the same rules across
+    /// pending requests, and refuses a retirement on a store without them.
     fn retires_outputs(&self) -> bool {
         false
     }
@@ -612,6 +625,16 @@ pub fn check_publish(epoch: Epoch, published: Epoch, publication: &Publication) 
                 id: s.id,
                 name: s.name.clone(),
             });
+        }
+    }
+    // A key written in the epoch that ends its stream would be visible at no
+    // epoch at all. The driver gives a retirement an epoch of its own.
+    if !publication.retiring.is_empty() {
+        let changed = changes.streams();
+        if let Some(id) = publication.retiring.iter().find(|id| changed.contains(id)) {
+            return Err(Error::Invalid(format!(
+                "epoch {epoch} both changes and retires stream {id}"
+            )));
         }
     }
     Ok(())

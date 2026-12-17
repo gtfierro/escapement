@@ -30,6 +30,23 @@ release notes.
   `affected_by` names the changing instances a downstream instance reads
   directly, or the removed ones it was bound to.
 
+- `Engine.retire(request_id, {name: stream_id})` ends source streams. The
+  name leaves the catalog at once and current reads return nothing for it;
+  the next write under the name starts a new, empty stream with a new ID.
+  Earlier snapshots keep the old identity and its readings, and maintenance
+  reclaims them, in shared sealed files too, once retention passes the
+  retirement. Each name carries the ID the caller means, as
+  `Snapshot.describe` now reports it in `id`, so a resent or stale
+  retirement never ends a later stream that reused the name. A derived
+  stream (named with its instance), a source the plan in force binds, and
+  a name without that ID are refused. PostgreSQL stores refuse retirement.
+
+  ```python
+  sid = engine.snapshot().describe(["probe/7"])[0]["id"]
+  receipt = engine.retire("retire-probe-7", {"probe/7": sid})
+  engine.snapshot(after=receipt, derived=False)  # "probe/7" is gone here
+  ```
+
 ## 0.5.0-alpha.4
 
 Install this preview with `pip install escapement-db==0.5.0a4`.

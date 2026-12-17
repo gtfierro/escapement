@@ -364,11 +364,30 @@ impl Store for MemoryStore {
         let active = inner.plan_at(inner.published)?;
         let after = publication.plan.unwrap_or(&active);
         let outputs: BTreeSet<_> = after.outputs().map(|(name, _, _)| name).collect();
-        let retired: Vec<_> = active
+        let mut retired: Vec<_> = active
             .outputs()
             .filter(|(name, _, _)| !outputs.contains(name))
             .map(|(name, _, _)| inner.index.id(name).unwrap())
             .collect();
+        // A retired source must be a current source that the plan after the
+        // epoch does not bind.
+        for id in publication.retiring {
+            let current = inner
+                .streams
+                .get(id)
+                .filter(|_| !inner.ended.contains_key(id) && !retired.contains(id));
+            let Some(stream) = current else {
+                return Err(Error::Conflict(format!("stream {id} is not current")));
+            };
+            if stream.kind != escapement::series::StreamKind::Source
+                || after.bindings.iter().any(|b| b.stream == stream.name)
+            {
+                return Err(Error::Invalid(format!(
+                    "stream {id} is not an unbound source"
+                )));
+            }
+        }
+        retired.extend_from_slice(publication.retiring);
         for (key, change) in changes.iter() {
             if !ids.contains(&key.stream)
                 || inner.ended.contains_key(&key.stream)

@@ -237,6 +237,8 @@ pub fn requests() -> impl Strategy<Value = Request> {
             .prop_map(|(deletes, rows)| Request::Write { deletes, rows }),
         1 => bounded_plans().prop_map(Request::Activate),
         1 => prop::collection::btree_set(instance(), 0..3).prop_map(Request::Retry),
+        1 => prop::collection::btree_map(names(), (0..8u32).prop_map(StreamId), 0..3)
+            .prop_map(Request::Retire),
     ]
 }
 

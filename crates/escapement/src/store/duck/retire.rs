@@ -1,7 +1,14 @@
-//! Reclaim derived data once no retained snapshot can name it. The
+//! Reclaim the readings of ended streams once no retained snapshot can
+//! name them: outputs a plan released and sources a retirement ended. The
 //! directory writer serializes this with settlement, sealing and pruning.
 //! A crash between turns is harmless. Remaining stream rows are the work
 //! queue and disappear only after their last physical reference is gone.
+//!
+//! Sources and outputs differ only in where their rows live: the kind
+//! selects the segment directory and the native spans, and both kinds share
+//! the stream index and the sparse per-file ranges. A source file usually
+//! holds many other streams, so it is rewritten with the survivors rather
+//! than dropped; a file with only expired streams goes without a rewrite.
 
 use super::directory::Directory;
 use super::recovery::Retirement;
@@ -24,20 +31,26 @@ struct Group {
 fn affected(db: &Connection) -> Result<Option<Group>> {
     let mut statement = db
         .prepare(
-            "SELECT s.file_id, s.path, s.lo, s.hi, s.first_stream, s.last_stream, x.n < s.n
+            "SELECT s.file_id, s.path, s.lo, s.hi, s.first_stream, s.last_stream, x.n < s.n,
+                s.kind
          FROM segments s JOIN (
             SELECT file_id, sum(n) AS n FROM stream_ranges r JOIN expired e ON r.stream=e.id
             GROUP BY file_id
-         ) x USING(file_id) WHERE s.kind='derived' LIMIT 1",
+         ) x USING(file_id) LIMIT 1",
         )
         .map_err(Error::backend)?;
     let mut rows = statement
         .query_map([], |r| {
+            let kind: String = r.get(7)?;
             Ok(Group {
                 id: r.get(0)?,
                 path: r.get(1)?,
                 spec: SegmentSpec {
-                    kind: StreamKind::Derived,
+                    kind: if kind == "source" {
+                        StreamKind::Source
+                    } else {
+                        StreamKind::Derived
+                    },
                     interval: Interval::new(r.get(2)?, r.get(3)?),
                     first_stream: StreamId(r.get(4)?),
                     last_stream: StreamId(r.get(5)?),
@@ -76,7 +89,7 @@ fn rebuild_native(db: &Connection, table: &str) -> Result<bool> {
     .map_err(Error::backend)?;
     let moved = db
         .execute(
-            "UPDATE spans SET native_table=? WHERE kind='derived' AND native_table=?",
+            "UPDATE spans SET native_table=? WHERE native_table=?",
             duckdb::params![replacement, table],
         )
         .map_err(Error::backend)?;
@@ -106,7 +119,7 @@ impl Directory {
         let pending: bool = self
             .db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM streams WHERE kind='derived' AND until <= ?)",
+                "SELECT EXISTS(SELECT 1 FROM streams WHERE until <= ?)",
                 [floor],
                 |r| r.get(0),
             )
@@ -120,7 +133,7 @@ impl Directory {
         let version = tx.generation();
         tx.execute(
             "CREATE TEMP TABLE expired AS
-            SELECT id,name FROM streams WHERE kind='derived' AND until <= ?",
+            SELECT id,name FROM streams WHERE until <= ?",
             [floor],
         )
         .map_err(Error::backend)?;
@@ -158,12 +171,16 @@ impl Directory {
             return Ok(true);
         }
 
-        // Native spans have no per-stream manifest. Visit derived tables
-        // only. The replay experiment copies the survivors of a whole
-        // affected span. Ordinary builds bound the number of deletions.
+        // Native spans have no per-stream manifest, so each step searches
+        // whole tables of the expired streams' kinds. This runs in the
+        // background, after the retirement itself has returned. The replay
+        // experiment copies the survivors of a whole affected span.
+        // Ordinary builds bound the number of deletions.
         let tables = tx
             .prepare(
-                "SELECT native_table FROM spans WHERE kind='derived' AND native_table IS NOT NULL",
+                "SELECT native_table FROM spans WHERE native_table IS NOT NULL
+                 AND kind IN (SELECT DISTINCT s.kind FROM streams s JOIN expired e USING(id))
+                 ORDER BY kind, lo",
             )
             .map_err(Error::backend)?
             .query_map([], |r| r.get::<_, String>(0))

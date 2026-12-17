@@ -172,6 +172,31 @@ Earlier snapshots retain their readings. A later plan can reuse
 the name for a fresh output, or a write can claim it as a source.
 Outputs present in both plans keep their readings during rebuild.
 
+### `Engine.retire`
+
+```python
+Engine.retire(request_id, streams, *, source='admin')
+```
+
+Admit a retirement of source streams, and return its `Receipt`.
+
+`streams` maps each stream name to the ID it had when the caller
+looked, the `id` that `Snapshot.describe` reports. Once applied the
+streams leave the catalog: current reads return no stream and no
+readings for those names, and a later write creates a new, empty
+stream with a new ID. Snapshots of earlier epochs keep the old
+streams and readings until retention passes the retirement; then
+maintenance reclaims their storage. Retirement itself reads and
+rewrites no readings.
+
+Writes admitted before the retirement apply first. Raises `Refused`,
+and changes nothing, for a derived stream (the message names its
+instance), for a stream the plan binds, and for a name that no
+longer has the ID given, which is how a resent retirement whose
+identity has expired is kept from ending a later stream that reused
+the name. Within the identity window, sending the same request again
+returns its first receipt. PostgreSQL stores refuse retirements.
+
 ### `Engine.retry`
 
 ```python
@@ -621,6 +646,8 @@ Returns a list of dictionaries in name order, for every stream when
 `streams` is `None`:
 
 - `stream`: the name;
+- `id`: the stream's ID at the snapshot, which names this lifetime
+  of the name and is what `Engine.retire` checks;
 - `kind`: `"source"` or `"derived"`;
 - `instance`: the `(template, key)` that outputs a derived stream at
   the snapshot, or `None`;
@@ -643,7 +670,7 @@ Returns a list of dictionaries in name order, for every stream when
     built, in build passes.
 
 Raises `NotFound` for a name absent at this snapshot. On DuckDB
-this includes an output between retirement and reuse.
+this includes an output or a source between retirement and reuse.
 
 ### `Snapshot.plan`
 

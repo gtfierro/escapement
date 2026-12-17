@@ -77,6 +77,27 @@ fn one_engine_owns_a_postgres_schema() {
     PostgresStore::open(fixture.server.url(), &fixture.options).unwrap();
 }
 
+/// Layout 9 keeps no stream lifetimes, so it refuses a source retirement
+/// at admission and leaves the stream as it was.
+#[test]
+fn postgres_refuses_source_retirement() {
+    let mut fixture = Pg::new(postgres(), Options::default());
+    let engine = open(Arc::new(fixture.store.take().unwrap()), settings(true));
+    write(&engine, "seed", vec![put("src", 1, 20.)]);
+    engine.step().unwrap();
+    let id = engine.snapshot().describe(Some(&["src"])).unwrap()[0].id;
+    let refused = engine
+        .retire(
+            RequestId::new("admin", "r"),
+            [("src".to_owned(), id)].into(),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("cannot retire"), "{refused}");
+    assert_eq!(engine.step().unwrap(), None);
+    assert_eq!(numbers_of(&engine.snapshot(), "src"), [(1, 20.)]);
+    engine.close(false).unwrap();
+}
+
 #[test]
 fn a_missing_schema_is_an_error() {
     let server = postgres();
