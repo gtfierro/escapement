@@ -1214,3 +1214,66 @@ fn the_read_point_is_pulled_back() {
     assert_eq!(case.frontier(&a), None);
     case.agrees();
 }
+
+/// Readings of `x` on source `n` at `times`.
+fn values(n: usize, times: impl IntoIterator<Item = Time>, x: f64) -> Vec<Write> {
+    times
+        .into_iter()
+        .map(|t| Write::Put(n, t, Value::Number(x)))
+        .collect()
+}
+
+/// A correction too large for a live pass, put back as it was before the
+/// builds reach it: A, then B, then A again. Each live turn postpones and
+/// keeps the record's older `reflects`, so the stale side may hold windows
+/// computed at any cursor since. The build passes evaluate every window
+/// whose inputs had a version begin or end since `reflects`, so the
+/// windows computed from B are evaluated again, though the net change
+/// since `reflects` is none.
+fn a_correction_undone_while_postponed(backend: Backend) {
+    let mut plan = templates();
+    let a = add(&mut plan, "sum", "a", &["src:0"], &[]);
+    let r = add(&mut plan, "total", "r", &["src:0"], &[]);
+    let b = add(&mut plan, "look", "b", &[&out(&a)], &[]);
+    let settings = Settings {
+        read_span: 160,
+        ..small(64)
+    };
+    let (mut case, _) = Case::on(backend, plan, &ones(0, 0..400), settings);
+    case.settle();
+    case.agrees();
+    // B over [53, 353): postponed, nothing evaluated.
+    let built = case.write(&values(0, 53..353, 2.0));
+    assert_eq!(evaluated(&built, &a), Vec::<Time>::new());
+    let reflects = case.record(&a).unwrap().reflects;
+    // Two build passes compute part of the stale side from B.
+    case.build();
+    case.build();
+    let f = case.frontier(&a).unwrap();
+    assert!(f > 50 && f < 350, "{f}");
+    // A again, everywhere B was: postponed again, from before the frontier.
+    let built = case.write(&values(0, 53..353, 1.0));
+    assert_eq!(evaluated(&built, &a), Vec::<Time>::new());
+    assert_eq!(case.record(&a).unwrap().reflects, reflects);
+    assert_eq!(case.frontier(&a), Some(50));
+    // And B again on a few readings past where the build stopped, then A.
+    case.build();
+    case.write(&values(0, 300..303, 2.0));
+    case.write(&values(0, 300..303, 1.0));
+    case.reopen();
+    case.settle();
+    case.agrees();
+    for id in [&a, &r, &b] {
+        assert_eq!(case.record(id), None, "{id}");
+    }
+}
+
+#[test]
+fn a_correction_undone_while_postponed_in_memory() {
+    a_correction_undone_while_postponed(Backend::memory());
+}
+
+#[test]
+fn a_correction_undone_while_postponed_in_duckdb() {
+    a_correction_undone_while_postponed(Backend::duckdb());
+}

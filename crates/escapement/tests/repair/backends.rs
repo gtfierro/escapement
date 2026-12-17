@@ -97,8 +97,15 @@ fn sorted(mut rows: Vec<Version>) -> Vec<Version> {
 impl Tables for Duck {
     fn versions(&self) -> Vec<Version> {
         let conn = self.duck().connection().unwrap();
+        // A retired output keeps its rows until the cleaner removes them,
+        // and `Store::versions`, which the memory store answers, leaves
+        // them out.
         let mut statement = conn
-            .prepare(crate::common::store::DUCK_LOG_VERSIONS)
+            .prepare(&format!(
+                "SELECT * FROM ({}) WHERE stream NOT IN \
+                   (SELECT id FROM streams WHERE until IS NOT NULL)",
+                crate::common::store::DUCK_LOG_VERSIONS
+            ))
             .unwrap();
         let rows = statement
             .query_map([], |r| {

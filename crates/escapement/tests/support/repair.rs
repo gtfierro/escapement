@@ -253,10 +253,15 @@ fn value() -> impl Strategy<Value = Value> {
     ]
 }
 
-/// Random writes: mostly puts, some deletes of a key or a range.
+/// Random writes: mostly puts, some deletes of a key or a range, and some
+/// toggles, puts of 1 or 2 at one of eight times, which often put a value
+/// back as it was (A, B, A). An undone change leaves nothing changed
+/// between its ends, though windows computed in between read B.
 pub fn writes(max: usize) -> impl Strategy<Value = Vec<Write>> {
     let write = prop_oneof![
-        8 => (0..SOURCES, -HORIZON..2 * HORIZON, value()).prop_map(|(n, t, v)| Write::Put(n, t, v)),
+        6 => (0..SOURCES, -HORIZON..2 * HORIZON, value()).prop_map(|(n, t, v)| Write::Put(n, t, v)),
+        2 => (0..SOURCES, 0i64..8, 1i32..=2)
+            .prop_map(|(n, k, x)| Write::Put(n, k * HORIZON / 8, Value::Number(f64::from(x)))),
         1 => (0..SOURCES, -HORIZON..2 * HORIZON, prop_oneof![Just(1i64), 1i64..30])
             .prop_map(|(n, t, l)| Write::Delete(n, t, l)),
     ];
