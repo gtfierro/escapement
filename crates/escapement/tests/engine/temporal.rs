@@ -368,3 +368,142 @@ fn a_failed_turn_keeps_its_retraction_to_do() {
     );
     engine.close(true).unwrap();
 }
+
+const CRASH_PATH: &str = "ESCAPEMENT_TEMPORAL_CRASH_PATH";
+const CRASH_AT: &str = "ESCAPEMENT_TEMPORAL_CRASH_AT";
+const CRASH_PHASE: &str = "ESCAPEMENT_TEMPORAL_CRASH_PHASE";
+
+/// `t/a`, sums in buckets of 10, and `totals/r`, a running total, both of
+/// `src` and both active over `active`.
+fn both(active: Interval) -> Plan {
+    Builder(running(active))
+        .template(
+            "t",
+            "sum",
+            Window::buckets(0, 10).unwrap(),
+            &[("x", RoleSpec::span(0, 0))],
+            &["p"],
+        )
+        .instance("t", "a", &[("p", "out")], &[("x", "src")])
+        .active("t", "a", active)
+        .build()
+}
+
+/// Passes of a few rows, so that a build takes many.
+fn small() -> escapement::Settings {
+    let mut settings = settings(true);
+    settings.repair.pass_rows = 12;
+    settings.repair.build_bucket = 10;
+    settings
+}
+
+/// One reading of 1 at every fourth time in [0, 400).
+fn evens() -> Vec<escapement::series::Row> {
+    (0..100).map(|k| put("src", 4 * k, 1.)).collect()
+}
+
+/// The child of [`a_bounded_build_survives_process_exit`]: steps the store
+/// at `CRASH_PATH` and exits inside its `CRASH_AT`th publication, before
+/// the commit (73) or after it (74).
+#[test]
+fn temporal_crash_worker() {
+    let Some(path) = std::env::var_os(CRASH_PATH) else {
+        return;
+    };
+    let at: usize = std::env::var(CRASH_AT).unwrap().parse().unwrap();
+    let before = std::env::var(CRASH_PHASE).unwrap() == "before";
+    let store = Arc::new(DuckStore::open(Path::new(&path), &Options::default()).unwrap());
+    let hook = store.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let store = crate::common::faulty::Faulty::with_publisher(store, move |epoch, publication| {
+        if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 < at {
+            return hook.publish(epoch, publication);
+        }
+        hook.publish_with(epoch, publication, &mut || {
+            if before {
+                std::process::exit(73);
+            }
+            Ok(())
+        })?;
+        std::process::exit(74);
+    });
+    let engine = Engine::open(store, executors(&Raising::default()), small()).unwrap();
+    while engine.step().unwrap().is_some() {}
+    panic!("expected an exit during publication {at}");
+}
+
+/// A process that exits in the middle of the build that moves bounded
+/// instances from [150, 250) to [100, 200), before or after a build pass
+/// commits, leaves a store that finishes the build once reopened: the
+/// windows from 100 are evaluated, the running total starting from
+/// nothing at 100, the outputs from 200 are retracted, and nothing outside
+/// the bounds is left. Both equal a fresh build under the new bounds.
+#[test]
+fn a_bounded_build_survives_process_exit() {
+    let old = Interval::new(150, 250);
+    let new = Interval::new(100, 200);
+    let (built, expected) = (fresh_all(both(old)), fresh_all(both(new)));
+    let open = |dir: &Path| {
+        let store = Arc::new(DuckStore::open(dir, &Options::default()).unwrap());
+        let engine = Engine::open(store.clone(), executors(&Raising::default()), small());
+        (engine.unwrap(), store)
+    };
+    for phase in ["before", "after"] {
+        for at in [3, 5] {
+            let dir = tempfile::tempdir().unwrap();
+            let (engine, store) = open(dir.path());
+            drop(store);
+            write(&engine, "w", evens());
+            activate(&engine, "p1", both(old));
+            while engine.step().unwrap().is_some() {}
+            assert_eq!(outputs(&engine), built);
+            activate(&engine, "p2", both(new));
+            engine.close(false).unwrap();
+
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine::temporal::temporal_crash_worker"])
+                .env(CRASH_PATH, dir.path())
+                .env(CRASH_AT, at.to_string())
+                .env(CRASH_PHASE, phase)
+                .output()
+                .unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(if phase == "before" { 73 } else { 74 }),
+                "{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+
+            let (engine, store) = open(dir.path());
+            let published = store.published().unwrap();
+            assert!(
+                !store.maintenance(published).unwrap().is_empty(),
+                "{phase} {at}: the exit came after the build"
+            );
+            drop(store);
+            while engine.step().unwrap().is_some() {}
+            let (out, running) = outputs(&engine);
+            assert!(out.iter().chain(&running).all(|(t, _)| new.contains(*t)));
+            assert_eq!((out, running), expected, "{phase} {at}");
+            engine.close(true).unwrap();
+        }
+    }
+}
+
+/// The two outputs of [`both`].
+fn outputs(engine: &Engine) -> (Vec<(Time, f64)>, Vec<(Time, f64)>) {
+    let snapshot = engine.snapshot();
+    (
+        numbers_of(&snapshot, "out"),
+        numbers_of(&snapshot, "running"),
+    )
+}
+
+/// [`outputs`] of a fresh store given [`evens`] and `plan`.
+fn fresh_all(plan: Plan) -> (Vec<(Time, f64)>, Vec<(Time, f64)>) {
+    (
+        fresh(plan.clone(), evens(), "out"),
+        fresh(plan, evens(), "running"),
+    )
+}
