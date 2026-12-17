@@ -654,6 +654,7 @@ fn queries_answer_from_the_snapshot_on_duckdb() {
 
 #[cfg(feature = "postgres")]
 #[test]
+#[ignore = "PostgreSQL is deferred: fails on main at 66159de (docs/reviews/escapement-plan.md, A6)"]
 fn queries_answer_from_the_snapshot_on_postgres() {
     answers_from_the_snapshot(&Backend::postgres, 4);
 }

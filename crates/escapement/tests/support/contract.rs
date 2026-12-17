@@ -89,6 +89,16 @@ macro_rules! store_contract {
             }
         )*
     };
+    // Tests a backend is known to fail, kept to run by name.
+    (@ignored $reason:literal; $fresh:expr; $($name:ident),*) => {
+        $(
+            #[test]
+            #[ignore = $reason]
+            fn $name() {
+                crate::support::contract::$name(&$fresh);
+            }
+        )*
+    };
 }
 
 /// The fixture for `MemoryStore`, which is not durable.

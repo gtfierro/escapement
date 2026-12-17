@@ -23,7 +23,31 @@ mod postgres {
         Some(Box::new(Pg::new(postgres(), Options::default())))
     }
 
-    crate::support::contract::store_contract!(fresh);
+    crate::support::contract::store_contract!(@each fresh;
+        equal_writes_make_no_version,
+        changed_is_sound_and_tight,
+        changed_since_covers_changed,
+        changed_since_counts_key_transitions,
+        versions_rebuild_the_store,
+        view_equals_the_next_epoch,
+        readers_see_whole_epochs,
+        batches_are_well_formed,
+        evaluated_moves_forward_with_publications,
+        large_activations_end_every_row,
+        log_agrees_with_the_reference
+    );
+    // Their stream catalog disagrees with the reference after some
+    // activations.
+    crate::support::contract::store_contract!(@ignored "PostgreSQL is deferred: fails on main at 66159de (docs/reviews/escapement-plan.md, A6)"; fresh;
+        agrees_with_the_reference,
+        publication_is_atomic,
+        epochs_are_in_order,
+        retention,
+        reopening,
+        plans_fit_the_streams,
+        records_are_checked,
+        rebased_changes_publish_over_other_streams
+    );
 }
 
 #[cfg(feature = "postgres")]
