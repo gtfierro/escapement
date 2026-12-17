@@ -1538,5 +1538,6 @@ pub(crate) fn unchanged_comparison(plan: &Plan) -> Comparison {
             .collect(),
         ended: PlanRows::default(),
         added: PlanRows::default(),
+        activity: BTreeMap::new(),
     }
 }

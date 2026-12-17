@@ -6,11 +6,11 @@
 //! the same transaction, so that no build that reads only layout 10 ever
 //! runs a bounded instance over all of history.
 
-use crate::common::fixture::{Builder, Raising, activate, executors, put, sums, write};
+use crate::common::fixture::{Builder, Raising, activate, executors, numbers_of, put, sums, write};
 use crate::common::settings;
 use escapement::Engine;
-use escapement::geometry::{Interval, UNBOUNDED_END, UNBOUNDED_START};
-use escapement::plan::{InstanceId, Plan};
+use escapement::geometry::{Interval, Time, UNBOUNDED_END, UNBOUNDED_START, Window};
+use escapement::plan::{InstanceId, Plan, RoleSpec};
 use escapement::series::Store;
 use escapement::store::{DuckStore, Options};
 use std::path::Path;
@@ -174,4 +174,171 @@ fn a_layout_without_its_columns_is_refused() {
         .err()
         .expect("refused");
     assert!(err.to_string().contains("activity columns"), "{err}");
+}
+
+/// The running total of the readings at anchors in `active`, as the
+/// `total` function computes it, starting from nothing at the first.
+fn totals(readings: &[(Time, f64)], active: Interval) -> Vec<(Time, f64)> {
+    let mut total = 0.;
+    readings
+        .iter()
+        .filter(|(t, _)| active.contains(*t))
+        .map(|&(t, x)| {
+            total += x;
+            (t, total)
+        })
+        .collect()
+}
+
+/// A running total of `src`, reading its own previous output, over
+/// `active`.
+fn running(active: Interval) -> Plan {
+    Builder::new()
+        .template(
+            "totals",
+            "total",
+            Window::instant(),
+            &[
+                ("x", RoleSpec::span(0, 0)),
+                ("prev", RoleSpec::latest(None).own_ports(["p"])),
+            ],
+            &["p"],
+        )
+        .instance("totals", "r", &[("p", "running")], &[("x", "src")])
+        .active("totals", "r", active)
+        .build()
+}
+
+/// What a fresh store computes for `plan` from `rows`, for comparing a
+/// store whose bounds changed with one that always had them.
+fn fresh(plan: Plan, rows: Vec<escapement::series::Row>, stream: &str) -> Vec<(Time, f64)> {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = manual(dir.path());
+    write(&engine, "w", rows);
+    activate(&engine, "p", plan);
+    engine.step().unwrap();
+    let found = numbers_of(&engine.snapshot(), stream);
+    engine.close(true).unwrap();
+    found
+}
+
+/// A sequential instance whose bounds move: when its start moves later,
+/// the earlier windows are retracted and the first eligible one starts
+/// from empty state; when it moves earlier again, or its end is extended
+/// past a gap, the state carries forward through every later window.
+/// Each result equals a fresh build under the same bounds.
+#[test]
+fn a_running_total_follows_its_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = manual(dir.path());
+    let readings: Vec<(Time, f64)> = (1..=10).map(|t| (t, t as f64)).collect();
+    let rows = || {
+        readings
+            .iter()
+            .map(|&(t, x)| put("src", t, x))
+            .collect::<Vec<_>>()
+    };
+    write(&engine, "w", rows());
+    let steps = [
+        Interval::ALL,
+        Interval::new(5, UNBOUNDED_END),
+        Interval::new(3, UNBOUNDED_END),
+        Interval::new(3, 6),
+        Interval::new(3, 9),
+        Interval::new(UNBOUNDED_START, 2),
+    ];
+    for (n, active) in steps.into_iter().enumerate() {
+        activate(&engine, &format!("p{n}"), running(active));
+        engine.step().unwrap();
+        let found = numbers_of(&engine.snapshot(), "running");
+        assert_eq!(found, totals(&readings, active), "bounds {active:?}");
+        assert_eq!(
+            found,
+            fresh(running(active), rows(), "running"),
+            "bounds {active:?}"
+        );
+    }
+    engine.close(true).unwrap();
+}
+
+/// A correction outside an instance's bounds evaluates and reads nothing;
+/// one inside evaluates only the windows that read it.
+#[test]
+fn corrections_outside_the_bounds_evaluate_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, store) = opened(dir.path());
+    let rows = vec![
+        put("src", 1, 1.),
+        put("src", 25, 2.),
+        put("src", 45, 3.),
+        put("src", 61, 4.),
+    ];
+    write(&engine, "w", rows);
+    activate(&engine, "p", bounded(Interval::new(20, 50)));
+    engine.step().unwrap();
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(20, 2.), (40, 3.)]);
+    for (n, (t, evaluated)) in [(1, 0), (61, 0), (25, 1)].into_iter().enumerate() {
+        write(&engine, &format!("c{n}"), vec![put("src", t, 10.)]);
+        let epoch = engine.step().unwrap().unwrap();
+        let note = &store.epochs(epoch - 1, 1).unwrap()[0];
+        let report = &note.note.as_ref().unwrap().report["instances"]["t/a"];
+        assert_eq!(
+            report["evaluated"].as_u64().unwrap_or(0),
+            evaluated,
+            "at {t}: {report}"
+        );
+        assert_eq!(
+            report["input_rows"].as_u64().unwrap_or(0),
+            evaluated,
+            "at {t}: {report}"
+        );
+    }
+    assert_eq!(numbers_of(&engine.snapshot(), "out"), [(20, 10.), (40, 3.)]);
+    drop(store);
+    engine.close(true).unwrap();
+}
+
+/// While an input rebuilds from the start, a reader active only from 100
+/// is held at 100, its first eligible window that reads the stale side,
+/// not at the start of time.
+#[test]
+fn a_reader_is_held_only_from_its_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, store) = opened(dir.path());
+    let rows = (0..30).map(|k| put("src", k * 10, 1.)).collect();
+    write(&engine, "w", rows);
+    let plan = |version: &str| {
+        Builder(sums())
+            .version("t", version)
+            .template(
+                "c",
+                "copy",
+                Window::instant(),
+                &[("x", RoleSpec::span(0, 0))],
+                &["p"],
+            )
+            .instance("c", "b", &[("p", "copied")], &[("x", "out")])
+            .active("c", "b", Interval::new(100, UNBOUNDED_END))
+            .build()
+    };
+    activate(&engine, "p1", plan("sum-1"));
+    let before = engine.step().unwrap().unwrap();
+    activate(&engine, "p2", plan("sum-2"));
+    let last = engine.step().unwrap().unwrap();
+    // The live pass that applies the redefinition only gives `t/a` its
+    // record; the build passes bring it.
+    let applied = (before + 1..=last)
+        .map(|n| store.maintenance(n).unwrap())
+        .find(|r| r.contains_key(&InstanceId::new("t", "a")))
+        .expect("a pass applied the redefinition");
+    assert_eq!(
+        applied[&InstanceId::new("t", "a")].frontier,
+        UNBOUNDED_START
+    );
+    assert_eq!(applied[&InstanceId::new("c", "b")].frontier, 100);
+    assert!(store.maintenance(last).unwrap().is_empty());
+    let copied = numbers_of(&engine.snapshot(), "copied");
+    assert_eq!(copied.first(), Some(&(100, 1.)));
+    drop(store);
+    engine.close(true).unwrap();
 }

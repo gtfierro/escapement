@@ -148,7 +148,8 @@ impl Visited {
 /// An input's stale side is its output from its frontier on: the windows
 /// before it own nothing later than their anchors' bodies, which start
 /// before the frontier, so `[frontier, end of time)` holds every stale row.
-/// A role that reads back two days gets a cap two days behind.
+/// A role that reads back two days gets a cap two days behind. Only the
+/// reader's eligible anchors count (`Instance::active`).
 pub(crate) fn cap(
     plan: &Active,
     dag: &Dag,
@@ -160,6 +161,7 @@ pub(crate) fn cap(
         return cap;
     }
     let template = &plan.templates[&id.template];
+    let active = plan.instances[id].active;
     for b in plan.bindings_of(id) {
         let Some((input, _)) = dag.owner(&b.stream) else {
             continue;
@@ -172,7 +174,9 @@ pub(crate) fn cap(
             continue;
         }
         let role = template.roles[&b.role].role();
-        let readers = template.window.readers(&role, stale);
+        // Only an eligible window can read the stale side: a reader active
+        // from October is not held by an input still building September.
+        let readers = template.window.readers(&role, stale).intersect(&active);
         if !readers.is_empty() {
             cap = cap.min(readers.start);
         }
@@ -347,7 +351,8 @@ fn live<'a>(
         Some(d) => d.intersect(&before),
         None => before,
     };
-    if dirty.is_empty() {
+    let dirty = work.eligible(dirty, shared.cursor);
+    if dirty.is_empty() && work.gone.is_empty() {
         return Ok(Begun::Done(work.untouched(frontier)));
     }
     if shared.budget.spent() {
@@ -442,14 +447,15 @@ fn slice<'a>(
         (Some(changed), true) => changed,
         (Some(changed), false) => changed.union(&evaluated),
         (None, _) => {
-            // Where no window can exist, the old definition's output is
-            // retracted without reading anything.
-            let mut gone = IntervalSet::from(Interval::new(f, slice.start));
-            gone.insert(Interval::new(slice.stop, slice.end));
-            work.gone = gone;
+            // Where no window can exist, before the first reading, after
+            // the last or outside the active interval, the old
+            // definition's output is retracted without reading anything.
+            let evaluated = evaluated.intersect(&work.active.into());
+            work.gone = IntervalSet::from(all).subtract(&evaluated);
             evaluated
         }
     };
+    let dirty = work.eligible(dirty, r.reflects);
     if dirty.is_empty() && work.gone.is_empty() {
         return Ok(Begun::Done(work.untouched(slice.end)));
     }
@@ -505,7 +511,11 @@ impl<'a> Dirty<'a> {
     /// is known before it reads it.
     fn shareable(&self) -> bool {
         let w = &self.work;
+        // A live turn that retracts what is no longer eligible reads alone,
+        // so that what it removes is counted against the budget first
+        // ([`Work::fit`]).
         w.own.is_empty()
+            && (w.gone.is_empty() || w.slice.is_some())
             && self
                 .dirty
                 .hull()
@@ -839,9 +849,12 @@ pub(crate) struct Work<'a> {
     kept: bool,
     /// In a build pass, the slice.
     slice: Option<Slice>,
-    /// Anchors of a slice where no window can exist, whose stored output
-    /// is retracted.
+    /// Anchors whose stored output is retracted without evaluating them: in
+    /// a slice, where no window can exist; in any turn, those no longer
+    /// eligible since the cut ([`Work::eligible`]).
     gone: IntervalSet,
+    /// The anchors whose windows exist at all (`Instance::active`).
+    active: Interval,
     /// In a live turn of an instance that reads its own output, the time
     /// its reads stop at, where the pass budget runs out ([`Work::fit`]):
     /// no window at or after it is read or evaluated.
@@ -936,6 +949,7 @@ impl<'a> Work<'a> {
             kept: false,
             slice: None,
             gone: IntervalSet::new(),
+            active: instance.active,
             cut: None,
             rewind: None,
             first: UNBOUNDED_START,
@@ -974,7 +988,8 @@ impl<'a> Work<'a> {
     /// The anchors whose windows may differ between epoch `after` and the
     /// epoch being built: every one (`None`) when the definition differs,
     /// otherwise the readers of each binding's changed times and of each
-    /// rebound span.
+    /// rebound span, and the anchors whose eligibility changed. Callers
+    /// split them with [`Work::eligible`].
     fn dirty(&self, after: Number) -> Result<Option<IntervalSet>> {
         let clock = self.shared.clock;
         clock.time(Part::Dirty, || {
@@ -1013,9 +1028,26 @@ impl<'a> Work<'a> {
                     let geometry = self.template.roles[&role].role();
                     dirty = dirty.union(&anchors::readers(&self.window, &geometry, &spans));
                 }
+                // Bounds are in anchor time already: no reach to apply.
+                let (activated, deactivated) = comparison.reactivated(self.id);
+                dirty = dirty.union(&activated).union(&deactivated);
             }
             Ok(Some(dirty))
         })
+    }
+
+    /// The anchors of `dirty`, dirty since the cut `after`, that the turn
+    /// evaluates: those in the active interval. Of the rest, those that
+    /// were eligible at the cut may still own output, which joins
+    /// [`Work::gone`] to be retracted without reading inputs; the others
+    /// own nothing and are dropped. So nothing outside the interval is
+    /// ever enumerated or read, whatever dirtied it: a correction to a
+    /// reading before `active_from` repairs only the eligible windows that
+    /// read it.
+    fn eligible(&mut self, dirty: IntervalSet, after: Number) -> IntervalSet {
+        let (_, deactivated) = self.shared.comparisons[&after].reactivated(self.id);
+        self.gone = self.gone.union(&dirty.intersect(&deactivated));
+        dirty.intersect(&self.active.into())
     }
 
     /// Whether a failed instance is retried (decision 8): on request; when
@@ -1671,7 +1703,8 @@ impl<'a> Work<'a> {
             Some(_) => old.unwrap_or(UNBOUNDED_END),
             None => {
                 let below = self.limit.unwrap_or(UNBOUNDED_END);
-                let start = dirty.hull().map_or(below, |h| h.start);
+                // Retractions wait for the build passes too.
+                let start = dirty.union(&self.gone).hull().map_or(below, |h| h.start);
                 if start == UNBOUNDED_START {
                     // Nothing is built: the frontier stays unbounded. Its
                     // first anchor would be a time just after it, which
@@ -1761,6 +1794,36 @@ impl<'a> Work<'a> {
     /// the rows reserved are returned, for the caller to release once the
     /// turn's reads are charged.
     fn fit(&self, dirty: &IntervalSet) -> Result<(Fit, u64)> {
+        let budget = &self.shared.budget;
+        // Retracting what is no longer eligible reads the stored output
+        // there; it is done whole or postponed whole.
+        let retracting = self.retracting()?;
+        if !budget.reserve(retracting) {
+            return Ok((Fit::None, 0));
+        }
+        let (fit, rows) = self.fit_reads(dirty)?;
+        if matches!(fit, Fit::None) {
+            budget.release(retracting);
+            return Ok((Fit::None, 0));
+        }
+        Ok((fit, rows + retracting))
+    }
+
+    /// The stored output rows over the bodies of [`Work::gone`], which a
+    /// live turn retracts.
+    fn retracting(&self) -> Result<u64> {
+        let Some(hull) = anchors::bodies(&self.window, &self.gone).hull() else {
+            return Ok(0);
+        };
+        let streams: Vec<StreamId> = self.output_streams().collect();
+        let extents = self
+            .store()
+            .extent(self.shared.base, Some(&streams), hull, None)?;
+        Ok(extents.iter().map(|e| e.count).sum())
+    }
+
+    /// [`Work::fit`] for the reads of the windows in `dirty`.
+    fn fit_reads(&self, dirty: &IntervalSet) -> Result<(Fit, u64)> {
         let Some(hull) = dirty.hull() else {
             return Ok((Fit::All, 0));
         };
@@ -1930,12 +1993,15 @@ impl<'a> Work<'a> {
     fn prepare(&mut self, dirty: &IntervalSet) -> Result<Stopped<Prepared>> {
         let own = !self.own.is_empty();
         // An instance that reads its own output sends every window from its
-        // first dirty one, so that its runs carry changes forward; never at
-        // or past a limit.
-        let mut scope = match (own, dirty.hull()) {
+        // first dirty or retracted one, so that its runs carry changes
+        // forward: after anchors leave the active interval, the first
+        // eligible window starts again from empty state. Never at or past
+        // a limit, and never outside the active interval.
+        let mut scope = match (own, dirty.union(&self.gone).hull()) {
             (true, Some(hull)) => Interval::new(hull.start, UNBOUNDED_END).into(),
             _ => dirty.clone(),
         };
+        scope = scope.intersect(&self.active.into());
         if let Some(limit) = self.limit {
             scope = scope.intersect(&Interval::new(UNBOUNDED_START, limit).into());
         }

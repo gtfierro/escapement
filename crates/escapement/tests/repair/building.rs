@@ -11,8 +11,8 @@ use crate::common::Backend;
 use crate::support::MemoryStore;
 use crate::support::exec::MODULE;
 use crate::support::repair::{
-    Flavor, Series, Write, after, changes, check_maintenance, failing_steps, functions, lift,
-    prepared_plans, recompute, sources, step_writes, stored,
+    Flavor, Series, Write, after, bounded_failing_steps, bounded_prepared_plans, changes,
+    check_maintenance, functions, lift, recompute, sources, step_writes, stored,
 };
 use escapement::exec::reference::{PerWindow, Raise, Reference};
 use escapement::geometry::{Time, Window};
@@ -455,8 +455,8 @@ fn the_frontier_law() {
         ..ProptestConfig::default()
     };
     proptest!(config, |(
-        plan in prepared_plans(),
-        steps in failing_steps(8),
+        plan in bounded_prepared_plans(),
+        steps in bounded_failing_steps(8),
         builds in prop::collection::vec(0usize..4, 8),
         pass_rows in 2usize..40,
     )| {

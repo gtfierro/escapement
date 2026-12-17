@@ -9,8 +9,9 @@ use crate::common::store::{Duck, all_versions};
 use crate::support::MemoryStore;
 use crate::support::contract::Fixture;
 use crate::support::repair::{
-    Flavor, History, Step, check_maintenance, failing_steps, functions, prepared_plans, recompute,
-    steps, stored, without_work,
+    Flavor, History, Step, bounded_failing_steps, bounded_prepared_plans, bounded_steps,
+    check_maintenance, failing_steps, functions, prepared_plans, recompute, steps, stored,
+    without_work,
 };
 use escapement::plan::InstanceId;
 use escapement::repair::{Evaluated, Settings};
@@ -239,25 +240,34 @@ fn in_step(
 }
 
 /// A history with no failures, and one with failures, on fresh backends
-/// from `open`.
-fn laws(open: &dyn Fn() -> Box<dyn Tables>, cases: u32) {
+/// from `open`; with activity bounds when the backend holds them.
+fn laws(open: &dyn Fn() -> Box<dyn Tables>, cases: u32, bounds: bool) {
     let mut runner = runner(cases);
     let reopen = || prop::collection::vec(prop::bool::weighted(0.3), 8);
+    let (plans, steps, failing) = match bounds {
+        true => (
+            bounded_prepared_plans().boxed(),
+            bounded_steps(5).boxed(),
+            bounded_failing_steps(8).boxed(),
+        ),
+        false => (
+            prepared_plans().boxed(),
+            steps(5).boxed(),
+            failing_steps(8).boxed(),
+        ),
+    };
     runner
         .run(
-            &(prepared_plans(), steps(5), reopen()),
+            &(plans.clone(), steps, reopen()),
             |(plan, steps, reopen)| {
                 in_step(&mut *open(), plan, &steps, Flavor::PLAIN, &reopen, false)
             },
         )
         .unwrap();
     runner
-        .run(
-            &(prepared_plans(), failing_steps(8), reopen()),
-            |(plan, steps, reopen)| {
-                in_step(&mut *open(), plan, &steps, Flavor::PLAIN, &reopen, true)
-            },
-        )
+        .run(&(plans, failing, reopen()), |(plan, steps, reopen)| {
+            in_step(&mut *open(), plan, &steps, Flavor::PLAIN, &reopen, true)
+        })
         .unwrap();
 }
 
@@ -267,7 +277,7 @@ fn duck() -> Box<dyn Tables> {
 
 #[test]
 fn duckdb_laws() {
-    laws(&duck, 24);
+    laws(&duck, 24, true);
 }
 
 #[cfg(feature = "postgres")]
@@ -282,7 +292,7 @@ mod postgres {
 
     #[test]
     fn postgres_laws() {
-        laws(&pg, 12);
+        laws(&pg, 12, false);
     }
 
     #[test]
@@ -293,6 +303,7 @@ mod postgres {
         laws(
             &|| Box::new(Pg::new(server.clone(), timescale_options(16))),
             8,
+            false,
         );
     }
 }

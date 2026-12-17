@@ -105,7 +105,11 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
                     let role = template.roles[&role].role();
                     dirty = dirty.union(&anchors::readers(&window, &role, &spans));
                 }
-                dirty
+                // Anchors whose eligibility changes: those newly eligible
+                // are counted as windows, those no longer eligible as the
+                // output they retract.
+                let (activated, deactivated) = comparison.reactivated(id);
+                dirty.union(&activated).union(&deactivated)
             }
             Class::Unchanged | Class::Removed => IntervalSet::new(),
         };
@@ -189,7 +193,7 @@ impl Counter<'_> {
     }
 
     /// At most how many windows of `id` the times `dirty` hold, and the
-    /// rows they read.
+    /// rows they read. Only anchors in its active interval count.
     fn count(&self, plan: &Plan, id: &InstanceId, dirty: &IntervalSet) -> Result<(u64, u64)> {
         if dirty.is_empty() {
             return Ok((0, 0));
@@ -218,6 +222,7 @@ impl Counter<'_> {
             (true, Some(h)) => Interval::new(h.start, UNBOUNDED_END).into(),
             _ => dirty.clone(),
         };
+        let scope = scope.intersect(&plan.instances[id].active.into());
         // The anchors driving readings reach, as intervals of anchor time,
         // and how many there are at most.
         let mut reached = IntervalSet::new();

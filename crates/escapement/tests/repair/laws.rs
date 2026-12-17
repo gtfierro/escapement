@@ -3,11 +3,11 @@
 //! over it, and the laws are checked at the pass's epoch.
 
 use crate::support::MemoryStore;
-use crate::support::plan::plans;
+use crate::support::plan::bounded_plans;
 use crate::support::repair::{
-    Flavor, History, Series, Step, Write, changes, check_maintenance, edit_with, epoch,
-    failing_steps, functions, output_of, prepare_with, prepared_plans, recompute, run_history,
-    sources, steps, stored,
+    Flavor, History, Series, Step, Write, bounded_failing_steps, bounded_prepared_plans,
+    bounded_steps, changes, check_maintenance, edit_with, epoch, failing_steps, functions,
+    output_of, prepare_with, prepared_plans, recompute, run_history, sources, stored,
 };
 use escapement::geometry::IntervalSet;
 use escapement::plan::{Class, Plan, compare};
@@ -118,7 +118,7 @@ proptest! {
     /// stream equals the oracle's recomputation and no other derived stream
     /// has readings; and the dirty rule is sound.
     #[test]
-    fn the_function_law(plan in prepared_plans(), steps in steps(6)) {
+    fn the_function_law(plan in bounded_prepared_plans(), steps in bounded_steps(6)) {
         let store = MemoryStore::new();
         run_history(&store, &functions(), &settings(), plan, &steps, Flavor::PLAIN, |plan, n, built| {
             for (id, r) in &built.report.instances {
@@ -137,7 +137,7 @@ proptest! {
     /// the hold rule; and once every failure is lifted and every instance
     /// retried, every stream equals the oracle's.
     #[test]
-    fn the_maintenance_law(plan in prepared_plans(), steps in failing_steps(8)) {
+    fn the_maintenance_law(plan in bounded_prepared_plans(), steps in bounded_failing_steps(8)) {
         let store = MemoryStore::new();
         let functions = functions();
         run_history(&store, &functions, &settings(), plan, &steps, Flavor::PLAIN, |_, n, _| {
@@ -152,8 +152,8 @@ proptest! {
     /// included.
     #[test]
     fn runs_are_invisible(
-        plan in plans().prop_map(|p| prepare_with(p, SIGNED)),
-        steps in failing_steps(6),
+        plan in bounded_plans().prop_map(|p| prepare_with(p, SIGNED)),
+        steps in bounded_failing_steps(6),
         budgets in prop::collection::vec((1usize..40, 1usize..5), 7..=7),
         limits in (prop::option::of(1u64..30), prop::option::of(1u64..200), prop::option::of(1u64..30)),
     ) {
@@ -192,8 +192,8 @@ proptest! {
     /// instances of a template share an input.
     #[test]
     fn shared_reads_are_invisible(
-        plan in plans().prop_map(|p| prepare_with(p, SIGNED)),
-        steps in failing_steps(6),
+        plan in bounded_plans().prop_map(|p| prepare_with(p, SIGNED)),
+        steps in bounded_failing_steps(6),
         spans in prop::collection::vec(prop_oneof![1u64..40, 40u64..400, Just(u64::MAX)], 3..=3),
         threads in 1usize..5,
     ) {
@@ -239,7 +239,7 @@ proptest! {
     /// evaluates the windows whose inputs changed since the record's
     /// `reflects`, which include what the last live pass already read.
     #[test]
-    fn preview_bounds_what_an_activation_evaluates(plan in prepared_plans(), steps in steps(6)) {
+    fn preview_bounds_what_an_activation_evaluates(plan in bounded_prepared_plans(), steps in bounded_steps(6)) {
         let store = MemoryStore::new();
         let functions = functions();
         let settings = settings();

@@ -67,7 +67,7 @@ A **plan** declares what to compute in three relations:
 
 ```text
 Template { id, function, window, roles, ports, annotations }
-Instance { template, key, parameters, outputs, annotations }
+Instance { template, key, parameters, outputs, annotations, active_from, active_until }
 Binding  { template, instance, role, stream, valid_from, valid_to, context }
 ```
 
@@ -77,7 +77,8 @@ Binding  { template, instance, role, stream, valid_from, valid_to, context }
   (A `freshness` field from earlier plans is accepted and ignored.)
 - **Instance**: applies a template to one group (e.g. one tank) with its own
   `parameters`. **Owns** one derived stream per port; every derived stream has
-  exactly one owner.
+  exactly one owner. Optional **activity bounds** `[active_from, active_until)`
+  limit which window anchors exist ([windows](windows.md#activity-bounds)).
 - **Binding**: connects a stream to one role of one instance over event times
   `[valid_from, valid_to)` (either end may be open), with free-form `context`.
 
@@ -98,11 +99,13 @@ Separating templates, instances, and bindings serves two goals:
 
 An instance's **definition** is what determines its computation: its template's
 `function`, `window`, `roles`, and `ports`, plus its own `parameters` and
-`outputs`. Bindings and `annotations` are excluded.
+`outputs`. Bindings, activity bounds and `annotations` are excluded.
 
 ```text
 definition changed ──► rebuild the instance's whole history, in build passes
 binding changed    ──► recompute only windows reading the changed span
+bounds changed     ──► evaluate windows that become eligible, retract those
+                       that stop being eligible
 annotations        ──► recompute nothing
 ```
 

@@ -54,6 +54,30 @@ The engine only evaluates windows that exist:
 Non-existent windows have no output. Deleting the last driving reading of a
 window removes its stored output without calling the function.
 
+### Activity bounds
+
+An instance may be active only over $[a_0, a_1)$, from `active_from` to
+`active_until`, absolute times in nanoseconds; either may be left out. A
+window exists only when its anchor $t$ also satisfies $a_0 \le t < a_1$. The
+bounds select anchors and change nothing else: a window that exists keeps
+its origin, alignment, whole body and every read, including look-back,
+look-ahead and `Latest` readings before $a_0$. An instance that reads its
+own output starts from empty state at its first eligible window.
+
+Every path applies the same rule: the first build, live passes, corrections,
+retries and recovery. A correction that only windows outside the bounds read
+evaluates nothing, and builds read no history that only those windows
+would read. Changing the bounds is a [rebinding](#bindings), not a
+redefinition. Windows that become eligible are evaluated. Those that stop
+being eligible have their output retracted without reading inputs. An
+instance that reads its own output carries the change forward from there.
+Output of windows that stay eligible is kept unless their inputs change.
+Readers see the difference like any other change to the instance's output.
+
+Bounds are checked before activation: `active_until` must be after
+`active_from`. A DuckDB store holds them from layout 11, and a PostgreSQL
+store refuses them (`docs/storage.md`, "DuckDB directory stores").
+
 ## Triggers
 
 A change at $(s, \tau)$ **dirties** window $t$ when $s \in I^r(\tau)$ and

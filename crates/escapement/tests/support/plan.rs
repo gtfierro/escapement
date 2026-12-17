@@ -302,6 +302,10 @@ pub enum Edit {
     /// Adds an instance of a template, binding a source stream to each of
     /// its roles.
     AddInstance(usize, Object),
+    /// Sets an instance's active interval: narrows, widens, moves or
+    /// removes its bounds. Only [`bounded_edits`] makes these, since
+    /// PostgreSQL stores refuse bounds.
+    Active(usize, Interval),
 }
 
 /// Random edits.
@@ -320,6 +324,34 @@ pub fn edits() -> impl Strategy<Value = Vec<Edit>> {
         (any::<usize>(), parameters()).prop_map(|(t, p)| Edit::AddInstance(t, p)),
     ];
     prop::collection::vec(edit, 0..5)
+}
+
+/// An instance's active interval: unbounded about half the time, otherwise
+/// a [`span`] that may be open at either end.
+pub fn activity() -> impl Strategy<Value = Interval> {
+    prop_oneof![1 => Just(Interval::ALL), 1 => span()]
+}
+
+/// [`edits`], and changes to instances' active intervals.
+pub fn bounded_edits() -> impl Strategy<Value = Vec<Edit>> {
+    let edit = prop_oneof![
+        2 => edits(),
+        1 => prop::collection::vec(
+            (any::<usize>(), activity()).prop_map(|(i, a)| Edit::Active(i, a)),
+            1..3
+        ),
+    ];
+    prop::collection::vec(edit, 1..3).prop_map(|e| e.concat())
+}
+
+/// [`plans`] whose instances may have activity bounds.
+pub fn bounded_plans() -> impl Strategy<Value = Plan> {
+    (plans(), prop::collection::vec(activity(), 9)).prop_map(|(mut plan, bounds)| {
+        for (instance, active) in plan.instances.values_mut().zip(bounds) {
+            instance.active = active;
+        }
+        plan
+    })
 }
 
 fn nth<K: Clone, V>(map: &BTreeMap<K, V>, i: usize) -> Option<K> {
@@ -394,6 +426,11 @@ pub fn apply(plan: &Plan, edits: &[Edit]) -> Plan {
                     let context = format!("{}+", b.context);
                     plan.bindings.insert(b.clone().during(before));
                     plan.bindings.insert(b.during(after).with_context(context));
+                }
+            }
+            Edit::Active(i, active) => {
+                if let Some(id) = nth(&plan.instances, *i) {
+                    plan.instances.get_mut(&id).expect("exists").active = *active;
                 }
             }
             Edit::AddInstance(t, parameters) => {

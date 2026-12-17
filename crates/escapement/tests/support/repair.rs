@@ -6,7 +6,9 @@
 //! with no dirty rule, no stored intermediate results and no cutoff.
 
 use crate::support::exec::{MODULE, PREV, running, signed, summary};
-use crate::support::plan::{Edit, SOURCES, apply, edits, fit, plans, source};
+use crate::support::plan::{
+    Edit, SOURCES, apply, bounded_edits, bounded_plans, edits, fit, plans, source,
+};
 use escapement::exec::reference::{PerWindow, Ports, Raise, Reference};
 use escapement::exec::{
     Context, Executor, Failure, FailureKind, InputRow, Outcome, Run, WindowCall, WindowRef,
@@ -169,6 +171,11 @@ pub fn prepare(plan: Plan) -> Plan {
 /// Random plans for [`functions`].
 pub fn prepared_plans() -> impl Strategy<Value = Plan> {
     plans().prop_map(prepare)
+}
+
+/// [`prepared_plans`] whose instances may have activity bounds.
+pub fn bounded_prepared_plans() -> impl Strategy<Value = Plan> {
+    bounded_plans().prop_map(prepare)
 }
 
 /// `plan` with `edits`, prepared again: a valid plan for [`functions`].
@@ -366,9 +373,11 @@ pub fn evaluate_until(
             });
         }
     }
+    // Windows exist only at anchors in the active interval: before it, an
+    // instance that reads its own output has no earlier state.
     let windows: Vec<WindowRef> = anchors
         .into_iter()
-        .filter(|t| *t < before)
+        .filter(|t| *t < before && instance.active.contains(*t))
         .map(|t| WindowRef::new(&id.key, t))
         .collect();
     let (windows, rows) = context
@@ -528,9 +537,18 @@ pub enum Step {
 /// Random histories of up to `epochs` epochs with no failures, about one
 /// in four an activation.
 pub fn steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
+    steps_of(epochs, edits().boxed())
+}
+
+/// [`steps`] whose activations may change instances' activity bounds.
+pub fn bounded_steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
+    steps_of(epochs, bounded_edits().boxed())
+}
+
+fn steps_of(epochs: usize, edits: BoxedStrategy<Vec<Edit>>) -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         3 => writes(8).prop_map(Step::Write),
-        1 => (edits(), writes(4)).prop_map(|(e, w)| Step::Activate(e, w)),
+        1 => (edits, writes(4)).prop_map(|(e, w)| Step::Activate(e, w)),
     ];
     prop::collection::vec(step, 1..=epochs)
 }
@@ -538,9 +556,21 @@ pub fn steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
 /// Random histories of up to `epochs` epochs with failures that start and
 /// are lifted, and retries on request.
 pub fn failing_steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
+    failing_steps_of(epochs, edits().boxed())
+}
+
+/// [`failing_steps`] whose activations may change activity bounds.
+pub fn bounded_failing_steps(epochs: usize) -> impl Strategy<Value = Vec<Step>> {
+    failing_steps_of(epochs, bounded_edits().boxed())
+}
+
+fn failing_steps_of(
+    epochs: usize,
+    edits: BoxedStrategy<Vec<Edit>>,
+) -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         4 => writes(8).prop_map(Step::Write),
-        1 => (edits(), writes(4)).prop_map(|(e, w)| Step::Activate(e, w)),
+        1 => (edits, writes(4)).prop_map(|(e, w)| Step::Activate(e, w)),
         2 => (any::<usize>(), -HORIZON..2 * HORIZON, 1i64..60, writes(4))
             .prop_map(|(n, from, len, w)| Step::Raise(n, from, from + len, w)),
         1 => (any::<usize>(), 1u64..8, writes(4)).prop_map(|(n, k, w)| Step::Overload(n, k, w)),
@@ -777,8 +807,9 @@ pub fn output_of(
 
 /// The cap of `id` under `plan` from `records` (section 1 of the design,
 /// holds), worked out here from the definition rather than the engine's:
-/// the first anchor whose window reads, through a binding's span, an
-/// output of an input with a record from that input's frontier on.
+/// the first anchor in `id`'s active interval whose window reads, through
+/// a binding's span, an output of an input with a record from that input's
+/// frontier on.
 pub fn cap(
     plan: &Plan,
     dag: &escapement::plan::Dag,
@@ -797,7 +828,8 @@ pub fn cap(
         let stale = Interval::new(r.frontier, Time::MAX).intersect(&b.span);
         let readers = template
             .window
-            .readers(&template.roles[&b.role].role(), stale);
+            .readers(&template.roles[&b.role].role(), stale)
+            .intersect(&plan.instances[id].active);
         if !stale.is_empty() && !readers.is_empty() {
             cap = cap.min(readers.start);
         }

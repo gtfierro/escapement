@@ -335,8 +335,11 @@ impl Planner<'_> {
     /// Sizes `root`'s slice to `share` input rows.
     ///
     /// Its windows can exist only between the readers of its first and
-    /// last driving readings, so the slice starts no earlier than the
-    /// first's and ends, when the rest fits, at the last's. When the rest
+    /// last driving readings, and only in its active interval, so the
+    /// slice starts no earlier than the first's or `active_from` and ends,
+    /// when the rest fits, at the last's or `active_until`. A bounded
+    /// instance over years of readings thus counts and reads only from its
+    /// bounds' start (`docs/windows.md`, "Activity bounds"). When the rest
     /// does not fit, the rows past the start are counted in buckets over
     /// the root's horizon, and the slice takes whole buckets while they
     /// fit, and at least one.
@@ -349,10 +352,11 @@ impl Planner<'_> {
         share: u64,
     ) -> Result<Sized> {
         let window = self.plan.templates[&root.id.template].window;
+        let active = self.plan.instances[&root.id].active;
         let f = root.frontier;
         let from = inputs
             .iter()
-            .map(|i| reads_from(&window, &i.role, f))
+            .map(|i| reads_from(&window, &i.role, f.max(active.start)))
             .min()
             .unwrap_or(f);
         let extents = self.extents(inputs, sizes, from)?;
@@ -390,8 +394,8 @@ impl Planner<'_> {
                 horizon,
             });
         };
-        let start = first.clamp(f, end);
-        let stop = last.clamp(start, end);
+        let start = first.max(active.start).clamp(f, end);
+        let stop = last.min(active.end).clamp(start, end);
         if rows <= share {
             return Ok(Sized {
                 slice: Slice { start, stop, end },

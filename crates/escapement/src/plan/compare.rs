@@ -1,6 +1,6 @@
 //! Comparing a new plan with the active one.
 
-use crate::geometry::{IntervalSet, Time};
+use crate::geometry::{Interval, IntervalSet, Time};
 use crate::plan::model::{Binding, InstanceId, Plan};
 use crate::plan::rows::Rows;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,8 @@ pub enum Class {
     New,
     /// In both, with different definitions.
     Redefined,
-    /// In both, with the same definition and different bindings.
+    /// In both, with the same definition and different bindings or
+    /// activity bounds: what it applies to changed, not what it computes.
     Rebound,
     /// In both, with the same definition and bindings. Its annotations or
     /// its template's annotations may differ.
@@ -32,6 +33,9 @@ pub struct Comparison {
     /// Rows of the new plan that the active one lacks, which activation
     /// adds.
     pub added: Rows,
+    /// Each instance of both plans whose active interval differs: the
+    /// active plan's, then the new plan's.
+    pub activity: BTreeMap<InstanceId, (Interval, Interval)>,
 }
 
 /// Compares `new` with `active`. Neither needs to be valid, but an
@@ -72,18 +76,23 @@ where
         .keys()
         .chain(new.instances.keys())
         .collect();
+    let mut activity = BTreeMap::new();
     let instances = ids
         .into_iter()
         .map(|id| {
-            let class = if !active.instances.contains_key(id) {
-                Class::New
-            } else if !new.instances.contains_key(id) {
-                Class::Removed
-            } else {
-                match (active_digest(id), new_digest(id)) {
-                    (Some(a), Some(b)) if a == b && changed_bindings.contains(id) => Class::Rebound,
-                    (Some(a), Some(b)) if a == b => Class::Unchanged,
-                    _ => Class::Redefined,
+            let class = match (active.instances.get(id), new.instances.get(id)) {
+                (None, _) => Class::New,
+                (_, None) => Class::Removed,
+                (Some(was), Some(now)) => {
+                    if was.active != now.active {
+                        activity.insert(id.clone(), (was.active, now.active));
+                    }
+                    let rebound = changed_bindings.contains(id) || was.active != now.active;
+                    match (active_digest(id), new_digest(id)) {
+                        (Some(a), Some(b)) if a == b && rebound => Class::Rebound,
+                        (Some(a), Some(b)) if a == b => Class::Unchanged,
+                        _ => Class::Redefined,
+                    }
                 }
             };
             (id.clone(), class)
@@ -93,6 +102,7 @@ where
         instances,
         ended,
         added,
+        activity,
     }
 }
 
@@ -108,6 +118,21 @@ impl Comparison {
             .iter()
             .filter(move |(_, c)| **c == class)
             .map(|(id, _)| id)
+    }
+
+    /// The anchors of `id` that the new plan makes eligible, and those it
+    /// makes ineligible, as its active interval changes. Both empty when it
+    /// does not change, or `id` is not in both plans.
+    ///
+    /// A window newly eligible is evaluated as any dirty window is; one no
+    /// longer eligible has its output retracted, without reading its
+    /// inputs (`docs/windows.md`, "Activity bounds").
+    pub fn reactivated(&self, id: &InstanceId) -> (IntervalSet, IntervalSet) {
+        let Some(&(was, now)) = self.activity.get(id) else {
+            return (IntervalSet::new(), IntervalSet::new());
+        };
+        let (was, now) = (IntervalSet::from(was), IntervalSet::from(now));
+        (now.subtract(&was), was.subtract(&now))
     }
 
     /// For each role of `id`, the event times at which its bound streams or

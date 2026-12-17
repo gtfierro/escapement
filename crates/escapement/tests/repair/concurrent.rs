@@ -19,12 +19,12 @@
 
 use super::building::{Probe, add, out, sum, templates};
 use crate::support::MemoryStore;
-use crate::support::plan::{SOURCES, source};
+use crate::support::plan::{SOURCES, activity, source};
 use crate::support::repair::{
-    FAILURES, HORIZON, Write, changes, check_maintenance, functions, prepared_plans, recompute,
-    sources, stored, with_parameter,
+    FAILURES, HORIZON, Write, bounded_prepared_plans, changes, check_maintenance, functions,
+    recompute, sources, stored, with_parameter,
 };
-use escapement::geometry::Time;
+use escapement::geometry::{Interval, Time};
 use escapement::plan::{InstanceId, Json, Plan};
 use escapement::repair::{
     self, Build, Evaluated, Memory, Pass, Settings, commit, live_with, publish_sources, reconcile,
@@ -81,6 +81,9 @@ enum Change {
     Lift(usize),
     /// Instance `n` is retried on request.
     Retry(usize),
+    /// Instance `n` gets a new active interval: rebound, so the windows
+    /// whose eligibility changes are evaluated or retracted.
+    Bound(usize, Interval),
 }
 
 /// One build pass and the source epochs that publish while it runs, each
@@ -133,6 +136,7 @@ fn change() -> impl Strategy<Value = Change> {
             .prop_map(|(n, from, len)| Change::Raise(n, from, from + len)),
         2 => any::<usize>().prop_map(Change::Lift),
         1 => any::<usize>().prop_map(Change::Retry),
+        2 => (any::<usize>(), activity()).prop_map(|(n, a)| Change::Bound(n, a)),
     ]
 }
 
@@ -176,7 +180,7 @@ fn shaped(ks: [i64; 7]) -> Plan {
 
 fn plans() -> impl Strategy<Value = Plan> {
     prop_oneof![
-        prepared_plans(),
+        bounded_prepared_plans(),
         prop::array::uniform7(1i64..4).prop_map(shaped),
     ]
 }
@@ -258,6 +262,13 @@ fn changed(plan: &Plan, change: &Change) -> (Option<Plan>, BTreeSet<InstanceId>)
             (Some(lifted), BTreeSet::new())
         }
         Change::Retry(n) => (None, nth(*n)),
+        Change::Bound(n, active) => {
+            let mut bounded = plan.clone();
+            for id in nth(*n) {
+                bounded.instances.get_mut(&id).expect("exists").active = *active;
+            }
+            (Some(bounded), BTreeSet::new())
+        }
     }
 }
 
