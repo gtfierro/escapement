@@ -2,7 +2,7 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · A through F implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record) and [read-only calculation trials](#f5--implementation-record) are implemented and verified on local branches, awaiting a coordinated release.
+**Current work · A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. Section G found a hang in the engine's build shutdown that predates it ([G10](#defect-found-a-build-flight-that-ends-without-marking-itself-done)).
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -17,6 +17,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses pauses (deferred with storage expansion) |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | **Implemented and verified** on local branches ([F5](#f5--implementation-record)) · Awaiting coordinated release. Direct external table integration remains deferred. |
+| G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · Awaiting coordinated release. G6 deferred. Escapement gains only the layout in engine status |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1445,6 +1446,75 @@ Start with the default `evaluation_row_budget` of 500,000. Explain why smaller p
 
 For backfill memory pressure, try reducing `build_workers` first. Explain that `duckdb_memory_limit` covers DuckDB's buffer manager only. For an expensive transform, explain when to pause it and investigate a small range with simulation. Note that simulation currently supports independent calculations only.
 
+### G9 · Implementation checklist
+
+- [x] G1 · Refuse a transform or actor whose configured location (`file.py:target`) differs from the accepted one. List every conflict in dry runs, refused reloads and the log. Accept once with `--allow-replacement`. Duplicate names stay invalid.
+- [x] G1a · After a refused startup configuration, recover transforms, keep every configured actor stopped with checkpoints and timers, and report why in `/startup`, `aq.init` and the log. A successful reload resumes them.
+- [x] G2 · Report the first failing entry with file, spec, source line, error and remedy, plus input, scope and expectation for a binding failure. Say whether nothing changed, and list what remains installed and running.
+- [x] G3 · `acquirium --version` offline, and `acquirium doctor [--json]` with both ends' versions, the engine's storage layout, health, startup, resources and components needing attention.
+- [x] G3a · Warn once per client session on an Acquirium version difference, using responses already made.
+- [x] G3b · Package versions only. No version, pin or artifact changed in this assignment (see limitations).
+- [x] G4a · Correct, keep or clear an experiment variable's unit by declaring it again.
+- [x] G4b · `relabel=True` for recorded data, for variables and streams; raw values preserved; downstream recalculation.
+- [x] G4c · Keep an explicit correction through a conflicting driver registration; warn in driver status; keep collecting.
+- [x] G5 · Acquirium's `docs/how-to/from-analysis-to-monitoring.md`, linked from its README, documentation landing page and how-to index.
+- [ ] G6 · Deferred by decision.
+- [x] G7 · `acquirium doctor --report [--transform NAME | --driver NAME]`, local only, scrubbed.
+- [x] G8 · Resource guidance in Acquirium's server configuration reference.
+
+### G10 · Implementation record
+
+**2026-12-18.** Escapement `beta/usability` from `main` at `289dd45` (the Section G design). Acquirium `escapement-integration` from `49cd14c4`. Nothing was pushed, published or merged, and no package version, dependency pin or lock changed.
+
+| Repository · commit | Items | Implementation and verification |
+| --- | --- | --- |
+| Acquirium `e4a62da4` | G1, G1a, G2 | Locations are kept outside calculation identity: a transform's in its plan template annotation (`location`; annotations recompute nothing, `docs/model.md`, "Definitions"), an actor's in `actor-state/<name>/declaration.json`. Moving a file therefore rebuilds nothing. A reload compares each configured entry with the accepted location and refuses the whole set (`declaration_conflict`, HTTP 409) before any change, unless `allow_replacement` is set for that call. Two entries for one name are `duplicate_declaration` (400) even with the flag. Refused reloads raise `ReloadError` with a `DeploymentError` report: code, stage (`rejected` or `failed`), declaration (entry, config, file, line, code, error, input, scope, expected, remedy), conflicts, changes and the deployment still installed. A server that starts with a refused configuration recovers its transforms and starts no actor; `/startup` and `aq.init` say why. `tests/unit/test_declaration_conflicts.py` covers moves, duplicates, the flag applying once, a pending installation, restart with actors stopped and checkpoints kept, a successful reload, a second restart, and agreement between CLI text, JSON and log. |
+| Acquirium `3d85e232` | G3, G3a, G5, G7, G8 | `internals/versions.py` reads installed package versions. Every response carries `X-Acquirium-Version`; `GET /diagnostics` adds versions, Python and OS, the engine's `layout`, resources with their defaults, and engine faults. The client's response hook warns once per session with `VersionMismatchWarning`, shared by the connections the session opens, without extra requests; a skipped health check moves the check to the first request, and a missing header is unknown. `acquirium.diagnostics` builds `doctor`, its JSON and the Markdown report from existing routes. Reports select fields, keep only the first line of free text, and remove connection strings, URL credentials, `password=`-style values, authorization headers and standalone numbers; nothing is sent. `tests/unit/test_version_diagnostics.py` (14) covers matching, different and missing versions, fresh sessions, offline `--version`, unreachable servers, general and targeted reports, missing targets, both targets (exit 2) and sensitive content in error text. |
+| Escapement `d396d39` | G3 | `Store::layout()`, recorded by DuckDB (`store_state.layout`, 11) and PostgreSQL (9) at open, reported in `Status.layout` and Python `status()["layout"]`, so `doctor` can tell this build's layout 11 from published 0.5.0a4's 10 although both report version 0.5.0a4. `docs/storage.md` and `CHANGELOG.md` describe it. Tests: `store::log::duckdb_replays_pending_requests_after_restart` and `test_status_reports_the_layout_the_store_recorded`. |
+| Acquirium `ffff5d84` | G4a, G4b, G4c | See below. `tests/unit/test_unit_corrections.py` (13). |
+| Acquirium `e326b30c` | G4a | `declare_from` refreshes cached handles from the server's result, as builder declarations do, so an adapter's unit-only redeclaration of an unused variable shows on handles returned earlier. Found by the full suite: `test_model_adapters` still expected a unit-only difference to be refused, which G4a reverses; it keeps that check with a metadata difference. |
+| Acquirium `15138c37` | G2 | Test only: the simulation test's stand-in for `LoadedConfig` gains `path=None`, which the reload route now reads for diagnostics. |
+| Acquirium `b33b7b7f` | G3, G4c, G7 | Report rows become Markdown bullets and the server's Python implementation is shown. `docs/reference/server/cli.md` shows output from a real server, including the unit conflict lines of `driver list` and `driver inspect`. |
+
+#### Unit corrections
+
+A correction changes what stored numbers mean, for their whole history and later readings. It never rewrites a value or converts at ingest. Presentation in another unit stays a read option (`convert_to`, or a property unit the stream's unit converts to), and persistent normalization stays a canonical transform with `unit=`.
+
+- **Experiment variables.** `scalar` and `timeseries` take `unit=UNSET`; omission keeps the unit and `None` clears it. `relabel` is a per-call field of the declaration request and is never stored. Under the experiment writer lock the server recounts the variable's observations and runs, refuses a change to recorded data without `relabel`, checks every referenced stream's unit converts, and commits the declaration with a metadata outbox patch for each run stream's point (`HAS_UNIT` and its raw text). A recording that read the definitions before a correction committed rebuilds its stream metadata under the lock (`_unit_revisions`), so a concurrent first observation cannot keep the old unit. Cached handles and reopened studies read the new declaration. A unit from an adapter's `source_unit` is corrected in the model.
+- **Streams and properties.** `Acquirium.correct_unit(target, unit, relabel=False)`, `insert_metadata` with `unit` on a property with streams or a `Stream`, and `POST /units/correct` (`acquirium.Server.units`). A stream registered alone has its unit written on its generated point; a stream on a shared or plant property gets its own storage unit, which must convert to the property's and cannot be cleared while the property has one; a property correction covers the streams reading its unit, and those with a unit of their own keep it if it still converts. Plant-model units are refused. The old unit is removed from every graph that asserted it, the registration's included, so it cannot return when an overlay is removed. Each changed stream reference records `acq:unitCorrection` (unit or `acq:NoUnit`), `acq:unitCorrectedFrom` and `acq:unitCorrectedAt` in the metadata graph. The check for stored readings holds the streams' write gate (`StreamLifecycle.holding`): admitted writes reach the engine first and new ones wait, so a first reading is seen by the check or written after the correction. Corrections run under the transforms lock and `semantic_update` recompiles, so a canonical converting the stream recalculates. Any other key in the same `insert_metadata` call is validated before the correction writes.
+- **Drivers.** The `Registrar` drops a supplied unit that disagrees with a stream's correction (a clear included), registers the rest, warns, and returns `unit_conflicts` with `source_id`, `stream_name`, `supplied` and `retained`. `register_streams` returns this result instead of `None`. An ingest driver keeps the conflicts in `health()`; `/drivers/list` counts `unit_warnings` without making the driver `degraded`; `driver inspect`, `driver list` and `doctor` name them; the stream stays active and its readings are stored as sent. A registration that agrees clears the warning. The runner's graph poll calls `_graph_changed`, which registers conflicting streams again so a later correction to the driver's unit clears it while the driver runs.
+
+Regression checks were made by disabling each fix: without `_keep_correction` the registration and driver tests fail; without the wait in `admitting` the hold test fails; with the correction written only to the metadata graph the clear test sees the registration's unit come back; without the revision check in `_write_recording` the in-process race test records PA instead of KiloPA.
+
+#### Verification
+
+- Acquirium focused suites: 434 of 440 passed in the first run of the touched modules. The six failures were tests of `insert_metadata` and `Stream.insert_metadata` written for the old call shape; the mocked clients now model nodes without streams (404 `unit_target_without_streams`), and all 117 of the unit, metadata and registration tests pass.
+- Acquirium full suite at `ffff5d84` with the candidate wheel and no PostgreSQL or MQTT services: 2,049 passed, 47 skipped, 2 failed in 39 min 41 s (baseline 2,015 passed, 48 skipped). The two failures are fixed by `e326b30c` and `15138c37`. At `b33b7b7f`: 2,051 passed, 47 skipped, none failed in 36 min 37 s. The extended suite was not run: it needs the PostgreSQL and MQTT services (`ACQUIRIUM_TEST_PG_DSN`, `ACQUIRIUM_TEST_MQTT`), which were not available.
+- Building PCA example with the candidate wheel at `b33b7b7f`: `run.py` completed in 24 s and `workshop.py` in 74 s (load 8.8 s, offline 0.18 s, trial 0.48 s, first deployed result 2.0 s), both exiting 0.
+- Escapement: `make verify` passed release metadata, `cargo fmt --check`, all-feature Clippy with warnings as errors, 75 unit tests, 454 of 461 in the main binary with six ignored, and, run separately, the Parquet (1) and policy (4) binaries, 39 bindings tests and the tanks example. Default-feature Clippy and the PostgreSQL feature check passed at `d396d39`, as did `make check` and `make release-check` with the wheel below (clean installs, `uv pip check` and the smoke test on CPython 3.11, 3.12, 3.13 and 3.14). The remaining main-binary test, `engine::staggered::settlement_tracks_the_oldest_remaining_build`, hung under load; see the defect below.
+- Wheel: `uv build --wheel --python 3.11 crates/python` at `d396d39` (uncommitted tree identical to the commit), `escapement_db-0.5.0a4-cp311-abi3-linux_x86_64.whl`, SHA-256 `b7f0c89b6efcd06109172703dedb32033f489c1827236316c1f259d9cc9b94d5`. Installed with `--no-deps` into the test environment only.
+- CLI on a real server (the transformation example on port 18731): `--version`; `doctor` reporting layout 11; `--json`; `--report` with `--transform`, `--driver` and a missing target; both targets (exit 2); an unreachable server (exit 1); a dry run and a refused reload naming both locations (exit 1); `--allow-replacement` once, with the log warning; a following normal reload; and an invalid declaration in text and JSON.
+- Documentation: both books build. Acquirium's three warnings are the existing heading levels in `server/configuration.md` (present at `49cd14c4`).
+
+#### Defect found: a build flight that ends without marking itself done
+
+Under load, `engine::staggered::settlement_tracks_the_oldest_remaining_build` can hang forever. It reproduced on the unmodified `289dd45` (2 of 80 runs at 16-way concurrency; 4 of 96 under gdb) and on `d396d39` (3 of 80, 0 of 80, 1 of 96), alone it passed 30 of 30. In every captured hang the test thread is in `Engine::close` → `shutdown(drain)`, the evaluator waits in `evaluator::build` for a flight to be `done`, and no thread is running a build or an executor. A flight's thread therefore ended without setting `done`, as happens when `build.run` panics, because the flag is set only after it returns. One candidate is the test's gated executor, which panics after waiting 10 s for its release; with 60 s the hang still occurred once in 80, so that timeout is not the only cause. Whatever fails first stays hidden behind the hang. A scratch build that sets `done` from a drop guard on unwind passed 96 of 96. **Not fixed here**: it predates Section G and is engine work. Proposed: mark the flight done on unwind and return the panic as a fault, then find the hidden assertion.
+
+#### Decisions made during implementation
+
+- **Escapement change.** Only the layout report; the engine had no way to say which layout it opened, which G3 requires.
+- **Correction record.** The graph keeps the latest correction per stream; there is no metadata history to version earlier ones. Experiment corrections are logged by the server.
+- **Running drivers.** A driver reports a conflict when it next registers the stream: at restart, or after a graph change for streams already in conflict. A correction made while a driver runs is not flagged until the driver restarts, which is when its declaration is applied again.
+- **Names installed before this release** have no recorded location and need `--allow-replacement` on their first reload.
+- **Doctor and reports** show the installed package versions; the local candidate and the published 0.5.0a4 are told apart by layout and artifact hash.
+
+#### Limitations
+
+- A correction's graph writes are ordered updates of separate source graphs, as registration's are. A crash between them can leave a stream without its old unit before the new one is written; correcting again repairs it.
+- A same-stem file in another directory as an installed transform fails on a running server and works after a restart.
+- Experiment variables cannot correct a unit that a model adapter's `source_unit` set; change the model.
+- G3b: this build and published Escapement 0.5.0a4 share a version string. Section H must give the candidate its own version before sharing it.
+
 ## Follow-up decisions
 
 - **Model training (1.3) · Acquirium** — Document a training actor that fits a model on its own schedule and an inference transform that scores readings independently. For example, train weekly and score hourly. Keep training policy and model handling in Acquirium. The proposed handoff uses timestamped, immutable model versions. How the transform accesses the applicable version remains open. Verify that correcting a March reading in December uses the model effective in March.
@@ -1555,3 +1625,4 @@ For backfill memory pressure, try reducing `build_workers` first. Explain that `
 | 2026-12-18 | G6 · Defer workshop ownership guidance. | G7 · Feedback reports |
 | 2026-12-18 | G7 · Add general and targeted Markdown reports to doctor using existing inspection data. | G8 · Resource guidance |
 | 2026-12-18 | G8 · Document resource trade-offs and troubleshooting without runtime warnings. | Section G implementation |
+| 2026-12-18 | G9–G10 · Implemented and verified [Section G](#g10--implementation-record) in Acquirium through `b33b7b7f` and Escapement `d396d39`. Corrections keep only the latest unit per stream; a running driver reports a conflict at its next registration. | Coordinate the A–G release. Fix the build flight hang first. |
