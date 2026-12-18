@@ -1,5 +1,6 @@
 //! A pass's candidates visited in DAG order, those that are ready at once
-//! in parallel, on a rayon pool of the pass's own (decision 5).
+//! in parallel, on a rayon pool of the pass's own (decision 5): lent to
+//! it for the pass, never shared with another pass in progress ([`Lent`]).
 //!
 //! Instances are visited in groups: the instances of one template at one
 //! depth of the DAG, its longest path from an instance that reads no
@@ -58,7 +59,7 @@ use rayon::prelude::*;
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// In a live pass, an instance whose reads span more than `read_span /
 /// COUNTED` of stream time reads alone, counted against the budget before
@@ -98,30 +99,75 @@ struct Job<'a> {
     waiting: Vec<AtomicUsize>,
 }
 
-/// A pool of `threads` threads, made once for each size, and for build
-/// passes apart from live passes: a build pass holds threads waiting for
-/// a place with the build workers (`Shared::enter`), which a live pass
-/// beside it must not need.
-fn pool(threads: usize, build: bool) -> Result<Arc<ThreadPool>> {
-    /// The pools made so far, by size and whether they run build passes.
-    type Pools = BTreeMap<(usize, bool), Arc<ThreadPool>>;
-    static POOLS: OnceLock<Mutex<Pools>> = OnceLock::new();
-    let threads = threads.max(1);
-    let mut pools = POOLS
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("the pools' lock");
-    if let Some(pool) = pools.get(&(threads, build)) {
-        return Ok(pool.clone());
+/// The pools of each size no pass is using.
+fn idle() -> &'static Mutex<BTreeMap<usize, Vec<ThreadPool>>> {
+    static IDLE: OnceLock<Mutex<BTreeMap<usize, Vec<ThreadPool>>>> = OnceLock::new();
+    IDLE.get_or_init(Mutex::default)
+}
+
+/// A pool of `threads` threads lent to one pass until dropped: an idle
+/// one, or a new one when every pool of that size is in use.
+///
+/// Never shared by two passes at once. A rayon thread that waits, for a
+/// scope to complete or for the other half of a parallel iterator, runs
+/// queued work meanwhile, and on a pool two passes share that can be the
+/// other pass's: a build run held for minutes then sits on the stack of a
+/// thread whose own pass has ended, and that pass cannot return until the
+/// run does. Two build passes in flight (`evaluator::IN_FLIGHT`), a live
+/// pass beside them and the passes of other engines in the process each
+/// have their own, so none waits on another's runs. Pools are kept for
+/// the next pass, so a process holds as many of a size as it ever ran
+/// passes of that size at once.
+struct Lent {
+    threads: usize,
+    pool: Option<ThreadPool>,
+}
+
+impl Lent {
+    fn new(threads: usize) -> Result<Self> {
+        let threads = threads.max(1);
+        let pool = idle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&threads)
+            .and_then(Vec::pop);
+        let pool = match pool {
+            Some(pool) => pool,
+            None => ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("escapement-repair-{i}"))
+                .build()
+                .map_err(|e| Error::Invalid(format!("could not start the repair threads: {e}")))?,
+        };
+        Ok(Self {
+            threads,
+            pool: Some(pool),
+        })
     }
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("escapement-repair-{i}"))
-        .build()
-        .map_err(|e| Error::Invalid(format!("could not start the repair threads: {e}")))?;
-    let pool = Arc::new(pool);
-    pools.insert((threads, build), pool.clone());
-    Ok(pool)
+}
+
+impl std::ops::Deref for Lent {
+    type Target = ThreadPool;
+
+    fn deref(&self) -> &ThreadPool {
+        self.pool.as_ref().expect("lent until dropped")
+    }
+}
+
+impl Drop for Lent {
+    /// Gives the pool back, also when the pass unwinds: a rayon scope
+    /// returns or unwinds only once all of its work has ended, so the pool
+    /// holds none of this pass's.
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            idle()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.threads)
+                .or_default()
+                .push(pool);
+        }
+    }
 }
 
 /// Visits `candidates`, and the readers of every instance whose turn
@@ -163,7 +209,7 @@ pub(crate) fn run(
         Some(_) => shared.settings.build_threads,
         None => shared.settings.threads,
     };
-    pool(threads, shared.slices.is_some())?.scope(|scope| {
+    Lent::new(threads)?.scope(|scope| {
         for (g, w) in waiting.iter().enumerate() {
             if *w == 0 {
                 spawn(scope, &job, g);

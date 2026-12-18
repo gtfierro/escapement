@@ -122,3 +122,63 @@ fn settlement_tracks_the_oldest_remaining_build() {
         engine.close(true).unwrap();
     }
 }
+
+/// Two build passes in flight do not wait for each other's runs: each
+/// runs on a rayon pool lent to it alone (`repair::schedule::Lent`). On a
+/// pool they shared, a thread waiting in one pass ran the other's queued
+/// work, so a pass whose own runs had ended could not commit until a run
+/// of the other pass returned. With one build thread a shared pool shows
+/// it at once: the held run takes the only thread and the other pass's
+/// run never starts.
+#[test]
+fn build_passes_in_flight_do_not_wait_for_each_others_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        storage: StoragePolicy {
+            stream_groups: 1,
+            seal_after: Some(0),
+            settlement_rows: 2,
+            ..Default::default()
+        },
+        retention: None,
+        ..Default::default()
+    };
+    let store = DuckStore::open(dir.path(), &options).unwrap();
+    let (executors, entered, release) = gated(&["a", "b"]);
+    let mut config = settings(false);
+    // A root's ten-row bucket spends a pass's budget, so the two roots
+    // build in passes of their own, both in flight.
+    config.repair.pass_rows = 16;
+    config.repair.build_threads = 1;
+    let engine = Engine::open(Arc::new(store), executors, config).unwrap();
+    let rows = (0..10)
+        .flat_map(|t| [put("src", t, 1.), put("middle", t, 2.)])
+        .collect();
+    let seed = write(&engine, "seed", rows);
+    engine.snapshot_after(seed, WAIT).unwrap();
+    let plan = Builder(sums())
+        .instance("t", "b", &[("p", "bridge")], &[("x", "middle")])
+        .build();
+    let plan = activate(&engine, "plan", plan);
+    let mut started = [
+        entered.recv_timeout(WAIT).unwrap(),
+        entered.recv_timeout(WAIT).unwrap(),
+    ];
+    started.sort();
+    assert_eq!(started, ["a", "b"]);
+    // Either pass commits while the other's run is held.
+    release[1].send(()).unwrap();
+    assert!(
+        eventually(10, || numbers_of(&engine.snapshot(), "bridge")
+            == [(0, 20.)]),
+        "{:?}",
+        engine.status()
+    );
+    assert!(numbers_of(&engine.snapshot(), "out").is_empty());
+    assert_eq!(engine.status().evaluator_pins, 1);
+    release[0].send(()).unwrap();
+    let done = engine.snapshot_built(plan, WAIT).unwrap();
+    assert_eq!(numbers_of(&done, "out"), [(0, 10.)]);
+    assert_eq!(numbers_of(&done, "bridge"), [(0, 20.)]);
+    engine.close(true).unwrap();
+}
