@@ -1,6 +1,6 @@
 # Escapement work plan
 
-**Current work · A through E implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record) and [resource isolation and iteration speed](#e4--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. F covers server readings and local DataFrames.
+**Current work · A through E implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record) and [resource isolation and iteration speed](#e4--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. [Section F](#f--read-only-calculation-trials) is ready for implementation.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -14,7 +14,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses recomputation (deferred with storage expansion) |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses pauses (deferred with storage expansion) |
-| F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
+| F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Design agreed. Implement and verify [F4](#f4--implementation-checklist). Direct external table integration remains deferred. |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1001,8 +1001,8 @@ D4's stress harness (`recompute_stress`) shows no regression. Fan-out at 2,000, 
 
 **Proposed API** — Use two entry points into one local calculation path for an independent transform and one scope.
 
-- `client.simulate(transform, scope=..., start=..., end=...)` resolves bindings and reads the required context from one server snapshot. Use that snapshot for any comparison with stored results.
-- `aq.simulate(transform, inputs={"temperature": frame}, start=..., end=...)` takes one DataFrame per declared input label. The caller supplies readings in the calculation's expected units, including any look-back and look-ahead. Validate required labels and columns locally. Apply the time bounds to output anchors so earlier training data remains available.
+- `client.simulate(transform, scope=..., ranges=...)` resolves bindings and reads the required context from one server snapshot. Use that snapshot for any comparison with stored results.
+- `HourlyMean.simulate(inputs={"temperature": frame}, ranges=...)` takes local readings keyed by declared input label (see F1c for collections). The caller supplies readings in the calculation's expected units, including any look-back and look-ahead. Validate required labels and columns locally. Apply the time bounds to output anchors so earlier training data remains available.
 
 ### F1 · Local input frames
 
@@ -1015,6 +1015,122 @@ Test named and unnamed pandas datetime indexes, a `time` column that differs fro
 Reuse Acquirium's `functions.calculation` adapter for both paths. Return Polars frames keyed by output port. Check that equivalent local and server inputs produce identical results, including the first window's training context. Exercise the local path with network access disabled.
 
 Verify that a trial produces the same timestamps and values as deployment on a fixture with unit conversion and a boundary-crossing look-back. Check that success and failure leave the server plan, graph and readings untouched and trigger no downstream work. Local user code can have its own side effects. Defer sequential trials until the initial state policy is explicit.
+
+#### F1a · How do users run a transform offline?
+
+**Decision** — Expose offline simulation as a class method inherited from `aq.Transform`. Calling `HourlyMean.simulate(inputs={"temperature": df})` runs the class directly without constructing a deployment declaration. Support classes defined in a notebook. Keep `client.simulate(...)` for server-backed trials and share the calculation path. No standalone simulation function is needed.
+
+#### F1b · How do simulation parameters work?
+
+**Decision** — Accept optional `parameters` on both simulation entry points. Offline, `PCAScore.simulate(inputs={"sensors": df}, parameters={"components": 5})` passes the supplied values through `context["parameters"]`. For server-backed trials, first resolve the declaration defaults and scope-specific parameters as in deployment, then apply simulation overrides by key. Preserve all other resolved values.
+
+Overrides apply only to that call. Verify that a subsequent trial without overrides sees the original values and that the installed declaration is unchanged. Use ordinary Python loops for parameter sweeps.
+
+#### F1c · Which offline collection formats are supported?
+
+**Decision** — Accept all three forms for each declared collection input. Ordinary inputs still take one DataFrame per label.
+
+| Form | Stream identity |
+|---|---|
+| Long DataFrame | The `stream` column identifies the sensor for each reading. |
+| Wide DataFrame | Each sensor column name identifies a stream. |
+| Dictionary of DataFrames | Each key names a stream. Its frame supplies that stream's readings at its own timestamps. |
+
+Normalize to the same long Polars representation before windowing and reuse the deployment calculation adapter. Preserve independent sampling times without resampling or requiring a shared time grid. Verify equivalent PCA inputs in all three forms produce matching outputs, including mixed pandas and Polars frames in one dictionary.
+
+#### F1d · How are collection formats detected?
+
+**Decision** — Detect the collection format automatically. A dictionary supplies one frame per stream. After resolving timestamps under F1, a frame with `stream` and either `value` or `text` is long. In an unambiguous wide frame, each non-time column names a sensor. Reject ambiguous schemas with guidance to supply a long frame or a dictionary. No format flag is needed.
+
+Omit missing observations when converting wide frames. Three timestamps with three temperature readings and two humidity readings yield five observations. Do not interpolate, forward-fill or synchronize streams.
+
+#### F1e · How are duplicate and unsorted readings handled?
+
+**Decision** — Accept unsorted frames. Within each input, preserve the original row order through normalization so the last supplied observation wins for each stream and timestamp. Then sort by stream and time before windowing. Reuse Acquirium's `latest_per_key` behavior. Simultaneous observations from distinct streams remain separate.
+
+Verify that an out-of-order correction to one sensor leaves a second sensor at the same timestamp untouched. Compare the trial with deployment after ingesting the same batch.
+
+#### F1f · How are timestamps interpreted?
+
+**Decision** — Reuse Acquirium's timestamp utilities for simulation inputs and bounds. Convert timezone-aware datetimes to UTC and interpret naive datetimes and ISO 8601 text without an offset as UTC. Integers always represent UTC nanoseconds. Never infer a unit from magnitude. Return UTC timestamps.
+
+Prefer an explicit `time` column over a pandas `DatetimeIndex`. Reject missing or invalid reading timestamps with an actionable error. Verify equivalent instants with different offsets normalize to the same key before deduplication.
+
+#### F1g · What if a window has only partial input coverage?
+
+**Decision** — Apply deployment's window existence and input selection rules unchanged. For each eligible window that exists, pass the available observations and the normal window boundaries to the calculation. Let the transform decide whether it has enough data. Do not warn, reject, pad or skip a window solely because its look-back or look-ahead extends beyond the supplied readings.
+
+Verify that a 30-day rolling transform with only seven days of readings matches deployment on the same inputs, including the earliest eligible window, gaps and any results the transform returns as `None`.
+
+### F2 · How do users select a simulation period?
+
+**Decision** — Both simulation entry points accept the same optional `ranges` argument as recomputation (D1b–c). Omission selects all eligible windows. Use half-open anchor intervals, allow open endpoints, reject empty lists and invalid intervals, merge touching or overlapping ranges and preserve gaps. Reuse existing validation and interval logic.
+
+Select output anchors first. Read the full context each window needs, including look-back and look-ahead outside the requested ranges. Verify two disjoint weeks against separate trials for each week, including their first and last windows.
+
+#### F2a · How should large server-backed trials run?
+
+**Decision** — Fetch inputs incrementally from one server snapshot and execute calculations locally. Reuse overlapping context across batches, releasing readings once later windows no longer need them. Preserve full look-back and look-ahead at batch boundaries. Keep batching automatic and defer a public result iterator. Return the accumulated Polars frames by output port.
+
+Document that a single window's working data and the final results must fit in client memory. Verify a rolling PCA trial across batch boundaries against an equivalent local trial. Check that overlapping training history is reused and that concurrent writes cannot change the trial's snapshot.
+
+#### F2b · How is a scope selected?
+
+**Decision** — Simulate one scope per call. For server-backed trials, resolve an omitted scope automatically only when exactly one exists. If several match, request an explicit scope and include examples. Let callers enumerate all scopes and loop over them themselves. Offline, use the optional scope as `context["scope"]` and default to the transform class name without graph resolution.
+
+#### F2c · How do users discover scopes?
+
+**Decision** — Return all resolved scope identifiers by default. Accept a proposed declaration with `client.scopes(pca_score)` or an installed transform name with `client.scopes("PCAScore")`. Support `ready_only=True` for both forms. Reuse the existing binding readiness rules. Exclude scopes with missing or ambiguous inputs when filtering. Readiness describes input bindings, independent of execution progress.
+
+Verify both forms with ready, waiting and ambiguous scopes. Users can iterate without requesting a multi-scope simulation.
+
+```python
+for scope in client.scopes(pca_score, ready_only=True):
+    results = client.simulate(pca_score, scope=scope, ranges=[("2025-03-01", "2025-03-08")])
+```
+
+#### F2d · Can simulation use readings already stored in Acquirium?
+
+**Decision** — Yes. Pass a local transform declaration to `client.simulate(pca_score, scope=building, ranges=...)`. Acquirium resolves the declared inputs against the graph and supplies readings from one snapshot, including window context. The client runs the proposed Python code locally and returns results without installing the transform or publishing outputs. No manual export is needed. For external frames, use `PCAScore.simulate(inputs=...)` offline.
+
+For this release, defer simulation by installed name and downloading executable code. Scope discovery still accepts installed names. Deployment preview (`client.preview` or `acquirium reload --dry-run`) reports impact without executing the calculation.
+
+#### F2e · Can a trial compare proposed results with stored outputs?
+
+**Decision** — Add optional `compare=True` to `client.simulate(...)`. Compare the proposed calculation with the corresponding stored outputs for the selected scope and period. Read stored outputs from the same snapshot as the inputs. Keep the result keyed by output port. Show stored and simulated values side by side by timestamp, with numeric difference defined as simulated minus stored.
+
+Default simulation still returns only calculated outputs. Comparison runs locally and publishes nothing. Agreement over the selected period cannot override deployment fingerprint checks.
+
+#### F2f · How are multiple outputs compared?
+
+**Decision** — Return one Polars DataFrame per port in the union of installed and proposed outputs. Within each port, align the union of stored and simulated timestamps for the selected period. Each port keeps its own time axis. A missing timestamp on both sides produces no row.
+
+Use columns `time`, `stored`, `simulated`, `difference` and `status`. Classify matching timestamps as `unchanged` or `changed` using Escapement's value equality rules. A simulated-only reading is `added` and a stored-only reading is `removed`. Apply the same rules to every reading of a newly introduced or removed port. Leave missing values null. Compute the difference only for paired numeric values. Text comparisons and one-sided rows have a null difference.
+
+Test a transform with numeric and text ports on different schedules, including a new port, a removed port and a missing observation within a retained port.
+
+#### F2g · Which installed outputs form the comparison baseline?
+
+**Decision** — Use `compare=False` by default for simulated outputs only. With `compare=True`, match the local declaration's name and selected scope to the installed transform. With `compare="production_pca"`, use that installed transform at the same scope. The local declaration always supplies the calculation code.
+
+Resolve the baseline in the trial snapshot. Raise a clear error if the requested transform or scope does not exist. For an existing baseline with no stored readings in the selected period, mark simulated readings as `added`. Test both matching modes and distinguish a missing baseline from an empty one.
+
+#### F2h · What if the stored results are behind?
+
+**Decision** — Compare immediately against the stored readings in the trial snapshot. Use the snapshot's existing output freshness information. Warn only if a selected range includes anchors whose results may be incomplete. Leave the comparison frames and classifications unchanged.
+
+When the first unbuilt anchor is known, include its date and time in the warning. For example, “Stored results for production_pca may be incomplete from 2025-03-05 00:00 UTC onward.” If no anchor is current, warn for the entire selected period. Test both cases and verify that a backfill entirely after the selected ranges produces no warning.
+
+### F3 · Simulation failures
+
+**Decision** — Both simulation entry points stop at the first calculation error. Include the transform name, scope and failing window's UTC anchor in the error and preserve the original Python traceback. Release any open snapshot even on failure. Return no partial frames and evaluate no later windows. A caller can isolate the failing window with `ranges`.
+
+### F4 · Implementation checklist
+
+- [ ] Verify offline and server-backed trials against deployment using the same calculation adapter. Cover mixed frames, collections, scope selection, parameter overrides, partial windows and disjoint ranges.
+- [ ] Verify that batched reads share a snapshot and preserve rolling context across boundaries. Check comparisons across ports, baseline selection and freshness warnings.
+- [ ] Make a middle window raise on both paths. Check the error context and traceback, verify later windows never run and rerun the failing window alone. Confirm success and failure leave server state unchanged and trigger no downstream work.
+- [ ] Document offline simulation, stored inputs, scope iteration, comparison and debugging with a single window. Explain memory limits and how simulation differs from deployment preview.
 
 ## Follow-up decisions
 
@@ -1096,3 +1212,20 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | E2h · Prioritize pre-execution summaries with potential downstream ranges. Defer new post-execution reporting. | E2i · Preview presentation |
 | 2026-12-17 | E2i · Share default, verbose and JSON preview formats across all three operations. | E3 · Implementation and verification |
 | 2026-12-17 | E3 · Implemented and verified on local branches ([E4](#e4--implementation-record)). Pauses go to Escapement without Acquirium's transforms lock, so a pause reaches a build an install is waiting for. A pause ends a build wait as a failure does. | Coordinated release |
+| 2026-12-17 | F1a · Use a transform class method for offline simulation and the client for server-backed trials. | F1b · Simulation parameters |
+| 2026-12-17 | F1b · Apply simulation parameters for one call, after declaration and scope defaults. | F1c · Collection inputs |
+| 2026-12-17 | F1c · Accept long frames, wide frames and dictionaries of per-stream frames for offline collections. | F1d · Ambiguous collection columns |
+| 2026-12-17 | F1d · Detect collection formats automatically and omit missing wide-frame observations. | F1e · Duplicate timestamps |
+| 2026-12-17 | F1e · Keep the last supplied reading per stream and timestamp, then sort. | F1f · Timestamp handling |
+| 2026-12-17 | F1f · Reuse UTC timestamp conventions and interpret integers as nanoseconds. | F1g · Partial window coverage |
+| 2026-12-17 | F1g · Apply deployment semantics to partial windows without extra warnings. | F2 · Simulation time selection |
+| 2026-12-17 | F2 · Use Section D ranges for local and server-backed simulation. | F2a · Large server-backed trials |
+| 2026-12-17 | F2a · Batch server inputs automatically, reuse overlapping context and collect results locally. | F2b · Selecting a scope |
+| 2026-12-17 | F2b · Simulate one scope at a time and allow explicit iteration. | F2c · Discovering scopes |
+| 2026-12-17 | F2c · List scopes for declarations and installed names, optionally filtering by input readiness. | F2d · Simulation targets |
+| 2026-12-17 | F2d · Run local code against stored readings or external frames. Defer simulation by installed name. | Comparing trial and stored outputs |
+| 2026-12-17 | F2e · Compare proposed and stored results on one snapshot with `compare=True`. | F2f · Missing readings and text comparisons |
+| 2026-12-17 | F2f · Compare the union of ports and align readings independently by timestamp per port. | F2g · Selecting the installed comparison target |
+| 2026-12-17 | F2g · Compare with the same installed name or an explicitly named transform at the selected scope. | F2h · Baseline freshness |
+| 2026-12-17 | F2h · Compare immediately and warn when the selected baseline may be incomplete, including the date when known. | F3 · Simulation failures |
+| 2026-12-17 | F3 · Stop on the first calculation error and preserve the traceback and window context. | F4 · Implementation and verification |
