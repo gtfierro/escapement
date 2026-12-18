@@ -354,7 +354,15 @@ those, failed or not, and its chunk is the forced anchors from the first,
 sized as a slice would be. Its turn evaluates them as live work on its built
 side, whether or not their inputs changed, and leaves its frontier where it
 is. A reader whose built side such a turn changed takes a live turn too,
-evaluating only where outputs changed. A slice evaluates the forced anchors
+evaluating only where outputs changed. These built-side turns are not
+postponed when the budget is spent: a postponed turn's record would reflect
+`G`, which hides what the build epochs changed from its later slices. Their
+work is bounded by the chunk and by the windows that read what changed,
+except for an instance that reads its own output, whose carry runs to its
+frontier. Its turn counts its reads as a live turn does and stops at a cut
+where the budget runs out; its frontier moves back to where the carry
+stopped, and its slices, which evaluate every window of such an instance,
+carry on from there in later build passes. A slice evaluates the forced anchors
 it passes rather than skipping them as unchanged. Each turn reports the
 anchors it evaluated, and the pass's commit writes them off the requests'
 rows.

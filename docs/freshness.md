@@ -218,12 +218,20 @@ when they covered the same windows. Each request keeps its own rows, so
 overlapping requests progress independently and share any evaluation made
 after both. Value-change gating is unchanged: readers are evaluated only
 where an output changed, and an instance that reads its own output carries
-on past the range while its results differ.
+on past the range while its results differ. A build pass brings such a
+carry only as far as its budget reaches. The instance's frontier then moves
+back to where the carry stopped, and its slices in later build passes
+evaluate every window from there, so a change early in a long history is
+carried a budget at a time rather than in one pass. Readers that do not
+read their own output are evaluated in the same pass, however small the
+budget: their work is bounded by the windows that read what changed.
 
 **Failures and plan changes.** A failure leaves the remaining anchors in
 place. Once a retry lifts it, the build passes resume them. The status
 reports work held by the instance's own failure, or by a failed instance
-upstream, as `failed`. A plan that removes, replaces or redefines an
+upstream, as `failed`, once live passes have evaluated every applied
+request, so a retry applied but not yet taken up does not read as a
+failure. A plan that removes, replaces or redefines an
 instance **supersedes** what remains, with the reason; the redefinition's
 own rebuild evaluates every window anyway. New bounds supersede the remaining
 anchors outside them. Unrelated changes, rebinding and widening leave the
@@ -234,11 +242,18 @@ one's request.
 `admitted`, `pending`, `complete` (every requested window evaluated and
 published, superseded or skipped), or `failed` (only work a failure holds is
 left). For each instance it reports the requested, completed, remaining and
-superseded anchor ranges, with window counts. Completion covers the
+superseded anchor ranges, and two window counts. `evaluated` is exact: the
+windows the request's evaluations brought to the read point, counted as
+they happen and stored with the row, so once nothing remains it never
+changes, whatever later writes, corrections, deletions or plan changes do.
+`remaining` is an estimate: at most that many windows are left, from the
+stored extents (gaps between readings count too), zero once nothing
+remains, and absent when it cannot be estimated. Completion covers the
 requested instances only; repairs downstream go on, as `describe` shows.
 `wait_recomputation` returns at completion or failure. A timeout raises and
-the work goes on. Rows with work remaining are kept as long as they need. A
-finished request's rows go when retention passes the epoch that applied it,
+the work goes on. A request's rows are kept and pruned together: while any
+instance of it has work remaining, every row stays, finished ones included.
+Once none has, its rows go when retention passes the epoch that applied it,
 and its status is then no longer found.
 
 `engine.preview_recompute(instances, ranges)` counts the work without

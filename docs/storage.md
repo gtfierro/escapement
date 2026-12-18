@@ -220,15 +220,18 @@ recomputations (seq, source, request_id, template, instance, applied, pending, d
 `seq` and `(source, request_id)` name the request, so its status is found
 after the log forgets its identity. `applied` is the epoch that applied it,
 before which no evaluation counts toward it. `detail` is canonical JSON
-holding the `requested`, `remaining` and `superseded` anchor ranges, a
-`reason` and whether the instance was `skipped`. `pending` is true while
+holding the `requested`, `remaining` and `superseded` anchor ranges, the
+number of windows `evaluated` for the request so far, a `reason` and
+whether the instance was `skipped`. `pending` is true while
 anything remains. The source epoch that applies a request inserts its rows.
 A pass that evaluates remaining anchors, or a plan change that supersedes
 them, replaces the rows in the same transaction as the pass's records, so a
 crash keeps a request's progress exactly as far as the committed passes
-took it. Rows are current state, not versions: pruning deletes those of
-finished requests applied before the retention point, and never deletes a
-row with work remaining. PostgreSQL stores refuse recomputation.
+took it. Rows are current state, not versions. Pruning deletes a request's rows
+together, once none has work remaining and it was applied before the
+retention point; while any instance of a request has work remaining, every
+row of it stays, so its status stays whole across failures, retries and
+restarts. PostgreSQL stores refuse recomputation.
 
 ## Queries on versions
 

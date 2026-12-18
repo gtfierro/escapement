@@ -47,6 +47,11 @@ release notes.
   engine.snapshot(after=receipt, derived=False)  # "probe/7" is gone here
   ```
 
+- A build pass carries a change through an instance that reads its own
+  output only as far as its budget allows, then moves the instance's
+  frontier back and continues in later build passes. A carry after each
+  run looks only at what that run changed, so a long carry no longer reads
+  its stored output again run after run.
 - `Engine.recompute(request_id, instances, ranges=None)` evaluates the
   named instances' windows again over half-open anchor ranges, all history
   when `ranges` is left out, whether or not their inputs changed. Ranges are
@@ -58,7 +63,10 @@ release notes.
   table. It survives restarts, failures and retries. Plan changes
   supersede what they must, with a reason. `Engine.recomputation`,
   `wait_recomputation` and `preview_recompute` report, wait for and
-  count the work. A failed instance named alone is refused in favor of
+  count the work. Status counts each instance's windows `evaluated`,
+  exact and fixed once it is complete, and at most how many are
+  `remaining`. A request's rows are pruned together, never while any of
+  its instances has work left. A failed instance named alone is refused in favor of
   `retry`; one named with others is skipped and reported. PostgreSQL
   stores refuse recomputation. Development stores of layout 11 made before
   this table are refused as incomplete.
