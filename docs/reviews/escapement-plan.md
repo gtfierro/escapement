@@ -1,6 +1,6 @@
 # Escapement work plan
 
-**Current work · A through E implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record) and [resource isolation and iteration speed](#e4--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. [Section F](#f--read-only-calculation-trials) is ready for implementation.
+**Current work · A through F implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record) and [read-only calculation trials](#f5--implementation-record) are implemented and verified on local branches, awaiting a coordinated release.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -14,7 +14,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses recomputation (deferred with storage expansion) |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses pauses (deferred with storage expansion) |
-| F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Design agreed. Implement and verify [F4](#f4--implementation-checklist). Direct external table integration remains deferred. |
+| F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | **Implemented and verified** on local branches ([F5](#f5--implementation-record)) · Awaiting coordinated release. Direct external table integration remains deferred. |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1127,10 +1127,233 @@ When the first unbuilt anchor is known, include its date and time in the warning
 
 ### F4 · Implementation checklist
 
-- [ ] Verify offline and server-backed trials against deployment using the same calculation adapter. Cover mixed frames, collections, scope selection, parameter overrides, partial windows and disjoint ranges.
-- [ ] Verify that batched reads share a snapshot and preserve rolling context across boundaries. Check comparisons across ports, baseline selection and freshness warnings.
-- [ ] Make a middle window raise on both paths. Check the error context and traceback, verify later windows never run and rerun the failing window alone. Confirm success and failure leave server state unchanged and trigger no downstream work.
-- [ ] Document offline simulation, stored inputs, scope iteration, comparison and debugging with a single window. Explain memory limits and how simulation differs from deployment preview.
+- [x] Verify offline and server-backed trials against deployment using the same calculation adapter. Cover mixed frames, collections, scope selection, parameter overrides, partial windows and disjoint ranges.
+- [x] Verify that batched reads share a snapshot and preserve rolling context across boundaries. Check comparisons across ports, baseline selection and freshness warnings.
+- [x] Make a middle window raise on both paths. Check the error context and traceback, verify later windows never run and rerun the failing window alone. Confirm success and failure leave server state unchanged and trigger no downstream work.
+- [x] Document offline simulation, stored inputs, scope iteration, comparison and debugging with a single window. Explain memory limits and how simulation differs from deployment preview.
+
+### F5 · Implementation record
+
+**2026-12-18.** Acquirium `escapement-integration` started at `283f6e29`.
+Escapement `transform/simulation` started at `d8f735b`. Section F needs
+only this record in Escapement. Its existing snapshot, plan, stream extent,
+Arrow read and output freshness APIs suffice. No changes to the engine,
+worker protocol, storage layout or configuration were needed.
+
+| Acquirium commits | Implementation and verification |
+| --- | --- |
+| `372a6e7f` | `Transform.simulate` and `CanonicalTransform.simulate` accept notebook classes. `Client/simulation_inputs.py` converts pandas once per frame and normalizes local observations with the ingest timestamp, value and last-correction rules. `tests/unit/test_offline_simulation.py` exercises mixed frames, named and unnamed datetime indexes, independent clocks, sparse and ambiguous collections, time zones, invalid readings and outputs, and a middle failure. One test forbids sockets, engine construction and source capture. |
+| `d3a8af60` | `client.scopes` and `client.simulate`, backed by `POST /transforms/scopes` and `POST /transforms/simulation`. `BindingSpec` separates the graph fields of a declaration from its deployable source bundle. The server uses the same compiler, graph selection view, readiness checks, replacement stages, units, scope defaults and activity bounds as deployment. `tests/unit/test_transforms_api.py` checks aliases, missing and ambiguous bindings, scoped overrides that last one call, canonical stages and unsupported targets. |
+| `e60e0140`, `74cb2d5d`, `95183a3d` | Comparisons use the named installed instance at the same scope. `tests/unit/test_simulation.py` covers a missing instance versus an empty period, a retired port with a reader, a new port, sparse numeric and text schedules, exact equality including signed zero and a one-ULP difference, a type change and mixed canonical values in a whole fixed bucket. A pause gives stale readings or no current anchor. A comparison returns during installation while a real worker waits in its second build pass. March 4 was current. March 5 warned from midnight UTC and was `added` until built. |
+| `4fdfa24c`, `74cb2d5d` | A socket test publishes a correction after the first window and before later input and baseline reads. Both reads see the old epoch and the next trial sees the correction. A graph revision change during binding resolution returns 409. A missing baseline and a calculation failure with a response still open both release the pin. The original exception and traceback survive, with name, scope and a UTC anchor. Replaying `[anchor, anchor + 1 ns)` runs only that window. Both paths stop in the middle and return nothing on failure. |
+| `634739cd` | Rechunk each window to match the worker's contiguous input. A 510-sample mean had differed by `6.94e-18` across a page boundary, enough for a false `changed`. The deployed, offline and stored-input means agree exactly at 512-, 64- and 17-row page limits. |
+| `4509958a` | Simulation and recomputation share the same HTTP range type. The client rejects sequential calculations before resolving query text. The server refuses executable fields in a proposal. |
+| `3ae2d072` | Normalize pandas object columns containing several time zones or a mixture of numbers and fault text with the batch ingest helpers. Arrow had rounded two adjacent nanoseconds down to the same time. A canonical bucket now matches the worker with readings at 1 and 2 ns, an out-of-order correction in a different zone and a text fault. Numeric NaN beside text gives the same observation in pandas and Polars. |
+| `939c44bb`, `cd92b7b0`, `b7db5804`, `2f20107b` | `examples/building_pca/run.py` checks 24 scores on 280,704 fifteen-minute readings and compares a one-component model. Removing the bounds previews up to 18,240 windows without calling the calculation. `benchmarks/simulation.py` measures the denser archive below. The how-to, class, client and HTTP references, example and changelog describe the workflow. The Python cells in `docs/how-to/simulate-transforms.md` ran in order, including the error and replay. |
+| `58c4e1d7` | Test setup only. Drain pending storage maintenance before comparing the full engine status around a stream deletion preview. The preview and the assertion are unchanged. |
+
+#### Shared calculation and read-only behavior
+
+`internals/ranges.py` shares Section D's validation and interval merging.
+`WindowShape` is the grid, body and reach used by plan compilation.
+For Acquirium's independent transforms every input drives and has the
+same span. A trial can therefore find the next existing window from the
+next reading, skipping empty stretches. Pointwise uses the input instant,
+rolling includes both endpoints, and a selected bucket owns its complete
+half-open body. Only anchors are clipped. The client calls
+`functions.calculation` per window, including conversion, input frames,
+context, scalar or frame normalization and port validation. Acquirium
+checks final timestamps, uniqueness and finite values locally because the
+worker's last row checks are internal to Escapement. Trials use the
+per-window method even when an independent bucket provides an optional
+`calculate_batch` optimization. The two methods must agree.
+
+A single Arrow response owns a published snapshot. Acquirium resolves the
+proposal from the plan at that epoch without adopting it, taking the install
+lock or waiting for backfill. The graph has no historical reads. Its
+monotonic source revision must remain stable across the pin and compilation.
+A request with a racing graph edit can be retried. The existing graph
+compiler drops its private selection view on exit. Explicit downstream
+readers are left out of the trial, so removing a port can be compared.
+Deployment preview still checks the whole plan.
+
+The server expands the selected anchors by the read margins and merges
+the **input** spans separately from the requested **anchor** ranges.
+Overlapping training history crosses the wire once.
+The server bisects oversized spans using `snapshot.extent` and the existing
+read batch size, keeping simultaneous observations together. It reads the
+bound physical streams, including fault text. The client indexes pages
+by role, stream and time and discards pages left of the next window.
+Comparison reads the installed ports from that same snapshot and checks
+`snapshot.describe` for the first unbuilt anchor. The client joins the
+union of ports and, within each port, the union of timestamps. Only paired
+numbers have a difference, simulated minus stored. There is no server-side
+trial record, temporary installation or user code transfer.
+
+Before and after success, failure, preview and reload dry run, tests compare
+the accepted sequence, published epoch, catalog revision, current and
+versioned plans, stream descriptions, stored readings, transform identities,
+graph revision and derived triples. Worker markers show no invocation
+of the installed calculation or its reader. A one-nanosecond replay
+still has its full input context.
+
+#### Equivalence and fault injection
+
+The PCA fixture in `tests/unit/test_simulation.py` compares two disjoint
+weeks against each week alone and the deployed worker, exactly by timestamp
+and value. It includes a correction on the first training boundary, mixed
+pandas and Polars inputs and all three collection forms. With 512-row pages
+over 51 days, the live page indexes stayed within a 30-day window plus
+two pages. A separate fixture uses Celsius-to-Fahrenheit conversion,
+two sensor clocks and an ordinary input, scope parameters, bounds, seven
+days of sparse observations for a 30-day look-back, the exact look-ahead
+endpoint and a later observation. Numeric and text ports with missing
+results match deployment.
+
+An additional integration check used a one-row batch limit, negative and
+positive timestamps and shifted origins. Two roles shared a physical
+stream and a third role had an independent clock. A fixed-bucket worker
+ran `calculate_batch` on 48 windows. Pointwise, rolling, ordinary and
+optimized buckets all agreed with the two per-window trial paths for
+the full selection and three disjoint intervals, 922 output rows in all.
+Only the worker invoked the batch method. No physical reading was sent
+twice within a call and no timestamp was split.
+
+Three isolated mutations all failed the intended checks. Excluding the
+leftmost nanosecond broke the PCA comparison with the worker. Taking the
+first duplicate returned 77 instead of 1. Reopening the snapshot per
+page mixed epochs 9 and 11 during the gated correction. A separate
+enumeration of 2,000 pointwise, fixed and rolling cases matched all
+6,728 windows and 10,058 transferred rows across 3,744 pages, including
+negative times, shifted origins, gaps and open bounds.
+
+#### Historical analysis
+
+Run `python -m benchmarks.simulation` from Acquirium with
+`POLARS_MAX_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1`.
+Linux, Intel Core Ultra 7 255H, Python 3.12.14, Polars 1.44.2, NumPy
+2.5.3, PyArrow 23.0.1. The building example has four sensors sampled
+every five minutes over 2024 and 2025, 842,112 readings, two retained
+components, an hourly step and a 30-day look-back. The reference worker
+built October 2025. The two selected weeks start on October 1 and 15.
+A further control spreads 31 scoring days every 20 days across 601 days.
+Each pair of consecutive scoring days shares training history. This
+holds the number of scores constant while increasing the amount of
+distinct input by a factor of ten.
+
+Each of three runs started a disposable server and a fresh client for
+each call. The table gives median elapsed time and the highest peak
+client RSS across the runs. Timing starts at normalization or the HTTP
+request and ends when the frames return. It excludes startup, generating
+or loading the offline frame, ingestion and deployment. Linux `VmHWM`
+includes imports, native allocations and the offline frame when supplied.
+It excludes the server and worker.
+
+Inputs count observations supplied locally or physical input rows
+transferred over HTTP. Pages count HTTP input batches. Stored rows are
+additional comparison reads. For each period the script checks the exact
+input and output counts and compares the bytes of the timestamps and
+scores. For comparisons it requires `unchanged` on every row against
+the worker.
+
+| Period | Method | Seconds | Peak MiB | Inputs | Pages | Peak indexed rows | Stored | Windows / outputs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short archive, day | Stored inputs | 0.738 | 167.8 | 35,668 | 1 | 35,668 | 0 | 24 / 24 |
+| Day | Offline | 0.267 | 157.7 | 35,668 | 0 | 35,668 | 0 | 24 / 24 |
+| Day | Stored inputs | 0.578 | 167.0 | 35,668 | 1 | 35,668 | 0 | 24 / 24 |
+| Day | Compare | 0.539 | 166.9 | 35,668 | 1 | 35,668 | 24 | 24 / 24 |
+| October | Offline | 7.883 | 169.2 | 70,228 | 0 | 70,228 | 0 | 744 / 744 |
+| October | Stored inputs | 12.450 | 176.4 | 70,228 | 2 | 70,228 | 0 | 744 / 744 |
+| October | Compare | 12.320 | 176.9 | 70,228 | 2 | 70,228 | 744 | 744 / 744 |
+| Two weeks | Offline | 3.602 | 166.4 | 58,708 | 0 | 58,708 | 0 | 336 / 336 |
+| Two weeks | Stored inputs | 5.682 | 173.1 | 58,708 | 2 | 58,708 | 0 | 336 / 336 |
+| Two weeks | Compare | 5.745 | 173.8 | 58,708 | 2 | 58,708 | 336 | 336 / 336 |
+| 31 days spread out | Offline | 8.008 | 367.3 | 726,868 | 0 | 726,868 | 0 | 744 / 744 |
+| 31 days spread out | Stored inputs | 12.341 | 183.6 | 726,868 | 16 | 90,860 | 0 | 744 / 744 |
+
+The short archive has 70,272 readings for September and October. Growing
+it to 842,112 readings kept the same 35,668 rows on the wire, a single
+page and the same 24 scores. The short-archive call was first after
+installation. The small timing differences between stored trials with
+and without comparisons should not be taken as a speedup. The starting
+RSS across fresh HTTP clients was 130.5–130.7 MiB. Offline it ranged
+from 132.6 to 146.9 MiB with the input frame already loaded.
+
+Each score used 34,564 observations, including both endpoints. October
+used 25,715,616 observations across all windows, 366 times the 70,228
+distinct rows sent. The two weeks used 11,613,504 with 58,708 sent,
+including their shared training history once. The spread trial transferred
+726,868 distinct readings across 16 pages, yet only 90,860 rows were
+in live page indexes at once. Weak references count those rows separately
+from process RSS, which includes buffers and temporary arrays too. With
+the output fixed at 744 scores, peak client RSS rose from 176.4 to
+183.6 MiB with stored inputs and from 169.2 to 367.3 MiB offline.
+
+#### Checks and limits
+
+- **Final Acquirium suite at `58c4e1d7`** — 2,004 passed, 48 skipped
+  and three failed in 33 min 34 s. All 27 offline and 11 server-backed
+  simulation tests passed. The failures match E4 exactly. The installed
+  native library matched the Linux wheel built from `d8f735b` byte for
+  byte.
+- The first full suite had 2,002 passes, 48 skips and the same three
+  failures in 35 min 4 s. After adding two regression tests for page
+  alignment and a live backfill, the next run had 2,003 passes, 48 skips
+  and four failures in 33 min 47 s.
+- The additional failure in the second run was
+  `test_preview_counts_what_readers_may_do`.
+  After waiting for a build it compared the entire engine status while
+  background settlement advanced. Only `generation`, `change_log`,
+  `settled` and `upkeep` changed in that run. Waiting one maintenance
+  interval before preview reproduced this on `283f6e29`. With a flush
+  in the fixture, both preview tests and three additional checks passed,
+  including two with the delay. The test also passed in the final suite.
+- All three E4 failures reproduced with the starting Acquirium source
+  (`283f6e29`) and the same wheel. The sine driver's derived output lagged
+  the newest input in two of three runs of
+  `test_config_installs_the_sine_driver_and_python_threshold`. The
+  DuckDB ledger test
+  `test_recording_commits_before_publication_and_reads_at_the_recorded_epoch`
+  saw applied sequence 3 while expecting 1.
+  `test_managed_runtime_refuses_legacy_store_before_making_runtime_dir`
+  passed alone. After `test_server_reads_return_saved_metadata` started
+  the shared server, it hit the already-initialized error before the
+  migration check.
+- All 97 focused tests passed, including simulation, transform APIs,
+  input value kinds, recomputation, declarations and batch adapters.
+  The packaged Acquirium wheel also ran an offline rolling calculation
+  with network operations forbidden. Ruff's Pyflakes checks on changed
+  files reported only six pre-existing findings, four related to the
+  wildcard import in `Client/client.py` and two unused imports in
+  `Server/app.py`.
+- Jupyter Book rebuilt all pages successfully. Four existing warnings
+  remain, three heading levels in `server/configuration.md` and an
+  unlisted historical rehearsal page.
+- Escapement passed `cargo test --locked --release --workspace --features
+  escapement/bench,escapement/replay-rebuild` with 75 unit, 455 engine
+  and five other tests passing and six ignored. The bindings passed all
+  38 tests and `examples/tanks` ran. Formatting, Clippy with warnings as
+  errors on default and all features, and a no-default-features check
+  passed. `scripts/check_release.py`, the three release bundle tests and
+  `scripts/validate_release.py` passed, including isolated wheel checks
+  on CPython 3.11 through 3.14.
+
+The readings and temporary arrays for one window, active input pages
+and accumulated output rows must fit in client memory. A timestamp
+with more readings than a batch stays intact. Comparisons also hold the
+selected stored results and alignment, and offline trials normalize their
+supplied frames in memory. Supply offline readings in calculation units.
+Use stored inputs for graph aliases and automatic conversions. Local Python
+can have its own side effects. Sequential trials, fetching executable
+code, automatic multi-scope execution, external tables, persistent results,
+a public iterator, manual fingerprint equivalence and continuing after
+errors remain out of scope.
+
+Stored trials need a client and server with these endpoints. A coordinated
+release still needs the A–E Escapement build and Acquirium dependency update.
+A dry run of `uv sync --locked` would replace the local wheel with the
+published build. `uv run --no-sync python run.py` in `examples/building_pca`
+passed against the local build. Section F adds no new dependency.
 
 ## Follow-up decisions
 
@@ -1229,3 +1452,4 @@ When the first unbuilt anchor is known, include its date and time in the warning
 | 2026-12-17 | F2g · Compare with the same installed name or an explicitly named transform at the selected scope. | F2h · Baseline freshness |
 | 2026-12-17 | F2h · Compare immediately and warn when the selected baseline may be incomplete, including the date when known. | F3 · Simulation failures |
 | 2026-12-17 | F3 · Stop on the first calculation error and preserve the traceback and window context. | F4 · Implementation and verification |
+| 2026-12-18 | F4–F5 · Implemented and verified [read-only calculation trials](#f5--implementation-record) in Acquirium through `58c4e1d7`. The existing Escapement snapshot supports both reads. The worker and both trial paths agree, and rolling history is reused across batches. | Coordinate the A–F release. Direct external tables and sequential trials remain deferred. |
