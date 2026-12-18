@@ -423,6 +423,12 @@ impl Store for Counting<'_> {
     fn recomputes(&self) -> bool {
         self.inner.recomputes()
     }
+    fn pauses_templates(&self) -> bool {
+        self.inner.pauses_templates()
+    }
+    fn pauses(&self, epoch: u64) -> R<std::collections::BTreeMap<String, u64>> {
+        self.inner.pauses(epoch)
+    }
     fn forced(&self) -> R<escapement::series::Recomputations> {
         self.inner.forced()
     }

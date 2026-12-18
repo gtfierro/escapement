@@ -80,10 +80,13 @@ its instance is current at the snapshot's `evaluated`, and otherwise its
 | `activating` | A plan activated after `evaluated` adds, redefines or rebinds the instance, and the evaluator has not reached the activation yet |
 | `failed` | Its function failed (`kind`, `message`, `windows`); the frontier stays at the first failure until a retry is due |
 | `held` | It reads an instance that is behind (`by` lists the failed, building or activating instances upstream), and is built only up to its cap |
+| `paused` | Its template is [paused](#pausing) (`since`, the epoch that paused it); nothing of it is evaluated until it is resumed |
 | `backfilling` | Its own windows from the frontier on are being built in build passes |
 
 A reader of an `activating` instance reports `held` by it until the
-evaluator's pass over the activation gives the instance its record.
+evaluator's pass over the activation gives the instance its record. A
+reader of a paused instance with a record reports `held`, with the paused
+instance among `by`; a failure is reported before a pause.
 
 ## Failures
 
@@ -272,7 +275,81 @@ What each way of running a function again does:
 | Retry (`retry`) | When asked | A failed instance's windows from its frontier and failure | Where outputs change | Lifts the failure and publishes |
 | Recompute (`recompute`) | When asked | Every window anchored in the ranges, changed or not | Where outputs change | Publishes; keeps progress per request |
 | Preview (`preview`, `preview_recompute`) | When asked | None: counts what would run | Lists who could be affected | Nothing |
+| Pause (`pause`, `resume`) | When asked | None until resumed; then the windows written meanwhile | Held behind it | Writes the pause; keeps every other request's work |
 | Simulation (read-only trials) | When asked | Chosen windows, against chosen inputs | Not evaluated | Nothing: results are returned, not published |
+
+## Pausing
+
+A pause stops a template's evaluation without stopping anything else:
+
+```python
+receipt = engine.pause("ops-2", "pca")
+engine.snapshot(after=receipt, derived=False)  # applied
+engine.wait_paused("pca", timeout=600)         # nothing of it running
+...
+engine.resume("ops-3", "pca")
+```
+
+**Requests.** `pause` and `resume` are requests in the log, admitted
+against the plan the requests before them leave: a template that plan does
+not have is refused, as is any pause on PostgreSQL. A pause of a paused
+template, or a resume of one that is not, changes nothing. The source epoch
+that applies them writes them to the `pauses` table
+([Storage](storage.md#pauses)), and once it commits the engine's in-memory
+registry has them (`crate::pause`). A reopened engine loads the table
+before it starts its evaluator, so no pass runs ahead of a committed pause.
+
+**Taking effect.** Every turn of every pass asks the registry before it
+evaluates. A turn of a paused template evaluates nothing, so a pass in
+flight starts no new evaluation of it from the moment the pause commits.
+The registry counts, per template, the passes in flight that already began
+a turn of it: until each has committed or ended, the pause is `pausing`;
+then nothing of the template is evaluating or unpublished, and it is
+`paused`. `engine.pauses()` reports both, and `wait_paused` waits for the
+second. A resume takes effect for the passes planned after its epoch: a
+build pass planned while the template was paused stays clear of it.
+
+**While paused.** Writes go on being accepted and published, and other
+templates are evaluated as before. A live pass treats a paused instance's
+dirty windows as it does work that does not fit its budget: the frontier
+moves back to the first of them, and the record keeps the epoch its stale
+side reflects. Build passes take no paused instance as a root, give it no
+slice, and let no input move it. When a build pass changes a paused
+reader's built side, its frontier moves back over the windows changed; a
+record created there reflects the build's cursor, which a build pass never
+moves, so it names no definition and is evaluated whole from its frontier
+after the resume. Nothing is retracted and no activity bound is applied
+while paused: those wait for the build passes after the resume too.
+Readers are held at the paused instance's frontier, as behind any building
+input.
+
+Failures, retries and recomputations keep their work. A failed instance
+stays failed; a retry sent while paused lifts the failure, and the build
+passes after the resume continue from the frontier. A recomputation's
+remaining anchors of a paused instance wait, and its status reports them
+`paused` (with `held_by` naming paused instances upstream), not `failed`;
+the request stays `pending`.
+
+**Plan changes.** Redefinition, rebinding, new instances and new activity
+bounds keep the pause: the plan's changes are recorded as for any building
+instance, and evaluated after the resume. A plan that removes the template
+ends its pause in the activation's epoch, so a template added again under
+the name starts unpaused.
+
+**Resuming.** The build passes after the resume bring the paused instances
+from their frontiers through every write, and their readers after them,
+each dirty window once, to what a store built from the start would hold.
+Resume returns once admitted; `snapshot(after=receipt, built=True)` waits
+for the work.
+
+**Costs.** A paused instance's record keeps the epoch its stale side
+reflects, and [retention](storage.md#retention) keeps the history after the
+oldest such epoch: a long pause holds history, and the store grows with the
+writes made during it. An idle paused template costs nothing per pass; a
+write to what it reads costs a frontier comparison in the live pass. A
+reader whose built side a build pass changed is evaluated whole from its
+frontier after the resume. Closing works as for any building instance: a
+drain does not wait for builds, and the pause stays in the store.
 
 ## Restarts and closing
 

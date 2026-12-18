@@ -200,6 +200,10 @@ pub struct Memory {
     /// read. Read again when an epoch the memory has not seen applied a
     /// recompute request, and follows the passes it commits otherwise.
     forced: Option<Forcing>,
+    /// The templates paused as of `at` ([`Store::pauses`]): read again with
+    /// the records, and when an epoch the memory has not seen paused or
+    /// resumed one.
+    paused: BTreeSet<String>,
 }
 
 /// Recomputation rows with work remaining, by instance and request.
@@ -207,6 +211,9 @@ pub type Forcing = BTreeMap<InstanceId, BTreeMap<Sequence, Forced>>;
 
 /// The note key of a source epoch that applied recompute requests.
 pub(crate) const RECOMPUTE_KEY: &str = "recompute";
+
+/// The note key of a source epoch that paused or resumed templates.
+pub(crate) const PAUSE_KEY: &str = "pause";
 
 impl Memory {
     /// Brings the records to `published`: unchanged when every epoch after
@@ -218,6 +225,7 @@ impl Memory {
     /// store holds until then.
     pub(crate) fn sync(&mut self, store: &dyn Store, published: Epoch) -> Result<()> {
         let mut forced = self.forced.is_none();
+        let mut pauses = self.records.is_none();
         if self.records.is_some() && self.at < published {
             let mut stale = false;
             for record in store.epochs(self.at, usize::MAX)? {
@@ -226,6 +234,7 @@ impl Memory {
                 }
                 let report = record.note.as_ref().map(|n| &n.report);
                 forced |= report.is_some_and(|r| r.get(RECOMPUTE_KEY).is_some());
+                pauses |= report.is_some_and(|r| r.get(PAUSE_KEY).is_some());
                 let pass = report.is_some_and(|r| r.get(PASS_KEY).is_some());
                 if record.activated || pass {
                     stale = true;
@@ -239,6 +248,12 @@ impl Memory {
         if self.records.is_none() || self.at != published {
             self.load(store.maintenance(published)?, published);
             forced = true;
+            pauses = true;
+        }
+        if pauses {
+            // A resume lets a build pass find roots it could not before.
+            self.paused = store.pauses(published)?.into_keys().collect();
+            self.stuck = false;
         }
         if forced {
             let mut by_instance = Forcing::new();
@@ -274,6 +289,11 @@ impl Memory {
         }
         self.records = Some(records);
         self.at = at;
+    }
+
+    /// The templates paused as of the last [`Memory::sync`].
+    pub fn paused(&self) -> &BTreeSet<String> {
+        &self.paused
     }
 
     /// The records as of the last [`Memory::sync`] or commit.
@@ -365,7 +385,11 @@ impl Memory {
         let Some(kept) = self.records.as_mut() else {
             return;
         };
-        if !records.is_empty() || !forced.is_empty() {
+        // A paused instance's record, which a live pass moves back as
+        // writes arrive, gives a build pass nothing to do: only another's
+        // change may.
+        let unpaused = |id: &InstanceId| !self.paused.contains(&id.template);
+        if records.keys().any(unpaused) || forced.keys().any(|(_, id)| unpaused(id)) {
             self.stuck = false;
         }
         for (id, change) in records {
@@ -832,6 +856,14 @@ impl Store for PassStore<'_> {
 
     fn recomputes(&self) -> bool {
         self.inner.recomputes()
+    }
+
+    fn pauses_templates(&self) -> bool {
+        self.inner.pauses_templates()
+    }
+
+    fn pauses(&self, epoch: Epoch) -> Result<std::collections::BTreeMap<String, Epoch>> {
+        self.inner.pauses(epoch)
     }
 
     fn forced(&self) -> Result<crate::series::Recomputations> {

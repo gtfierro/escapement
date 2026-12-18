@@ -501,6 +501,68 @@ impl NativeEngine {
             .map_err(error)
     }
 
+    /// Admits a pause of `template`'s instances. Returns the receipt once
+    /// admitted; the pause applies with its epoch, and takes full effect
+    /// once the passes evaluating the template have published
+    /// (`wait_paused`).
+    #[pyo3(signature = (request_id, template, *, source="admin"))]
+    fn pause(
+        &self,
+        py: Python<'_>,
+        request_id: String,
+        template: String,
+        source: &str,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        py.detach(|| inner.pause(RequestId::new(source, request_id), &template))
+            .map(Into::into)
+            .map_err(error)
+    }
+
+    /// Admits the end of `template`'s pause, without waiting for the work
+    /// it lets go on.
+    #[pyo3(signature = (request_id, template, *, source="admin"))]
+    fn resume(
+        &self,
+        py: Python<'_>,
+        request_id: String,
+        template: String,
+        source: &str,
+    ) -> PyResult<Receipt> {
+        let inner = self.engine()?;
+        py.detach(|| inner.resume(RequestId::new(source, request_id), &template))
+            .map(Into::into)
+            .map_err(error)
+    }
+
+    /// Each paused template: `{"since": epoch, "state": "pausing" |
+    /// "paused"}`.
+    fn pauses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let result = PyDict::new(py);
+        for (template, status) in inner.pauses() {
+            result.set_item(template, pause_status(py, status)?)?;
+        }
+        Ok(result)
+    }
+
+    /// Waits up to `timeout` seconds until `template`'s pause has taken full
+    /// effect, and returns its status. Raises a timeout error if it has
+    /// not, and a not-found error if the template is not paused.
+    fn wait_paused<'py>(
+        &self,
+        py: Python<'py>,
+        template: String,
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = self.engine()?;
+        let timeout = duration(timeout, "timeout")?;
+        let status = py
+            .detach(|| inner.wait_paused(&template, timeout))
+            .map_err(error)?;
+        pause_status(py, status)
+    }
+
     #[pyo3(signature = (request_id, instances, ranges=None, *, source="admin"))]
     fn recompute(
         &self,
@@ -1191,6 +1253,18 @@ fn spans(set: &engine::geometry::IntervalSet) -> Vec<Span> {
     set.iter().map(|i| span(*i)).collect()
 }
 
+/// A pause's status as a dictionary (`Engine.pauses`).
+fn pause_status(py: Python<'_>, status: engine::PauseStatus) -> PyResult<Bound<'_, PyDict>> {
+    let row = PyDict::new(py);
+    row.set_item("since", status.since)?;
+    let state = match status.state {
+        engine::PauseState::Pausing => "pausing",
+        engine::PauseState::Paused => "paused",
+    };
+    row.set_item("state", state)?;
+    Ok(row)
+}
+
 /// A recomputation's status as a dictionary (`Engine.recomputation`).
 fn recomputation(py: Python<'_>, status: engine::Recomputation) -> PyResult<Bound<'_, PyDict>> {
     let result = PyDict::new(py);
@@ -1260,6 +1334,10 @@ fn describe_behind(py: Python<'_>, behind: engine::Behind) -> PyResult<Bound<'_,
     row.set_item("reflects", behind.reflects)?;
     match behind.reason {
         engine::Reason::Backfilling => row.set_item("reason", "backfilling")?,
+        engine::Reason::Paused { since } => {
+            row.set_item("reason", "paused")?;
+            row.set_item("since", since)?;
+        }
         engine::Reason::Activating => row.set_item("reason", "activating")?,
         engine::Reason::Held { by } => {
             row.set_item("reason", "held")?;

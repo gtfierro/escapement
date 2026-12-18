@@ -76,6 +76,9 @@ CREATE TABLE recomputations (seq BIGINT NOT NULL, source VARCHAR NOT NULL,
                              request_id VARCHAR NOT NULL, template VARCHAR NOT NULL,
                              instance VARCHAR NOT NULL, applied BIGINT NOT NULL,
                              pending BOOLEAN NOT NULL, detail JSON NOT NULL);
+-- Paused templates, each row with the epoch that paused it and the one that
+-- resumed it or removed the template. Ended rows go with retention.
+CREATE TABLE pauses (template VARCHAR NOT NULL, since BIGINT NOT NULL, until BIGINT);
 -- One row: the layout version, the published epoch, the retention point,
 -- the last request applied, and the cursor G.
 CREATE TABLE store_state (layout INTEGER NOT NULL, published BIGINT NOT NULL,
@@ -807,6 +810,7 @@ impl DuckStore {
         if !publication.forced.is_empty() {
             write_forced(&tx, publication.forced)?;
         }
+        write_pauses(&tx, epoch, publication.pausing)?;
         let altered = changes.streams();
         if !altered.is_empty() {
             let mut found = tx
@@ -1481,6 +1485,32 @@ fn write_forced(tx: &Connection, rows: &crate::series::Recomputations) -> Result
         .map_err(Error::backend)?;
     }
     add.flush().map_err(Error::backend)
+}
+
+/// Starts and ends pauses at `epoch`. Pausing a template already paused
+/// keeps its row, and so its first epoch; ending one not paused does
+/// nothing.
+fn write_pauses(
+    tx: &Connection,
+    epoch: Epoch,
+    pausing: &crate::series::PauseChanges,
+) -> Result<()> {
+    let epoch = bigint(epoch)?;
+    for (template, paused) in pausing {
+        match paused {
+            true => tx.execute(
+                "INSERT INTO pauses SELECT ?, ?, NULL WHERE NOT EXISTS \
+                 (SELECT 1 FROM pauses WHERE template = ? AND until IS NULL)",
+                params![template, epoch, template],
+            ),
+            false => tx.execute(
+                "UPDATE pauses SET until = ? WHERE template = ? AND until IS NULL",
+                params![epoch, template],
+            ),
+        }
+        .map_err(Error::backend)?;
+    }
+    Ok(())
 }
 
 /// The recomputation rows that satisfy `filter`.
@@ -2242,6 +2272,29 @@ impl Store for DuckStore {
         true
     }
 
+    fn pauses_templates(&self) -> bool {
+        true
+    }
+
+    fn pauses(&self, epoch: Epoch) -> Result<BTreeMap<String, Epoch>> {
+        check_plan_read(epoch, self.published.load(Ordering::Acquire))?;
+        let conn = self.reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT template, since FROM pauses \
+                 WHERE since <= ? AND (until IS NULL OR until > ?)",
+            )
+            .map_err(Error::backend)?;
+        let at = bigint(epoch)?;
+        let mut found = statement.query(params![at, at]).map_err(Error::backend)?;
+        let mut paused = BTreeMap::new();
+        while let Some(r) = found.next().map_err(Error::backend)? {
+            let template: String = r.get(0).map_err(Error::backend)?;
+            paused.insert(template, epoch_of(r.get(1).map_err(Error::backend)?)?);
+        }
+        Ok(paused)
+    }
+
     fn forced(&self) -> Result<crate::series::Recomputations> {
         forced_where(&*self.reader()?, "pending")
     }
@@ -2549,6 +2602,12 @@ impl Store for DuckStore {
             "DELETE FROM recomputations WHERE seq IN (\
                SELECT seq FROM recomputations GROUP BY seq \
                HAVING NOT bool_or(pending) AND max(applied) < {})",
+            bigint(before)?
+        ))
+        .map_err(Error::backend)?;
+        // A pause that ended before the retention point no snapshot reads.
+        tx.execute_batch(&format!(
+            "DELETE FROM pauses WHERE until <= {}",
             bigint(before)?
         ))
         .map_err(Error::backend)?;

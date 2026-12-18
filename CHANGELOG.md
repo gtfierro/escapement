@@ -76,6 +76,22 @@ release notes.
   status = engine.wait_recomputation("ops-1", timeout=600)
   ```
 
+- `Engine.pause(request_id, template)` and `Engine.resume(request_id,
+  template)` stop and restart a template's evaluation. Once the epoch that
+  applies a pause commits, no pass starts an evaluation of the template;
+  passes already evaluating it finish and publish, and `wait_paused` waits
+  for that. `Engine.pauses()` reports each paused template's epoch and
+  whether it is still `pausing`. Writes go on being accepted: a paused
+  instance's frontier moves back over what they dirty, its readers are held
+  behind it, and the build passes after the resume bring them to what a
+  store built from the start would hold. Pauses are stored in the new
+  `pauses` table, restored before the evaluator starts, and kept across
+  redefinitions, rebinds and new instances; removing the template ends its
+  pause. `describe` reports the reason `paused`, and a recomputation's
+  instance held by a pause reports `paused`. PostgreSQL stores refuse
+  pauses. Development stores of layout 11 made before this table are
+  refused as incomplete.
+
 ## 0.5.0-alpha.4
 
 Install this preview with `pip install escapement-db==0.5.0a4`.

@@ -119,10 +119,19 @@ pub struct Publication<'a> {
     /// its key: those a source epoch's recompute requests add, and those
     /// a pass's work changes ([`crate::series::Forced`]).
     pub forced: &'a Recomputations,
+    /// Templates the epoch pauses (`true`) or whose pause it ends
+    /// (`false`): pause and resume requests, and the pauses of templates
+    /// an activation removes ([`Store::pauses`]).
+    pub pausing: &'a PauseChanges,
 }
+
+/// What an epoch does to pauses: each template it pauses (`true`) or
+/// resumes (`false`).
+pub type PauseChanges = BTreeMap<String, bool>;
 
 static NO_RECORDS: RecordChanges = BTreeMap::new();
 static NO_FORCED: Recomputations = BTreeMap::new();
+static NO_PAUSES: PauseChanges = BTreeMap::new();
 
 impl<'a> Publication<'a> {
     /// Adds `streams` and publishes `changes`, keeping the active plan.
@@ -137,6 +146,7 @@ impl<'a> Publication<'a> {
             note: None,
             retiring: &[],
             forced: &NO_FORCED,
+            pausing: &NO_PAUSES,
         }
     }
 
@@ -186,6 +196,11 @@ impl<'a> Publication<'a> {
     /// The same publication, also writing the recomputation rows `forced`.
     pub const fn forcing(self, forced: &'a Recomputations) -> Self {
         Self { forced, ..self }
+    }
+
+    /// The same publication, also pausing and resuming `pausing`.
+    pub const fn pausing(self, pausing: &'a PauseChanges) -> Self {
+        Self { pausing, ..self }
     }
 }
 
@@ -271,6 +286,18 @@ pub trait Store: Send + Sync {
     /// still has rows, whether or not the log keeps its identity.
     fn recomputation_named(&self, _id: &RequestId) -> Result<Option<Sequence>> {
         Ok(None)
+    }
+
+    /// Whether the store keeps pauses ([`Publication::pausing`]).
+    /// Admission refuses a pause or resume on a store without them.
+    fn pauses_templates(&self) -> bool {
+        false
+    }
+
+    /// The templates paused as of `epoch`, each with the epoch that paused
+    /// it. Empty for a store that keeps none.
+    fn pauses(&self, _epoch: Epoch) -> Result<BTreeMap<String, Epoch>> {
+        Ok(BTreeMap::new())
     }
 
     /// Whether the store can hold instance activity bounds

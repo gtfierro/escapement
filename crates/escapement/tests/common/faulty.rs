@@ -239,6 +239,14 @@ impl Store for Faulty {
         self.inner.recomputes()
     }
 
+    fn pauses_templates(&self) -> bool {
+        self.inner.pauses_templates()
+    }
+
+    fn pauses(&self, epoch: Epoch) -> Result<std::collections::BTreeMap<String, Epoch>> {
+        self.inner.pauses(epoch)
+    }
+
     fn forced(&self) -> Result<escapement::series::Recomputations> {
         self.inner.forced()
     }

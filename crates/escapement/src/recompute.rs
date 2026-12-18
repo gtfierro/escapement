@@ -176,6 +176,10 @@ pub enum InstanceState {
     /// (`error`), or a failed instance it reads (`held_by`), and live
     /// passes have evaluated every applied request since.
     Failed,
+    /// Requested windows remain that a pause holds back: its own
+    /// template's, or that of an instance it reads (`held_by`). They wait
+    /// for the resume; the request stays [`RecomputationState::Pending`].
+    Paused,
 }
 
 /// What a recompute request did to one instance. Every set is of anchor
@@ -278,6 +282,7 @@ pub(crate) fn status(
         .map(|((_, id), _)| id)
         .collect();
     let behind = snapshot.behind_of(&plan, &records, waiting)?;
+    let paused = store.pauses(epoch)?;
     let mut reach = Reach::new(store, epoch, &plan, counted)?;
     let mut instances = BTreeMap::new();
     for ((_, id), row) in &rows {
@@ -291,6 +296,8 @@ pub(crate) fn status(
         let (mut error, mut held_by) = (None, Vec::new());
         let state = if row.skipped {
             InstanceState::Skipped
+        } else if row.pending() && paused.contains_key(&id.template) {
+            InstanceState::Paused
         } else if row.pending() {
             match (settled, behind.get(id)) {
                 (true, Some(b)) if !row.remaining.intersect(&from(b.frontier)).is_empty() => {
@@ -307,6 +314,15 @@ pub(crate) fn status(
                         {
                             held_by = by.clone();
                             InstanceState::Failed
+                        }
+                        Reason::Held { by }
+                            if by.iter().any(|h| paused.contains_key(&h.template)) =>
+                        {
+                            held_by = (by.iter())
+                                .filter(|h| paused.contains_key(&h.template))
+                                .cloned()
+                                .collect();
+                            InstanceState::Paused
                         }
                         _ => InstanceState::Pending,
                     }
@@ -343,7 +359,7 @@ pub(crate) fn status(
         );
     }
     let states = || instances.values().map(|i| i.state);
-    let state = if states().any(|s| s == InstanceState::Pending) {
+    let state = if states().any(|s| matches!(s, InstanceState::Pending | InstanceState::Paused)) {
         RecomputationState::Pending
     } else if states().any(|s| s == InstanceState::Failed) {
         RecomputationState::Failed

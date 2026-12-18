@@ -43,12 +43,14 @@ mod driver;
 mod error;
 mod evaluator;
 mod leases;
+pub mod pause;
 mod query;
 mod recompute;
 mod upkeep;
 
 pub use crate::exec::Settings as PythonSettings;
 pub use crate::geometry::Interval;
+pub use crate::pause::{PauseState, PauseStatus};
 pub use crate::plan::{InstanceId, Plan};
 pub use crate::repair::{InstancePreview, Preview};
 pub use crate::series::Error as StoreError;
@@ -440,6 +442,10 @@ pub(crate) struct Shared {
     /// Serializes physical steps with explicit flushes and pruning.
     upkeep: upkeep::Turns,
     leases: Arc<Mutex<Leases>>,
+    /// The paused templates, and the passes in flight busy with each
+    /// ([`pause`]): updated by the driver once an epoch that pauses or
+    /// resumes one commits, and consulted by every turn.
+    pub pauses: Arc<pause::Pauses>,
 }
 
 /// What the threads report and wait on.
@@ -765,6 +771,9 @@ impl Engine {
             ..State::default()
         };
         let admission = admission::Admission::open(&*store)?;
+        // Loaded before any thread starts, so that no pass evaluates a
+        // template a committed epoch paused.
+        let pauses = Arc::new(pause::Pauses::new(store.pauses(published)?));
         let shared = Arc::new(Shared {
             store,
             executors,
@@ -775,6 +784,7 @@ impl Engine {
             memory: Mutex::default(),
             upkeep: upkeep::Turns::default(),
             leases: Arc::default(),
+            pauses,
         });
         // A store opened with less history kept than it holds is pruned at
         // once, not at the next epoch.
@@ -914,6 +924,67 @@ impl Engine {
     pub fn retry(&self, id: RequestId, instances: BTreeSet<InstanceId>) -> Result<Receipt> {
         self.shared
             .submit(id, Request::Retry(instances), Vec::new(), None)
+    }
+
+    /// Admits a pause of `template`'s instances (`docs/freshness.md`,
+    /// "Pausing"). Once an epoch applies it, no pass starts an evaluation
+    /// of them, and the build passes take none of them as roots; the passes
+    /// already evaluating one finish and publish, and then the template is
+    /// [`PauseState::Paused`] ([`Engine::wait_paused`]).
+    ///
+    /// Writes go on being accepted. A paused instance's frontier moves back
+    /// over the windows they dirty, as it does when a pass's budget is
+    /// spent, and its readers are held behind it; nothing is evaluated,
+    /// and no activity bound or stored output is touched. Recomputations
+    /// of it, failures and retries keep their work for the passes after
+    /// the resume.
+    ///
+    /// The pause is kept in the store, so a reopened engine restores it
+    /// before its first pass. Redefinitions, rebinds and new instances
+    /// keep it; an activation that removes the template ends it, and a
+    /// template added again under the name starts unpaused. Pausing a
+    /// paused template changes nothing. Refused, with nothing admitted,
+    /// for a template not in the plan in force after the requests admitted
+    /// before it, and on a store that keeps no pauses (PostgreSQL).
+    pub fn pause(&self, id: RequestId, template: &str) -> Result<Receipt> {
+        self.shared
+            .submit(id, Request::Pause(template.to_owned()), Vec::new(), None)
+    }
+
+    /// Admits the end of `template`'s pause. The passes after the epoch that
+    /// applies it evaluate the template again: build passes bring its
+    /// frontier, and its readers', through the writes made while it was
+    /// paused. Returns once admitted, without waiting for that work.
+    /// Resuming a template that is not paused changes nothing; refused as
+    /// [`Engine::pause`] is.
+    pub fn resume(&self, id: RequestId, template: &str) -> Result<Receipt> {
+        self.shared
+            .submit(id, Request::Resume(template.to_owned()), Vec::new(), None)
+    }
+
+    /// Each paused template, with the epoch that paused it and whether the
+    /// passes that were evaluating it when it was paused have published
+    /// ([`PauseState`]). Only pauses applied by a committed epoch appear: a
+    /// pause admitted and not yet applied does not.
+    pub fn pauses(&self) -> BTreeMap<String, PauseStatus> {
+        self.shared.pauses.status()
+    }
+
+    /// Waits, up to `timeout`, until `template`'s pause has taken full
+    /// effect: no pass is evaluating it or holding unpublished output of
+    /// it. Returns its status then. A timeout returns [`Error::Timeout`]
+    /// and changes nothing. [`Error::NotFound`] when the template is not
+    /// paused, or was resumed while waiting: wait for the pause's epoch
+    /// first ([`Engine::snapshot_applied`]).
+    pub fn wait_paused(&self, template: &str, timeout: Duration) -> Result<PauseStatus> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
+        match self.shared.pauses.wait(template, deadline) {
+            Some(s) if s.state == PauseState::Paused => Ok(s),
+            Some(_) => Err(Error::Timeout),
+            None => Err(Error::NotFound(format!("{template:?} is not paused"))),
+        }
     }
 
     /// Admits a recomputation: `instances` evaluated again over the anchor

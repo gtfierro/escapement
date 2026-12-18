@@ -36,6 +36,7 @@ mod prefetch;
 mod preview;
 mod schedule;
 
+pub(crate) use pass::PAUSE_KEY;
 pub use pass::{Forcing, Memory, Pass};
 pub use preview::{
     InstancePreview, Preview, RecomputeInstance, RecomputePreview, preview, preview_recompute,
@@ -468,6 +469,11 @@ pub enum Status {
     /// Failed earlier, and not due for a retry: its record is kept, and
     /// only its windows before the frontier are brought to the read point.
     Kept,
+    /// Its template is paused (`docs/freshness.md`, "Pausing"): nothing
+    /// was evaluated. In a live pass its frontier moved back to its first
+    /// dirty window, as when the budget is spent; in a build pass it took
+    /// no slice.
+    Paused,
     /// Removed by a plan activated after the cursor. Its output stays
     /// stored and stops being readable (section 6 of the design).
     Removed,
@@ -605,6 +611,7 @@ pub fn status_name(status: Status) -> &'static str {
         Status::Building => "building",
         Status::Failed => "failed",
         Status::Kept => "kept",
+        Status::Paused => "paused",
         Status::Removed => "removed",
     }
 }
@@ -802,6 +809,7 @@ pub fn live(
         &mut memory,
         &Clock::default(),
         None,
+        None,
     )
 }
 
@@ -823,6 +831,7 @@ pub fn live_with(
         memory,
         &Clock::default(),
         None,
+        None,
     )
 }
 
@@ -835,7 +844,16 @@ pub fn live_timed(
 ) -> Result<(Evaluated, Timings)> {
     let clock = Clock::default();
     let mut memory = Memory::default();
-    let evaluated = live_on(store, executor, settings, pass, &mut memory, &clock, None)?;
+    let evaluated = live_on(
+        store,
+        executor,
+        settings,
+        pass,
+        &mut memory,
+        &clock,
+        None,
+        None,
+    )?;
     Ok((evaluated, clock.timings()))
 }
 
@@ -849,6 +867,7 @@ pub fn live_timed(
 /// (`schedule::run`), every one reading through a [`pass::PassStore`].
 /// Nothing in it is done per record that no change reaches: a pass that
 /// changes one reading costs the same with 30,000 records as with none.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn live_on(
     store: &dyn Store,
     executor: &dyn Executor,
@@ -857,6 +876,7 @@ pub(crate) fn live_on(
     memory: &mut Memory,
     clock: &Clock,
     progress: Option<&Progress>,
+    admitted: Option<&crate::pause::Admitted>,
 ) -> Result<Evaluated> {
     let (cursor, through) = (pass.after, pass.through);
     // Shared with the store and every pass on the same plan, never copied:
@@ -974,6 +994,10 @@ pub(crate) fn live_on(
         progress,
         budget: &budget,
         gate: None,
+        paused: instance::Paused {
+            planned: memory.paused(),
+            admitted,
+        },
     };
     let board = schedule::run(&shared, Changes::new(through), candidates)?;
     report.instances.extend(board.report);
@@ -1144,7 +1168,7 @@ pub(crate) fn build_on(
     let gate = Gate::new(executor.parallelism());
     match Build::plan(store, executor, settings, pass, memory, &BTreeSet::new())? {
         Some(build) => build
-            .run(store, executor, settings, &gate, clock, progress)
+            .run(store, executor, settings, &gate, clock, progress, None)
             .map(Some),
         None => Ok(None),
     }
@@ -1181,6 +1205,10 @@ pub struct Build {
     /// instances it may visit. [`reconcile`] drops the turn of an instance
     /// whose rows a live pass changed meanwhile.
     rows: pass::Forcing,
+    /// The templates paused when it was planned. Its turns of them
+    /// evaluate nothing, and neither do those of templates paused while
+    /// it runs; one resumed meanwhile waits for the next pass.
+    paused: BTreeSet<String>,
 }
 
 impl Build {
@@ -1236,8 +1264,12 @@ impl Build {
                 (id.clone(), union)
             })
             .collect();
+        let paused = memory.paused().clone();
         let (records, sizes) = memory.sizing();
         let mut roots = build::roots(records, &plan, &forced)?;
+        // A paused instance is never a root: its stale windows, and the
+        // anchors its recomputations force, wait for it to be resumed.
+        roots.retain(|r| !paused.contains(&r.id.template));
         if roots.is_empty() {
             memory.stuck();
             return Ok(None);
@@ -1282,6 +1314,7 @@ impl Build {
             chunks,
             forced,
             rows,
+            paused,
         }))
     }
 
@@ -1308,12 +1341,21 @@ impl Build {
         settings: &Settings,
     ) -> Result<Evaluated> {
         let gate = Gate::new(executor.parallelism());
-        self.run(store, executor, settings, &gate, &Clock::default(), None)
+        self.run(
+            store,
+            executor,
+            settings,
+            &gate,
+            &Clock::default(),
+            None,
+            None,
+        )
     }
 
     /// Visits the chosen roots and the readers their new frontiers let move,
     /// in dependency order (`schedule::run`), each turn a slice, each run
     /// taking a place at `gate`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(
         &self,
         store: &dyn Store,
@@ -1322,6 +1364,7 @@ impl Build {
         gate: &Gate,
         clock: &Clock,
         progress: Option<&Progress>,
+        admitted: Option<&crate::pause::Admitted>,
     ) -> Result<Evaluated> {
         let cursor = self.pass.after;
         let dag = self
@@ -1363,6 +1406,10 @@ impl Build {
             progress,
             budget: &budget,
             gate: Some(gate),
+            paused: instance::Paused {
+                planned: &self.paused,
+                admitted,
+            },
         };
         let board = schedule::run(&shared, Changes::new(cursor), candidates)?;
         let forced = evaluated_rows(

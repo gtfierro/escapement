@@ -11,6 +11,7 @@ mod laws;
 pub(crate) mod layout10_crash;
 mod lease_race;
 mod overlap;
+mod pause;
 mod plan_change;
 #[cfg(feature = "postgres")]
 mod postgres;

@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 /// offset added to every result, the instance keys that raise, and a gate
 /// that holds one window's evaluation until released.
 #[derive(Clone, Default)]
-struct Probe {
+pub(super) struct Probe {
     calls: Arc<Mutex<Vec<(String, Time)>>>,
     offset: Arc<Mutex<f64>>,
     raising: Arc<Mutex<BTreeSet<String>>>,
@@ -44,7 +44,7 @@ struct Gate {
 impl Probe {
     /// The anchors of `template/key` evaluated since the last call, in
     /// order, each as often as it was.
-    fn take(&self, id: &str) -> Vec<Time> {
+    pub(super) fn take(&self, id: &str) -> Vec<Time> {
         let mut calls = self.calls.lock().unwrap();
         let mut found: Vec<Time> = calls
             .iter()
@@ -56,18 +56,18 @@ impl Probe {
         found
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.calls.lock().unwrap().clear();
     }
 
-    fn offset(&self, x: f64) {
+    pub(super) fn offset(&self, x: f64) {
         *self.offset.lock().unwrap() = x;
     }
 
     /// Holds the evaluation of `id`'s window at `anchor`, when it comes,
     /// until another window is held or [`Probe::release`]; a window held
     /// before goes on.
-    fn hold(&self, id: &str, anchor: Time) {
+    pub(super) fn hold(&self, id: &str, anchor: Time) {
         let (gate, wake) = &*self.gate;
         let mut g = gate.lock().unwrap();
         g.hold = Some((id.into(), anchor));
@@ -75,7 +75,7 @@ impl Probe {
         wake.notify_all();
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         let (gate, wake) = &*self.gate;
         let mut g = gate.lock().unwrap();
         g.hold = None;
@@ -84,7 +84,7 @@ impl Probe {
     }
 
     /// Waits until the held window's evaluation is waiting at the gate.
-    fn wait_held(&self) {
+    pub(super) fn wait_held(&self) {
         let (gate, wake) = &*self.gate;
         let g = gate.lock().unwrap();
         let (g, timeout) = wake
@@ -119,7 +119,7 @@ impl Probe {
             .unwrap();
     }
 
-    fn raise(&self, key: &str, on: bool) {
+    pub(super) fn raise(&self, key: &str, on: bool) {
         let mut keys = self.raising.lock().unwrap();
         match on {
             true => keys.insert(key.into()),
@@ -130,7 +130,7 @@ impl Probe {
     /// `sum` of the numbers a window reads, at the start of its body;
     /// `max` of them; `total`, a running total reading its own output on
     /// `prev`. Each adds the offset.
-    fn executors(&self) -> Executors {
+    pub(super) fn executors(&self) -> Executors {
         let wrap = |probe: &Probe, body: fn(&WindowCall, f64) -> Ports| -> PerWindow {
             let probe = probe.clone();
             Arc::new(move |call: &WindowCall| {
@@ -210,7 +210,7 @@ impl Probe {
 
 /// `t/a` sums `src` into `out` in buckets of 10, and `u/b` takes the
 /// largest of `out` in the same buckets into `top`.
-fn chain() -> Plan {
+pub(super) fn chain() -> Plan {
     Builder::new()
         .template(
             "t",
@@ -232,46 +232,46 @@ fn chain() -> Plan {
 }
 
 /// A reading of 1 at every time in `[0, end)`.
-fn ones(end: Time) -> Vec<escapement::series::Row> {
+pub(super) fn ones(end: Time) -> Vec<escapement::series::Row> {
     (0..end).map(|t| put("src", t, 1.)).collect()
 }
 
-fn a() -> InstanceId {
+pub(super) fn a() -> InstanceId {
     InstanceId::new("t", "a")
 }
 
-fn b() -> InstanceId {
+pub(super) fn b() -> InstanceId {
     InstanceId::new("u", "b")
 }
 
-fn id(n: &str) -> RequestId {
+pub(super) fn id(n: &str) -> RequestId {
     RequestId::new("ops", n)
 }
 
-fn ranges(r: &[(Time, Time)]) -> Option<Vec<Interval>> {
+pub(super) fn ranges(r: &[(Time, Time)]) -> Option<Vec<Interval>> {
     Some(r.iter().map(|&(s, e)| Interval::new(s, e)).collect())
 }
 
-fn set(r: &[(Time, Time)]) -> IntervalSet {
+pub(super) fn set(r: &[(Time, Time)]) -> IntervalSet {
     r.iter().map(|&(s, e)| Interval::new(s, e)).collect()
 }
 
 /// Passes of a few rows, so that a recomputation takes many.
-fn small() -> Settings {
+pub(super) fn small() -> Settings {
     let mut s = settings(true);
     s.repair.pass_rows = 12;
     s.repair.build_bucket = 10;
     s
 }
 
-fn open(dir: &Path, probe: &Probe, settings: Settings) -> Engine {
+pub(super) fn open(dir: &Path, probe: &Probe, settings: Settings) -> Engine {
     let store = Arc::new(DuckStore::open(dir, &Options::default()).unwrap());
     Engine::open(store, probe.executors(), settings).unwrap()
 }
 
 /// A manual engine on a new store at `dir` with [`chain`] built over
 /// [`ones`] to `end`, and the probe cleared.
-fn built(dir: &Path, probe: &Probe, settings: Settings, end: Time) -> Engine {
+pub(super) fn built(dir: &Path, probe: &Probe, settings: Settings, end: Time) -> Engine {
     let engine = open(dir, probe, settings);
     write(&engine, "w", ones(end));
     activate(&engine, "p", chain());
@@ -280,22 +280,22 @@ fn built(dir: &Path, probe: &Probe, settings: Settings, end: Time) -> Engine {
     engine
 }
 
-fn drain(engine: &Engine) {
+pub(super) fn drain(engine: &Engine) {
     while engine.step().unwrap().is_some() {}
 }
 
-fn numbers(engine: &Engine, stream: &str) -> Vec<(Time, f64)> {
+pub(super) fn numbers(engine: &Engine, stream: &str) -> Vec<(Time, f64)> {
     crate::common::fixture::numbers_of(&engine.snapshot(), stream)
 }
 
-fn refused(r: escapement::Result<Receipt>) -> String {
+pub(super) fn refused(r: escapement::Result<Receipt>) -> String {
     match r {
         Err(Error::Refused(why)) => why,
         other => panic!("not refused: {other:?}"),
     }
 }
 
-fn recompute(
+pub(super) fn recompute(
     engine: &Engine,
     name: &str,
     instances: &[InstanceId],

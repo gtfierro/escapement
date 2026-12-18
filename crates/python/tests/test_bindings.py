@@ -1161,3 +1161,32 @@ def test_recompute_previews_waits_and_reports_by_request_id(tmp_path):
         assert engine.recomputation("r1")["sequence"] == status["sequence"]
         with pytest.raises(NotFound):
             engine.recomputation("never")
+
+
+def test_pause_holds_a_template_until_resumed(tmp_path):
+    (tmp_path / "shift.txt").write_text("0")
+    digest = install(tmp_path, SHIFTED)
+    step = 10 * SECOND
+    plan = graph("functions", digest, ("shifted", "shifted", step, ["src"]))
+    with Engine.open(tmp_path / "data.duckdb", module_paths=[tmp_path]) as engine:
+        engine.write("probe", "seed", rows(*(("src", t * SECOND, 1) for t in range(30))))
+        built(engine, engine.activate("deploy", plan))
+        with pytest.raises(Refused, match="missing"):
+            engine.pause("p0", "missing")
+        receipt = engine.pause("p1", "shifted")
+        epoch = engine.snapshot(after=receipt, derived=False).epoch
+        assert engine.wait_paused("shifted", timeout=10) == {"since": epoch, "state": "paused"}
+        assert engine.pauses() == {"shifted": {"since": epoch, "state": "paused"}}
+        # Writes are accepted; nothing is evaluated.
+        written = engine.write("probe", "more", rows(("src", 5 * SECOND, 3)))
+        engine.snapshot(after=written)
+        numbers = table(engine.snapshot().read(["shifted"]))["number"].to_pylist()
+        assert numbers == [10, 10, 10]
+        (found,) = engine.snapshot().describe(["shifted"])
+        assert (found["behind"]["reason"], found["behind"]["since"]) == ("paused", epoch)
+        built(engine, engine.resume("r1", "shifted"))
+        assert engine.pauses() == {}
+        with pytest.raises(NotFound):
+            engine.wait_paused("shifted", timeout=0)
+        numbers = table(engine.snapshot().read(["shifted"]))["number"].to_pylist()
+        assert numbers == [12, 10, 10]

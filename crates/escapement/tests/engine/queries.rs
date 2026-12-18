@@ -604,6 +604,8 @@ fn described(
             }
             // Every epoch described follows the pass over its activation.
             Reason::Activating => prop_assert!(false, "{} activating", id),
+            // Nothing in these runs is paused.
+            Reason::Paused { .. } => prop_assert!(false, "{} paused", id),
         }
     }
     Ok(())

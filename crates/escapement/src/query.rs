@@ -291,6 +291,13 @@ pub enum Reason {
     },
     /// Its own windows are being built, and no input holds it.
     Backfilling,
+    /// Its template is paused (`docs/freshness.md`, "Pausing"): nothing of
+    /// it is evaluated until it is resumed, whatever its inputs do. A
+    /// reader of it is [`Reason::Held`], with it among `by`.
+    Paused {
+        /// The epoch that paused the template.
+        since: Epoch,
+    },
     /// A plan activated after the cursor `G` adds it, redefines it or
     /// rebinds it, and the evaluator has not reached that activation: its
     /// output is still the one the plan at `G` made, or none. The next
@@ -399,6 +406,7 @@ impl Snapshot {
             activating: &activating,
             owners: &owners,
             cursor,
+            paused: self.store.pauses(self.epoch)?,
         };
         Ok(named
             .into_iter()
@@ -437,6 +445,7 @@ impl Snapshot {
             activating: &activating,
             owners: &owners,
             cursor,
+            paused: self.store.pauses(self.epoch)?,
         };
         Ok(ids
             .into_iter()
@@ -1040,6 +1049,8 @@ struct Behinds<'a> {
     reached: BTreeSet<InstanceId>,
     owners: &'a BTreeMap<&'a str, &'a InstanceId>,
     cursor: Epoch,
+    /// The templates paused at the snapshot.
+    paused: BTreeMap<String, Epoch>,
 }
 
 /// The instances of `plan` that read one of `activating`, directly or
@@ -1088,8 +1099,10 @@ impl Behinds<'_> {
         if record.is_none() && upstream.is_empty() {
             return None;
         }
+        let paused = self.paused.get(&id.template);
         let reason = match record.and_then(|r| r.error.clone()) {
             Some(error) => Reason::Error(error),
+            None if let Some(since) = paused => Reason::Paused { since: *since },
             None if upstream.is_empty() => Reason::Backfilling,
             None => Reason::Held {
                 by: self.holders(upstream),

@@ -236,6 +236,8 @@ fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Opt
     let progress = Arc::new(repair::Progress::default());
     let publishing = Arc::new(AtomicBool::new(false));
     let _clear = register(shared, pass, &progress, &publishing);
+    // Released once the pass has committed, or has ended without.
+    let admitted = shared.pauses.admitting();
     let evaluated = repair::live_on(
         &*shared.store,
         &*shared.executors.live,
@@ -244,6 +246,7 @@ fn live(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Opt
         memory,
         &repair::Clock::default(),
         Some(&progress),
+        Some(&admitted),
     )?;
     commit(shared, memory, evaluated, &publishing, None, pin)
 }
@@ -273,6 +276,9 @@ struct Flight<'s, 'a> {
     _pinned: Arc<crate::leases::Lease>,
     /// Independent of retention. Each flight can start at a different E.
     log: crate::upkeep::Pin<'a>,
+    /// The templates its turns were admitted for: busy until it is dropped,
+    /// after its commit.
+    _admitted: Arc<crate::pause::Admitted>,
 }
 
 /// Plans, runs and commits build passes from `pass` on: one in a manual
@@ -309,7 +315,16 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
         let progress = Arc::new(repair::Progress::default());
         let publishing = Arc::new(AtomicBool::new(false));
         let _clear = register(shared, pass, &progress, &publishing);
-        let evaluated = build.run(store, executor, settings, &gate, &clock, Some(&progress))?;
+        let admitted = shared.pauses.admitting();
+        let evaluated = build.run(
+            store,
+            executor,
+            settings,
+            &gate,
+            &clock,
+            Some(&progress),
+            Some(&admitted),
+        )?;
         return commit(
             shared,
             memory,
@@ -337,13 +352,24 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
             let clear = register(shared, &pass, &progress, &publishing);
             let build = Arc::new(build);
             let done = Arc::new(AtomicBool::new(false));
+            // Held by the flight, so released once it has committed, or
+            // has been dropped without.
+            let admitted = Arc::new(shared.pauses.admitting());
             let running = {
                 let (build, done, progress) =
                     (Arc::clone(&build), Arc::clone(&done), Arc::clone(&progress));
+                let admitted = Arc::clone(&admitted);
                 let (gate, clock) = (&gate, &clock);
                 scope.spawn(move || {
-                    let evaluated =
-                        build.run(store, executor, settings, gate, clock, Some(&progress));
+                    let evaluated = build.run(
+                        store,
+                        executor,
+                        settings,
+                        gate,
+                        clock,
+                        Some(&progress),
+                        Some(&admitted),
+                    );
                     // Set under the state's lock, so that the wait below
                     // cannot miss it between its check and its sleep.
                     let state = shared.state();
@@ -362,6 +388,7 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
                 clear,
                 _pinned: pinned,
                 log,
+                _admitted: admitted,
             }
         };
         let mut flights = vec![start(build, first_pin)];

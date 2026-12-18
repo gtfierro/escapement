@@ -94,6 +94,14 @@ pub enum Request {
         /// `None` for all of history. Applying merges them.
         ranges: Option<Vec<Interval>>,
     },
+    /// A template whose instances the evaluator stops evaluating until it
+    /// is resumed, while writes go on being accepted
+    /// (`docs/freshness.md`, "Pausing"). Pausing a paused template does
+    /// nothing.
+    Pause(String),
+    /// A paused template to evaluate again. Resuming one that is not
+    /// paused does nothing.
+    Resume(String),
 }
 
 /// A request with the identity it was sent under and its encoded payload,
@@ -382,6 +390,8 @@ enum RequestWire {
         instances: Vec<[String; 2]>,
         ranges: Option<Vec<[Option<i64>; 2]>>,
     },
+    Pause(String),
+    Resume(String),
 }
 
 fn to_template_wire(t: &TemplateRow) -> TemplateRowWire {
@@ -485,7 +495,8 @@ pub fn plan_from_text(text: &str) -> Result<Plan> {
 
 impl Request {
     /// The kind of request, as the log's tables name it: `write`,
-    /// `activate`, `catalog`, `retry`, `retire` or `recompute`.
+    /// `activate`, `catalog`, `retry`, `retire`, `recompute`, `pause` or
+    /// `resume`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Write { .. } => "write",
@@ -494,6 +505,8 @@ impl Request {
             Self::Retry(_) => "retry",
             Self::Retire(_) => "retire",
             Self::Recompute { .. } => "recompute",
+            Self::Pause(_) => "pause",
+            Self::Resume(_) => "resume",
         }
     }
 
@@ -543,6 +556,8 @@ impl Request {
                         .collect()
                 }),
             },
+            Self::Pause(template) => RequestWire::Pause(template.clone()),
+            Self::Resume(template) => RequestWire::Resume(template.clone()),
         };
         let json = serde_json::to_value(wire).expect("request serializes to JSON");
         Ok(Canonical::new(&json).as_str().to_owned())
@@ -603,6 +618,8 @@ impl Request {
                         .collect()
                 }),
             },
+            RequestWire::Pause(template) => Self::Pause(template),
+            RequestWire::Resume(template) => Self::Resume(template),
         })
     }
 
@@ -678,5 +695,14 @@ mod tests {
         );
         assert_eq!(Request::decode(&all.encode().unwrap()).unwrap(), all);
         assert_eq!(all.kind(), "recompute");
+
+        let pause = Request::Pause("pca".into());
+        assert_eq!(pause.encode().unwrap(), r#"{"pause":"pca"}"#);
+        assert_eq!(Request::decode(&pause.encode().unwrap()).unwrap(), pause);
+        assert_eq!(pause.kind(), "pause");
+        let resume = Request::Resume("pca".into());
+        assert_eq!(resume.encode().unwrap(), r#"{"resume":"pca"}"#);
+        assert_eq!(Request::decode(&resume.encode().unwrap()).unwrap(), resume);
+        assert_eq!(resume.kind(), "resume");
     }
 }

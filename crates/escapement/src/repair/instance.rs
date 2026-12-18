@@ -99,6 +99,29 @@ pub(crate) struct Shared<'a> {
     /// In a build pass, the places its runs take with the build workers;
     /// `None` in a live pass, whose runs go to the live workers at once.
     pub gate: Option<&'a Gate>,
+    /// Which templates the pass must not evaluate.
+    pub paused: Paused<'a>,
+}
+
+/// The templates a pass must not evaluate (`docs/freshness.md`,
+/// "Pausing"): those paused when it was planned, and in an engine, those
+/// paused since, which its registry ([`crate::pause`]) knows as soon as
+/// the epoch that paused them commits.
+pub(crate) struct Paused<'a> {
+    /// Paused as of the memory the pass was planned from.
+    pub planned: &'a BTreeSet<String>,
+    /// The pass's admissions in the engine's registry; `None` outside an
+    /// engine.
+    pub admitted: Option<&'a crate::pause::Admitted>,
+}
+
+impl Paused<'_> {
+    /// Whether a turn of `template` must evaluate nothing. A turn that
+    /// may is admitted: the registry counts the pass as busy with the
+    /// template until it commits or ends.
+    pub fn holds(&self, template: &str) -> bool {
+        self.planned.contains(template) || self.admitted.is_some_and(|a| !a.admit(template))
+    }
 }
 
 /// A build pass's slice of one instance (section 5 of the design): the
@@ -303,6 +326,9 @@ pub(crate) fn begin<'a>(
     let Some(slices) = shared.slices else {
         return live(shared, store, id, caps.now, changes, IntervalSet::new());
     };
+    if shared.paused.holds(&id.template) {
+        return paused(shared, store, id, caps.now, changes).map(Begun::Done);
+    }
     // A build pass. A root chosen for forced anchors on its built side
     // evaluates them as live work, and so does any instance whose inputs'
     // turns changed its built side: forced work there changes output that
@@ -329,6 +355,19 @@ fn built_side_changed(
     cap: Time,
     changes: &Changes,
 ) -> Result<bool> {
+    let (_, dirty) = built_side_dirty(shared, store, id, cap, changes)?;
+    Ok(!dirty.is_empty())
+}
+
+/// The windows of `id` before its frontier and `cap` that what the build
+/// pass so far changed, `changes`, dirties, with the turn's work.
+fn built_side_dirty<'a>(
+    shared: &'a Shared<'a>,
+    store: &'a dyn Store,
+    id: &'a InstanceId,
+    cap: Time,
+    changes: &Changes,
+) -> Result<(Work<'a>, IntervalSet)> {
     let template = &shared.plan.templates[&id.template];
     let frontier = shared
         .records
@@ -336,16 +375,56 @@ fn built_side_changed(
         .map_or(UNBOUNDED_END, |r| r.frontier)
         .min(cap);
     let (reflects, definition) = shared.cut(id);
-    let work =
+    let mut work =
         Work::new(shared, id, template, changes.clone(), reflects, definition)?.reading(store);
+    work.cap = cap;
+    work.limit = (frontier < UNBOUNDED_END).then_some(frontier);
     let before: IntervalSet = Interval::new(UNBOUNDED_START, frontier).into();
-    Ok(match work.dirty(shared.cursor)? {
-        Some(d) => !d
-            .intersect(&before)
-            .intersect(&work.active.into())
-            .is_empty(),
-        None => false,
-    })
+    let dirty = match work.dirty(shared.cursor)? {
+        Some(d) => d.intersect(&before).intersect(&work.active.into()),
+        None => IntervalSet::new(),
+    };
+    Ok((work, dirty))
+}
+
+/// A build pass's turn of a paused instance: it takes no slice, follows no
+/// input, and evaluates no chunk. When the pass's earlier turns changed
+/// its built side, its frontier moves back to the first window they
+/// dirtied, as a live pass's postponement moves it, so that the build
+/// passes after it is resumed evaluate them.
+///
+/// A record whose `reflects` is the cursor names no definition then
+/// (`""`), and is evaluated whole from its frontier: a build pass never
+/// moves the cursor, so `changed` since it would hide the derived changes
+/// this very pass made from every later slice.
+fn paused(
+    shared: &Shared,
+    store: &dyn Store,
+    id: &InstanceId,
+    cap: Time,
+    changes: Changes,
+) -> Result<Visited> {
+    let record = shared.records.get(id).cloned();
+    let mut visited = match changes.is_empty() {
+        true => Visited::unchanged(record, Status::Paused),
+        false => {
+            let (work, dirty) = built_side_dirty(shared, store, id, cap, &changes)?;
+            match dirty.is_empty() {
+                true => Visited::unchanged(record, Status::Paused),
+                false => {
+                    let mut visited = work.postpone(&dirty);
+                    if let Some(r) = visited.record.as_mut()
+                        && r.reflects == shared.cursor
+                    {
+                        r.definition = String::new();
+                    }
+                    visited
+                }
+            }
+        }
+    };
+    visited.report.status = Status::Paused;
+    Ok(visited)
 }
 
 /// A live turn (section 3): the live work since `G` before the frontier,
@@ -387,6 +466,7 @@ fn live<'a>(
             },
         };
         let status = match cap < UNBOUNDED_END {
+            _ if shared.paused.holds(&id.template) => Status::Paused,
             true => Status::Held,
             false => Status::Building,
         };
@@ -422,6 +502,16 @@ fn live<'a>(
     let dirty = changed.union(&forced);
     if dirty.is_empty() && work.gone.is_empty() {
         return Ok(Begun::Done(work.untouched(frontier)));
+    }
+    if shared.slices.is_none() && shared.paused.holds(&id.template) {
+        // Paused: as when the budget is spent, the frontier moves back to
+        // the first dirty window and nothing is read. Writes keep their
+        // place in the stale side; the build passes after a resume bring
+        // it. A failure stays unless a retry or a change made it due, in
+        // which case it is lifted, as the retry asked, for those passes.
+        let mut visited = work.postpone(&changed);
+        visited.report.status = Status::Paused;
+        return Ok(Begun::Done(visited));
     }
     if shared.budget.spent() && shared.slices.is_none() {
         // Section 4: a turn that comes once the budget is spent reads

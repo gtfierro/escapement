@@ -7,8 +7,8 @@ created by this build. A single process owns it until its connections and
 stream workers close. Layout 11 is layout 10 with the `instances` columns
 `active_from` and `active_until`, which hold
 [activity bounds](windows.md#activity-bounds), and the `recomputations`
-table ([below](#recomputations)). A development store made before that table
-was added is refused as incomplete. Stores of earlier layouts,
+and `pauses` tables ([below](#recomputations)). A development store made
+before either table was added is refused as incomplete. Stores of earlier layouts,
 layout 10 included, are refused on open, not upgraded. Copy their readings
 into a fresh location; migrate older single-file stores with the
 application migration tool. Keep the original for rollback.
@@ -197,7 +197,7 @@ Data:    change_log (stream, event_time, value, text, since)
 Storage: spans, segments, stream_ranges, staged_segments, retired_segments,
          upkeep_state, pending_imports
 Plan:    templates, instances, bindings
-State:   maintenance, recomputations
+State:   maintenance, recomputations, pauses
 Control: log, log_state, epochs, store_state
 Assets:  modules, catalogs
 ```
@@ -232,6 +232,21 @@ together, once none has work remaining and it was applied before the
 retention point; while any instance of a request has work remaining, every
 row of it stays, so its status stays whole across failures, retries and
 restarts. PostgreSQL stores refuse recomputation.
+
+### Pauses
+
+`pauses` holds each [pause](freshness.md#pausing) as a version:
+
+```text
+pauses (template, since, until)
+```
+
+The source epoch that applies a pause inserts a row with `since` set to the
+epoch, unless the template is paused already; the one that applies its
+resume, or an activation that removes the template, sets `until`. A
+template is paused at an epoch when a row has `since <= epoch < until`.
+Pruning deletes rows with `until` at or before the retention point.
+PostgreSQL stores refuse pauses.
 
 ## Queries on versions
 
@@ -358,7 +373,8 @@ An explicit prune can first settle a safe prefix to make progress.
 - A stale instance whose `reflects < H` recomputes in full on its next run.
 - $H$ never advances past any pinned epoch: a live `Snapshot`, an unconsumed
   `Batches` stream, the evaluator's cursor `G`, the cursor a build pass in
-  progress read at, or a stale instance's `reflects`.
+  progress read at, or a stale instance's `reflects`, a paused instance's
+  among them.
 
 ```{figure} _generated/diagrams/retention.svg
 :label: fig-retention

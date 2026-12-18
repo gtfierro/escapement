@@ -69,6 +69,9 @@ struct Book {
     /// ids are kept, read through [`Store::active`], which shares the
     /// store's plan rather than copying it.
     instances: BTreeSet<InstanceId>,
+    /// The templates of that plan: all a pause or resume is checked
+    /// against.
+    templates: BTreeSet<String>,
 }
 
 /// The owner of each output of `plan`, and one instance binding each stream.
@@ -104,6 +107,7 @@ impl Book {
             ended: BTreeMap::new(),
             applied: store.applied()?,
             instances: active.instances.keys().cloned().collect(),
+            templates: active.templates.keys().cloned().collect(),
         };
         for (seq, request) in store.pending(book.applied, usize::MAX)? {
             // Accepted requests passed these checks; module bytes were
@@ -175,6 +179,7 @@ impl Book {
                     self.kinds.insert(s.name, s.kind);
                 }
                 self.instances = plan.instances.keys().cloned().collect();
+                self.templates = plan.templates.keys().cloned().collect();
                 Ok(modules)
             }
             Request::Retry(instances) => {
@@ -201,6 +206,18 @@ impl Book {
                 }
                 if let Some(ranges) = ranges {
                     crate::recompute::check_ranges(ranges)?;
+                }
+                Ok(Vec::new())
+            }
+            Request::Pause(template) | Request::Resume(template) => {
+                if !store.pauses_templates() {
+                    return Err("this store cannot pause templates".into());
+                }
+                if !self.templates.contains(template) {
+                    return Err(format!(
+                        "{template:?} is not a template of the plan it would be paused or \
+                         resumed under"
+                    ));
                 }
                 Ok(Vec::new())
             }

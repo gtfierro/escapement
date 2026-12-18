@@ -233,6 +233,60 @@ resumes its work. A failed instance named with others is skipped
 and reported. Sent again under the same `request_id`, it is the same
 request. Follow it with `recomputation` or `wait_recomputation`.
 
+### `Engine.pause`
+
+```python
+Engine.pause(request_id, template, *, source='admin')
+```
+
+Admit a pause of `template`'s instances, and return its `Receipt`.
+
+Once the epoch that applies it commits, no pass starts evaluating
+the template; passes already evaluating it finish and publish, and
+the pause has then taken full effect (`wait_paused`). Writes go on
+being accepted: the template's frontiers move back over what they
+dirty, its readers are held behind it, and nothing is evaluated
+until `resume`. The pause is stored, so a reopened engine keeps it;
+a plan that removes the template ends it.
+
+Pausing a paused template changes nothing. Raises `Refused` for a
+template the plan in force after earlier requests does not have,
+and on a store that keeps no pauses (PostgreSQL).
+
+### `Engine.resume`
+
+```python
+Engine.resume(request_id, template, *, source='admin')
+```
+
+Admit the end of `template`'s pause, and return its `Receipt`
+without waiting for the work it lets go on. Resuming a template
+that is not paused changes nothing; raises `Refused` as `pause`
+does.
+
+### `Engine.pauses`
+
+```python
+Engine.pauses()
+```
+
+Each paused template, as of the latest epoch: a dictionary from
+the template to `since`, the epoch that paused it, and `state`,
+`"pausing"` while a pass that was evaluating it when the pause
+applied has yet to publish, then `"paused"`.
+
+### `Engine.wait_paused`
+
+```python
+Engine.wait_paused(template, timeout=30.0)
+```
+
+Wait up to `timeout` seconds until `template`'s pause has taken
+full effect, and return its `pauses` status. Raises `Timeout` when
+it has not, and `NotFound` when the template is not paused: wait
+for the pause's epoch first (`snapshot(after=receipt,
+derived=False)`).
+
 ### `Engine.preview_recompute`
 
 ```python
@@ -280,10 +334,11 @@ and `instances`. `state` is `"admitted"`, `"pending"`, `"complete"`
 (every requested window evaluated and published, superseded, or
 skipped) or `"failed"` (only work a failure holds is left: retry
 the failed instance to resume it). Each instance maps to `state`
-(`"pending"`, `"complete"`, `"superseded"`, `"skipped"` or
-`"failed"`), the anchor ranges `requested`, `completed`, `remaining`
-and `superseded`, `reason`, `error` (its own failure), `held_by`
-(failed instances upstream) and `windows`: `evaluated`, how many
+(`"pending"`, `"complete"`, `"superseded"`, `"skipped"`, `"failed"`
+or `"paused"`, whose work waits for its template, or one upstream,
+to be resumed), the anchor ranges `requested`, `completed`,
+`remaining` and `superseded`, `reason`, `error` (its own failure),
+`held_by` (failed or paused instances upstream) and `windows`: `evaluated`, how many
 windows were evaluated for the request, counted as they ran and
 fixed once nothing remains, and `remaining`, at most how many are
 left (an estimate from stored extents; `None` when it cannot be

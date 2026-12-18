@@ -201,6 +201,9 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
     let mut retiring: Vec<StreamId> = Vec::new();
     let mut retired_names: Vec<&str> = Vec::new();
     let mut recomputes = Vec::new();
+    // Each template's pause as the epoch leaves it: the last pause or
+    // resume of it wins.
+    let mut pausing = crate::series::PauseChanges::new();
     for (seq, request) in &taken {
         match request {
             Request::Write { deletes, rows } => {
@@ -271,6 +274,30 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
                 instances,
                 ranges,
             } => recomputes.push((*seq, request, instances, ranges.as_deref())),
+            Request::Pause(template) => {
+                pausing.insert(template.clone(), true);
+            }
+            Request::Resume(template) => {
+                pausing.insert(template.clone(), false);
+            }
+        }
+    }
+    // An activation that removes a paused template ends its pause, so a
+    // template added later under the same name starts unpaused. One the
+    // plan keeps stays paused, whatever the plan redefines or rebinds.
+    if let Some(plan) = plan {
+        let paused = match store.pauses_templates() {
+            true => store.pauses(base)?,
+            false => BTreeMap::new(),
+        };
+        let removed: Vec<String> = paused
+            .keys()
+            .chain(pausing.iter().filter(|(_, p)| **p).map(|(t, _)| t))
+            .filter(|t| !plan.templates.contains_key(*t))
+            .cloned()
+            .collect();
+        for t in removed {
+            pausing.insert(t, false);
         }
     }
     // A stream the epoch adds has nothing published to read.
@@ -313,6 +340,14 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
         let seqs: Vec<Sequence> = recomputes.iter().map(|(seq, ..)| *seq).collect();
         report.insert("recompute".into(), Json::from(seqs));
     }
+    // The note tells the evaluator's memory that what may build changed
+    // ([`crate::repair::Memory`]).
+    if !pausing.is_empty() {
+        report.insert(
+            crate::repair::PAUSE_KEY.into(),
+            Json::from(pausing.keys().cloned().collect::<Vec<_>>()),
+        );
+    }
     let note = EpochNote {
         committed: now(),
         report: Json::Object(report),
@@ -321,13 +356,23 @@ fn publish(shared: &Shared) -> Result<Option<Published>> {
         .through(through)
         .noting(&note)
         .retiring(&retiring)
-        .forcing(&forced);
+        .forcing(&forced)
+        .pausing(&pausing);
     if let Some(plan) = plan {
         publication = publication.activating(plan);
     }
     store
         .publish(next_epoch, &publication)
         .map_err(Error::from)?;
+    // Committed: the passes see the pause from here on. A pass in flight
+    // admits no new turn of a template paused now, and one resumed is
+    // evaluated by the passes that follow.
+    shared.pauses.apply(
+        &pausing
+            .iter()
+            .map(|(t, paused)| (t.clone(), paused.then_some(next_epoch)))
+            .collect(),
+    );
     #[cfg(feature = "replay-profile")]
     if let Some(profile) = store.profile() {
         profile.record(("pending", next_epoch, start, decoded));

@@ -45,10 +45,10 @@ pub use maintenance::{
 };
 pub use recompute::{Forced, Recomputations};
 pub use store::{
-    CHANGED_POINTS, Count, Edge, End, LatestRequest, Publication, ReadingPages, Store, by_stream,
-    changed_buckets, changed_from_touched, changed_width, check_bounds, check_evaluated,
-    check_plan, check_plan_read, check_plan_versions, check_prune, check_publish, check_read,
-    check_span, check_versions, plan_streams,
+    CHANGED_POINTS, Count, Edge, End, LatestRequest, PauseChanges, Publication, ReadingPages,
+    Store, by_stream, changed_buckets, changed_from_touched, changed_width, check_bounds,
+    check_evaluated, check_plan, check_plan_read, check_plan_versions, check_prune, check_publish,
+    check_read, check_span, check_versions, plan_streams,
 };
 pub use streams::Streams;
 pub use types::{Epoch, Key, NewStream, StreamId, StreamInfo, StreamKind, Value, Values};
