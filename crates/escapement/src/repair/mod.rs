@@ -988,6 +988,7 @@ pub(crate) fn live_on(
         memory.forcing(),
         &forced,
         &board.done,
+        &report.instances,
         through,
     ));
     Ok(Evaluated {
@@ -1073,13 +1074,15 @@ fn superseded(
 
 /// The rows of `forcing`, as `written` leaves them, whose remaining
 /// anchors the pass's turns brought to the read point `read`, as `done`
-/// gives them, with those anchors taken out. A row applied after `read`
-/// is left as it is: an evaluation of older inputs does not count toward
-/// a newer request.
+/// gives them, with those anchors taken out and the windows `reports` say
+/// they evaluated there counted. A row applied after `read` is left as it
+/// is: an evaluation of older inputs does not count toward a newer
+/// request.
 fn evaluated_rows(
     forcing: &pass::Forcing,
     written: &Recomputations,
     done: &BTreeMap<InstanceId, IntervalSet>,
+    reports: &BTreeMap<InstanceId, InstanceReport>,
     read: Number,
 ) -> Recomputations {
     let mut out = Recomputations::new();
@@ -1087,10 +1090,11 @@ fn evaluated_rows(
         let Some(rows) = forcing.get(id) else {
             continue;
         };
+        let ran = reports.get(id).map_or(&[][..], |r| r.evaluated.as_slice());
         for (seq, row) in rows {
             let key = (*seq, id.clone());
             let mut row = written.get(&key).unwrap_or(row).clone();
-            if row.evaluated(done, read) {
+            if row.evaluated(done, ran, read) {
                 out.insert(key, row);
             }
         }
@@ -1361,7 +1365,13 @@ impl Build {
             gate: Some(gate),
         };
         let board = schedule::run(&shared, Changes::new(cursor), candidates)?;
-        let forced = evaluated_rows(&self.rows, &Recomputations::new(), &board.done, cursor);
+        let forced = evaluated_rows(
+            &self.rows,
+            &Recomputations::new(),
+            &board.done,
+            &board.report,
+            cursor,
+        );
         Ok(Evaluated {
             pass: self.pass.clone(),
             changes: board.changes,

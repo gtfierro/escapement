@@ -2541,10 +2541,14 @@ impl Store for DuckStore {
         let tx = conn.transaction().map_err(Error::backend)?;
         tx.execute_batch(&sql::prune(before))
             .map_err(Error::backend)?;
-        // Finished recomputations go with the history of the epoch that
-        // applied them; unfinished ones are kept however old.
+        // A finished recomputation goes with the history of the epoch that
+        // applied it, all its rows at once: while any instance of a request
+        // has work remaining, every row of it is kept however old, so its
+        // status never loses the instances that finished first.
         tx.execute_batch(&format!(
-            "DELETE FROM recomputations WHERE NOT pending AND applied < {}",
+            "DELETE FROM recomputations WHERE seq IN (\
+               SELECT seq FROM recomputations GROUP BY seq \
+               HAVING NOT bool_or(pending) AND max(applied) < {})",
             bigint(before)?
         ))
         .map_err(Error::backend)?;

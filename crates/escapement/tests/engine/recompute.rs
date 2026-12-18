@@ -7,7 +7,7 @@
 //! offset that a test can change, as a function's code may change outside
 //! the plan: the reason to recompute.
 
-use crate::common::fixture::{Builder, activate, put, write};
+use crate::common::fixture::{Builder, activate, delete, put, write};
 use crate::common::settings;
 use crate::support::exec::MODULE;
 use escapement::exec::WindowCall;
@@ -24,12 +24,21 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// What the functions share with a test: the windows evaluated, the
-/// offset added to every result, and the instance keys that raise.
+/// offset added to every result, the instance keys that raise, and a gate
+/// that holds one window's evaluation until released.
 #[derive(Clone, Default)]
 struct Probe {
     calls: Arc<Mutex<Vec<(String, Time)>>>,
     offset: Arc<Mutex<f64>>,
     raising: Arc<Mutex<BTreeSet<String>>>,
+    gate: Arc<(Mutex<Gate>, std::sync::Condvar)>,
+}
+
+/// The window a [`Probe`] holds, and whether its evaluation is waiting.
+#[derive(Default)]
+struct Gate {
+    hold: Option<(String, Time)>,
+    held: bool,
 }
 
 impl Probe {
@@ -55,6 +64,61 @@ impl Probe {
         *self.offset.lock().unwrap() = x;
     }
 
+    /// Holds the evaluation of `id`'s window at `anchor`, when it comes,
+    /// until another window is held or [`Probe::release`]; a window held
+    /// before goes on.
+    fn hold(&self, id: &str, anchor: Time) {
+        let (gate, wake) = &*self.gate;
+        let mut g = gate.lock().unwrap();
+        g.hold = Some((id.into(), anchor));
+        g.held = false;
+        wake.notify_all();
+    }
+
+    fn release(&self) {
+        let (gate, wake) = &*self.gate;
+        let mut g = gate.lock().unwrap();
+        g.hold = None;
+        g.held = false;
+        wake.notify_all();
+    }
+
+    /// Waits until the held window's evaluation is waiting at the gate.
+    fn wait_held(&self) {
+        let (gate, wake) = &*self.gate;
+        let g = gate.lock().unwrap();
+        let (g, timeout) = wake
+            .wait_timeout_while(g, std::time::Duration::from_secs(60), |g| !g.held)
+            .unwrap();
+        assert!(
+            !timeout.timed_out(),
+            "nothing reached the gate {:?}",
+            g.hold
+        );
+    }
+
+    /// Called by every evaluation: waits while it is the window held, at
+    /// most 30 seconds, so that a test failing while a window is held
+    /// fails instead of waiting for it forever when the engine closes.
+    fn pass_gate(&self, id: &str, anchor: Time) {
+        let (gate, wake) = &*self.gate;
+        let g = gate.lock().unwrap();
+        let mine = |g: &Gate| {
+            g.hold
+                .as_ref()
+                .is_some_and(|(i, t)| i == id && *t == anchor)
+        };
+        if !mine(&g) {
+            return;
+        }
+        let mut g = g;
+        g.held = true;
+        wake.notify_all();
+        let _ = wake
+            .wait_timeout_while(g, std::time::Duration::from_secs(30), |g| mine(g))
+            .unwrap();
+    }
+
     fn raise(&self, key: &str, on: bool) {
         let mut keys = self.raising.lock().unwrap();
         match on {
@@ -71,6 +135,7 @@ impl Probe {
             let probe = probe.clone();
             Arc::new(move |call: &WindowCall| {
                 let id = format!("{}/{}", call.template, call.instance);
+                probe.pass_gate(&id, call.anchor);
                 probe.calls.lock().unwrap().push((id, call.anchor));
                 if probe.raising.lock().unwrap().contains(call.instance) {
                     return Err(Raise::Raised(format!("{} raised", call.instance)));
@@ -265,8 +330,8 @@ fn disjoint_ranges_force_exactly_their_windows() {
         assert_eq!(one.requested, set(&[(20, 40), (100, 110)]));
         assert_eq!(one.completed, one.requested);
         assert!(one.remaining.is_empty());
-        let windows = one.windows.unwrap();
-        assert_eq!((windows.requested, windows.completed), (3, 3));
+        assert_eq!(one.windows.evaluated, 3);
+        assert_eq!(one.windows.remaining, Some(0));
         engine.close(true).unwrap();
     }
 }
@@ -311,7 +376,7 @@ fn omitted_ranges_recompute_all_history() {
     assert!(numbers(&engine, "out").iter().all(|(_, x)| *x == 11.));
     let status = engine.recomputation(&id("all")).unwrap();
     assert_eq!(status.state, RecomputationState::Complete);
-    assert_eq!(status.instances[&a()].windows.unwrap().requested, 20);
+    assert_eq!(status.instances[&a()].windows.evaluated, 20);
     engine.close(true).unwrap();
 }
 
@@ -715,6 +780,151 @@ fn overlapping_requests_in_either_order_share_their_windows() {
     }
 }
 
+/// A finished request's status is what it did, and stays so: with sparse
+/// readings it counts the windows that ran, not the anchors between the
+/// first and last reading, and readings inserted, corrected or deleted
+/// afterwards, and plan changes, leave it as it was.
+#[test]
+fn a_finished_request_keeps_what_it_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Probe::default();
+    let engine = open(dir.path(), &probe, settings(true));
+    write(&engine, "w", vec![put("src", 0, 1.), put("src", 30, 1.)]);
+    activate(&engine, "p", chain());
+    drain(&engine);
+    probe.clear();
+    probe.offset(1.);
+    recompute(&engine, "r", &[a()], None);
+    drain(&engine);
+    assert_eq!(probe.take("t/a"), [0, 30]);
+    let done = engine.recomputation(&id("r")).unwrap();
+    assert_eq!(done.state, RecomputationState::Complete);
+    let one = &done.instances[&a()];
+    // Two windows ran; the four anchors from 0 to 30 are not the count.
+    assert_eq!(one.windows.evaluated, 2);
+    assert_eq!(one.windows.remaining, Some(0));
+    let same = |what: &str| {
+        let now = engine.recomputation(&id("r")).unwrap();
+        assert_eq!(now.state, RecomputationState::Complete, "{what}");
+        assert_eq!(now.instances, done.instances, "{what}");
+    };
+    write(&engine, "later", vec![put("src", 1000, 1.)]);
+    drain(&engine);
+    same("a reading at 1000");
+    write(&engine, "fix", vec![put("src", 30, 5.)]);
+    drain(&engine);
+    assert_eq!(probe.take("t/a"), [30, 1000]);
+    same("a correction");
+    write(&engine, "gone", vec![delete("src", 0)]);
+    drain(&engine);
+    same("a deletion");
+    let narrowed = Builder(chain())
+        .active("t", "a", Interval::new(0, 20))
+        .build();
+    activate(&engine, "narrowed", narrowed);
+    drain(&engine);
+    same("narrowed bounds");
+    let mut removed = chain();
+    removed.instances.clear();
+    removed.bindings.clear();
+    activate(&engine, "removed", removed);
+    drain(&engine);
+    same("removal");
+    engine.close(false).unwrap();
+    let engine = open(dir.path(), &probe, settings(true));
+    let now = engine.recomputation(&id("r")).unwrap();
+    assert_eq!(now.instances, done.instances, "reopened");
+    engine.close(true).unwrap();
+}
+
+/// A request naming two instances, where `t/a` (active over `[0, 30)`)
+/// finishes first and `v/c` takes many passes. While `v/c` works, a
+/// correction is ingested, a live pass carries every record past the
+/// epoch that applied the request, and retention follows it; then `v/c`
+/// fails, the engine is reopened and `v/c` retried. Every row stays
+/// throughout, the finished one unchanged, and they go together once the
+/// request is finished.
+#[test]
+fn retention_keeps_a_request_whole_while_work_remains() {
+    let timeout = std::time::Duration::from_secs(60);
+    let c = InstanceId::new("v", "c");
+    let plan = Builder(chain())
+        .active("t", "a", Interval::new(0, 30))
+        .template(
+            "v",
+            "sum",
+            Window::buckets(0, 10).unwrap(),
+            &[("x", RoleSpec::span(0, 0))],
+            &["p"],
+        )
+        .instance("v", "c", &[("p", "other")], &[("x", "src")])
+        .build();
+    let mut threaded = small();
+    threaded.manual = false;
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Probe::default();
+    let engine = open(dir.path(), &probe, threaded.clone());
+    write(&engine, "w", ones(200));
+    let built = activate(&engine, "p", plan);
+    engine.snapshot_built(built, timeout).unwrap();
+    probe.offset(1.);
+    probe.hold("v/c", 100);
+    recompute(&engine, "r", &[a(), c.clone()], None);
+    probe.wait_held();
+    let status = |engine: &Engine| engine.recomputation(&id("r")).unwrap();
+    let early = status(&engine);
+    let first = early.instances[&a()].clone();
+    assert_eq!(first.state, InstanceState::Complete);
+    assert_eq!(first.windows.evaluated, 3);
+    assert_eq!(early.instances[&c].state, InstanceState::Pending);
+    let applied = early.applied.unwrap();
+    // A correction every instance reads, published while `v/c` is held;
+    // the live pass over it runs before `v/c` reaches 150.
+    let fix = write(&engine, "fix", vec![put("src", 25, 2.)]);
+    engine.snapshot_applied(fix, timeout).unwrap();
+    probe.hold("v/c", 150);
+    probe.wait_held();
+    let kept = engine.prune(engine.snapshot().epoch()).unwrap();
+    assert!(kept > applied, "retention {kept} applied {applied}");
+    let now = status(&engine);
+    assert_eq!(now.instances[&a()], first, "after retention");
+    assert_eq!(now.instances[&c].state, InstanceState::Pending);
+    // `v/c` fails at 150 with work left.
+    probe.raise("c", true);
+    probe.release();
+    let failed = engine.wait_recomputation(&id("r"), timeout).unwrap();
+    assert_eq!(failed.state, RecomputationState::Failed);
+    assert_eq!(failed.instances[&a()], first, "after the failure");
+    assert_eq!(failed.instances[&c].state, InstanceState::Failed);
+    engine.prune(engine.snapshot().epoch()).unwrap();
+    engine.close(true).unwrap();
+    let engine = open(dir.path(), &probe, threaded);
+    assert_eq!(
+        status(&engine).instances,
+        failed.instances,
+        "after reopening"
+    );
+    probe.raise("c", false);
+    // Until the retry is applied, the request is still failed.
+    let retry = engine.retry(id("retry"), [c.clone()].into()).unwrap();
+    engine.snapshot_applied(retry, timeout).unwrap();
+    let finished = engine.wait_recomputation(&id("r"), timeout).unwrap();
+    assert_eq!(finished.state, RecomputationState::Complete);
+    assert_eq!(finished.instances[&a()], first, "after the retry");
+    let done = &finished.instances[&c];
+    assert_eq!(done.completed, set(&[(Time::MIN, Time::MAX)]));
+    assert_eq!(done.windows.evaluated, 20);
+    // Finished: retention past it lets the whole request go.
+    let after = write(&engine, "after", vec![put("src", 26, 2.)]);
+    engine.snapshot_built(after, timeout).unwrap();
+    engine.prune(engine.snapshot().epoch()).unwrap();
+    match engine.recomputation(&id("r")) {
+        Err(Error::NotFound(message)) => assert!(message.contains("retention"), "{message}"),
+        other => panic!("expected the request to be gone: {other:?}"),
+    }
+    engine.close(true).unwrap();
+}
+
 /// Waiting returns once the request finishes, and times out while it has
 /// not, leaving the work to go on.
 #[test]
@@ -970,7 +1180,7 @@ fn two_weeks_of_hourly_windows_force_336() {
     drain(&engine);
     assert_eq!(probe.take("t/a").len(), 336);
     let status = engine.recomputation(&id("weeks")).unwrap();
-    assert_eq!(status.instances[&a()].windows.unwrap().requested, 336);
+    assert_eq!(status.instances[&a()].windows.evaluated, 336);
     assert_eq!(status.state, RecomputationState::Complete);
     engine.close(true).unwrap();
 }
@@ -1037,6 +1247,8 @@ fn recomputation_laws() {
         prop_assert_eq!(&one.requested, &wanted);
         prop_assert_eq!(&one.completed, &wanted);
         prop_assert!(one.remaining.is_empty() && one.superseded.is_empty());
+        // The count is the windows that ran for the request, exactly.
+        prop_assert_eq!(one.windows.evaluated, expected.len() as u64);
         engine.close(true).unwrap();
     });
 }
@@ -1067,3 +1279,4 @@ fn a_reader_follows_a_recomputation_under_a_tiny_budget() {
     assert_eq!(numbers(&engine, "top"), top);
     engine.close(true).unwrap();
 }
+

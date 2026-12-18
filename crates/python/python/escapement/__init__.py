@@ -358,7 +358,11 @@ class Engine:
         (`"pending"`, `"complete"`, `"superseded"`, `"skipped"` or
         `"failed"`), the anchor ranges `requested`, `completed`, `remaining`
         and `superseded`, `reason`, `error` (its own failure), `held_by`
-        (failed instances upstream) and `windows`, counts of each set.
+        (failed instances upstream) and `windows`: `evaluated`, how many
+        windows were evaluated for the request, counted as they ran and
+        fixed once nothing remains, and `remaining`, at most how many are
+        left (an estimate from stored extents; `None` when it cannot be
+        estimated).
 
         Raises `NotFound` for a request never sent, or one that finished
         before the retention point passed the epoch that applied it.

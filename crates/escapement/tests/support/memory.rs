@@ -671,9 +671,14 @@ impl Store for MemoryStore {
             held.retain(|h| h.until.is_none_or(|u| u > before));
         }
         inner.versions.retain(|_, held| !held.is_empty());
-        inner
+        // A request's rows go together, once none has work remaining.
+        let kept: BTreeSet<Sequence> = inner
             .forced
-            .retain(|_, row| row.pending() || row.applied >= before);
+            .iter()
+            .filter(|(_, row)| row.pending() || row.applied >= before)
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        inner.forced.retain(|(seq, _), _| kept.contains(seq));
         inner.retention = before;
         Ok(())
     }

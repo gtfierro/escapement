@@ -83,6 +83,7 @@ pub(crate) fn apply(
             requested: IntervalSet::new(),
             remaining: IntervalSet::new(),
             superseded: IntervalSet::new(),
+            evaluated: 0,
             reason: None,
             skipped: false,
         };
@@ -152,7 +153,9 @@ pub enum RecomputationState {
     Complete,
     /// Requested windows remain that cannot be evaluated until a retry: an
     /// instance's own failure holds them, or a failed instance it reads.
-    /// Nothing else is left to do.
+    /// Nothing else is left to do. Reported only once live passes have
+    /// evaluated every applied request, so a retry still on its way is not
+    /// read as a failure.
     Failed,
 }
 
@@ -170,7 +173,8 @@ pub enum InstanceState {
     /// active interval (`reason`): nothing was forced.
     Skipped,
     /// Requested windows remain that a failure holds back: its own
-    /// (`error`), or a failed instance it reads (`held_by`).
+    /// (`error`), or a failed instance it reads (`held_by`), and live
+    /// passes have evaluated every applied request since.
     Failed,
 }
 
@@ -196,23 +200,27 @@ pub struct InstanceRecomputation {
     /// For a failed instance held by others, the failed instances
     /// upstream.
     pub held_by: Vec<InstanceId>,
-    /// How many windows each set holds, on a grid, counting only anchors
-    /// that driving readings reach; `None` for instant anchors, and for an
-    /// instance no longer in the plan.
-    pub windows: Option<Windows>,
+    /// How many windows were evaluated for it, and at most how many
+    /// remain.
+    pub windows: Windows,
 }
 
-/// Window counts of an [`InstanceRecomputation`]'s sets.
+/// Window counts of an [`InstanceRecomputation`]: an exact count of the
+/// work done, and an estimate of the work left. Requested, completed and
+/// superseded work is reported by anchor ranges, which do not change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Windows {
-    /// In `requested`.
-    pub requested: u64,
-    /// In `completed`.
-    pub completed: u64,
-    /// In `remaining`.
-    pub remaining: u64,
-    /// In `superseded`.
-    pub superseded: u64,
+    /// How many windows were evaluated toward the request, counted as the
+    /// passes ran them (the row's `evaluated`, [`Forced`]). Exact, and fixed once
+    /// nothing remains: readings, corrections, deletions and plan changes
+    /// after that leave it as it is.
+    pub evaluated: u64,
+    /// At most how many windows remain: the remaining anchors on the grid
+    /// between the first and last driving readings, from stored extents at
+    /// the epoch reported. An estimate, which readings written meanwhile
+    /// change. Zero once nothing remains; `None` while work remains for
+    /// instant anchors or an instance no longer in the plan.
+    pub remaining: Option<u64>,
 }
 
 /// The recompute request appended as `sequence`, sent as `request`, as of
@@ -257,8 +265,13 @@ pub(crate) fn status(
     let plan = store.active(epoch)?;
     let records = store.maintenance(epoch)?;
     // The evaluator reads a request's rows from the pass over the epoch
-    // that applied it on; until then they wait as they were written.
-    let read = snapshot.evaluated()? >= applied;
+    // that applied it on; until then they wait as they were written. A
+    // failure is final only once live passes have reached the last source
+    // epoch: a retry applied after it is not evaluated yet, and the record
+    // it clears still carries the error.
+    let cursor = snapshot.evaluated()?;
+    let latest = store.epochs_of(&[snapshot.applied()])?[0].unwrap_or(0);
+    let settled = cursor >= applied.max(latest);
     let waiting: Vec<&InstanceId> = rows
         .iter()
         .filter(|(_, r)| r.pending())
@@ -279,7 +292,7 @@ pub(crate) fn status(
         let state = if row.skipped {
             InstanceState::Skipped
         } else if row.pending() {
-            match (read, behind.get(id)) {
+            match (settled, behind.get(id)) {
                 (true, Some(b)) if !row.remaining.intersect(&from(b.frontier)).is_empty() => {
                     match &b.reason {
                         Reason::Error(e) => {
@@ -305,10 +318,12 @@ pub(crate) fn status(
         } else {
             InstanceState::Complete
         };
-        let windows = reach.count(
-            id,
-            [&row.requested, &completed, &row.remaining, &row.superseded],
-        )?;
+        // Only the work left is estimated, from extents now; the work done
+        // was counted as it ran.
+        let remaining = match row.pending() {
+            true => reach.count(id, [&row.remaining])?.map(|[n]| n),
+            false => Some(0),
+        };
         instances.insert(
             id.clone(),
             InstanceRecomputation {
@@ -320,12 +335,10 @@ pub(crate) fn status(
                 reason: row.reason.clone(),
                 error,
                 held_by,
-                windows: windows.map(|[requested, completed, remaining, superseded]| Windows {
-                    requested,
-                    completed,
+                windows: Windows {
+                    evaluated: row.evaluated,
                     remaining,
-                    superseded,
-                }),
+                },
             },
         );
     }
@@ -383,7 +396,7 @@ fn admitted(
                 reason: None,
                 error: None,
                 held_by: Vec::new(),
-                windows: None,
+                windows: Windows::default(),
             };
             (id, row)
         })
@@ -429,8 +442,9 @@ impl<'a> Reach<'a> {
         })
     }
 
-    /// The windows of `id` anchored in each of `sets` that driving readings
-    /// reach.
+    /// At most how many windows of `id` are anchored in each of `sets`:
+    /// grid anchors between the first and last readings of its driving
+    /// streams, so gaps in the readings count too.
     fn count<const N: usize>(
         &mut self,
         id: &InstanceId,

@@ -1155,7 +1155,7 @@ def test_recompute_previews_waits_and_reports_by_request_id(tmp_path):
         assert status["state"] == "complete"
         one = status["instances"][instance]
         assert (one["state"], one["completed"], one["remaining"]) == ("complete", wanted, [])
-        assert one["windows"]["completed"] == 2
+        assert one["windows"] == {"evaluated": 2, "remaining": 0}
         numbers = table(engine.snapshot().read(["shifted"]))["number"].to_pylist()
         assert numbers == [10, 15, 15, 10, 10, 10]
         assert engine.recomputation("r1")["sequence"] == status["sequence"]

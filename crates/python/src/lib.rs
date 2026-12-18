@@ -1234,17 +1234,9 @@ fn recomputation(py: Python<'_>, status: engine::Recomputation) -> PyResult<Boun
                 .map(|id| (id.template, id.key))
                 .collect::<Vec<_>>(),
         )?;
-        let windows = match info.windows {
-            Some(w) => {
-                let counts = PyDict::new(py);
-                counts.set_item("requested", w.requested)?;
-                counts.set_item("completed", w.completed)?;
-                counts.set_item("remaining", w.remaining)?;
-                counts.set_item("superseded", w.superseded)?;
-                Some(counts)
-            }
-            None => None,
-        };
+        let windows = PyDict::new(py);
+        windows.set_item("evaluated", info.windows.evaluated)?;
+        windows.set_item("remaining", info.windows.remaining)?;
         row.set_item("windows", windows)?;
         rows.set_item((id.template, id.key), row)?;
     }
