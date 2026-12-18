@@ -21,6 +21,15 @@ release notes.
   output restarts at its first eligible window. A bounds change with the
   same definition is `rebound`. PostgreSQL stores refuse bounded plans.
 
+- A build pass that panics no longer hangs the engine. Its thread ended
+  without saying so, and the evaluator, and every close after it, waited
+  for it for ever. The panic is now the pass's fault: nothing of the pass
+  commits, `status()["evaluator_fault"]` gives its message, and the
+  evaluator tries again after its pause.
+- Two build passes in flight no longer wait for each other's runs. They
+  shared one Rayon pool, whose waiting threads could take the other pass's
+  work, so a pass that had finished waited to commit until a run of the
+  other ended. Each pass now has a pool of its own.
 - `Engine.status()` reports `layout`, the layout version the open store
   records and opening checked, so diagnostics can name a deployment's
   storage layout without inferring it from the package version.

@@ -118,7 +118,9 @@ where it is and the built side keeps getting live work in every pass.
 
 A failed database commit is different: nothing becomes visible. The driver or
 the evaluator, whichever was committing, reports it in `status()` (`fault` or
-`evaluator_fault`) and tries again after a pause.
+`evaluator_fault`) and tries again after a pause. A build pass that panics is
+handled the same way: nothing of it commits, `evaluator_fault` gives the
+panic's message, and a close does not wait for it.
 
 ## Retries
 

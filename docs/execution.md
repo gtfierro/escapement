@@ -330,10 +330,12 @@ that would put them at different depths:
   its runs in sequence.
 - Tasks read only the pass's read view plus finished upstream changes and
   write only their own output streams—no locks, deterministic merge.
-- Live passes and builds have separate Rayon and Python pools. In Python,
-  `workers` sizes the live pool and `build_workers` sizes the build pool.
-  The build pool starts its processes as work arrives and defaults to
-  the live pool's size.
+- Live passes and builds have separate Rayon and Python pools. Each pass
+  in progress, live or build, has a Rayon pool lent to it alone, so a
+  build pass never waits for runs of the other build pass in flight. In
+  Python, `workers` sizes the live pool and `build_workers` sizes the
+  build pool. The build pool starts its processes as work arrives and
+  defaults to the live pool's size.
 
 ## The budget
 
