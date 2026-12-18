@@ -245,8 +245,9 @@ fn a_pause_during_a_build_waits_for_the_pass_in_flight() {
     engine.close(true).unwrap();
 }
 
-/// A pause survives closing and reopening, and the reopened engine
-/// evaluates nothing of the template before the resume; then a process
+/// A pause survives closing and reopening, with a recomputation admitted
+/// while paused, and the reopened engine evaluates nothing of the template
+/// before the resume; then a process
 /// that exits while the template is paused leaves the pause in place.
 #[test]
 fn a_pause_survives_reopening() {
@@ -257,16 +258,36 @@ fn a_pause_survives_reopening() {
     engine.step().unwrap();
     let applied = engine.snapshot_applied(receipt, TIMEOUT).unwrap().epoch();
     write(&engine, "late", vec![put("src", 3, 2.)]);
+    // A recomputation admitted while paused waits, and is kept.
+    let ranges = Some(vec![Interval::new(0, 20)]);
+    engine.recompute(id("rq"), [a()].into(), ranges).unwrap();
     drain(&engine);
+    let waiting = |engine: &Engine| {
+        let status = engine.recomputation(&id("rq")).unwrap();
+        (status.state, status.instances[&a()].state)
+    };
+    assert_eq!(
+        waiting(&engine),
+        (RecomputationState::Pending, InstanceState::Paused)
+    );
     engine.close(true).unwrap();
     let engine = open(dir.path(), &probe, settings(true));
     assert_eq!(engine.pauses()["t"].since, applied);
+    assert_eq!(
+        waiting(&engine),
+        (RecomputationState::Pending, InstanceState::Paused)
+    );
     write(&engine, "later", vec![put("src", 13, 2.)]);
     drain(&engine);
     assert_eq!(probe.take("t/a"), Vec::<i64>::new());
     resume(&engine, "r", "t");
     drain(&engine);
+    // The writes and the request want the same windows: each runs once.
     assert_eq!(probe.take("t/a"), vec![0, 10]);
+    assert_eq!(
+        engine.recomputation(&id("rq")).unwrap().state,
+        RecomputationState::Complete
+    );
     let all = vec![ones(50), vec![put("src", 3, 2.)], vec![put("src", 13, 2.)]];
     assert_eq!(outputs(&engine), fresh(&all, chain()));
     engine.close(true).unwrap();
