@@ -1357,6 +1357,94 @@ A dry run of `uv sync --locked` would replace the local wheel with the
 published build. `uv run --no-sync python run.py` in `examples/building_pca`
 passed against the local build. Section F adds no new dependency.
 
+## G · Beta usability and diagnostics
+
+### G1 · Declaration conflicts on shared servers
+
+**Decision** — For transforms and actors, compare the configured declaration location (`file.py:target`) with the last accepted location for that name and kind. Persist this information across restarts separately from calculation identity. A move alone must not trigger a historical rebuild. New names and normal edits at the same location follow the existing workflow.
+
+Show all conflicts with kind, name and both locations in dry-run, reload diagnostics and server logs. Refuse the entire conflicting installation before any changes unless the caller explicitly uses `acquirium reload --allow-replacement` or `client.reload(allow_replacement=True)`. Still warn on an override. It applies once. Update the remembered locations only on successful installation. Duplicate names within one proposed set remain invalid even with the flag.
+
+### G1a · Startup recovery after a declaration conflict
+
+**Decision** — Keep the server available and recover the previously installed transforms. Leave all configured actors stopped, including those without a conflict. Preserve their checkpoints and timers. The server loads executable actor declarations from configuration, so a checkpoint alone cannot restart the previous code.
+
+Report the conflict and the stopped actors in startup status and logs. An operator can restore the accepted locations and reload normally or explicitly accept replacements on reload. A rejected reload on a running server leaves existing actors running. Verify both paths, checkpoint preservation, successful reload and a second restart.
+
+### G2 · Invalid declaration diagnostics
+
+**Decision** — Stop at the first error. For transforms and actors, identify the declaration by configuration entry (`file.py:target`) and name when available. Include the underlying error and source line when known. For binding failures, identify the affected scope and input and explain what was expected. Offer a specific remedy when the cause is clear.
+
+Report what remains installed and running. Distinguish rejection before changes, work already accepted or pending publication, and failures after changes began. Only claim that nothing changed when confirmed. Preserve any available receipt. At startup, report recovered transforms and stopped actors accurately under G1a.
+
+Verify the first of two invalid declarations, a binding failure, startup recovery and a pending installation. Check that the CLI, JSON diagnostics and server logs agree on the cause and deployment state.
+
+### G3 · Version diagnostics
+
+**Decision** — Provide an offline `acquirium --version` and a connected `acquirium doctor` with `--json`. Show client and server Acquirium and Python versions, the server's Escapement version and storage layout, and a concise status summary for transforms, actors and drivers. Report unavailable information explicitly.
+
+#### G3a · Client and server version differences
+
+**Decision** — When the Acquirium versions differ, warn once per client session, name both versions and allow operations to proceed. Use existing server contact to obtain the version. Preserve skipped health checks and offline operation. Keep warnings out of JSON stdout. A missing server version is unknown.
+
+Verify matching and differing versions, repeated calls in a session, a fresh session, missing version metadata, and offline use.
+
+#### G3b · Identifying development builds
+
+**Decision** — Use installed package versions for diagnostics and mismatch warnings. Omit Git revision capture and runtime repository checks. Give distinct local candidates their own package versions before sharing or installing them for paired testing. Never reuse a published version for changed artifacts. Keep the Acquirium dependency pin and lock aligned with the intended Escapement candidate and verify the installed versions in a clean environment. Identical version strings cannot distinguish unversioned edits to an editable checkout.
+
+### G4 · Unit corrections
+
+#### G4a · Correct unused experiment variables through declaration
+
+**Decision** — Use the existing scalar and time-series declarations for all unit edits. Follow the model adapters' `UNSET` convention. A supplied unit sets or changes it, explicit `unit=None` clears it and omission preserves the existing unit. Omission on a new declaration keeps the existing creation defaults. Preserve the distinction through normalization and the client/server request. No separate `set_unit` method is needed.
+
+Allow a change without `relabel=True` only when the variable has no observations across the study. Check compatibility with references for every change. G4b covers recorded observations. Keep all other declaration checks strict. Repeating an equivalent declaration remains valid. Check eligibility atomically with the edit so a concurrent first observation cannot be relabeled.
+
+Verify set, change, clear and omission on both kinds, including cached variable handles and a reopened study. Test incompatible references, observations in an earlier run and a concurrent first write. A rejected change must leave the declaration and data intact.
+
+#### G4b · Correct unit metadata while preserving raw observations
+
+**Decision** — Use the same rule for experiment variables and ordinary numeric streams. Adding, changing or clearing a unit on recorded data requires explicit `relabel=True`. For example, use `study.output("pressure").scalar(unit="kPa", relabel=True)` when the instrument has always reported kPa and the original label was wrong. Omission preserves the unit, an equivalent declaration is a no-op and explicit `unit=None` clears the annotation. An absent unit does not imply a dimensionless quantity.
+
+The correction applies to the full history of the stream or every run of the study variable and to future readings. Preserve raw numbers and timestamps exactly. Do not rewrite historical values or introduce automatic conversion at ingestion. Check reference compatibility, record the correction and invalidate affected calculations when their interpretation changes.
+
+For a different presentation unit, use query-time conversion or the property's preferred display unit. For persistent normalization, use a canonical transform that produces derived observations while retaining the original readings.
+
+Verify both kinds of data with and without acknowledgment, including clearing, concurrent writes, restart and downstream effects. Check that a display preference leaves the storage unit intact and that normalization preserves raw readings.
+
+#### G4c · Conflicting driver re-registration
+
+**Decision** — Preserve the user's explicit unit correction when a driver registers the same stream again with a conflicting unit, including after a restart. Respect an explicitly cleared annotation. Continue collecting raw readings unchanged. Report the stream, driver-supplied unit and retained unit in driver status. Make clear that collection continues. Keep the stream in the active count and separate this warning from suspensions for deleted streams.
+
+Verify that a conflicting registration after restart preserves the correction and accepts readings. Check that the warning clears when the driver registration agrees and that repeated registration cannot undo an explicit clear.
+
+### G5 · From historical analysis to continuous monitoring
+
+**Decision** — Give readers one concise starting guide linked from Acquirium's README and documentation landing page. Use the building PCA example to show where to start with an existing local archive, when to try stored readings and when continuous deployment is useful. Make clear that local analysis and offline simulation can stand alone.
+
+Reuse the existing simulation walkthrough and link to the query, preview, deployment and consumption guides. Keep runnable examples in the existing PCA project. Link [Riffing on soft sensors in Acquirium](https://gtf.fyi/posts/tools/acquirium/acquirium_soft_sensor/) as optional narrative reading. Keep release-specific instructions in the maintained documentation. A new notebook is outside this release.
+
+### G6 · Workshop ownership
+
+**Deferred** — Revisit workshop arrangements and ownership guidance during workshop planning. No G6 work is required for the beta.
+
+### G7 · General and targeted feedback reports
+
+**Decision** — `acquirium doctor --report` produces copyable Markdown with the G3 version and health summary, operating system, resource settings, failed, paused and degraded components, and fields for reproduction steps, expected behavior and actual behavior.
+
+Accept one optional target, either `--transform NAME` or `--driver NAME`. Reuse existing inspection results for relevant status, errors, bindings and progress where available. Select report fields explicitly and exclude credentials, connection strings and measurement data, including from error details. Print locally without submitting the report.
+
+Test general and targeted reports, missing targets and sensitive content in diagnostic fields.
+
+### G8 · Resource guidance
+
+**Decision** — Extend Acquirium's server configuration guide with practical troubleshooting advice. Keep the current defaults. Add no budget thresholds or diagnostic warnings to `doctor`.
+
+Start with the default `evaluation_row_budget` of 500,000. Explain why smaller passes can slow sequential recomputation and downstream catch-up. Use the stabilization measurements as workload-specific examples, distinguishing request completion from downstream completion. Describe the budget as an approximate row target.
+
+For backfill memory pressure, try reducing `build_workers` first. Explain that `duckdb_memory_limit` covers DuckDB's buffer manager only. For an expensive transform, explain when to pause it and investigate a small range with simulation. Note that simulation currently supports independent calculations only.
+
 ## Follow-up decisions
 
 - **Model training (1.3) · Acquirium** — Document a training actor that fits a model on its own schedule and an inference transform that scores readings independently. For example, train weekly and score hourly. Keep training policy and model handling in Acquirium. The proposed handoff uses timestamped, immutable model versions. How the transform accesses the applicable version remains open. Verify that correcting a March reading in December uses the model effective in March.
@@ -1455,3 +1543,15 @@ passed against the local build. Section F adds no new dependency.
 | 2026-12-17 | F2h · Compare immediately and warn when the selected baseline may be incomplete, including the date when known. | F3 · Simulation failures |
 | 2026-12-17 | F3 · Stop on the first calculation error and preserve the traceback and window context. | F4 · Implementation and verification |
 | 2026-12-18 | F4–F5 · Implemented and verified [read-only calculation trials](#f5--implementation-record) in Acquirium through `58c4e1d7`. The existing Escapement snapshot supports both reads. The worker and both trial paths agree, and rolling history is reused across batches. | Coordinate the A–F release. Direct external tables and sequential trials remain deferred. |
+| 2026-12-18 | G1 · Require explicit acknowledgment for a changed transform or actor declaration location. Keep the server available on startup conflicts. | Actor recovery on startup |
+| 2026-12-18 | G1a · On startup conflicts, recover transforms and keep all actors stopped with checkpoints intact. | G2 · Invalid declaration diagnostics |
+| 2026-12-18 | G2 · Report the first declaration error with source context and accurate deployment state. | G3 · Version diagnostics |
+| 2026-12-18 | G3a · Warn once per client session on Acquirium version differences and continue. | G3b · Identifying development builds |
+| 2026-12-18 | G3b · Use package versions only and bump distinct local candidates. | G4 · Unit corrections |
+| 2026-12-18 | G4a · Correct unused experiment units through redeclaration. Omission preserves the unit and explicit None clears it. | G4b · Variables with recorded observations |
+| 2026-12-18 | G4b · Require relabel=True for metadata corrections on recorded data. Use query conversion for display and canonical transforms for normalization. | G4c · Conflicting driver re-registration |
+| 2026-12-18 | G4c · Preserve explicit corrections on conflicting driver registration, warn and keep collecting. | G5 · Historical analysis guide |
+| 2026-12-18 | G5 · Provide a short workflow guide using existing PCA materials and optional narrative reading. | G6 · Workshop ownership |
+| 2026-12-18 | G6 · Defer workshop ownership guidance. | G7 · Feedback reports |
+| 2026-12-18 | G7 · Add general and targeted Markdown reports to doctor using existing inspection data. | G8 · Resource guidance |
+| 2026-12-18 | G8 · Document resource trade-offs and troubleshooting without runtime warnings. | Section G implementation |
