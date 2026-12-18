@@ -477,6 +477,17 @@ fn preview_of_a_large_plan() {
             .values()
             .map(|p| p.calculate.iter().count() + p.retract.iter().count())
             .sum();
+        let potential: usize = preview
+            .instances
+            .values()
+            .map(|p| p.potential.anchors.iter().count())
+            .sum();
+        let windows: u64 = preview.instances.values().map(|p| p.windows).sum();
+        let downstream: u64 = preview
+            .instances
+            .values()
+            .map(|p| p.potential.windows)
+            .sum();
         // What the Python binding hands Acquirium, as JSON.
         let document: Vec<_> = preview
             .instances
@@ -490,12 +501,20 @@ fn preview_of_a_large_plan() {
                     "calculate": p.calculate.iter().map(|i| [i.start, i.end]).collect::<Vec<_>>(),
                     "retract": p.retract.iter().map(|i| [i.start, i.end]).collect::<Vec<_>>(),
                     "affected_by": p.affected_by.iter().map(|i| [&i.template, &i.key]).collect::<Vec<_>>(),
+                    "potential": {
+                        "anchors": p.potential.anchors.iter().map(|i| [i.start, i.end]).collect::<Vec<_>>(),
+                        "windows": p.potential.windows, "input_rows": p.potential.input_rows,
+                        "uncertain": p.potential.uncertain,
+                    },
+                    "sequential": p.sequential, "earliest": p.earliest,
                 })
             })
             .collect();
         let bytes = serde_json::to_vec(&document).unwrap().len();
         println!(
-            "{name}: {took:?}, {} instances, {ranges} ranges, {} KiB as JSON",
+            "{name}: {took:?}, {} instances, {ranges} direct ranges, \
+             {potential} potential ranges, {windows} direct and {downstream} \
+             potential windows, {} KiB as JSON",
             preview.instances.len(),
             bytes / 1024
         );
@@ -519,4 +538,284 @@ fn a_binding_that_ends_retracts_what_it_no_longer_reaches() {
     assert!(a.calculate.is_empty());
     assert_eq!(a.retract, ranges(&[(0, 20), (30, 100)]));
     assert_eq!(numbers_of(&engine.snapshot(), "out"), [(20, 2.)]);
+}
+
+/// `clean` sums `src` in buckets of 10; `back` reads its output ten back,
+/// `ahead` ten ahead; `join` reads both, so their paths meet there; and
+/// `totals` keeps a running total of `clean`'s output, reading its own.
+fn reaching() -> Plan {
+    let sum = |b: Builder, id: &str, role: RoleSpec| {
+        b.template(
+            id,
+            "sum",
+            Window::buckets(0, 10).unwrap(),
+            &[("x", role)],
+            &["p"],
+        )
+    };
+    let b = sum(Builder::new(), "clean", RoleSpec::span(0, 0));
+    let b = sum(b, "back", RoleSpec::span(10, 0));
+    let b = sum(b, "ahead", RoleSpec::span(0, 10));
+    b.template(
+        "join",
+        "sum",
+        Window::buckets(0, 10).unwrap(),
+        &[("x", RoleSpec::span(0, 0)), ("y", RoleSpec::span(0, 0))],
+        &["p"],
+    )
+    .template(
+        "totals",
+        "total",
+        Window::instant(),
+        &[
+            ("x", RoleSpec::span(0, 0)),
+            ("prev", RoleSpec::latest(None).own_ports(["p"])),
+        ],
+        &["p"],
+    )
+    .instance("clean", "a", &[("p", "c")], &[("x", "src")])
+    .instance("back", "a", &[("p", "b")], &[("x", "c")])
+    .instance("ahead", "a", &[("p", "f")], &[("x", "c")])
+    .instance("join", "a", &[("p", "j")], &[("x", "b"), ("y", "f")])
+    .instance("totals", "a", &[("p", "t")], &[("x", "c")])
+    .build()
+}
+
+/// [`reaching`] with `clean` bound to `alt` over `spans`, `src` elsewhere.
+fn reaching_with(alt: &str, spans: &[(i64, i64)]) -> Plan {
+    let mut plan = reaching();
+    let clean = id("clean", "a");
+    plan.bindings.retain(|b| b.instance != clean);
+    let mut start = i64::MIN;
+    for &(from, to) in spans {
+        let mut b = Binding::new(clean.clone(), "x", "src");
+        b.span = Interval::new(start, from);
+        plan.bindings.insert(b);
+        let mut b = Binding::new(clean.clone(), "x", alt);
+        b.span = Interval::new(from, to);
+        plan.bindings.insert(b);
+        start = to;
+    }
+    let mut b = Binding::new(clean.clone(), "x", "src");
+    b.span = Interval::new(start, i64::MAX);
+    plan.bindings.insert(b);
+    plan
+}
+
+/// The anchors of `stream`'s windows whose output differs between two
+/// readings of it.
+fn moved(before: &[(i64, f64)], after: &[(i64, f64)]) -> BTreeSet<i64> {
+    let old: std::collections::BTreeMap<i64, f64> = before.iter().copied().collect();
+    let new: std::collections::BTreeMap<i64, f64> = after.iter().copied().collect();
+    old.keys()
+        .chain(new.keys())
+        .filter(|t| old.get(t) != new.get(t))
+        .copied()
+        .collect()
+}
+
+fn outputs(engine: &Engine) -> Vec<Vec<(i64, f64)>> {
+    let snapshot = engine.snapshot();
+    ["c", "b", "f", "j", "t"]
+        .iter()
+        .map(|s| numbers_of(&snapshot, s))
+        .collect()
+}
+
+/// Two disjoint rebinds of `clean` reach each reader through its own
+/// geometry: ten back moves them later, ten ahead earlier, and where the
+/// two paths meet at `join` they are merged and counted once. The running
+/// total may change from the first one on. Every window whose output then
+/// changes lies in the ranges previewed.
+#[test]
+fn potential_work_follows_each_readers_geometry() {
+    let engine = manual();
+    readings(&engine, "src");
+    readings_of(&engine, "alt", 2.);
+    activate(&engine, "first", reaching());
+    while engine.step().unwrap().is_some() {}
+    let before = outputs(&engine);
+
+    let preview = preview_then_activate(
+        &engine,
+        "rebind",
+        reaching_with("alt", &[(20, 30), (60, 70)]),
+    );
+    while engine.step().unwrap().is_some() {}
+    let clean = of(&preview, &id("clean", "a"));
+    assert_eq!(clean.calculate, ranges(&[(20, 30), (60, 70)]));
+    assert_eq!(clean.potential, escapement::Potential::default());
+    assert_eq!(clean.earliest, Some(20));
+
+    let back = of(&preview, &id("back", "a"));
+    assert_eq!(back.potential.anchors, ranges(&[(20, 40), (60, 80)]));
+    assert_eq!(
+        (back.potential.windows, back.potential.uncertain),
+        (4, false)
+    );
+    assert_eq!((back.earliest, back.sequential), (Some(20), false));
+    let ahead = of(&preview, &id("ahead", "a"));
+    assert_eq!(ahead.potential.anchors, ranges(&[(10, 30), (50, 70)]));
+    assert_eq!(ahead.potential.windows, 4);
+    // Merged over both paths: six windows, not eight.
+    let join = of(&preview, &id("join", "a"));
+    assert_eq!(join.potential.anchors, ranges(&[(10, 40), (50, 80)]));
+    assert_eq!(join.potential.windows, 6);
+    assert_eq!(join.affected_by, [id("back", "a"), id("ahead", "a")].into());
+    let totals = of(&preview, &id("totals", "a"));
+    assert!(totals.sequential);
+    assert_eq!(totals.earliest, Some(20));
+    // From the first changed output to the last reading `c` holds.
+    assert_eq!(totals.potential.anchors, ranges(&[(20, 91)]));
+    assert_eq!(totals.potential.windows, 8);
+
+    // Against what changed: every changed window lies in the preview.
+    let after = outputs(&engine);
+    let previewed = [
+        clean.calculate.clone(),
+        back.potential.anchors.clone(),
+        ahead.potential.anchors.clone(),
+        join.potential.anchors.clone(),
+        totals.potential.anchors.clone(),
+    ];
+    for ((old, new), range) in before.iter().zip(&after).zip(&previewed) {
+        let changed = moved(old, new);
+        assert!(!changed.is_empty());
+        assert!(
+            changed.iter().all(|t| range.contains(*t)),
+            "{changed:?} outside {range:?}"
+        );
+    }
+    assert_eq!(moved(&before[1], &after[1]), [20, 30, 60, 70].into());
+    assert_eq!(
+        moved(&before[3], &after[3]),
+        [10, 20, 30, 50, 60, 70].into()
+    );
+}
+
+/// The same rebinding onto equal readings changes nothing downstream: the
+/// potential work is still previewed, as an upper bound, and the readers
+/// evaluate nothing because `clean`'s output came back the same.
+#[test]
+fn potential_work_need_not_run() {
+    let engine = manual();
+    readings(&engine, "src");
+    readings(&engine, "same");
+    activate(&engine, "first", reaching());
+    while engine.step().unwrap().is_some() {}
+    let before = outputs(&engine);
+    let preview = preview_then_activate(&engine, "rebind", reaching_with("same", &[(20, 30)]));
+    assert_eq!(engine.step().unwrap(), None);
+    assert_eq!(of(&preview, &id("back", "a")).potential.windows, 2);
+    assert_eq!(of(&preview, &id("join", "a")).potential.windows, 3);
+    assert_eq!(outputs(&engine), before);
+    for reader in ["back", "ahead", "join", "totals"] {
+        assert_eq!(
+            crate::common::fixture::evaluated(&engine, reader, "a"),
+            0,
+            "{reader}"
+        );
+    }
+}
+
+/// Narrowing `clean`'s bounds retracts its output, and the readers of what
+/// it retracted may change there. A reader with direct work of its own
+/// counts only its potential work beyond it.
+#[test]
+fn retractions_reach_readers_and_direct_work_is_not_counted_twice() {
+    let engine = manual();
+    readings(&engine, "src");
+    activate(&engine, "first", reaching());
+    while engine.step().unwrap().is_some() {}
+    let before = outputs(&engine);
+    let plan = Builder(reaching())
+        .active("clean", "a", Interval::new(0, 50))
+        // `back` loses its first two windows itself.
+        .active("back", "a", Interval::new(20, UNBOUNDED_END))
+        .build();
+    let preview = preview_then_activate(&engine, "narrow", plan);
+    let clean = of(&preview, &id("clean", "a"));
+    assert_eq!(clean.retract, ranges(&[(50, 100)]));
+    assert_eq!(clean.earliest, Some(50));
+    let back = of(&preview, &id("back", "a"));
+    assert_eq!(back.retract, ranges(&[(0, 20)]));
+    // Its window at 100 reads `c` back to 90.
+    assert_eq!(back.potential.anchors, ranges(&[(50, 110)]));
+    assert_eq!(back.earliest, Some(0));
+    let ahead = of(&preview, &id("ahead", "a"));
+    assert_eq!(ahead.potential.anchors, ranges(&[(40, 100)]));
+    // `join` reads `back` where it retracted, too.
+    let join = of(&preview, &id("join", "a"));
+    assert_eq!(join.potential.anchors, ranges(&[(0, 20), (40, 110)]));
+    // What changed lies in what was previewed.
+    while engine.step().unwrap().is_some() {}
+    let after = outputs(&engine);
+    for (k, name) in ["clean", "back", "ahead", "join", "totals"]
+        .iter()
+        .enumerate()
+    {
+        let p = of(&preview, &id(name, "a"));
+        let range = p.calculate.union(&p.retract).union(&p.potential.anchors);
+        let changed = moved(&before[k], &after[k]);
+        assert!(
+            changed.iter().all(|t| range.contains(*t)),
+            "{name}: {changed:?} outside {range:?}"
+        );
+    }
+}
+
+/// A redefinition that moves `clean`'s windows writes output where none is
+/// stored, which no extent shows: its readers' potential work is
+/// uncertain. A rebind on the same grid is not.
+#[test]
+fn new_output_makes_potential_work_uncertain() {
+    let engine = manual();
+    readings(&engine, "src");
+    readings_of(&engine, "alt", 2.);
+    activate(&engine, "first", reaching());
+    while engine.step().unwrap().is_some() {}
+    let rebind = engine.preview(&reaching_with("alt", &[(20, 30)])).unwrap();
+    assert!(!rebind.instances[&id("back", "a")].potential.uncertain);
+    let mut shifted = reaching();
+    shifted.templates.get_mut("clean").unwrap().window = Window::buckets(5, 10).unwrap();
+    let moved = engine.preview(&shifted).unwrap();
+    let back = &moved.instances[&id("back", "a")];
+    assert!(back.potential.uncertain, "{back:?}");
+    assert!(moved.instances[&id("join", "a")].potential.uncertain);
+}
+
+/// Over sparse readings, potential work ends where the driving readings
+/// do. Windows in a gap between readings lie inside the stored extent, so
+/// they are counted though none exists: the counts are upper bounds.
+#[test]
+fn sparse_readings_bound_potential_work() {
+    let engine = manual();
+    let rows = [0, 5, 60, 65].iter().map(|&t| put("src", t, 1.)).collect();
+    write(&engine, "src", rows);
+    let rows = [0, 5, 60, 65].iter().map(|&t| put("alt", t, 2.)).collect();
+    write(&engine, "alt", rows);
+    activate(&engine, "first", reaching());
+    while engine.step().unwrap().is_some() {}
+    let before = outputs(&engine);
+    let preview = preview_then_activate(&engine, "rebind", reaching_with("alt", &[(0, 100)]));
+    while engine.step().unwrap().is_some() {}
+    let clean = of(&preview, &id("clean", "a"));
+    assert_eq!(clean.calculate, ranges(&[(0, 70)]));
+    let back = of(&preview, &id("back", "a"));
+    // Its windows from 0 to 70 read `c`, which ends at 60.
+    assert_eq!(back.potential.anchors, ranges(&[(0, 80)]));
+    let after = outputs(&engine);
+    assert_eq!(moved(&before[1], &after[1]), [0, 10, 60, 70].into());
+    for (k, name) in ["clean", "back", "ahead", "join", "totals"]
+        .iter()
+        .enumerate()
+    {
+        let p = of(&preview, &id(name, "a"));
+        let range = p.calculate.union(&p.potential.anchors);
+        let changed = moved(&before[k], &after[k]);
+        assert!(
+            changed.iter().all(|t| range.contains(*t)),
+            "{name}: {changed:?} outside {range:?}"
+        );
+    }
 }

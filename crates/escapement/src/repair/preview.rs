@@ -12,13 +12,33 @@
 //! separately as the output they retract.
 //!
 //! An instance downstream of a change is only exposed to it: whether its
-//! output changes depends on what the functions return. The preview names
-//! the immediate upstream instances it is exposed through and counts none
-//! of that work, so it reads nothing beyond extents (`docs/execution.md`,
-//! "Other kinds of change").
+//! output changes depends on what the functions return. Its **potential**
+//! work is counted apart from the direct work ([`Potential`]), by one walk
+//! in dependency order shared with [`preview_recompute`]:
+//!
+//! ```text
+//!   direct anchors of U ──bodies──► output times of U that may change
+//!        │                                   │
+//!        │          readers(window of R, role, times ∩ binding span)
+//!        ▼                                   ▼
+//!   R's exposure: the union over every changing input, merged once,
+//!   carried to the end of time when R reads its own output, cut to its
+//!   active interval, less R's own direct anchors ─► counted from extents
+//! ```
+//!
+//! Paths that meet at an instance are merged before counting, and an
+//! instance with direct work of its own counts only what lies beyond it,
+//! so nothing is counted twice. Counts come from stored extents, so output
+//! an upstream instance would write where it has none stored (a new
+//! instance, or windows that had none) can make windows the counts do not
+//! see: those are flagged `uncertain`. The preview reads nothing beyond
+//! extents (`docs/execution.md`, "Other kinds of change").
 
-use crate::geometry::{Anchors, Interval, IntervalSet, Reach, Role, Source, UNBOUNDED_END, Window};
-use crate::plan::{Class, InstanceId, Plan, Reads, Reason, compare};
+use crate::geometry::{
+    Anchors, Interval, IntervalSet, Reach, Role, Source, Time, UNBOUNDED_END, UNBOUNDED_START,
+    Window,
+};
+use crate::plan::{Class, Dag, InstanceId, Plan, Reads, Reason, compare};
 use crate::repair::{Limits, Number, Result, anchors};
 use crate::series::{Store, StreamId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +100,37 @@ pub struct InstancePreview {
     /// Whether the counts are within the epoch's limits. The counts are
     /// bounds, so an instance outside them may still succeed.
     pub within_limits: bool,
+    /// The work it may do beyond `calculate` because output it reads may
+    /// change: none unless `may_change`.
+    pub potential: Potential,
+    /// It reads its own output: once a window's result changes, evaluation
+    /// goes on past `calculate` and `potential` until results stop
+    /// changing, which only the evaluation finds out.
+    pub sequential: bool,
+    /// The first anchor of `calculate`, `retract` and `potential.anchors`:
+    /// the earliest window the activation may change. `None` when none.
+    pub earliest: Option<Time>,
+}
+
+/// Work an instance may do because output it reads may change: whether it
+/// runs, and changes anything, depends on what upstream functions return.
+/// Counted from stored extents, like the direct work, and never
+/// overlapping it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Potential {
+    /// Anchor ranges of the windows that read output that may change,
+    /// where stored driving readings reach, less the instance's direct
+    /// work. For an instance that reads its own output, they run from the
+    /// first such window to the last its driving readings reach.
+    pub anchors: IntervalSet,
+    /// At most how many windows `anchors` hold.
+    pub windows: u64,
+    /// At most how many stored rows they read.
+    pub input_rows: u64,
+    /// An input it is driven by may get output where none is stored now,
+    /// so windows may come to exist that no count here sees, direct or
+    /// potential.
+    pub uncertain: bool,
 }
 
 /// What activating `plan` on the published epoch would do. It runs no
@@ -125,6 +176,9 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
                 may_change: false,
                 affected_by: BTreeSet::new(),
                 within_limits: true,
+                potential: Potential::default(),
+                sequential: false,
+                earliest: None,
             },
         );
     }
@@ -134,6 +188,14 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
         .filter(|(_, id, _)| !plan.instances.contains_key(*id))
         .map(|(stream, id, _)| (stream, id))
         .collect();
+    // Where each changing instance's output may change, as times, for the
+    // walk downstream: a removed instance's wherever it retracts.
+    let mut walk = Walk::default();
+    for id in comparison.of(Class::Removed) {
+        let window = active.templates[&id.template].window;
+        let retract = &instances[id].retract;
+        walk.changing(id, output_times(&window, retract), false);
+    }
     // The instances whose output may change: those the activation dirties,
     // and those that read one whose output may change. The dependency
     // order puts each instance after everything it reads, so its sources
@@ -205,6 +267,32 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
         if windows > 0 || output_rows > 0 || may_change {
             changing.insert(id);
         }
+        // The direct work's anchors, before extents cut them: the
+        // instance's potential work lies outside them.
+        let direct = scope(plan, id, &dirty);
+        let Exposed {
+            potential,
+            sequential,
+            exposure,
+            ..
+        } = walk.potential(&counter, plan, &dag, id, &direct, |stream| {
+            removed.get(stream).copied()
+        })?;
+        // Whether it computes output where none is stored, which the
+        // extents downstream cannot see.
+        let window = plan.templates[&id.template].window;
+        let fresh = match (calculate.is_empty(), active.instances.contains_key(id)) {
+            (true, _) => false,
+            (false, true) => !calculate
+                .subtract(&counter.retract(&active, id, &calculate)?)
+                .is_empty(),
+            (false, false) => true,
+        };
+        let times = output_times(&window, &calculate.union(&retract).union(&exposure));
+        walk.changing(id, times, fresh || potential.uncertain);
+        let earliest = (calculate.union(&retract).union(&potential.anchors))
+            .hull()
+            .map(|h| h.start);
         instances.insert(
             id.clone(),
             InstancePreview {
@@ -218,6 +306,9 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
                 may_change,
                 affected_by,
                 within_limits: windows <= limits.windows && input_rows <= limits.input_rows,
+                potential,
+                sequential,
+                earliest,
             },
         );
     }
@@ -233,6 +324,23 @@ pub struct RecomputePreview {
     pub base: Number,
     /// Each instance named.
     pub instances: BTreeMap<InstanceId, RecomputeInstance>,
+    /// Each instance that reads a named one, at any depth, and may be
+    /// evaluated where what it reads changes, merged over every path.
+    pub downstream: BTreeMap<InstanceId, Downstream>,
+}
+
+/// What a recomputation may make an instance downstream of it do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Downstream {
+    /// The windows that read output the recomputation may change.
+    pub potential: Potential,
+    /// It reads its own output, so evaluation may go on past `potential`
+    /// until results stop changing.
+    pub sequential: bool,
+    /// The first anchor of `potential.anchors`, if any.
+    pub earliest: Option<Time>,
+    /// The instances it reads directly whose output may change.
+    pub via: BTreeSet<InstanceId>,
 }
 
 /// What recomputing one instance would do. Sets are anchor ranges, as in
@@ -265,6 +373,14 @@ pub struct RecomputeInstance {
     /// It reads its own output: where a result differs, evaluation goes on
     /// past the ranges until results stop changing.
     pub sequential: bool,
+    /// What it may evaluate beyond the ranges: for an instance that reads
+    /// its own output, the windows after them, which run while results
+    /// differ; for one that reads another named instance, the windows
+    /// that read its changed output.
+    pub potential: Potential,
+    /// The first anchor of `reevaluated`, `pending` and
+    /// `potential.anchors`, if any.
+    pub earliest: Option<Time>,
     /// The instances that read it, at any depth. Each is evaluated only
     /// where an output it reads changes.
     pub downstream: BTreeSet<InstanceId>,
@@ -300,7 +416,14 @@ pub fn preview_recompute(
     let records = store.maintenance(base)?;
     let forced = store.forced()?;
     let known = store.streams()?.at(base);
-    let names: BTreeSet<&str> = instances
+    // The named instances and every reader of one, at any depth: the walk
+    // downstream counts their windows too.
+    let reach: BTreeSet<InstanceId> =
+        crate::repair::build::reachable(instances.iter(), |i| dag.readers(i))
+            .into_iter()
+            .cloned()
+            .collect();
+    let names: BTreeSet<&str> = reach
         .iter()
         .flat_map(|id| {
             plan.bindings_of(id)
@@ -318,7 +441,33 @@ pub fn preview_recompute(
         Some(r) => r.iter().copied().collect(),
     };
     let mut out = BTreeMap::new();
-    for id in instances {
+    let mut downstream = BTreeMap::new();
+    let mut walk = Walk::default();
+    for id in dag.order().iter().filter(|i| reach.contains(*i)) {
+        if !instances.contains(id) {
+            let Exposed {
+                potential,
+                sequential,
+                exposure,
+                via,
+            } = walk.potential(&counter, &plan, dag, id, &IntervalSet::new(), |_| None)?;
+            if exposure.is_empty() {
+                continue;
+            }
+            let window = plan.templates[&id.template].window;
+            walk.changing(id, output_times(&window, &exposure), potential.uncertain);
+            let earliest = potential.anchors.hull().map(|h| h.start);
+            downstream.insert(
+                id.clone(),
+                Downstream {
+                    potential,
+                    sequential,
+                    earliest,
+                    via,
+                },
+            );
+            continue;
+        }
         let instance = &plan.instances[id];
         let template = &plan.templates[&id.template];
         let window = template.window;
@@ -358,35 +507,75 @@ pub fn preview_recompute(
             .roles
             .values()
             .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
-        let downstream: BTreeSet<InstanceId> =
+        let readers: BTreeSet<InstanceId> =
             crate::repair::build::reachable([id], |i| dag.readers(i))
                 .into_iter()
                 .filter(|i| *i != id)
                 .cloned()
                 .collect();
         let input_rows = rows + pending_rows;
+        // What it may do beyond the ranges: a carry past them, and windows
+        // reading another named instance's changed output.
+        let direct = reevaluated.union(&pending);
+        let Exposed {
+            mut potential,
+            exposure,
+            ..
+        } = walk.potential(&counter, &plan, dag, id, &direct, |_| None)?;
+        let carry = match (sequential, direct.hull()) {
+            (true, Some(h)) => Interval::new(h.start, UNBOUNDED_END)
+                .intersect(&instance.active)
+                .into(),
+            _ => IntervalSet::new(),
+        };
+        let beyond = carry.subtract(&direct).subtract(&exposure);
+        if !beyond.is_empty() {
+            let (w, r, more) = counter.count_carried(&plan, id, &beyond, false)?;
+            potential.windows += w;
+            potential.input_rows += r;
+            potential.anchors = potential.anchors.union(&ranges_of(&window, &more));
+        }
+        let changed = direct.union(&exposure).union(&carry);
+        let fresh = !reached
+            .union(&pending_reached)
+            .subtract(&counter.retract(&plan, id, &reached.union(&pending_reached))?)
+            .is_empty();
+        walk.changing(
+            id,
+            output_times(&window, &changed),
+            fresh || potential.uncertain,
+        );
+        let reevaluated = ranges_of(&window, &reached);
+        let pending = ranges_of(&window, &pending_reached);
+        let earliest = (reevaluated.union(&pending).union(&potential.anchors))
+            .hull()
+            .map(|h| h.start)
+            .filter(|t| *t > UNBOUNDED_START);
         out.insert(
             id.clone(),
             RecomputeInstance {
                 requested: requested.clone(),
                 effective: ranges_of(&window, &effective),
                 skipped,
-                reevaluated: ranges_of(&window, &reached),
-                pending: ranges_of(&window, &pending_reached),
+                reevaluated,
+                pending,
                 windows,
                 pending_windows,
                 input_rows,
                 output_rows,
                 sequential,
-                downstream,
+                downstream: readers,
                 within_limits: windows + pending_windows <= limits.windows
                     && input_rows <= limits.input_rows,
+                potential,
+                earliest,
             },
         );
     }
     Ok(RecomputePreview {
         base,
         instances: out,
+        downstream,
     })
 }
 
@@ -399,6 +588,146 @@ fn ranges_of(window: &Window, set: &IntervalSet) -> IntervalSet {
         }
         _ => set.clone(),
     }
+}
+
+/// The walk downstream of a change, in dependency order: for each instance
+/// whose output may change, the times it may change at, and whether
+/// output may appear where none is stored (see the module overview).
+#[derive(Default)]
+struct Walk {
+    times: BTreeMap<InstanceId, (IntervalSet, bool)>,
+}
+
+impl Walk {
+    /// Records that `id`'s output may change at `times`, and with `fresh`,
+    /// that it may appear where none is stored now. Nothing for no times.
+    fn changing(&mut self, id: &InstanceId, times: IntervalSet, fresh: bool) {
+        if !times.is_empty() {
+            self.times.insert(id.clone(), (times, fresh));
+        }
+    }
+
+    /// `id`'s exposure to what changes upstream, once every instance it
+    /// reads has had its turn, and its potential work beyond its `direct`
+    /// anchors. `gone` names the instance whose output a bound stream was,
+    /// when the plan no longer has it.
+    fn potential<'s>(
+        &self,
+        counter: &Counter,
+        plan: &Plan,
+        dag: &Dag,
+        id: &InstanceId,
+        direct: &IntervalSet,
+        gone: impl Fn(&str) -> Option<&'s InstanceId>,
+    ) -> Result<Exposed> {
+        let template = &plan.templates[&id.template];
+        let window = template.window;
+        let sequential = template
+            .roles
+            .values()
+            .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
+        let mut exposure = IntervalSet::new();
+        let mut via = BTreeSet::new();
+        let mut fresh = false;
+        for b in plan.bindings_of(id) {
+            let owner = dag
+                .owner(&b.stream)
+                .map(|(o, _)| o)
+                .or_else(|| gone(&b.stream));
+            let Some((owner, (times, new))) = owner.and_then(|o| Some((o, self.times.get(o)?)))
+            else {
+                continue;
+            };
+            let role = template.roles[&b.role].role();
+            let read = times.intersect(&b.span.into());
+            let readers = anchors::readers(&window, &role, &read);
+            if readers.is_empty() {
+                continue;
+            }
+            exposure = exposure.union(&readers);
+            via.insert(owner.clone());
+            // Windows exist only where driving readings do: new output on
+            // a driving input can make windows no extent shows.
+            fresh |= *new && role.driving;
+        }
+        // One changed window of an instance that reads its own output can
+        // change every later one.
+        if sequential && let Some(h) = exposure.hull() {
+            exposure = Interval::new(h.start, UNBOUNDED_END).into();
+        }
+        let exposure = exposure.intersect(&plan.instances[id].active.into());
+        let beyond = exposure.subtract(direct);
+        let (windows, input_rows, reached) = counter.count_carried(plan, id, &beyond, false)?;
+        Ok(Exposed {
+            potential: Potential {
+                anchors: ranges_of(&window, &reached),
+                windows,
+                input_rows,
+                uncertain: fresh && !exposure.is_empty(),
+            },
+            sequential,
+            exposure,
+            via,
+        })
+    }
+}
+
+/// An instance's place in the [`Walk`].
+struct Exposed {
+    /// Its potential work beyond its direct anchors.
+    potential: Potential,
+    /// It reads its own output.
+    sequential: bool,
+    /// The anchors that read output that may change, carried and cut to
+    /// its active interval, before its direct anchors and the extents cut
+    /// them.
+    exposure: IntervalSet,
+    /// The instances it reads whose output may change there.
+    via: BTreeSet<InstanceId>,
+}
+
+/// The anchors an activation evaluates `id` at for `dirty` ones: an
+/// instance that reads its own output evaluates every window from its
+/// first dirty one. Cut to its active interval.
+fn scope(plan: &Plan, id: &InstanceId, dirty: &IntervalSet) -> IntervalSet {
+    let own = plan.templates[&id.template]
+        .roles
+        .values()
+        .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
+    let scope = match (own, dirty.hull()) {
+        (true, Some(h)) => Interval::new(h.start, UNBOUNDED_END).into(),
+        _ => dirty.clone(),
+    };
+    scope.intersect(&plan.instances[id].active.into())
+}
+
+/// The times the windows anchored in `anchors` own output in: their
+/// bodies. An open end stays open, so that no grid is enumerated to the
+/// end of time.
+fn output_times(window: &Window, anchors: &IntervalSet) -> IntervalSet {
+    let Anchors::Grid { step, .. } = window.anchors() else {
+        return anchors.clone();
+    };
+    anchors
+        .iter()
+        .filter_map(|i| {
+            let first = match i.start {
+                UNBOUNDED_START => Some(UNBOUNDED_START),
+                s => window
+                    .anchors_in(Interval::new(s, s.saturating_add(step)).intersect(i))
+                    .and_then(|r| r.first())
+                    .map(|a| window.body(a).start),
+            };
+            let last = match i.end {
+                UNBOUNDED_END => Some(UNBOUNDED_END),
+                e => window
+                    .anchors_in(Interval::new(e.saturating_sub(step), e).intersect(i))
+                    .and_then(|r| r.last())
+                    .map(|a| window.body(a).end),
+            };
+            Some(Interval::new(first?, last?)).filter(|i| !i.is_empty())
+        })
+        .collect()
 }
 
 /// Counts from stored extents at the base.
@@ -513,17 +842,10 @@ impl Counter<'_> {
                 }
             })
             .collect();
-        // An instance that reads its own output evaluates every window
-        // from its first dirty one.
-        let own = template
-            .roles
-            .values()
-            .any(|r| matches!(r.reads, Reads::OwnPorts(_)));
-        let scope: IntervalSet = match (own && carried, dirty.hull()) {
-            (true, Some(h)) => Interval::new(h.start, UNBOUNDED_END).into(),
-            _ => dirty.clone(),
+        let scope = match carried {
+            true => scope(plan, id, dirty),
+            false => dirty.intersect(&plan.instances[id].active.into()),
         };
-        let scope = scope.intersect(&plan.instances[id].active.into());
         // The anchors driving readings reach, as intervals of anchor time,
         // and how many there are at most.
         let mut reached = IntervalSet::new();

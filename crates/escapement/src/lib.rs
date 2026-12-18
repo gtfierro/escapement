@@ -52,7 +52,7 @@ pub use crate::exec::Settings as PythonSettings;
 pub use crate::geometry::Interval;
 pub use crate::pause::{PauseState, PauseStatus};
 pub use crate::plan::{InstanceId, Plan};
-pub use crate::repair::{InstancePreview, Preview};
+pub use crate::repair::{Downstream, InstancePreview, Potential, Preview};
 pub use crate::series::Error as StoreError;
 pub use crate::series::{
     Epoch, EpochRecord, Module, RecordError, RequestId, Row, Sequence, Value, plan_from_text,

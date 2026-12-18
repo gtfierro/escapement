@@ -106,7 +106,8 @@ Key calls:
   for each instance it gives every reason it changes, the anchor ranges it
   would calculate and those whose output it would retract, at most how much
   work that is, and, for an instance downstream of a change, the instances
-  it reads that change ([API reference](api.md)).
+  it reads that change and the windows it may evaluate as a result, counted
+  apart ([API reference](api.md), and `docs/execution.md`, "Previews").
   The activation evaluates nothing; its new and redefined instances are
   built in the background, and `snapshot(after=receipt, built=True)` waits
   for them.

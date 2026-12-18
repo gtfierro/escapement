@@ -381,7 +381,28 @@ class Engine:
           continues past the ranges while results change;
         - `downstream`: the instances reading it at any depth, evaluated
           only where an output they read changes;
-        - `within_limits`: whether the counts fit one pass's limits.
+        - `within_limits`: whether the counts fit one pass's limits;
+        - `potential`: the work it may do beyond the ranges (below): for a
+          sequential instance, the windows after them, which run only while
+          results differ; for one that reads another named instance, the
+          windows that read its output where that may change;
+        - `earliest`: the first anchor of all of the above, or `None`.
+
+        The result's `downstream` maps each instance that reads a named one,
+        at any depth, and may run, to a dictionary of `potential`,
+        `sequential`, `earliest`, and `via`, the instances it reads directly
+        whose output may change. Its paths are merged: an instance reached
+        two ways is counted once.
+
+        A `potential` dictionary holds `anchors`, the anchor ranges of the
+        windows that read output that may change, where stored driving
+        readings reach; `windows` and `input_rows`, at most how many and
+        how many stored rows they read; and `uncertain`, whether an input
+        it is driven by may get output where none is stored now, making
+        windows no count sees. Whether any of it runs depends on what the
+        functions return: a reader whose inputs come back the same does
+        not run, and a sequential one may stop early or, with `uncertain`,
+        go further. Nothing gives where it stops.
 
         Raises `Refused` as `recompute` would for the ranges or instances.
         """
@@ -488,7 +509,16 @@ class Engine:
         - `affected_by`: the `(template, key)` of each instance it reads
           directly whose output may change, and of each removed instance it
           was bound to. It is empty exactly when `may_change` is false;
-        - `within_limits`: whether the counts fit an epoch's limits.
+        - `within_limits`: whether the counts fit an epoch's limits;
+        - `potential`: what it may do beyond `calculate` because output it
+          reads may change, as `preview_recompute` describes it: never
+          overlapping `calculate`, and merged over every path that reaches
+          it. Empty unless `may_change`;
+        - `sequential`: whether it reads its own output, so that once a
+          window's result changes, evaluation goes on until results stop
+          changing;
+        - `earliest`: the first anchor of `calculate`, `retract` and the
+          potential anchors, or `None`.
 
         | Reason | What changed |
         |---|---|

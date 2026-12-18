@@ -617,9 +617,27 @@ impl NativeEngine {
                     .collect::<Vec<_>>(),
             )?;
             row.set_item("within_limits", info.within_limits)?;
+            row.set_item("potential", potential(py, &info.potential)?)?;
+            row.set_item("earliest", info.earliest)?;
             rows.set_item((id.template, id.key), row)?;
         }
         result.set_item("instances", rows)?;
+        let downstream = PyDict::new(py);
+        for (id, info) in preview.downstream {
+            let row = PyDict::new(py);
+            row.set_item("potential", potential(py, &info.potential)?)?;
+            row.set_item("sequential", info.sequential)?;
+            row.set_item("earliest", info.earliest)?;
+            row.set_item(
+                "via",
+                info.via
+                    .into_iter()
+                    .map(|id| (id.template, id.key))
+                    .collect::<Vec<_>>(),
+            )?;
+            downstream.set_item((id.template, id.key), row)?;
+        }
+        result.set_item("downstream", downstream)?;
         Ok(result)
     }
 
@@ -745,6 +763,9 @@ impl NativeEngine {
                     .collect::<Vec<_>>(),
             )?;
             row.set_item("within_limits", info.within_limits)?;
+            row.set_item("potential", potential(py, &info.potential)?)?;
+            row.set_item("sequential", info.sequential)?;
+            row.set_item("earliest", info.earliest)?;
             instances.set_item((id.template, id.key), row)?;
         }
         result.set_item("instances", instances)?;
@@ -1251,6 +1272,17 @@ fn instance_ids(pairs: Vec<(String, String)>) -> std::collections::BTreeSet<Inst
 
 fn spans(set: &engine::geometry::IntervalSet) -> Vec<Span> {
     set.iter().map(|i| span(*i)).collect()
+}
+
+/// Potential downstream work as a dictionary (`Engine.preview`,
+/// `Engine.preview_recompute`).
+fn potential<'py>(py: Python<'py>, work: &engine::Potential) -> PyResult<Bound<'py, PyDict>> {
+    let row = PyDict::new(py);
+    row.set_item("anchors", spans(&work.anchors))?;
+    row.set_item("windows", work.windows)?;
+    row.set_item("input_rows", work.input_rows)?;
+    row.set_item("uncertain", work.uncertain)?;
+    Ok(row)
 }
 
 /// A pause's status as a dictionary (`Engine.pauses`).

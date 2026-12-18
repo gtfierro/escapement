@@ -430,6 +430,98 @@ fn a_sequential_instance_propagates_past_the_range() {
     engine.close(true).unwrap();
 }
 
+/// Previewing a recomputation counts the reader downstream as potential
+/// work over the windows that read the forced ones, changes nothing, and
+/// bounds what runs: with new results the reader runs inside it; with the
+/// same results it does not run at all.
+#[test]
+fn preview_bounds_recomputed_and_downstream_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Probe::default();
+    let engine = built(dir.path(), &probe, settings(true), 100);
+    let names: BTreeSet<InstanceId> = [a()].into();
+    let r = [Interval::new(20, 40), Interval::new(70, 80)];
+    let status = engine.status();
+    let plan = engine.snapshot().plan().unwrap();
+    let preview = engine.preview_recompute(&names, Some(&r)).unwrap();
+    assert_eq!(engine.status(), status, "preview published");
+    assert_eq!(engine.snapshot().plan().unwrap(), plan);
+    assert!(engine.recomputation(&id("r")).is_err());
+    assert_eq!(engine.step().unwrap(), None, "preview left work");
+
+    let forced = &preview.instances[&a()];
+    assert_eq!(forced.reevaluated, set(&[(20, 40), (70, 80)]));
+    assert_eq!(forced.earliest, Some(20));
+    assert_eq!(forced.potential.windows, 0);
+    let reader = &preview.downstream[&b()];
+    assert_eq!(reader.potential.anchors, set(&[(20, 40), (70, 80)]));
+    assert_eq!(reader.potential.windows, 3);
+    assert_eq!((reader.earliest, reader.sequential), (Some(20), false));
+    assert_eq!(reader.via, [a()].into());
+    assert!(!reader.potential.uncertain);
+
+    // The same results: the reader is not evaluated.
+    recompute(&engine, "same", &[a()], ranges(&[(20, 40), (70, 80)]));
+    drain(&engine);
+    assert_eq!(probe.take("t/a"), [20, 30, 70]);
+    assert_eq!(probe.take("u/b"), Vec::<Time>::new());
+
+    // New results: it is, inside the windows previewed.
+    probe.offset(5.);
+    recompute(&engine, "r", &[a()], ranges(&[(20, 40), (70, 80)]));
+    drain(&engine);
+    let ran = probe.take("u/b");
+    assert_eq!(ran, [20, 30, 70]);
+    assert!(ran.iter().all(|t| reader.potential.anchors.contains(*t)));
+    engine.close(true).unwrap();
+}
+
+/// A running total recomputed over a range may go on past it: preview
+/// counts the windows after the range as potential work, from the end of
+/// the range to the last reading, and the evaluation stays inside them.
+#[test]
+fn preview_counts_a_sequential_carry_as_potential() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Probe::default();
+    let engine = open(dir.path(), &probe, settings(true));
+    write(&engine, "w", (1..=10).map(|t| put("src", t, 1.)).collect());
+    let plan = Builder::new()
+        .template(
+            "s",
+            "total",
+            Window::instant(),
+            &[
+                ("x", RoleSpec::span(0, 0)),
+                ("prev", RoleSpec::latest(None).own_ports(["p"])),
+            ],
+            &["p"],
+        )
+        .instance("s", "r", &[("p", "running")], &[("x", "src")])
+        .build();
+    activate(&engine, "p", plan);
+    drain(&engine);
+    probe.clear();
+    probe.offset(1.);
+    let r = InstanceId::new("s", "r");
+    let preview = engine
+        .preview_recompute(&[r.clone()].into(), Some(&[Interval::new(3, 5)]))
+        .unwrap();
+    let total = &preview.instances[&r];
+    assert!(total.sequential);
+    assert_eq!(total.reevaluated, set(&[(3, 5)]));
+    assert_eq!(total.potential.anchors, set(&[(5, 11)]));
+    assert_eq!(total.potential.windows, 6);
+    assert_eq!(total.earliest, Some(3));
+    assert!(preview.downstream.is_empty());
+    recompute(&engine, "r", std::slice::from_ref(&r), ranges(&[(3, 5)]));
+    drain(&engine);
+    let covered = total.reevaluated.union(&total.potential.anchors);
+    let ran = probe.take("s/r");
+    assert_eq!(ran.len() as u64, total.windows + total.potential.windows);
+    assert!(ran.iter().all(|t| covered.contains(*t)));
+    engine.close(true).unwrap();
+}
+
 /// Ranges are cut to the instance's active interval; ranges outside it
 /// are a successful no-op, skipped with the reason.
 #[test]

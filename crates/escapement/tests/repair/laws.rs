@@ -280,6 +280,26 @@ proptest! {
                     }
                 }
             }
+            // Potential work downstream: none without a changing input; with
+            // one, every window an instance not held evaluates lies in its
+            // direct or potential ranges, unless new upstream output makes
+            // them uncertain.
+            for (id, p) in &preview.instances {
+                if !p.may_change {
+                    prop_assert_eq!(p.potential.windows, 0, "{} {:?}", id, p);
+                    prop_assert!(p.potential.anchors.is_empty(), "{} {:?}", id, p);
+                }
+                prop_assert!(p.potential.anchors.intersect(&p.calculate).is_empty(), "{} counted twice: {:?}", id, p);
+                let Some(report) = built.report.instances.get(id) else { continue };
+                let held = matches!(p.change, Class::Unchanged | Class::Rebound) && built.records.contains_key(id);
+                if p.change == Class::Removed || held || p.potential.uncertain {
+                    continue;
+                }
+                let covered = p.calculate.union(&p.potential.anchors);
+                for anchor in &report.evaluated {
+                    prop_assert!(covered.contains(*anchor), "{} evaluated {} outside {:?}", id, anchor, p);
+                }
+            }
             for (id, p) in preview.instances.iter().filter(|(_, p)| !p.may_change) {
                 let Some(report) = built.report.instances.get(id) else { continue };
                 if p.change == Class::Removed {

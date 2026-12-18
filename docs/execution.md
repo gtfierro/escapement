@@ -248,6 +248,53 @@ One rule handles every event; only the starting cut varies:
 | New code or parameters | None | Every window of the instance, built in build passes |
 | Build of a behind instance | its record's `reflects` | From its frontier on: windows reading what changed since |
 
+### Previews
+
+`preview(plan)` and `preview_recompute(instances, ranges)` count what a
+change would do without running a function or reading a reading. They
+split the work in two:
+
+- **Direct** work is what the change itself schedules: the windows dirtied
+  by the rules above, or forced by a recomputation, and the windows whose
+  output it retracts.
+- **Potential** work is what readers downstream may then do. Whether it
+  happens depends on what the functions return: a reader whose input comes
+  back unchanged does not run.
+
+One walk in DAG order finds the potential work. Each instance whose output
+may change passes on the times it may change at, the bodies of its direct,
+retracted and potential anchors. A reader takes
+$\mathrm{readers}_r(\text{times} \cap \text{span})$ for each binding of a
+changing stream, the same geometry a live pass uses, and merges the
+results:
+
+```text
+   clean: direct [20,30) [60,70)
+     │ bodies
+     ▼
+   back  (reads 10 back):   [20,40) [60,80)  ─┐
+   ahead (reads 10 ahead):  [10,30) [50,70)  ─┤ merged once
+     ▼                                        ▼
+   join  (reads both):      [10,40) [50,80)   6 windows, not 8
+```
+
+- Paths that meet at an instance are merged before counting. An instance
+  with direct work of its own counts only the potential work outside it.
+- An instance that reads its own output may carry a change to the end of
+  its data, so its potential work runs from its first exposed anchor to the
+  last anchor its driving readings reach. Where it actually stops depends on
+  when its results stop changing, which a preview cannot know.
+- Windows are counted from stored extents, as for direct work, so the
+  counts are upper bounds: gaps between readings count too. Where an input
+  that drives a reader may get output with none stored now (a new instance,
+  a moved window), windows may appear that no extent shows. The preview
+  marks that work `uncertain` instead of guessing.
+- Each instance reports its `earliest` affected anchor: the first anchor of
+  its direct and potential work.
+
+A deletion's preview is a plan preview of the plan without the stream's
+readers, so it reports the same way.
+
 ## Parallelism
 
 Instances are scheduled in **groups**, in DAG order. A group is the instances

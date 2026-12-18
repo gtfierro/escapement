@@ -39,7 +39,8 @@ mod schedule;
 pub(crate) use pass::PAUSE_KEY;
 pub use pass::{Forcing, Memory, Pass};
 pub use preview::{
-    InstancePreview, Preview, RecomputeInstance, RecomputePreview, preview, preview_recompute,
+    Downstream, InstancePreview, Potential, Preview, RecomputeInstance, RecomputePreview, preview,
+    preview_recompute,
 };
 
 use crate::exec::Executor;

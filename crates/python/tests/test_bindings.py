@@ -355,6 +355,10 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         # The alarm's own work waits on the mean's output, which it names.
         assert alarm["may_change"] and alarm["affected_by"] == [("mean", "a")]
         assert (alarm["windows"], alarm["calculate"]) == (0, [])
+        # The mean has no output stored yet, so no extent can count the
+        # alarm's windows: its potential work is uncertain.
+        assert alarm["potential"]["uncertain"] and alarm["potential"]["windows"] == 0
+        assert (mean["earliest"], mean["sequential"]) == (0, False)
         assert engine.status() == before
         activated = engine.activate("deploy", json.dumps(plan))
         initial = built(engine, activated)
@@ -1141,11 +1145,20 @@ def test_recompute_previews_waits_and_reports_by_request_id(tmp_path):
         # The function's code changed outside the plan.
         (tmp_path / "shift.txt").write_text("5")
         wanted = [(10 * SECOND, 30 * SECOND)]
-        preview = engine.preview_recompute([instance], wanted)["instances"][instance]
+        whole = engine.preview_recompute([instance], wanted)
+        assert whole["downstream"] == {}
+        preview = whole["instances"][instance]
         assert preview["effective"] == wanted
         assert preview["reevaluated"] == wanted
         assert (preview["windows"], preview["skipped"], preview["sequential"]) == (2, None, False)
         assert preview["output_rows"] == 2
+        assert preview["earliest"] == wanted[0][0]
+        assert preview["potential"] == {
+            "anchors": [],
+            "windows": 0,
+            "input_rows": 0,
+            "uncertain": False,
+        }
         with pytest.raises(Refused, match="leave ranges out"):
             engine.recompute("r0", [instance], [])
         with pytest.raises(Refused):

@@ -264,8 +264,11 @@ evaluating or writing anything. Per instance it reports the requested and
 effective ranges, the built windows that would be evaluated again, the
 pending ones (backfill or other requests) that count once, input and output
 rows, whether evaluation carries past the range, and the instances
-downstream. Counts are upper bounds from stored extents, and no time
-estimate is made.
+downstream. The work the requested windows may cause beyond themselves,
+in a sequential instance past the range and in every reader where the
+output it reads may change, is counted apart, as potential work
+(`docs/execution.md`, "Previews"). Counts are upper bounds from stored
+extents, and no time estimate is made.
 
 What each way of running a function again does:
 
@@ -274,7 +277,7 @@ What each way of running a function again does:
 | Repair | On its own, every pass | Windows whose inputs or definition changed | Where outputs change | Publishes |
 | Retry (`retry`) | When asked | A failed instance's windows from its frontier and failure | Where outputs change | Lifts the failure and publishes |
 | Recompute (`recompute`) | When asked | Every window anchored in the ranges, changed or not | Where outputs change | Publishes; keeps progress per request |
-| Preview (`preview`, `preview_recompute`) | When asked | None: counts what would run | Lists who could be affected | Nothing |
+| Preview (`preview`, `preview_recompute`) | When asked | None: counts what would run | Counts what may run, apart | Nothing |
 | Pause (`pause`, `resume`) | When asked | None until resumed; then the windows written meanwhile | Held behind it | Writes the pause; keeps every other request's work |
 | Simulation (read-only trials) | When asked | Chosen windows, against chosen inputs | Not evaluated | Nothing: results are returned, not published |
 

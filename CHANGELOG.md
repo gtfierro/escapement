@@ -91,6 +91,16 @@ release notes.
   instance held by a pause reports `paused`. PostgreSQL stores refuse
   pauses. Development stores of layout 11 made before this table are
   refused as incomplete.
+- `Engine.preview` and `Engine.preview_recompute` count the work a change
+  may cause downstream, apart from the work it schedules. Each instance
+  gets `potential`: the anchor ranges of the windows that read output that
+  may change, at most how many windows and stored rows that is, and
+  whether new upstream output makes it `uncertain`. Paths that meet are
+  merged and direct work is never counted again. `earliest` gives the first
+  affected anchor, `preview` reports `sequential`, and a recomputation
+  preview's new `downstream` maps every reader it reaches to its potential
+  work and the instances it comes through. A sequential instance's carry
+  past a recomputed range is counted as potential work.
 
 ## 0.5.0-alpha.4
 
