@@ -8,14 +8,15 @@ use crate::common::faulty::Faulty;
 use crate::common::fixture::{
     Builder, Raising, activate, built, executors, numbers_of, put, sums, write,
 };
-use crate::common::{Backend, settings};
+use crate::common::{Backend, eventually, settings};
+use escapement::exec::{Attempt, Executor, Run};
 use escapement::plan::InstanceId;
 use escapement::series::Epoch;
 use escapement::store::{DuckStore, Options};
-use escapement::{Behind, Engine, Error, Reason};
+use escapement::{Behind, Engine, Error, Executors, Reason};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -297,6 +298,66 @@ fn snapshot_built_ends_at_a_failure_and_what_it_holds() {
         })
     );
     engine.close(true).unwrap();
+}
+
+/// An executor whose runs of the instance `key` panic.
+struct Panicking {
+    inner: Arc<dyn Executor>,
+    key: &'static str,
+}
+
+impl Executor for Panicking {
+    fn evaluate(&self, run: &Run<'_>) -> escapement::exec::Result<Attempt> {
+        if run.windows.iter().any(|w| w.instance == self.key) {
+            panic!("the run of {} panicked", self.key);
+        }
+        self.inner.evaluate(run)
+    }
+}
+
+/// A panic in a build pass's run is the pass's fault (`docs/execution.md`,
+/// "Build passes"): its flight ends, nothing of it commits, the panic's
+/// message is the evaluator's fault, live passes go on, and the engine
+/// closes. Before, the flight's thread ended without saying so and the
+/// evaluator, and every close after it, waited for it for ever.
+#[test]
+fn a_panic_in_a_build_pass_is_its_fault_and_the_engine_still_closes() {
+    let inner = executors(&Raising::default()).live;
+    let executors = Executors::shared(Arc::new(Panicking { inner, key: "a" }));
+    let engine = Engine::open(Backend::memory().store(), executors, settings(false)).unwrap();
+    write(&engine, "history", vec![put("src", 1, 20.0)]);
+    // The activation's live pass gives `t/a` a record; its runs are the
+    // build pass's, on a flight's thread.
+    activate(&engine, "plan", sums());
+    // The engine is closed on a thread of its own, so that an engine that
+    // never closes fails this test instead of hanging it.
+    let (sent, received) = mpsc::channel();
+    let (closed, close) = mpsc::channel();
+    std::thread::spawn(move || {
+        let faulted = eventually(10, || {
+            engine
+                .status()
+                .evaluator_fault
+                .is_some_and(|f| f.contains("a build pass panicked: the run of a panicked"))
+        });
+        let status = engine.status();
+        let out = numbers_of(&engine.snapshot(), "out");
+        // A source no instance reads: its live pass commits beside the
+        // failing builds.
+        let later = write(&engine, "later", vec![put("other", 1, 1.0)]);
+        let live = engine.snapshot_after(later, WAIT).map(drop);
+        sent.send((faulted, status, out, live)).unwrap();
+        closed.send(engine.close(false)).unwrap();
+    });
+    let (faulted, status, out, live) = received.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(faulted, "{status:?}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(status.backfilling.is_some(), "{status:?}");
+    live.unwrap();
+    close
+        .recv_timeout(WAIT)
+        .expect("the engine closes after a build pass panicked")
+        .unwrap();
 }
 
 /// Between an activation's source epoch and the pass over it, `describe`

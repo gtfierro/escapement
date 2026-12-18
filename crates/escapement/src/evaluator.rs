@@ -49,7 +49,9 @@
 //! commit: a crash, or a close without drain, loses at most the passes in
 //! progress, and the next pass from the same cursor computes them again.
 //!
-//! A fault commits nothing. It is reported in `Status::evaluator_fault`,
+//! A fault commits nothing; a panic in a build pass's thread is one
+//! (`panicked`), so the flight still ends and the evaluator never waits on
+//! a thread that is gone. It is reported in `Status::evaluator_fault`,
 //! and the evaluator tries again after a pause that doubles up to
 //! `fault_backoff`. A drain waits for the driver to stop, then runs live
 //! passes until `G` reaches the last source epoch, and no new build pass;
@@ -58,6 +60,7 @@
 use crate::repair::{self, Pass};
 use crate::series::Epoch;
 use crate::{ActiveBuild, Result, Shared, State};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -266,7 +269,8 @@ const IN_FLIGHT: usize = 2;
 /// A build pass in flight: planned, and running on a thread of its own.
 struct Flight<'s, 'a> {
     build: Arc<repair::Build>,
-    running: std::thread::ScopedJoinHandle<'s, repair::Result<repair::Evaluated>>,
+    /// What the run returned, or the fault its panic became.
+    running: std::thread::ScopedJoinHandle<'s, Result<repair::Evaluated>>,
     done: Arc<AtomicBool>,
     progress: Arc<repair::Progress>,
     publishing: Arc<AtomicBool>,
@@ -290,8 +294,8 @@ struct Flight<'s, 'a> {
 ///
 /// A close or a drain plans no more build passes and lets those in flight
 /// end; a fault in a live pass does the same, and returns the fault
-/// without committing them, as does a fault of a build pass, once the
-/// other in flight has ended.
+/// without committing them, as does a fault of a build pass, a panic
+/// included, once the other in flight has ended.
 fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Option<Committed>> {
     let store = &*shared.store;
     let (executor, settings) = (&*shared.executors.builds, &shared.settings.repair);
@@ -361,15 +365,28 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
                 let admitted = Arc::clone(&admitted);
                 let (gate, clock) = (&gate, &clock);
                 scope.spawn(move || {
-                    let evaluated = build.run(
-                        store,
-                        executor,
-                        settings,
-                        gate,
-                        clock,
-                        Some(&progress),
-                        Some(&admitted),
-                    );
+                    // A panic in the run ends here as the flight's fault,
+                    // so that `done` is set however the run ends: the
+                    // wait below is for `done`, and a flight that never
+                    // set it would hold the evaluator, and a close, for
+                    // ever. Unwinding has dropped the run's guards, so its
+                    // places with the build workers are free; what else
+                    // it held goes with the flight, which commits nothing.
+                    let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        build.run(
+                            store,
+                            executor,
+                            settings,
+                            gate,
+                            clock,
+                            Some(&progress),
+                            Some(&admitted),
+                        )
+                    }));
+                    let evaluated = match run {
+                        Ok(evaluated) => evaluated.map_err(crate::Error::from),
+                        Err(panic) => Err(panicked(panic)),
+                    };
                     // Set under the state's lock, so that the wait below
                     // cannot miss it between its check and its sleep.
                     let state = shared.state();
@@ -432,14 +449,17 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
                 && let Some(k) = flights.iter().position(|f| f.done.load(Ordering::Acquire))
             {
                 let flight = flights.swap_remove(k);
+                // The flight caught its run's panic, so a join that fails
+                // is a panic after it, in setting `done`; a fault all the
+                // same.
                 let evaluated = flight
                     .running
                     .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    .unwrap_or_else(|panic| Err(panicked(panic)));
                 let evaluated = match (evaluated, &fault) {
                     (Ok(evaluated), None) => evaluated,
                     (Err(e), None) => {
-                        fault = Some(e.into());
+                        fault = Some(e);
                         continue;
                     }
                     (_, Some(_)) => continue,
@@ -492,6 +512,18 @@ fn build(shared: &Shared, memory: &mut repair::Memory, pass: &Pass) -> Result<Op
         Some(e) => Err(e),
         None => Ok(last),
     }
+}
+
+/// The fault a build pass's panic becomes, with the panic's message:
+/// reported in `Status::evaluator_fault`, and returned by a drain that
+/// stops at it, as any fault of a build pass is.
+fn panicked(panic: Box<dyn std::any::Any + Send>) -> crate::Error {
+    let message = panic
+        .downcast_ref::<&str>()
+        .map(|m| m.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "with no message".into());
+    crate::Error::Fault(format!("a build pass panicked: {message}"))
 }
 
 /// Commits `evaluated`; for a build pass planned as `build`, first
