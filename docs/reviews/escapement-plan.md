@@ -1,5 +1,7 @@
 # Escapement work plan
 
+See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
+
 **Current work · A through F implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record) and [read-only calculation trials](#f5--implementation-record) are implemented and verified on local branches, awaiting a coordinated release.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.

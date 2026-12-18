@@ -1,5 +1,7 @@
 # Acquirium and Escapement feedback review
 
+See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
+
 Follow the [Escapement work plan](escapement-plan.md) for current priorities, open decisions and verification. The item numbers below identify the original feedback.
 
 Reviewed December 16, 2026 against Acquirium 0.4.3b4 (`8bfc98ad`) and Escapement 0.5.0a4 (`cf3ef9d`). This review records feedback and estimates for that candidate pair. See the [book](../index.md) for current engine behavior and the [release guide](../../RELEASING.md) for release procedures.
