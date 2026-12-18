@@ -964,7 +964,17 @@ fn retention_keeps_a_request_whole_while_work_remains() {
     recompute(&engine, "r", &[a(), c.clone()], None);
     probe.wait_held();
     let status = |engine: &Engine| engine.recomputation(&id("r")).unwrap();
-    let early = status(&engine);
+    // Independent build passes can commit in either order. Holding v/c
+    // at 100 does not imply that t/a has published all three windows.
+    let deadline = std::time::Instant::now() + timeout;
+    let early = loop {
+        let now = status(&engine);
+        if now.instances[&a()].state != InstanceState::Pending {
+            break now;
+        }
+        assert!(std::time::Instant::now() < deadline, "{now:?}");
+        std::thread::yield_now();
+    };
     let first = early.instances[&a()].clone();
     assert_eq!(first.state, InstanceState::Complete);
     assert_eq!(first.windows.evaluated, 3);
