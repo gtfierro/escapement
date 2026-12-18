@@ -13,7 +13,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | C · Stream lifecycle | 4.1, 4.2 | Target this release | **Implemented and verified** on local branches ([C6](#c6--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses source retirement (deferred with storage expansion) |
 | D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses recomputation (deferred with storage expansion) |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
-| E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Use Acquirium configuration · Setting name proposed below |
+| E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Design agreed · Implementation and verification pending (E3) |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
@@ -687,14 +687,14 @@ Branch `transform/recompute` in Escapement, from `9d7bc94`. Acquirium branch `es
   | Redefinition | Supersede the rest; its rebuild evaluates every window |
   | Removal | Supersede the rest |
   | A new instance under the name | Never takes up the old rows |
-- **Budgets** — A build pass's turns on built sides are never postponed or fitted to the budget (`Dirty::built_side`). The randomized laws found the problem this rule fixes. Postponed, such a turn made a record that reflected the build's cursor, which hides build epochs' changes from later slices. A reader under a four-row budget then passed every window without evaluating one. The turn is still bounded by the planned chunk and the outputs that changed.
+- **Budgets** — A build pass's turns on built sides are never postponed or fitted to the budget (`Dirty::built_side`). The randomized laws found the problem this rule fixes. Postponed, such a turn made a record that reflected the build's cursor, which hides build epochs' changes from later slices. A reader under a four-row budget then passed every window without evaluating one. The turn is still bounded by the planned chunk and the outputs that changed. The final review narrowed this for instances that read their own output (below).
 - **Restart** — Opening resumes build passes while forced rows remain. Before this fix, forced work stopped at reopen.
 
 **Stage 3 · Status, waiting and preview** (2026-12-17).
 
 - **Status** — `Engine.recomputation(id)` and `recomputation_of(receipt)` report `admitted` while the request is in the log, then `pending`, `complete` or `failed`. Each instance is `pending`, `complete`, `superseded`, `skipped` or `failed`, with requested, completed, remaining and superseded anchors and window counts, a reason, an error and the instances holding it. Status reads the rows, then the log, then the rows again, because the driver can apply the request between the first two reads. Acquirium's CLI test found that race.
 - **Waiting** — `wait_recomputation(id, timeout)` waits on publications. `Timeout` leaves the work running, and any caller can wait again by ID.
-- **Retention** — Prune keeps rows with work remaining. A finished request's rows go once retention passes the epoch that applied it, and status then says so.
+- **Retention** — Prune keeps every row of a request while any of its rows has work remaining (the final review fixed per-row pruning). A finished request's rows go together once retention passes the epoch that applied it, and status then says so.
 - **Preview** — `preview_recompute(instances, ranges)` reads one snapshot and evaluates nothing. Per instance, it reports:
   - requested and effective ranges;
   - anchors evaluated again, and anchors already pending;
@@ -721,7 +721,7 @@ Branch `transform/recompute` in Escapement, from `9d7bc94`. Acquirium branch `es
 - Reconnection by request ID lasts until retention passes a finished request's applying epoch. Unfinished requests are always kept.
 - Acquirium's per-instance identity is its own digest of the installed definition. Escapement's instance identity is the name, which a replacement keeps.
 - PostgreSQL refuses recomputation, deferred with storage expansion. Cancellation is deferred, as D1k planned.
-- Built-side turns run whatever the pass budget. This changes Section 4's budget rule for build passes.
+- Built-side turns are never postponed in build passes. Except for instances that read their own output, they also run whatever the pass budget. This changes Section 4's budget rule for build passes.
 
 **Measurements** (2026-12-17, laptop, DuckDB). An hourly instance over two years of readings (17,520 windows), with two 7-day ranges, measured through the Python bindings.
 
@@ -742,6 +742,48 @@ Branch `transform/recompute` in Escapement, from `9d7bc94`. Acquirium branch `es
 | Acquirium docs | Acquirium `9391c165` | The how-to "Recompute history", and the CLI, client and HTTP references. Changelog. |
 | Full suites | — | Escapement: release build 434 passed, 5 ignored, 74 unit and the other targets; `cargo fmt --check`, clippy with `-D warnings`, `scripts/check_release.py`, a type check with the `postgres` feature; Python bindings 37 passed; `examples/tanks`. Acquirium at `9391c165`: 1940 passed, 48 skipped, 3 failed in 31 min. Two are the known failures recorded in C6 (`test_recording_commits_before_publication_and_reads_at_the_recorded_epoch[duckdb]`, `test_managed_runtime_refuses_legacy_store_before_making_runtime_dir`). The third was the new CLI test: in the full suite a log handler another test left on a closed stream wrote to stderr, which `CliRunner` mixes into `output`. It now parses `stdout` (`75f8fdf3`), and the module passes, 7 tests. The sine driver race recorded in C6 passed this run. pyflakes reports nothing new in the changed files. |
 
+**Final review** (2026-12-17). A targeted correctness and performance review of the D4 work.
+
+- **Completed statistics changed afterwards** — Confirmed. Window counts came from `Reach::count` over the stored extents at the current epoch, a hull that counts every grid anchor between the first and last reading. A 1-second grid with readings at 0 and 3 reported 4 windows, and 1001 after a reading at 1000. Each row now stores `evaluated`, the windows its evaluations brought to the read point, counted when the pass commits them, never twice (`Forced::evaluated`). The status reports `windows: {evaluated, remaining}`: `evaluated` is exact and fixed once nothing remains, and `remaining` is at most that many left, an estimate from extents that is computed only while work remains (zero after, `None` when it cannot be estimated). Preview counts stay estimates and are labeled as upper bounds. Acquirium's client, CLI and HTTP show "N windows evaluated, at most M left". Test `a_finished_request_keeps_what_it_did`: sparse readings at 0 and 30. A finished request's status is identical after an insert at 1000, a correction that reruns the instance, a deletion, narrowed bounds, removal of every instance and reopening.
+- **A confirmation did not bind its selection** — Confirmed: an `expect` from a preview of one scope and one hour admitted all scopes and all history. `expect` now carries the normalized selection: transform, sorted unique scopes (`None` for all) and merged ranges (touching and overlapping ranges joined, all history as `None`). A different selection is refused with 409 `recompute_selection_mismatch` (`RecomputeSelectionMismatch`), and nothing is admitted. The same selection spelled differently is accepted, and submission without `expect` is unchanged. Each instance's identity now includes its row's `since`, so removal and recreation under the same name with an identical definition (same plan digest) is refused as `recompute_target_changed`. Tests `test_a_confirmation_covers_only_its_selection` (seven other selections and another transform refused, an equivalent spelling accepted, direct submission) and the recreation case in the replacement test.
+- **Build-pass budget** — Measured with the ignored harness `recompute_stress`. Hourly windows over two years: one week of `t/a` is recomputed in mid-history at three budgets while another thread ingests every 25 ms. Four downstream shapes: 50 readers (fan-out), a 30-day rolling sum, a running total that reads its own output (sequential), and 8 × 8 readers in two levels. Every run's values match a computation from the readings (`wrong=0`). Ingestion latency stayed at a median of 140–210 ms and a maximum of 190–310 ms throughout, so unrelated processing was unaffected. The exemption was material for one shape. A built-side turn of an instance that reads its own output carried the change through the rest of the history in one pass, and after each run its carry read the stored output of every change the turn had made. One pass at a 2,000-row budget charged 38.4 million rows, held 176 MiB more and took 13 minutes. Two changes, both with existing mechanisms:
+  - A build pass's built-side turn of such an instance counts its reads as a live turn does (`Work::fit_reads`) and stops at a cut, at least one bucket. Its frontier moves back to where the carry stopped (`Work::rewound`), and its slices in later build passes evaluate every window from there, so nothing depends on the record's `reflects`. Retractions are not counted, so the turn is never postponed. Test `a_carry_behind_a_recomputation_spreads_over_build_passes`: under a four-row budget the reader advances a few windows a pass, evaluates each window once and matches the expected totals. Without the change it fails.
+  - After each run the carry looks only at the run's bodies (`Work::carry`). Earlier runs' carried anchors stay pending until evaluated, and a later change brings the windows that read it, so the pending set is the same.
+
+  Other shapes stay exempt: their work is the chunk times the readers that read it, and the measurements bound it.
+
+  | Scenario | Budget | Rows charged in the largest build pass, before → after | Input rows sent in a pass | RSS growth (MiB), before → after | Request complete (s), before → after |
+  |---|---|---|---|---|---|
+  | Sequential | 2,000 | 38,434,838 → 13,395 | 8,928 → 1,800 | 176 → 74–125 | 790 → 131 |
+  | Sequential | 20,000 | 4,311,719 → 47,064 | 8,928 | 121 → 30–46 | 87 → 75 |
+  | Sequential | 500,000 | 198,455 → 44,739 | 8,928 | 32 → 28–42 | 3.8 → 3.5 |
+  | Fan-out, 50 readers | 2,000 | 15,456 | 8,568 | 65 → 82 | 12.7 |
+  | Fan-out, 50 readers | 500,000 | 10,248 | 8,568 | 19 → 32 | 0.8 |
+  | Rolling 30 days | 2,000 | 2,832 | 640,416 | 19 → 18 | 9.4 → 10.3 |
+  | Rolling 30 days | 500,000 | 2,832 | 3,936 | 20 | 0.4 |
+  | Two levels, 8 × 8 | 2,000 | 23,520 | 12,264 | 27 → 93 | 19.9 → 20.4 |
+  | Two levels, 8 × 8 | 500,000 | 15,456 | 12,264 | 31 → 27 | 0.8 |
+
+  RSS growth is the change in peak resident memory over the whole run, ingestion included, and varies by tens of MiB from run to run; ranges give two runs. The sequential rows after the change are from the final code.
+- **Retention of partly completed requests** — Confirmed: DuckDB pruned finished rows one by one, so a request whose other instance still had work lost the finished instance's row, and its status lost that instance. Prune now deletes a request's rows together, once none has work remaining and the request was applied before the retention point; the test store does the same. Test `retention_keeps_a_request_whole_while_work_remains`: one instance completes while the other is held, retention passes the applying epoch, the held instance fails, is retried after a restart and completes, and the request stays whole throughout. Only once every row is finished does a prune remove it. With the old SQL the test fails.
+- **Found during the review** — A retry applied but not yet evaluated left the failed record's error in place, so `wait_recomputation` returned `failed` at once. Status now reports a failure only once live passes have evaluated every applied request.
+
+| Item | Commit | Verification |
+|---|---|---|
+| Exact window counts, whole-request retention, failure after retry | `ff61c85` | `a_finished_request_keeps_what_it_did`, `retention_keeps_a_request_whole_while_work_remains`, `recomputation_laws` (now also checking `evaluated`), the `Forced` unit tests, and the bindings test of the `windows` dict |
+| Bounded carry in build passes | `c82ad03` | `a_carry_behind_a_recomputation_spreads_over_build_passes`, `a_reader_follows_a_recomputation_under_a_tiny_budget`, `recompute_stress` |
+| Docs | `821487b` | `docs/freshness.md` "Recomputation", `docs/execution.md` "Build passes", `docs/storage.md` "Recomputations", changelog |
+| Acquirium selection binding and identical recreation | Acquirium `8bdb6d03`, `3c2819aa` | `tests/unit/test_recompute.py`, 8 tests. The how-to, client and HTTP references, changelog |
+| Full suites | — | Escapement release build: 437 passed, 6 ignored, 74 unit and the other targets; `cargo fmt`, clippy with `-D warnings`, `scripts/check_release.py`, a check with the `postgres` feature; Python bindings 37 passed after `docs/api.md` was regenerated; `examples/tanks`. Acquirium with the new wheel: 1942 passed, 48 skipped, 2 failed in 34 min. Both failures are the known ones recorded in C6, and the CLI test fixed in `75f8fdf3` passes in the full suite. |
+
+**Limitations after the final review.**
+
+- In build passes, built-side readers that do not read their own output still run whatever the budget. A pass's reads are the chunk's readers' windows: 23,520 rows at a 2,000-row budget for two levels of 8 readers. This is bounded by the recomputed range and the fan-out, not by history.
+- Small budgets make small build runs (`pass_rows / 2048` windows, at least one). A carry then runs a window or a few at a time, each run reading its stored output and carry separately: 8,760 windows took 75 s at 20,000 rows and about 12 minutes to build downstream at 2,000, against 3.5 s at the default. Ingestion was unaffected.
+- With small runs, a wide look-back sends its whole look-back with every run: 640,416 rows sent for 2,832 read with a 30-day window at 2,000 or 20,000 rows. Each run is bounded; the total time grows.
+- `remaining` is an estimate from stored extents, so gaps between sparse readings count.
+- The stress harness is `#[ignore]` and takes about 18 minutes: `cargo test --release -p escapement --test escapement -- --ignored --nocapture recompute_stress` (`STRESS_SCENARIO`, `STRESS_BUDGETS`).
+
 ## Code identity and historical correctness
 
 **Decision · 2.4** — Reject manual version equivalence. Keep automatic calculation identity and rebuild affected instances when their definition changes. A version label or deployment-time assertion cannot bypass that check.
@@ -758,21 +800,118 @@ Acquirium should narrow fingerprints to exclude unrelated edits while retaining 
 
 | Setting | Current behavior | Proposed Acquirium behavior |
 |---|---|---|
-| `engine_workers` | Defaults to 2 live Python workers. A separate build pool inherits this count. | Keep the setting and document both pools. |
+| `engine_workers` | Defaults to 2 live Python workers. A separate build pool inherits this count. | Rename to `live_workers` and document both pools. |
 | `build_workers` | Escapement accepts a positive count. Acquirium omits it. | Forward an optional override so a laptop can run two live workers and one build worker. |
-| `pass_rows` | Escapement budgets about 500,000 rows read per live or build pass, including inputs and stored outputs read for comparison. Acquirium omits it. | Proposed Acquirium name: `evaluation_row_budget`. Forward to Escapement as `pass_rows` for compatibility. |
-| `memory_limit` | Acquirium already forwards the DuckDB buffer manager limit. | Document its scope. Python workers and other allocations consume additional memory. |
+| `pass_rows` | Escapement budgets about 500,000 rows read per live or build pass, including inputs and stored outputs read for comparison. Acquirium omits it. | Expose `evaluation_row_budget` as an optional override. |
+| `memory_limit` | Acquirium already forwards the DuckDB buffer manager limit. | Rename to `duckdb_memory_limit` and document its scope. |
+
+#### E1a · How should users configure the worker pools?
+
+**Decision** — In Acquirium's `[server]` configuration, rename `engine_workers` to `live_workers` and expose `build_workers` separately. Keep the live default of two. When omitted, `build_workers` inherits the configured live count. The build pool starts on demand and handles backfill, recomputation and deferred work. Both pools share the machine's cores.
+
+```toml
+[server]
+live_workers = 2
+build_workers = 1
+```
+
+Verify the default, inheritance with a nondefault live count and an explicit override. Forward the counts to Escapement's existing `workers` and `build_workers` arguments.
+
+#### E1b · How should users tune evaluation work?
+
+**Decision** — Expose `evaluation_row_budget` as an advanced optional Acquirium server setting. Leave `# evaluation_row_budget = 500000` commented out in the example configuration. When omitted, inherit Escapement's default. Forward an explicit value as `pass_rows`. The same setting applies independently to each live or build pass. It is an approximate target for rows read, including stored outputs read for comparison.
 
 Up to two [build passes](../execution.md#build-passes) can run concurrently. They share the build worker pool and each has its own approximate row budget. A single large window, output differences and Python allocations can exceed what a user might infer from the budget. Reducing build workers limits concurrent Python calculations while both passes can still hold data.
+
+#### E1c · What memory does the limit cover?
+
+**Decision** — Rename Acquirium's `[server]` setting `memory_limit` to `duckdb_memory_limit`. Pass the value to Escapement's existing `memory_limit` argument. Leave the example commented out and preserve the existing default when omitted.
+
+The limit covers DuckDB's buffer manager only. Python workers, transform calculations and other allocations can use additional memory. No server-wide memory cap is planned for this release.
+
+#### E1d · How do environment variables map to server settings?
+
+**Decision** — Use the same names in Acquirium's TOML and environment configuration. Remove the old Acquirium keys `engine_workers` and `memory_limit` and their environment variables `ACQUIRIUM_ENGINE_WORKERS` and `ACQUIRIUM_MEMORY_LIMIT` in this development release. Keep no aliases or deprecation period. Preserve the existing configuration precedence and Escapement API.
+
+| Acquirium `[server]` key | Environment variable | Escapement argument |
+|---|---|---|
+| `live_workers` | `ACQUIRIUM_LIVE_WORKERS` | `workers` |
+| `build_workers` | `ACQUIRIUM_BUILD_WORKERS` | `build_workers` |
+| `evaluation_row_budget` | `ACQUIRIUM_EVALUATION_ROW_BUDGET` | `pass_rows` |
+| `duckdb_memory_limit` | `ACQUIRIUM_DUCKDB_MEMORY_LIMIT` | `memory_limit` |
 
 ### E2 · What needs new behavior?
 
 | Request | Recommendation |
 |---|---|
-| Pause and resume | Defer until measured contention warrants a runtime control. Builds also handle overflow from live work. Pausing all builds can leave current sensors behind. |
-| Prioritize one instance | Keep the [existing ordering](../../crates/escapement/src/repair/build.rs) by direct reader count, then dependency depth, then ID. Try a single scope in the sample workflow before adding scheduling overrides. |
+| Pause and resume | Pause all evaluation for a named transform and preserve pending work. See E2a. |
+| Prioritize one instance | Keep the [existing ordering](../../crates/escapement/src/repair/build.rs) by direct reader count, then dependency depth, then ID. Defer manual overrides (E2f). |
 | Per-window resource estimates | Preview currently estimates per-instance totals. Keep these and label their scope. Averages can hide a dense window. Defer additional scans for peak estimates. |
-| Sequential repair warnings | Acquirium can flag sequential transforms in preview and show the earliest affected anchor from B2. Explain that later windows may need repair until the state converges. |
+| Sequential repair warnings | Extend the recomputation warning to deployment and deletion previews (E2g). |
+
+#### E2a · What does pause stop?
+
+**Decision** — Pause the entire named transform across its instances. Continue accepting source readings and corrections. While paused, run no live calculations, backfill, repairs or explicit recomputation for that transform. Unrelated transforms continue. Preserve published outputs and outstanding requests. Pause leaves the installed plan and activity bounds unchanged and causes no retractions.
+
+Track work that becomes stale while paused, including corrections before the previous frontier. Use normal freshness and upstream hold rules for dependent readers. On resume, catch up through ordinary repair and build processing, including outstanding forced ranges. A pause does not cancel a recomputation.
+
+#### E2b · Does pause survive a restart?
+
+**Decision** — Restore the pause before scheduling work after restart. A paused transform stays paused until explicitly resumed, with no expiration or schedule. Removing the transform clears its pause state. A new transform reusing the name starts unpaused.
+
+Show the transform as paused in Section B's status display. When a dependent instance is held by the pause, identify the paused upstream transform. Verify that restart preserves pending recomputation and that resume catches up on new readings and historical corrections.
+
+#### E2c · What happens when a paused transform is redeployed?
+
+**Decision** — Keep the pause across reloads, definition changes, activity-bound edits and rebinding. Newly added scopes inherit the transform's pause. Install the updated plan and show pending work in status. On resume, evaluate only the latest installed definition under the current plan. Apply Section D's supersession rules to outstanding requests.
+
+Verify that several edits while paused trigger no calculations, that new scopes remain paused and that resume uses only the final definition. Explicit removal clears the pause even if a later declaration reuses the name.
+
+#### E2d · What happens to calculations already running?
+
+**Decision** — Pause gracefully. Once the pause takes effect, stop scheduling new evaluations for the transform. Let in-flight calculations finish and publish valid results through the usual checks. Show `Pausing` while work drains and `Paused` once no evaluation or publication remains in flight for that transform. Preserve unfinished work for resume. Do not terminate workers or offer a force-pause option.
+
+Verify with a long-running calculation that no new work starts while draining, the valid result is published before the status becomes `Paused`, and unrelated transforms keep running.
+
+#### E2e · How do users pause and resume?
+
+**Decision** — `acquirium transform pause PCAScore` and `client.pause("PCAScore")` return on acceptance. Add `--wait` or `wait=True` to wait for the graceful pause to finish. Use `acquirium transform resume PCAScore` or `client.resume("PCAScore")` to reenable scheduling. Both commands apply to the entire transform. Repeating the current state succeeds without additional work. Reject unknown names. No scope selection, confirmation prompt or dry run.
+
+**Deferred · Emergency stop and worker diagnostics** — Keep graceful pause as the only pause mode this release. Defer both `pause --force` and displaying worker PIDs in detailed status. If an operator needs to interrupt a stuck calculation, consider an engine-managed forced pause. Verify the worker still owns the intended run before interrupting it, prevent automatic retry until resume and preserve unpublished work. A pooled worker can change assignments between displaying a PID and signaling it. A crash can also trigger retry. Treat a PID as diagnostic information only if exposed. See [execution](../execution.md) and [worker pool](../../crates/escapement/src/exec/pool.rs).
+
+#### E2f · Can users prioritize a transform or instance?
+
+**Decision** — Defer manual scheduling priorities. Keep Escapement's dependency-based build ordering. For a quick check, select a single scope or a short time range. Section F covers trying a calculation without publishing its results.
+
+#### E2g · When should preview warn about sequential repair?
+
+**Decision** — In deployment and deletion previews, flag affected sequential transforms as in recomputation preview. Show the earliest affected anchor when known. Explain that later windows may need repair until results converge. Reuse plan and preview data without scanning history to predict convergence.
+
+#### E2h · How much impact should preview summarize?
+
+**Decision** — Focus on pre-execution impact for deployment, deletion and recomputation. Defer new post-execution summaries. Preserve existing request progress and completion reporting.
+
+Escapement should propagate potential effects of recalculations and retractions through the dependency graph using existing window geometry, bindings, activity bounds and interval sets. Acquirium should summarize affected transforms, instances, streams and time ranges. Keep direct work separate from conditional downstream work. Merge overlapping paths per instance before counting. Show window estimates where supported and label uncertainty, especially for sequential propagation.
+
+Do not run user code or scan historical readings to build the summary. Verify rolling windows, disjoint ranges, converging dependency paths and sequential readers. Measure incremental preview cost against the Section B benchmarks.
+
+#### E2i · How should the CLI present impact?
+
+**Decision** — Share Acquirium's summary and formatting across deployment, deletion and recomputation previews. Preserve each operation's specific warnings and confirmation behavior.
+
+| Output | Detail |
+|---|---|
+| Default | Summary followed by a transform-level breakdown of direct and potential downstream effects, affected ranges and estimated windows. |
+| `--verbose` | Add individual instances, scopes, dependency explanations and all disjoint ranges. |
+| `--json` | Return the complete structured results regardless of the default display's grouping. |
+
+### E3 · Implementation and verification checklist
+
+- [ ] **Acquirium** — Verify TOML and environment mappings, default worker counts, inheritance and explicit overrides. Update configuration examples and document the renamed settings and memory limit scope.
+- [ ] **Both** — Test graceful pause during live work, backfill and recomputation. Confirm in-flight results publish before pause completes, pending requests survive restart and unrelated transforms continue.
+- [ ] **Both** — Check paused status and downstream holds. Exercise new readings, historical corrections, scope changes, redeployment, removal and name reuse. Compare resumed results with a fresh build.
+- [ ] **Escapement** — Verify potential downstream ranges for rolling and sequential readers, retractions, disjoint intervals and converging paths. Compare preview with actual repairs and measure added cost.
+- [ ] **Acquirium** — Check default, verbose and JSON output for all three operations. Verify summaries agree with instance details and clearly distinguish estimates from confirmed changes.
 
 **Verification proposal** — On the same workshop laptop and dataset, compare the default two live and two build workers with two live and one build worker, holding `pass_rows` fixed. During a historical rebuild, measure live write and derived freshness latency, peak process-tree memory, time to first usable result and total build time. Vary only `pass_rows` in a second trial if memory remains a concern. Also time the first query, reload and same-name reuse.
 
@@ -864,3 +1003,17 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | D2a · Continue eligible pending work under current bounds and bindings. Report superseded ranges separately. | D2b · Changes between preview and confirmation |
 | 2026-12-17 | D2b · Reconfirm changed previews and reject replaced targets. Resolve direct requests at submission. | D3 · Implementation and verification |
 | 2026-12-17 | D4 · Section D implemented: recompute requests with durable per-instance rows, forced build work counted by the read-point rule, status, waiting and preview in Escapement; selection, confirmation with per-instance identities, client, CLI and HTTP in Acquirium. Built-side turns in build passes run whatever the budget. PostgreSQL refuses recomputation. | Coordinated release of A, B, C and D |
+| 2026-12-17 | D4 · Final review: window counts are exact and stored, retention keeps a request whole, a confirmation binds its normalized selection and identical recreation is refused, and a carry behind a recomputation is bounded by the build budget. Measured with `recompute_stress`. | Coordinated release of A, B, C and D |
+| 2026-12-17 | E1a · Use live_workers and build_workers in Acquirium. Preserve defaults and inheritance. | E1b · Evaluation row budget |
+| 2026-12-17 | E1b · One optional evaluation row budget applies per live or build pass. Inherit the engine default. | E1c · DuckDB memory limit |
+| 2026-12-17 | E1c · Use `duckdb_memory_limit` for the DuckDB buffer manager setting. | E1d · Environment variable names |
+| 2026-12-17 | E1d · Align TOML keys and environment variables. Remove old Acquirium names without aliases. | E2a · Pause and resume |
+| 2026-12-17 | E2a · Pause whole transforms while ingestion continues. Preserve outputs and pending work. | E2b · Persistence across restarts |
+| 2026-12-17 | E2b · Persist pauses across restarts and show paused dependencies in status. Clear pause on removal. | E2c · Redeployment while paused |
+| 2026-12-17 | E2c · Preserve pause through redeployment and scope changes. Resume with the latest installed definition. | E2d · In-flight calculations |
+| 2026-12-17 | E2d · Drain in-flight calculations and publish valid results before reporting Paused. | E2e · Pause command and waiting |
+| 2026-12-17 | E2e · Accept whole-transform pause and resume, with optional waiting for pause. | Defer forced pause and worker PID display. Next discuss build priority. |
+| 2026-12-17 | E2f · Keep automatic build ordering and defer manual priorities. | E2g · Sequential repair warnings |
+| 2026-12-17 | E2g · Explain sequential propagation in deployment and deletion previews. | Scope of the impact summary |
+| 2026-12-17 | E2h · Prioritize pre-execution summaries with potential downstream ranges. Defer new post-execution reporting. | E2i · Preview presentation |
+| 2026-12-17 | E2i · Share default, verbose and JSON preview formats across all three operations. | E3 · Implementation and verification |
