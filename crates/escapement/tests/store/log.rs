@@ -144,6 +144,8 @@ fn duckdb_replays_pending_requests_after_restart() {
             .unwrap(),
         LAYOUT
     );
+    // The reopened store reports the layout it recorded and opening checked.
+    assert_eq!(fixture.store().layout(), Some(LAYOUT));
     replay_and_clear(fixture.store());
 }
 

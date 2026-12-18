@@ -12,6 +12,10 @@ before either table was added is refused as incomplete. Stores of earlier layout
 layout 10 included, are refused on open, not upgraded. Copy their readings
 into a fresh location; migrate older single-file stores with the
 application migration tool. Keep the original for rollback.
+`engine.status()["layout"]` reports the layout the open store records, which
+opening checked: 11 for a DuckDB directory and 9 for PostgreSQL. Tools that
+report a deployment's storage read it there rather than infer it from the
+package version.
 
 ```text
 store/

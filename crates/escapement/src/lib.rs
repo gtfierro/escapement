@@ -332,6 +332,9 @@ pub struct Status {
     pub settled: Epoch,
     /// Revision of the physical layout.
     pub generation: u64,
+    /// The layout version of the open store, as it records it and opening
+    /// checked; None for a store without one, such as a test's memory store.
+    pub layout: Option<i32>,
     /// Changes still in the log, including any ineligible suffix.
     pub change_log: u64,
     /// Immutable files in the current manifest.
@@ -751,6 +754,7 @@ impl Engine {
                 eligible,
                 settled: physical.settled,
                 generation: physical.generation,
+                layout: store.layout(),
                 sealed_files: physical.sealed_files,
                 retired_files: physical.retired_files,
                 upkeep: physical.upkeep,

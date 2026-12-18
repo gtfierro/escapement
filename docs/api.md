@@ -519,6 +519,8 @@ What the engine is doing, as a dictionary.
 - `oldest_evaluator_pin` and `evaluator_pins` describe in-flight passes.
 - `settled` is the last epoch incorporated into native or sealed spans.
 - `generation` is the physical layout revision.
+- `layout` is the layout version the open store records, which
+  opening checked: 11 for DuckDB, 9 for PostgreSQL.
 - `change_log` counts pending key transitions.
 - `sealed_files` and `retired_files` count active and superseded files.
 - `upkeep` counts work since open. `cuts` consume `settled_rows`

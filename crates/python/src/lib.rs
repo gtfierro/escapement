@@ -786,6 +786,7 @@ impl NativeEngine {
         result.set_item("evaluator_pins", status.evaluator_pins)?;
         result.set_item("settled", status.settled)?;
         result.set_item("generation", status.generation)?;
+        result.set_item("layout", status.layout)?;
         result.set_item("change_log", status.change_log)?;
         result.set_item("sealed_files", status.sealed_files)?;
         result.set_item("retired_files", status.retired_files)?;

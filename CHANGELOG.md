@@ -21,6 +21,10 @@ release notes.
   output restarts at its first eligible window. A bounds change with the
   same definition is `rebound`. PostgreSQL stores refuse bounded plans.
 
+- `Engine.status()` reports `layout`, the layout version the open store
+  records and opening checked, so diagnostics can name a deployment's
+  storage layout without inferring it from the package version.
+
 - `Engine.preview` explains each instance's change. `reasons` lists every
   field that differs (`function_changed`, `window_changed`, `roles_changed`,
   `parameters_changed`, `outputs_changed`, `bindings_changed`,

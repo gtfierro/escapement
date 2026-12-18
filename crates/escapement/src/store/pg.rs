@@ -61,6 +61,8 @@ pub struct PostgresStore {
     /// for a publication.
     logger: Mutex<Client>,
     pool: Mutex<Vec<Client>>,
+    /// The schema's layout version, checked on open.
+    layout: i32,
     published: AtomicU64,
     retention: AtomicU64,
     /// Reads share it; pruning, compression and publications that write
@@ -322,6 +324,7 @@ impl PostgresStore {
             owner: Mutex::new(client),
             logger: Mutex::new(logger),
             pool: Mutex::new(Vec::new()),
+            layout,
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
@@ -1289,6 +1292,10 @@ impl Store for PostgresStore {
     /// Layout 9 has no activity columns.
     fn holds_bounds(&self) -> bool {
         false
+    }
+
+    fn layout(&self) -> Option<i32> {
+        Some(self.layout)
     }
 
     fn published(&self) -> Result<Epoch> {

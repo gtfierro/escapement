@@ -255,6 +255,13 @@ pub trait Store: Send + Sync {
         None
     }
 
+    /// The layout version the open store recorded, which opening checked:
+    /// a store of another layout is refused, not read. None for a store
+    /// without a persistent layout, such as a test's memory store.
+    fn layout(&self) -> Option<i32> {
+        None
+    }
+
     /// Whether the store keeps stream lifetimes: an activation releases the
     /// names of outputs it removes, and a publication can end source streams
     /// ([`Publication::retiring`]). Admission projects the same rules across

@@ -216,6 +216,17 @@ def test_prune_respects_snapshot_and_reader_leases(tmp_path):
             engine.snapshot(initial)
 
 
+def test_status_reports_the_layout_the_store_recorded(tmp_path):
+    # The store test `duckdb_replays_pending_requests_after_restart` checks
+    # the value against the store_state row; this checks it reaches Python.
+    path = tmp_path / "store.duckdb"
+    with Engine.open(path) as engine:
+        layout = engine.status()["layout"]
+        assert isinstance(layout, int) and layout > 0
+    with Engine.open(path) as engine:
+        assert engine.status()["layout"] == layout
+
+
 def test_backup_copies_one_epoch_and_the_copy_resumes(tmp_path):
     copy = tmp_path / "copy.duckdb"
     with Engine.open(tmp_path / "store.duckdb") as engine:

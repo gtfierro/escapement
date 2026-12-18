@@ -122,6 +122,8 @@ pub struct DuckStore {
     /// Connections for reads, cloned from `source` as needed. Shared with
     /// streaming workers so clean completions return connections to the pool.
     pool: Arc<Mutex<Vec<Connection>>>,
+    /// The layout version `store_state` records, read once on open.
+    layout: i32,
     published: AtomicU64,
     /// Only a trigger. The writer chooses the actual cut from durable rows.
     log_rows: AtomicU64,
@@ -539,10 +541,13 @@ impl DuckStore {
         temporary: Option<Arc<tempfile::TempDir>>,
     ) -> Result<Self> {
         let conn = directory.db.try_clone().map_err(Error::backend)?;
-        let (published, retention): (i64, i64) = conn
-            .query_row("SELECT published, retention FROM store_state", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        // The directory checked the layout as it opened the catalog.
+        let (layout, published, retention): (i32, i64, i64) = conn
+            .query_row(
+                "SELECT layout, published, retention FROM store_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .map_err(Error::backend)?;
         let activated: i64 = conn
             .query_row(sql::LAST_ACTIVATION, [], |r| r.get(0))
@@ -578,6 +583,7 @@ impl DuckStore {
             log_rows: AtomicU64::new(count(&conn, "SELECT count(*) FROM change_log")? as u64),
             owner: Mutex::new(conn),
             pool: Arc::new(Mutex::new(Vec::new())),
+            layout,
             published: AtomicU64::new(published as u64),
             retention: AtomicU64::new(retention as u64),
             gate: Gate::default(),
@@ -1862,6 +1868,10 @@ impl Store for DuckStore {
 
     fn upkeep(&self) -> Option<&dyn crate::store::Upkeep> {
         Some(self)
+    }
+
+    fn layout(&self) -> Option<i32> {
+        Some(self.layout)
     }
 
     fn published(&self) -> Result<Epoch> {
