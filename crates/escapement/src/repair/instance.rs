@@ -589,7 +589,10 @@ impl<'a> Dirty<'a> {
     /// moves hides the changes build epochs published from every later
     /// slice, so the windows would never be evaluated. Its work is bounded
     /// all the same: the planner sized the chunk, and a reader evaluates
-    /// only where an output the pass changed.
+    /// only where an output the pass changed. The exception is an
+    /// instance that reads its own output, whose carry would otherwise run
+    /// to its frontier: it stops where the budget does and moves its
+    /// frontier back, as in a live pass ([`Dirty::start`]).
     pub fn built_side(&self) -> bool {
         self.work.shared.slices.is_some() && self.work.slice.is_none()
     }
@@ -692,13 +695,28 @@ impl<'a> Dirty<'a> {
         } = self;
         let mut reserved = 0;
         // A live pass's turn that reads alone runs what fits the budget and
-        // postpones the rest. A build pass's turn on the built side runs
-        // whole ([`Dirty::built_side`]).
-        if alone && work.slice.is_none() && work.shared.slices.is_none() {
-            let (fit, rows) = work.fit(&dirty)?;
+        // postpones the rest. A build pass's turn on the built side is
+        // never postponed ([`Dirty::built_side`]), but one that reads its
+        // own output still stops at a cut: its carry runs to the frontier,
+        // so without one a change anywhere would be carried through the
+        // rest of the history in a single pass. Where it stops its frontier
+        // moves back ([`Work::rewound`]), and the slices of later build
+        // passes evaluate every window from there, whatever `reflects`
+        // says, so nothing the cut leaves is lost.
+        let build = work.shared.slices.is_some();
+        if alone && work.slice.is_none() && (!build || !work.own.is_empty()) {
+            // A built-side turn retracts whole, uncounted; its reads
+            // always fit as far as their first bucket, even with the
+            // budget spent ([`Work::fit_reads`]), so it never comes to
+            // `Fit::None`.
+            let (fit, rows) = match build {
+                true => work.fit_reads(&dirty)?,
+                false => work.fit(&dirty)?,
+            };
             reserved = rows;
             match fit {
                 Fit::All => {}
+                Fit::None if build => {}
                 Fit::None => return Ok(Started::Done(work.postpone(&dirty))),
                 Fit::Until(cut) => work.cut = Some(cut),
             }
@@ -954,11 +972,12 @@ pub(crate) struct Work<'a> {
     gone: IntervalSet,
     /// The anchors whose windows exist at all (`Instance::active`).
     active: Interval,
-    /// In a live turn of an instance that reads its own output, the time
-    /// its reads stop at, where the pass budget runs out ([`Work::fit`]):
+    /// In a turn of an instance that reads its own output, outside a
+    /// slice, the time its reads stop at, where the pass budget runs out
+    /// ([`Work::fit`]):
     /// no window at or after it is read or evaluated.
     cut: Option<Time>,
-    /// Where an own-ports carry in a live turn stopped at the cut: the
+    /// Where an own-ports carry outside a slice stopped at the cut: the
     /// next window it would have evaluated.
     rewind: Option<Time>,
     /// The first anchor of the run being evaluated.
@@ -1434,9 +1453,17 @@ impl<'a> Work<'a> {
     }
 
     /// The anchors after `after` whose own-ports reads differ from storage
-    /// at the base: for a `Span`, the readers of every changed time; for a
-    /// `Latest`, the anchors whose latest row is one that changed.
-    fn carry(&self, after: Time) -> Result<IntervalSet> {
+    /// at the base because of a change in `within`: for a `Span`, the
+    /// readers of every changed time; for a `Latest`, the anchors whose
+    /// latest row is one that changed.
+    ///
+    /// After a run only the run's bodies are looked at. What earlier runs
+    /// changed is already in the pending set, which keeps it until it is
+    /// evaluated, and a row a later run changes brings the windows that
+    /// read it itself. Looking at every change of the turn after every run
+    /// would read the stored output from the first change on each time,
+    /// which grows with the square of the windows a long carry evaluates.
+    fn carry(&self, after: Time, within: Interval) -> Result<IntervalSet> {
         let clock = self.shared.clock;
         clock.time(Part::Dirty, || {
             let mut carried = IntervalSet::new();
@@ -1444,7 +1471,7 @@ impl<'a> Work<'a> {
                 for (_, stream) in &own.ports {
                     let changed: BTreeSet<Time> = self
                         .changes
-                        .range(*stream, Interval::ALL)
+                        .range(*stream, within)
                         .map(|(k, _)| k.time)
                         .collect();
                     let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else {
@@ -1886,7 +1913,8 @@ impl<'a> Work<'a> {
     /// its first dirty window to its frontier, so that its carry can go
     /// on; when that does not fit, its rows are counted by bucket
     /// ([`Store::counts`]) and the turn reads as far as they fit, at least
-    /// one bucket ([`Fit::Until`]).
+    /// one bucket ([`Fit::Until`]). In a build pass only a built-side
+    /// turn of one that reads its own output is counted ([`Dirty::start`]).
     ///
     /// What fits is reserved in the pass's budget ([`Budget::reserve`]),
     /// so that turns counted in parallel do not each take what is left;
@@ -2167,7 +2195,7 @@ impl<'a> Work<'a> {
         self.retract(&gone)?;
         let mut pending = dirty.clone();
         if own {
-            pending = pending.union(&self.carry(UNBOUNDED_START)?);
+            pending = pending.union(&self.carry(UNBOUNDED_START, Interval::ALL)?);
         }
         if let Some(limit) = self.limit {
             pending = pending.intersect(&Interval::new(UNBOUNDED_START, limit).into());
@@ -2372,7 +2400,8 @@ impl<'a> Work<'a> {
         self.report.evaluated.extend(evaluated);
         if !self.own.is_empty() {
             let last = exists[end - 1];
-            *pending = pending.union(&self.carry(last)?);
+            let within = bodies.hull().unwrap_or(Interval::new(last, last));
+            *pending = pending.union(&self.carry(last, within)?);
             if let Some(limit) = self.limit {
                 *pending = pending.intersect(&Interval::new(UNBOUNDED_START, limit).into());
             }

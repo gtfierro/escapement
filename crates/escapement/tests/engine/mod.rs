@@ -17,6 +17,7 @@ mod postgres;
 mod python;
 mod queries;
 mod recompute;
+mod recompute_stress;
 mod recovery;
 mod retention;
 mod retirement;

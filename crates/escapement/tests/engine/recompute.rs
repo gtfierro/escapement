@@ -1280,3 +1280,81 @@ fn a_reader_follows_a_recomputation_under_a_tiny_budget() {
     engine.close(true).unwrap();
 }
 
+/// A reader that carries its own output through the rest of the history
+/// (`docs/execution.md`, "Build passes") stops where a build pass's budget
+/// does, and later build passes go on from there: a recomputation behind
+/// it is not carried to the end of the history in one pass, and every
+/// window after the change is still evaluated once.
+#[test]
+fn a_carry_behind_a_recomputation_spreads_over_build_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Probe::default();
+    let mut tiny = settings(true);
+    tiny.repair.pass_rows = 4;
+    tiny.repair.build_bucket = 10;
+    let engine = open(dir.path(), &probe, tiny);
+    write(&engine, "w", ones(200));
+    let plan = Builder::new()
+        .template(
+            "t",
+            "sum",
+            Window::buckets(0, 10).unwrap(),
+            &[("x", RoleSpec::span(0, 0))],
+            &["p"],
+        )
+        .instance("t", "a", &[("p", "out")], &[("x", "src")])
+        .template(
+            "s",
+            "total",
+            Window::buckets(0, 10).unwrap(),
+            &[
+                ("x", RoleSpec::span(0, 0)),
+                ("prev", RoleSpec::latest(None).own_ports(["p"])),
+            ],
+            &["p"],
+        )
+        .instance("s", "r", &[("p", "running")], &[("x", "out")])
+        .build();
+    activate(&engine, "p", plan);
+    drain(&engine);
+    probe.clear();
+    let before = engine.snapshot().epoch();
+
+    probe.offset(1.);
+    recompute(&engine, "r", &[a()], ranges(&[(50, 70)]));
+    drain(&engine);
+    let every: Vec<Time> = (5..20).map(|k| 10 * k).collect();
+    assert_eq!(probe.take("s/r"), every);
+    // `out` is 10 a bucket, 11 where recomputed; every total from 50 on
+    // adds the offset as well.
+    let mut running = Vec::new();
+    let mut total = 0.;
+    for k in 0..20 {
+        let t = 10 * k;
+        total += if (50..70).contains(&t) { 11. } else { 10. };
+        if t >= 50 {
+            total += 1.;
+        }
+        running.push((t, total));
+    }
+    assert_eq!(numbers(&engine, "running"), running);
+
+    // The reader's windows came in more than one build pass, a few at a
+    // time.
+    let mut passes = Vec::new();
+    for r in engine.epochs(before, usize::MAX).unwrap() {
+        let Some(note) = &r.note else { continue };
+        if note.report.get("pass").and_then(|p| p.as_str()) != Some("build") {
+            continue;
+        }
+        if let Some(n) = note.report["instances"]["s/r"]["evaluated"].as_u64() {
+            passes.push(n);
+        }
+    }
+    assert!(passes.len() > 1, "evaluated per build pass: {passes:?}");
+    assert!(
+        passes.iter().all(|&n| n < 15),
+        "evaluated per build pass: {passes:?}"
+    );
+    engine.close(true).unwrap();
+}
