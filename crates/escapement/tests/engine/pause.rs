@@ -483,6 +483,8 @@ fn a_backfill_stops_while_paused() {
     engine.wait_paused("t", TIMEOUT).unwrap();
     let early = probe.take("t/a");
     assert!(early.len() < 20, "{early:?}");
+    // A build wait does not wait for the paused backfill: like a failure,
+    // a pause leaves no build pass anything to do.
     let more = write(&engine, "more", vec![put("src", 250, 1.)]);
     engine.snapshot_built(more, TIMEOUT).unwrap();
     std::thread::sleep(Duration::from_millis(200));

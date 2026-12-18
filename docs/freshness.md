@@ -343,7 +343,9 @@ the name starts unpaused.
 from their frontiers through every write, and their readers after them,
 each dirty window once, to what a store built from the start would hold.
 Resume returns once admitted; `snapshot(after=receipt, built=True)` waits
-for the work.
+for the work. While a template is paused, that wait does not wait for it:
+no build pass plans its work, so like a failed instance it ends the wait,
+and `describe` reports it `paused`.
 
 **Costs.** A paused instance's record keeps the epoch its stale side
 reflects, and [retention](storage.md#retention) keeps the history after the

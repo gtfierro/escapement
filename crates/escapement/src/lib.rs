@@ -1189,9 +1189,11 @@ impl Engine {
     /// record is not there yet: one an activation added or redefined, one
     /// a retry lifted, one whose work did not fit a pass's budget, and the
     /// readers held behind them. This waits, after `G` reaches the
-    /// request, until every such instance is built through, failed, or
-    /// held behind a failed instance, so that `describe` at the snapshot
-    /// gives a `behind` only for failures and what they hold.
+    /// request, until every such instance is built through, failed,
+    /// paused, or held behind a failed or paused instance, so that
+    /// `describe` at the snapshot gives a `behind` only for failures,
+    /// pauses and what they hold. A pause ends the wait like a failure: no
+    /// build pass plans a paused template's work.
     ///
     /// It cannot tell one request's builds from another's: it waits for
     /// every build in progress when `G` reached the request, those of
@@ -1200,8 +1202,8 @@ impl Engine {
     /// `reflects`, so the builds waited for are those of records that
     /// reflect an epoch before the request's, and the wait ends once the
     /// evaluator's oldest such record is gone, or no build pass can find
-    /// anything to do (every record left has failed, or is held behind
-    /// one that has). Refused with [`Error::Closed`] once a close begins,
+    /// anything to do (every record left has failed or is paused, or is
+    /// held behind one that has or is). Refused with [`Error::Closed`] once a close begins,
     /// since a drain does not wait for builds.
     pub fn snapshot_built(&self, receipt: Receipt, timeout: Duration) -> Result<Snapshot> {
         let deadline = Instant::now()
