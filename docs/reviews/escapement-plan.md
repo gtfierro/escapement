@@ -1,6 +1,6 @@
 # Escapement work plan
 
-**Current work · A, B, C and D implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record) and [explicit recomputation](#d4--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. E uses Acquirium configuration. F covers server readings and local DataFrames.
+**Current work · A through E implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record) and [resource isolation and iteration speed](#e4--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. F covers server readings and local DataFrames.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -13,7 +13,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | C · Stream lifecycle | 4.1, 4.2 | Target this release | **Implemented and verified** on local branches ([C6](#c6--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses source retirement (deferred with storage expansion) |
 | D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses recomputation (deferred with storage expansion) |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
-| E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | Design agreed · Implementation and verification pending (E3) |
+| E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses pauses (deferred with storage expansion) |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | Both input sources agreed. Direct external table integration remains deferred. |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
@@ -907,13 +907,91 @@ Do not run user code or scan historical readings to build the summary. Verify ro
 
 ### E3 · Implementation and verification checklist
 
-- [ ] **Acquirium** — Verify TOML and environment mappings, default worker counts, inheritance and explicit overrides. Update configuration examples and document the renamed settings and memory limit scope.
-- [ ] **Both** — Test graceful pause during live work, backfill and recomputation. Confirm in-flight results publish before pause completes, pending requests survive restart and unrelated transforms continue.
-- [ ] **Both** — Check paused status and downstream holds. Exercise new readings, historical corrections, scope changes, redeployment, removal and name reuse. Compare resumed results with a fresh build.
-- [ ] **Escapement** — Verify potential downstream ranges for rolling and sequential readers, retractions, disjoint intervals and converging paths. Compare preview with actual repairs and measure added cost.
-- [ ] **Acquirium** — Check default, verbose and JSON output for all three operations. Verify summaries agree with instance details and clearly distinguish estimates from confirmed changes.
+- [x] **Acquirium** — Verify TOML and environment mappings, default worker counts, inheritance and explicit overrides. Update configuration examples and document the renamed settings and memory limit scope.
+- [x] **Both** — Test graceful pause during live work, backfill and recomputation. Confirm in-flight results publish before pause completes, pending requests survive restart and unrelated transforms continue.
+- [x] **Both** — Check paused status and downstream holds. Exercise new readings, historical corrections, scope changes, redeployment, removal and name reuse. Compare resumed results with a fresh build.
+- [x] **Escapement** — Verify potential downstream ranges for rolling and sequential readers, retractions, disjoint intervals and converging paths. Compare preview with actual repairs and measure added cost.
+- [x] **Acquirium** — Check default, verbose and JSON output for all three operations. Verify summaries agree with instance details and clearly distinguish estimates from confirmed changes.
 
 **Verification proposal** — On the same workshop laptop and dataset, compare the default two live and two build workers with two live and one build worker, holding `pass_rows` fixed. During a historical rebuild, measure live write and derived freshness latency, peak process-tree memory, time to first usable result and total build time. Vary only `pass_rows` in a second trial if memory remains a concern. Also time the first query, reload and same-name reuse.
+
+### E4 · Implementation record
+
+Branch `resource/control` in Escapement, from `61f10a4`. Acquirium branch `escapement-integration`, from `3c2819aa`.
+
+**Stage 1 · Resource configuration** (2026-12-17, Acquirium only).
+
+- **Settings** — The `[server]` table and the environment take `live_workers` (`ACQUIRIUM_LIVE_WORKERS`, default 2), `build_workers` (`ACQUIRIUM_BUILD_WORKERS`), `evaluation_row_budget` (`ACQUIRIUM_EVALUATION_ROW_BUDGET`) and `duckdb_memory_limit` (`ACQUIRIUM_DUCKDB_MEMORY_LIMIT`). The environment overrides the file.
+- **Inheritance** — `build_workers` and the row budget reach `Engine.open` only when given. An omitted build pool inherits the live count, and an omitted budget is Escapement's 500,000 rows a pass.
+- **Renames** — `engine_workers` and `memory_limit` are gone without aliases. A server that still sets one refuses to start and names the replacement. Counts and the budget must be positive integers; DuckDB parses the memory limit.
+- **Memory scope** — The limit covers DuckDB's buffer manager only, not the Python worker processes. The configuration reference says so.
+
+**Stage 2 · Pause and resume** (2026-12-17).
+
+- **Request** — `Engine.pause(request_id, template)` and `resume` append `Request::Pause` and `Request::Resume`. Admission refuses a template the plan in force after the requests before it does not have, and a store that cannot pause (PostgreSQL). Pausing a paused template and resuming a running one succeed and change nothing.
+- **Persistence** — The source epoch that applies a request writes the versioned `pauses` table (`template`, `since`, `until`), so a pause is part of the epoch and pruned with history. Opening restores the paused set before the evaluator starts. An activation that removes the template ends its pause in the same epoch, so a template installed again under the name starts running.
+- **Taking effect** — An in-process registry holds the paused templates and counts the passes evaluating each. Each pass takes an admission guard and asks it before every turn. A paused template's turns are refused from the epoch that applies the pause; turns already admitted finish and publish. The template is `pausing` until its count reaches zero, then `paused`, and `wait_paused` waits for that.
+- **While paused** — Build planning leaves out paused roots. A live pass postpones a paused instance's dirty windows, moving its frontier back, with status `paused`. A build pass postpones a paused instance whose built side changed. Its readers are held behind it, as behind a failure. Writes, plan changes, rebinds and new instances are accepted. `describe` reports `paused` with its epoch, and a recomputation's instance held by a pause reports `paused`.
+- **Resume** — A resume takes effect in passes planned after it. The build passes then bring the paused instances from their frontiers through every write, then their readers, each dirty window once.
+- **Waiting** — `snapshot(built=True)` does not wait for a paused template: no build pass plans its work, so a pause ends the wait as a failure does (`a3518ab`).
+- **Acquirium** — `Server/pause.py`, `client.pause(name, wait=)`, `resume` and `pause_status`, `transform pause NAME [--wait]` and `transform resume`, and `POST /transforms/{name}/pause`, `GET …/pause` and `POST …/resume`. `transform list`, `inspect` and `--watch` show paused transforms and the readers waiting on them, apart from failures.
+- **Lock** — Measurement found that a pause sent while a reload waited for its build waited too: the install holds `Transforms.lock` until its build ends, and `Pauses` took the same lock. Pauses and resumes now go straight to Escapement, whose admission orders them against the install's activation, and its refusal of an unknown template becomes `LookupError` (`283f6e29`).
+
+**Stage 3 · Impact previews** (2026-12-17).
+
+- **Propagation** — `preview` and `preview_recompute` share one walk in DAG order (`repair/preview.rs`). Each instance whose output may change passes on its output times: the bodies of its direct, retracted and potential anchors. A removed instance passes on where it retracts. Each reader takes `readers` of those times within each binding's span, the same geometry as a live pass. It merges them over every changing input, carries them to the end of time if it reads its own output, and cuts them to its active interval. Its direct anchors are subtracted, with a sequential instance's carried scope, so nothing is counted twice.
+- **Counts** — Potential work is counted from stored extents, like direct work, so the counts are upper bounds. `uncertain` marks a reader driven by an input that may get output where none is stored (a new instance, a moved window). The preview reads no readings and runs no function.
+- **Interfaces** — Each `InstancePreview` gains `potential` (`anchors`, `windows`, `input_rows`, `uncertain`), `sequential` and `earliest`. `RecomputePreview` gains `downstream`, each reader it reaches with its `potential`, `sequential`, `earliest` and `via`. Each recomputed instance gains `potential`, which includes a sequential carry past the ranges, and `earliest`. These are exposed in the Python bindings.
+- **Acquirium** — Deployment, stream deletion and recomputation previews share one layout (`views._impact`). It shows totals, then per transform the direct work and, apart, the potential downstream work with the earliest affected time. Warnings cover sequential carries with no known end, uncertain counts, limits and skipped scopes. `--verbose` lists every instance with all its ranges, output streams and dependencies. `--json` returns the whole document, now with each instance's output streams by port and the recomputation's `downstream` and `potential_windows`. Each operation keeps its own header, reasons, checks and confirmation.
+
+**Departures from the design.**
+
+- Default previews moved from per-instance blocks to a transform-level breakdown, and the per-instance blocks moved to `--verbose`, as E2i specifies. Scripts that parsed the old text need `--json`.
+- A sequential reader's potential work runs from its first exposed window to the last its driving readings reach. Where it actually stops depends on results, which a preview cannot know.
+- Preview cost about doubles against B5 at 8,000 instances, since every downstream instance is now counted, not only named.
+- In a deletion preview, a reader of a collection transform that shrinks to one member is rebound, not just exposed. Its binding's `context` gains the remaining member's aliases. This is Acquirium's existing context rule. The preview reports the reader's direct work correctly and counts no potential work on top. It is worth revisiting with the context rule, outside E.
+- PostgreSQL refuses pauses, deferred with storage expansion. Forced pause, worker PIDs, cancellation, manual priorities, global memory limits, peak scans, forecasts, percentages and post-execution summaries stay deferred.
+
+**Measurements** (2026-12-17, laptop, 16 cores, DuckDB). An in-process Acquirium server with 16 tanks of one-minute readings over 30 days (691,200 readings). `big` is an hourly mean per tank (11,520 windows), and `live` copies a separate gauge per minute. While `fresh`, a two-hour mean per tank (5,760 windows), builds over the whole history, a gauge reading is written every 250 ms and timed until `live`'s output for it is readable. The script is `perf_e.py`, kept outside the repository.
+
+| Measure | 2 live + 2 build | 2 live + 1 build |
+|---|---|---|
+| Initial build of `big` and `live` | 5.6 s | 9.2 s |
+| `fresh` build: first usable result | 2.9 s | 4.6 s |
+| `fresh` build: total | 4.0 s | 6.5 s |
+| Peak process-tree RSS during it | 1,301 MiB | 1,088 MiB |
+| Live freshness during it, p50 / p95 / max | 184 / 252 / 275 ms | 190 / 238 / 253 ms |
+| Live freshness idle, p50 / p95 | 210 / 223 ms | 215 / 243 ms |
+| Pause during a build: applied | 45 ms | 52 ms |
+| Pause during a build: `paused` (passes in flight published) | 1.9 s | 3.2 s |
+| Rows of the paused build, at pause and 17 s later | 4,320 of 5,760, unchanged | 4,320 of 5,760, unchanged |
+| Live freshness while paused, p50 / p95 | 189 / 254 ms | 206 / 217 ms |
+| CPU of the process tree over 10 s idle while paused | 0.01 s | 0.01 s |
+| Resume to built (the remaining 1,440 windows) | 1.15 s | 1.77 s |
+| Reload of the same configuration | 53 ms | 93 ms |
+| Same-name reuse: `fresh` removed, then installed and built | 3.6 s | 6.0 s |
+| Reopen, then first query (720 rows) | 3.1 s, then 0.3 s | 3.2 s, then 0.4 s |
+
+The second build worker cuts the build by about 40% for about 210 MiB more peak memory. Live freshness is the same either way, since live passes have their own workers. Before the lock fix, the same pause waited 2.5 s, until the build had finished.
+
+Preview against B5's 8,000-instance benchmark (`preview_of_a_large_plan`):
+
+| Change | B5 | E |
+|---|---|---|
+| Redefine every first instance | 219 ms, 2,000 ranges | 496 ms: 2,000 direct and 6,000 potential ranges, 1,000,000 direct and 3,000,000 potential windows, 2.3 MiB as JSON |
+| Rebind every first instance on 50 spans | 455 ms, 100,000 ranges | 869 ms: 100,000 direct and 300,000 potential ranges, 2,700,000 potential windows, 6.8 MiB as JSON |
+
+D4's stress harness (`recompute_stress`) shows no regression. Fan-out at 2,000, 20,000 and 500,000 rows, sequential at 20,000 and 500,000, and rolling at 500,000 give the same charged, sent and turn sizes as D4, with `wrong=0`. Times are within noise: sequential at 20,000 took 77.1 s against 79.6 s.
+
+| Item | Commit | Verification |
+|---|---|---|
+| Resource settings | Acquirium `18845f66` | `tests/unit/test_resource_settings.py`, 15 tests: defaults reach `Engine.open` untouched, explicit settings are forwarded, the environment overrides the file, invalid and renamed settings are refused, DuckDB sizes parse, and the build pool inherits or overrides the live count (counted from the workers Escapement starts). |
+| Pause and resume | `6230d9a`, `a3518ab`, `4135740` | `tests/engine/pause.rs`, 11 tests and an exit worker. Admission and idempotence. A paused template evaluates nothing until resumed, then matches a fresh build. A pause during a build waits for the pass in flight (`pausing`, then `paused`), while the request's other instance completes. It survives reopening with a recomputation admitted while paused, which completes after the resume with each window evaluated once, and survives a process exit after accepted writes. Redefinition, rebinding, a new scope and narrower bounds keep it, then match a fresh build. Removal ends it, and the name starts running. A failed instance stays failed. A paused reader keeps what its input changed. A backfill stops while paused, a build wait still returns, and the resume completes it. Request-log golden tests, and `describe`'s `paused` reason. |
+| Pause in Acquirium | Acquirium `4849b646`, `283f6e29` | `tests/unit/test_pause.py`, 7 tests. Corrections, new hours and a reversed correction while paused evaluate nothing, then catch up once each, and the reader runs only where the mean changed. A pause reaches the build an install is waiting for. Idempotence and refusals. Reloads and redefinition keep the pause, removal ends it, and name reuse runs. It survives a restart. CLI pause, list and resume, and the watch view. |
+| Potential work in previews | `43f4085` | `tests/engine/impact.rs`: a look-back, a look-ahead and a reconverging reader over two disjoint rebinds. The ranges are exact, the paths merge (6 windows, not 8), and every window whose output changed lies in the preview. The same rebinding onto equal readings previews potential work and evaluates nothing. Retractions reach readers, including a reader that retracts directly too, which counts only what lies beyond its own work. New output is `uncertain`. Over sparse readings the counts stay upper bounds. `tests/engine/recompute.rs`: a reader's potential work, with nothing run when results are equal and only inside it when they change. A sequential carry is counted as potential work, and execution stays inside it. Preview publishes nothing and leaves no work. `preview_bounds_what_an_activation_evaluates` now also requires every window evaluated outside a held or uncertain instance to lie in its direct or potential ranges, and the two never to overlap (2,000 cases). Python bindings. |
+| Shared preview layout | Acquirium `8d8e7201` | `tests/unit/test_cli_preview.py`: default and verbose deployment text, and JSON. `test_recompute.py`: a reader an hour back is previewed as two potential windows via the recomputed scope, is not evaluated when results are equal, and changes only inside the preview when they differ. `test_stream_deletion.py`: a reader with its own direct work counts no potential work, in default and verbose text. `test_transform_identity.py`, `test_transforms_api.py`: potential work and the sequential warning against a real server. |
+| Docs | `6230d9a`, `43f4085`, `a3518ab`; Acquirium `18845f66`, `4849b646`, `8d8e7201`, `283f6e29` | `docs/execution.md` "Previews", `docs/freshness.md` "Pausing" and "Recomputation", `docs/storage.md` "Pauses", `docs/python.md`, `docs/api.md` regenerated, and the changelog. Acquirium: deploying, the CLI, client and HTTP references, the deploy how-to, stream lifecycle, and the changelog. |
+| Full suites | — | Escapement release build: 456 passed, 6 ignored, 75 unit and the other targets; `cargo fmt --check`, clippy with `-D warnings` with and without the `postgres` feature, `scripts/check_release.py`; Python bindings 38 passed after `docs/api.md` was regenerated; `examples/tanks`. The pause module passes again after `4135740` (11 tests). Acquirium with the new wheel: 1966 passed, 48 skipped, 3 failed in 32 min. Two are the known failures recorded in C6. The third is the sine driver race C6 recorded, `test_config_installs_the_sine_driver_and_python_threshold`, where the derived value lags the driver's newest readings; at `3c2819aa`, before E, it failed 2 of 3 runs with the same wheel. |
 
 ## F · Read-only calculation trials
 
@@ -1017,3 +1095,4 @@ Verify that a trial produces the same timestamps and values as deployment on a f
 | 2026-12-17 | E2g · Explain sequential propagation in deployment and deletion previews. | Scope of the impact summary |
 | 2026-12-17 | E2h · Prioritize pre-execution summaries with potential downstream ranges. Defer new post-execution reporting. | E2i · Preview presentation |
 | 2026-12-17 | E2i · Share default, verbose and JSON preview formats across all three operations. | E3 · Implementation and verification |
+| 2026-12-17 | E3 · Implemented and verified on local branches ([E4](#e4--implementation-record)). Pauses go to Escapement without Acquirium's transforms lock, so a pause reaches a build an install is waiting for. A pause ends a build wait as a failure does. | Coordinated release |
