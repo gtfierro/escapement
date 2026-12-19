@@ -238,13 +238,16 @@ $e_1$ dirties:
 - $\mathrm{readers}_r(\text{span})$ for every span where a binding (or its
   `context`) was added, removed, or altered.
 
-One rule handles every event; only the starting cut varies:
+The starting cut determines which changes the evaluator sees. Activity
+bounds and explicit requests can also select anchors directly.
 
 | Change | Starting cut | Dirty windows |
 | --- | --- | --- |
 | Write, correction, late reading | `G` | Windows reading the changed key |
 | Deletion | `G` | Same; windows left with no driving reading are removed |
 | Binding moved / edited | `G` | Both affected instances over the changed span |
+| Activity bounds changed | `G` | Evaluate newly eligible windows and retract output of departing windows without reading inputs |
+| Explicit recomputation | Request applied | Revisit selected eligible anchors even if their inputs are unchanged. Pending anchors are covered by the build |
 | New code or parameters | None | Every window of the instance, built in build passes |
 | Build of a behind instance | its record's `reflects` | From its frontier on: windows reading what changed since |
 

@@ -8,6 +8,7 @@ project:
       continue: true
   toc:
     - file: docs/index.md
+    - file: docs/architecture.md
     - file: docs/model.md
     - file: docs/windows.md
     - file: docs/execution.md

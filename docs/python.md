@@ -4,6 +4,37 @@ The `escapement` package (`escapement-db` on PyPI) wraps the Rust engine for
 CPython 3.11+. Data moves as Arrow C streams, so PyArrow and Polars pass
 without copies.
 
+## Choose an operation
+
+Start with `Engine.open`. Use the engine to change the store and obtain a
+snapshot to read it. Reuse that snapshot when comparing several streams
+so a concurrent publication cannot split the comparison across epochs.
+[Architecture](architecture.md) walks through the choice of snapshot.
+
+| Task | Engine operations |
+| --- | --- |
+| Submit readings and manage write groups | `write`, `write_group`, `acknowledge_group` |
+| Inspect or replace the calculation plan | `preview`, `activate` |
+| Publish application metadata or retire an unbound source | `publish_catalog`, `retire` |
+| Inspect progress or trace a request | `status`, `epochs`, `epochs_of`, `snapshot` |
+| Stop new evaluations temporarily | `pause`, `pauses`, `wait_paused`, `resume` |
+| Recover failed calculations | `retry` |
+| Revisit selected history with the installed functions | `preview_recompute`, `recompute`, `recomputation`, `wait_recomputation` |
+| Coordinate storage maintenance during a bulk load | `begin_import`, `pending_import`, `advance_import` |
+| Maintain or copy the store | `flush`, `prune`, `repack`, `backup` |
+| Shut down | `close` |
+
+| Question at a snapshot | Snapshot members |
+| --- | --- |
+| Which publication, requests and evaluation cursor does it cover? | `epoch`, `applied`, `evaluated` |
+| What was installed? | `catalog_revision`, `catalog`, `plan` |
+| Which streams exist, how current are they and what data do they hold? | `describe`, `extent`, `read` |
+| What changed over retained history? | `changed_since`, `versions`, `plan_versions` |
+
+See the [API reference](api.md) for arguments, return types and exceptions.
+A receipt's `sequence` identifies its log entry. A read returns `Batches`,
+which exposes the Arrow stream protocol through `__arrow_c_stream__`.
+
 ## Example
 
 [`examples/tanks/`](../examples/tanks/main.py) runs the two-probe tank

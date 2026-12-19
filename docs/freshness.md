@@ -9,6 +9,7 @@ cursor `G` ([Execution](execution.md#two-kinds-of-epoch)). An instance falls
 - a plan activation adds or redefines it, and it has not been built yet;
 - its work in a live pass does not fit the pass's [budget](execution.md#the-budget);
 - its function fails;
+- its template is paused while work is pending;
 - an instance it reads is behind.
 
 In every case the engine knows how far the output is current and which epoch
@@ -63,11 +64,11 @@ cap(B) = min over B's bindings to an output of A that has a record:
 frontier(B) <= cap(B)
 ```
 
-A role that reads back two days gets a cap two days behind its input's
-frontier, so a window that straddles the input's frontier is computed once,
-after the input has been built past it. A held instance keeps being evaluated
-before its cap in every live pass; it never computes from its input's stale
-side.
+Suppose an input is stale from noon onward. An hourly point window with
+two hours of **lookahead** first touches noon at 10:00. A point window
+with only two hours of **lookback** first touches noon at 12:00. These
+caps assume the input stays bound and both anchors are active. A held
+reader can keep working before its cap without consuming stale input.
 
 ## Reasons
 
@@ -79,8 +80,8 @@ its instance is current at the snapshot's `evaluated`, and otherwise its
 | --- | --- |
 | `activating` | A plan activated after `evaluated` adds, redefines or rebinds the instance, and the evaluator has not reached the activation yet |
 | `failed` | Its function failed (`kind`, `message`, `windows`); the frontier stays at the first failure until a retry is due |
-| `held` | It reads an instance that is behind (`by` lists the failed, building or activating instances upstream), and is built only up to its cap |
 | `paused` | Its template is [paused](#pausing) (`since`, the epoch that paused it); nothing of it is evaluated until it is resumed |
+| `held` | It reads an instance that is behind (`by` lists the failed, paused, building or activating instances upstream), and is built only up to its cap |
 | `backfilling` | Its own windows from the frontier on are being built in build passes |
 
 A reader of an `activating` instance reports `held` by it until the
@@ -281,7 +282,7 @@ What each way of running a function again does:
 | Recompute (`recompute`) | When asked | Every window anchored in the ranges, changed or not | Where outputs change | Publishes; keeps progress per request |
 | Preview (`preview`, `preview_recompute`) | When asked | None: counts what would run | Counts what may run, apart | Nothing |
 | Pause (`pause`, `resume`) | When asked | None until resumed; then the windows written meanwhile | Held behind it | Writes the pause; keeps every other request's work |
-| Simulation (read-only trials) | When asked | Chosen windows, against chosen inputs | Not evaluated | Nothing: results are returned, not published |
+| Acquirium simulation (read-only trials) | When asked | Chosen windows, against chosen inputs | Not evaluated | Nothing: results are returned, not published |
 
 ## Pausing
 
