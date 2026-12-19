@@ -6,7 +6,7 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
-## Unreleased
+## 0.5.0-beta.1
 
 - **Breaking.** DuckDB layout 11 is the only layout this build creates or
   opens. It adds each instance's activity bounds to the catalog. Stores of
