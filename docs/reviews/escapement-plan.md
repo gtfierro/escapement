@@ -2,7 +2,7 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. Section G found a hang in the engine's build shutdown that predates it ([G10](#defect-found-a-build-flight-that-ends-without-marking-itself-done)).
+**Current work · A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. [G11](#g11--final-stabilization-review) records the build shutdown, unit recovery and declaration replacement fixes.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -17,7 +17,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
 | E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses pauses (deferred with storage expansion) |
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | **Implemented and verified** on local branches ([F5](#f5--implementation-record)) · Awaiting coordinated release. Direct external table integration remains deferred. |
-| G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · Awaiting coordinated release. G6 deferred. Escapement gains only the layout in engine status |
+| G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · Awaiting coordinated release. G6 deferred. See [G11](#g11--final-stabilization-review) for final stabilization |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1508,12 +1508,59 @@ Under load, `engine::staggered::settlement_tracks_the_oldest_remaining_build` ca
 - **Names installed before this release** have no recorded location and need `--allow-replacement` on their first reload.
 - **Doctor and reports** show the installed package versions; the local candidate and the published 0.5.0a4 are told apart by layout and artifact hash.
 
-#### Limitations
+#### Limitations at G10
+
+[G11](#g11--final-stabilization-review) resolves the first two.
 
 - A correction's graph writes are ordered updates of separate source graphs, as registration's are. A crash between them can leave a stream without its old unit before the new one is written; correcting again repairs it.
 - A same-stem file in another directory as an installed transform fails on a running server and works after a restart.
 - Experiment variables cannot correct a unit that a model adapter's `source_unit` set; change the model.
 - G3b: this build and published Escapement 0.5.0a4 share a version string. Section H must give the candidate its own version before sharing it.
+
+### G11 · Final stabilization review
+
+The local pair started at Escapement `5450dfd` on `beta/usability` and Acquirium `b33b7b7f` on `escapement-integration`. The findings below supersede the hang and the first two limitations in G10. Versions, pins and the release process are unchanged.
+
+#### Build progress and shutdown
+
+Two production defects interacted. The staggered test holds one build until another publishes. In 3 of 96 runs at 16-way concurrency the original test timed out. The first panic was the held executor's 10-second receive in `engine/epochs.rs`, followed by a send to a closed channel in `engine/staggered.rs`. In two instrumented stalls captured under gdb, the released build had finished its only instance but could not return from its Rayon scope. A worker waiting in that scope could run the held sibling's work from the shared pool. Each build then needed the other to proceed. The test gate made this scheduling dependency visible. A real long-running sibling could delay publication in the same way.
+
+- `b35a113` catches unwinding from the admitted run, reports the panic through `evaluator_fault` and signals completion under the state lock. The failed pass publishes nothing. The evaluator joins outstanding work and discards its results on fault, releases admissions and pins and uses the existing retry path. The panic test checks the message, absent output, live progress and bounded close. Without the catch the test failed.
+- `3778ccd` lends each concurrent pass its own Rayon pool. A pool returns on scope exit or unwind. The cache retains peak concurrent demand for each size. The one-thread regression reproduced the scheduling dependency even with panic handling in place. No production wait gained a timeout. `c512e6a` documents both fixes.
+
+At 16-way concurrency the unchanged settlement test passed 320/320, the instrumented stall check 480/480, the panic test 160/160 and the independent progress test 160/160. These runs and the deterministic tests explain the captured failure. They cannot identify the first panic in every older trace or guarantee shutdown if an executor never returns.
+
+#### Durable interpretation and derived results
+
+Acquirium `9ae1f0bb` applies all owner removals, the replacement annotation and every affected stream's correction record in one graph-qualified Oxigraph update. A clear records `NoUnit`. The existing transforms lock serializes registration and graph changes, and the stream gate orders the recorded-data check against writes. A recorded stream still requires `relabel=True`. Changing the interpretation leaves samples alone.
+
+Plan reconciliation follows the graph commit. A retry reconciles even when the graph already has the requested unit. Startup reconciles before the first read and reads also check the revision. Experiment delivery uses the existing durable outbox.
+
+- A failing final SPARQL operation rolled back the preceding delete and insert. A failed correction left the prior unit and no new record. A deliberate clear survived as an explicit record.
+- Child processes exited at the write boundary and after commit before reconciliation. On reopen the old interpretation gave 100 °C from 212 °F, or the committed correction gave 212 °C. The plan matched the graph before querying. Retry converged in both cases. Interrupting experiment delivery also recovered on restart.
+- Restoring separate graph writes or bypassing retry or startup reconciliation broke the corresponding checks. The process exits bracket the store call. The rollback test injects failure inside the transaction.
+
+#### Same-filename replacements
+
+Acquirium `32d4a8ee` and `c4a76bc2` let file declarations replace a prior declaration module by stem while protecting installed modules. The server resolves sibling Python files during loading and restores declaration imports and added paths on dry runs and pre-install refusals. The integration test moves actors and transforms between Fletcher and Mete in both directions with distinct helpers, tests refusal and acknowledgment, checks an unrelated transform, reloads and restarts, and moves equivalent code without rebuilding. The old loader rejected the preview. Without sibling selection the new actor used the old helper.
+
+Python still has one global import table. Existing bound references survive, but a later dynamic import can see the last loaded module. Use distinct package names for package-relative imports or code that imports conflicting helpers at runtime. Reload cannot undo arbitrary side effects from executing declaration code.
+
+#### Verification on 18–19 December 2026
+
+The Linux cp311-abi3 wheel built from Escapement `c512e6a` has SHA-256 `df5233b6c71d08e648000d7181efdbe0be30e87ab5a73efdd6d4fa17fd543d11`. The Acquirium environment's installation record points to this wheel.
+
+| Check | Outcome |
+| --- | --- |
+| Escapement `make verify` | Passed without hanging. Formatting, all-feature Clippy, release checks, 75 unit tests, 457 main tests, one Parquet test, four other tests, 39 Python tests and tanks. One Polars Arrow future warning. |
+| Separate checks | Default Clippy with warnings denied, PostgreSQL feature compilation and wheel release checks on CPython 3.11–3.14 passed. Of six ignored tests, large preview, recomputation stress (12 cases, zero wrong results) and file error recovery passed separately. Benicia, reader throughput and the oversized spill fixture remain outside this run. |
+| Acquirium `c4a76bc2` standard | 2,060 passed, 47 skipped in 39m50s. The nine additional tests account for the increase from G10. Skips comprise 42 PostgreSQL, three MQTT and two unit fixtures. |
+| Extended | 2,105 passed, two skipped in 40m24s with disposable loopback PostgreSQL 16 ledger and Mosquitto 2.0.18, and cloudpickle 3.1.3. All 45 service cases passed. The model has neither a unitless alias nor a MilliL-PER-MIN alias. The increase from the earlier 2,062 includes 43 additional passing tests across G. |
+| Documentation and acceptance | `20eb84ca` fixed the three heading warnings. The Acquirium book built cleanly. Both building PCA scripts passed. The workshop loaded 280,704 readings, checked the deployment and reopened the store in a second process in a 72.9 s run. |
+
+Both full Python runs reported 352 warnings, mainly deprecations. Two conversion warnings exposed a test weakness. A raw measurement query can still apply the property's display conversion, and the in-process transport lacked the expected response attribute. Test-only `1c484664` compares the stream's raw time and value columns directly. All three affected cases passed with conversion warnings promoted to errors. The full runs used the prior assertions. Production code was unchanged.
+
+Proceed to Section H planning. Distribution still requires distinct versions, a matching pin and verified artifacts as described in the [release checklist](release-readiness.md#coordinated-release-checklist).
 
 ## Follow-up decisions
 
@@ -1626,3 +1673,4 @@ Under load, `engine::staggered::settlement_tracks_the_oldest_remaining_build` ca
 | 2026-12-18 | G7 · Add general and targeted Markdown reports to doctor using existing inspection data. | G8 · Resource guidance |
 | 2026-12-18 | G8 · Document resource trade-offs and troubleshooting without runtime warnings. | Section G implementation |
 | 2026-12-18 | G9–G10 · Implemented and verified [Section G](#g10--implementation-record) in Acquirium through `b33b7b7f` and Escapement `d396d39`. Corrections keep only the latest unit per stream; a running driver reports a conflict at its next registration. | Coordinate the A–G release. Fix the build flight hang first. |
+| 2026-12-19 | G11 · [Final stabilization](#g11--final-stabilization-review) verified build progress, fault handling, interruption-safe corrections and running-server replacements. | Discuss paired versions and distribution. |
