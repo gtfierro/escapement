@@ -151,6 +151,12 @@ fn names_resolve_at_the_snapshot_even_after_reopen() {
 /// identities of files that a derived retirement must leave untouched.
 fn manifest(path: &Path) -> Vec<(String, String, String)> {
     let db = duckdb::Connection::open(path.join("catalog.duckdb")).unwrap();
+    read_manifest(&db)
+}
+
+/// Use a connection from the store while it is open. Windows denies
+/// a second independent open of the same DuckDB catalog.
+fn read_manifest(db: &duckdb::Connection) -> Vec<(String, String, String)> {
     db.prepare("SELECT kind,file_id,digest FROM segments ORDER BY kind,file_id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))

@@ -1100,11 +1100,11 @@ impl Behinds<'_> {
             return None;
         }
         let paused = self.paused.get(&id.template);
-        let reason = match record.and_then(|r| r.error.clone()) {
-            Some(error) => Reason::Error(error),
-            None if let Some(since) = paused => Reason::Paused { since: *since },
-            None if upstream.is_empty() => Reason::Backfilling,
-            None => Reason::Held {
+        let reason = match (record.and_then(|r| r.error.clone()), paused) {
+            (Some(error), _) => Reason::Error(error),
+            (None, Some(since)) => Reason::Paused { since: *since },
+            (None, None) if upstream.is_empty() => Reason::Backfilling,
+            (None, None) => Reason::Held {
                 by: self.holders(upstream),
             },
         };

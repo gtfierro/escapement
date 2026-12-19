@@ -4,7 +4,7 @@
 //! retirement. A retirement names the identity it means, so a resent or
 //! stale request never ends a later stream that reused the name.
 
-use super::{WAIT, manifest, open, options};
+use super::{WAIT, open, options, read_manifest};
 use crate::common::fixture::{Builder, Raising, activate, executors, numbers_of, put, sums, write};
 use crate::common::settings;
 use crate::engine::layout10_crash::{crash_child, fail_once, run_child};
@@ -15,7 +15,6 @@ use escapement::series::{Store, StreamId, StreamKind};
 use escapement::store::{DuckStore, Hooks, Options};
 use escapement::{Engine, Error, Range, Receipt, RequestId};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 fn retire(engine: &Engine, id: &str, streams: &[(&str, StreamId)]) -> escapement::Result<Receipt> {
@@ -96,8 +95,8 @@ fn physical(store: &DuckStore) -> BTreeMap<u32, usize> {
 }
 
 /// The sealed files of each kind, by file identity.
-fn files(path: &Path, kind: &str) -> Vec<(String, String, String)> {
-    manifest(path)
+fn files(store: &DuckStore, kind: &str) -> Vec<(String, String, String)> {
+    read_manifest(&store.connection().unwrap())
         .into_iter()
         .filter(|file| file.0 == kind)
         .collect()
@@ -124,12 +123,12 @@ fn a_retired_source_leaves_the_catalog_and_earlier_snapshots_keep_it() {
         engine.flush().unwrap();
         if seal {
             // One shared file holds both streams.
-            assert_eq!(files(path, "source").len(), 1);
+            assert_eq!(files(&store, "source").len(), 1);
         }
         let before = engine.snapshot();
         let old = id_of(&engine, "src");
         let keep = id_of(&engine, "keep");
-        let sealed_before = files(path, "source");
+        let sealed_before = files(&store, "source");
 
         let receipt = retire(&engine, "r", &[("src", old)]).unwrap();
         engine.step().unwrap();
@@ -152,7 +151,7 @@ fn a_retired_source_leaves_the_catalog_and_earlier_snapshots_keep_it() {
         );
         // The retirement touched only the catalog: every file and row is
         // where it was.
-        assert_eq!(files(path, "source"), sealed_before);
+        assert_eq!(files(&store, "source"), sealed_before);
         assert_eq!(physical(&store)[&old.0], times.len());
         let note = &engine.epochs(epoch - 1, 1).unwrap()[0];
         assert_eq!(
@@ -208,7 +207,7 @@ fn a_retired_source_leaves_the_catalog_and_earlier_snapshots_keep_it() {
         assert_eq!(numbers_of(&engine.snapshot(), "keep").len(), times.len());
         if seal {
             // The shared file was rewritten with the survivors only.
-            assert_ne!(files(path, "source"), sealed_before);
+            assert_ne!(files(&store, "source"), sealed_before);
         }
         drop(store);
         engine.close(false).unwrap();
