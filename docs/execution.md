@@ -257,7 +257,9 @@ bounds and explicit requests can also select anchors directly.
 change would do without invoking a calculation. The store computes counts
 and time bounds at a single published epoch. For new or redefined instances
 with unbounded activity, plan preview groups unbounded driving streams into
-batches. A range containing the entire stream reuses its count. A disjoint
+batches of up to 1,024 distinct stream IDs. Each batch takes one extent
+query, including streams that turn out to be empty. A range containing
+the entire stream reuses its count. A disjoint
 range counts zero. Partial overlaps need a separate query because the
 stream may have gaps. The preview splits the work in two groups.
 

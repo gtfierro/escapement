@@ -824,11 +824,24 @@ fn sparse_readings_bound_potential_work() {
 /// PREVIEW_SOURCES to measure the cost separately from loading the store.
 #[test]
 fn preview_many_sources() {
+    if let Ok(n) = std::env::var("PREVIEW_SOURCES") {
+        check_preview_batches(n.parse().unwrap());
+    } else {
+        for n in [1000, 1025] {
+            check_preview_batches(n);
+        }
+    }
+}
+
+fn check_preview_batches(n: usize) {
     let backend = Backend::duckdb();
-    let engine = on(&backend);
-    let n = std::env::var("PREVIEW_SOURCES")
-        .map(|s| s.parse::<usize>().unwrap())
-        .unwrap_or(32);
+    let store = crate::common::faulty::Faulty::new(backend.store());
+    let engine = Engine::open(
+        store.clone(),
+        executors(&Raising::default()),
+        settings(true),
+    )
+    .unwrap();
     let mut b = Builder::new().template(
         "clean",
         "sum",
@@ -853,11 +866,45 @@ fn preview_many_sources() {
     }
     while engine.step().unwrap().is_some() {}
     let plan = b.build();
+    store.recount();
     let start = std::time::Instant::now();
     let preview = engine.preview(&plan).unwrap();
-    println!("{n} sources: {:?}", start.elapsed());
+    println!(
+        "{}",
+        json!({"sources": n, "seconds": start.elapsed().as_secs_f64(),
+                          "extent_calls": store.calls("extent")})
+    );
+    assert_eq!(store.calls("extent"), n.div_ceil(1024));
     assert_eq!(preview.instances.len(), n);
     for counts in preview.instances.values() {
         assert_eq!((counts.windows, counts.input_rows), (2, 2));
     }
+}
+
+/// Both instances share the prefetched hull. Only the bounded instance
+/// needs another query to distinguish a gap from readings inside it.
+#[test]
+fn preview_partial_extent() {
+    let engine = manual();
+    write(
+        &engine,
+        "rows",
+        vec![put("s", 1, 1.), put("s", 8, 2.), put("s", 31, 3.)],
+    );
+    while engine.step().unwrap().is_some() {}
+    let plan = Builder::new()
+        .template(
+            "t",
+            "sum",
+            Window::buckets(0, 10).unwrap(),
+            &[("x", RoleSpec::span(0, 0))],
+            &["p"],
+        )
+        .instance("t", "all", &[("p", "all")], &[("x", "s")])
+        .instance("t", "part", &[("p", "part")], &[("x", "s")])
+        .active("t", "part", Interval::new(0, 20))
+        .build();
+    let preview = engine.preview(&plan).unwrap();
+    assert_eq!(preview.instances[&id("t", "all")].input_rows, 3);
+    assert_eq!(preview.instances[&id("t", "part")].input_rows, 2);
 }
