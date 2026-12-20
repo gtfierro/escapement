@@ -819,3 +819,45 @@ fn sparse_readings_bound_potential_work() {
         );
     }
 }
+
+/// A first deployment against populated DuckDB sources. Increase
+/// PREVIEW_SOURCES to measure the cost separately from loading the store.
+#[test]
+fn preview_many_sources() {
+    let backend = Backend::duckdb();
+    let engine = on(&backend);
+    let n = std::env::var("PREVIEW_SOURCES")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(32);
+    let mut b = Builder::new().template(
+        "clean",
+        "sum",
+        Window::buckets(0, 10).unwrap(),
+        &[("x", RoleSpec::span(0, 0))],
+        &["p"],
+    );
+    let mut rows = vec![];
+    for i in 0..n {
+        let source = format!("source-{i}");
+        rows.push(put(&source, 1, 10.));
+        rows.push(put(&source, 12, 12.));
+        b = b.instance(
+            "clean",
+            &i.to_string(),
+            &[("p", &format!("out-{i}"))],
+            &[("x", &source)],
+        );
+    }
+    for (i, batch) in rows.chunks(10_000).enumerate() {
+        write(&engine, &format!("load-{i}"), batch.to_vec());
+    }
+    while engine.step().unwrap().is_some() {}
+    let plan = b.build();
+    let start = std::time::Instant::now();
+    let preview = engine.preview(&plan).unwrap();
+    println!("{n} sources: {:?}", start.elapsed());
+    assert_eq!(preview.instances.len(), n);
+    for counts in preview.instances.values() {
+        assert_eq!((counts.windows, counts.input_rows), (2, 2));
+    }
+}

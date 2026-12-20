@@ -155,7 +155,28 @@ pub fn preview(store: &dyn Store, limits: &Limits, plan: &Plan) -> Result<Previe
         .iter()
         .filter_map(|n| Some((*n, known.id(n)?)))
         .collect();
-    let counter = Counter { store, base, ids };
+    let mut counter = Counter {
+        store,
+        base,
+        ids,
+        whole: BTreeMap::new(),
+    };
+    // A first deployment often binds thousands of separate probes. Group
+    // their whole-stream counts at this preview's epoch. Leave bounded
+    // deployments and unchanged instances out to avoid reading cold history.
+    let inputs: BTreeSet<_> = comparison
+        .of(Class::New)
+        .chain(comparison.of(Class::Redefined))
+        .filter(|id| plan.instances[*id].active == Interval::ALL)
+        .flat_map(|id| {
+            plan.bindings_of(id).filter(move |b| {
+                b.span == Interval::ALL
+                    && plan.templates[&id.template].roles[&b.role].role().driving
+            })
+        })
+        .filter_map(|b| counter.ids.get(b.stream.as_str()).copied())
+        .collect();
+    counter.prefetch(inputs)?;
     let mut reasons = comparison.reasons(&active, plan);
     let mut instances = BTreeMap::new();
 
@@ -435,7 +456,12 @@ pub fn preview_recompute(
         .into_iter()
         .filter_map(|n| Some((n, known.id(n)?)))
         .collect();
-    let counter = Counter { store, base, ids };
+    let counter = Counter {
+        store,
+        base,
+        ids,
+        whole: BTreeMap::new(),
+    };
     let requested: IntervalSet = match ranges {
         None => Interval::ALL.into(),
         Some(r) => r.iter().copied().collect(),
@@ -736,6 +762,8 @@ struct Counter<'a> {
     base: Number,
     /// The bound streams and the active plan's outputs that exist.
     ids: BTreeMap<&'a str, StreamId>,
+    /// Missing keys were never queried. A cached None is a known empty stream.
+    whole: BTreeMap<StreamId, Option<(u64, Interval)>>,
 }
 
 /// A binding as the counts need it.
@@ -747,6 +775,25 @@ struct Bound {
 }
 
 impl Counter<'_> {
+    /// Limit the size of the SQL stream filter while sharing the snapshot
+    /// reconstruction and aggregate across all streams in a batch.
+    fn prefetch(&mut self, inputs: BTreeSet<StreamId>) -> Result<()> {
+        let inputs: Vec<_> = inputs.into_iter().collect();
+        for batch in inputs.chunks(1024) {
+            self.whole.extend(batch.iter().map(|&id| (id, None)));
+            for e in self
+                .store
+                .extent(self.base, Some(batch), Interval::ALL, None)?
+            {
+                self.whole.insert(
+                    e.stream,
+                    Some((e.count, Interval::new(e.first, e.last.saturating_add(1)))),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The readings of `stream` in `interval`, and their first and last.
     fn extent(
         &self,
@@ -756,6 +803,20 @@ impl Counter<'_> {
         let Some(stream) = stream.filter(|_| !interval.is_empty()) else {
             return Ok(None);
         };
+        // A hull gives exact counts for a covering or disjoint interval.
+        // Partial overlaps still need the store, since readings can have gaps.
+        if let Some(entry) = self.whole.get(&stream) {
+            let Some((_, hull)) = entry else {
+                return Ok(None);
+            };
+            let overlap = hull.intersect(&interval);
+            if overlap.is_empty() {
+                return Ok(None);
+            }
+            if overlap == *hull {
+                return Ok(*entry);
+            }
+        }
         let found = self
             .store
             .extent(self.base, Some(&[stream]), interval, None)?;

@@ -254,8 +254,12 @@ bounds and explicit requests can also select anchors directly.
 ### Previews
 
 `preview(plan)` and `preview_recompute(instances, ranges)` count what a
-change would do without running a function or reading a reading. They
-split the work in two:
+change would do without invoking a calculation. The store computes counts
+and time bounds at a single published epoch. For new or redefined instances
+with unbounded activity, plan preview groups unbounded driving streams into
+batches. A range containing the entire stream reuses its count. A disjoint
+range counts zero. Partial overlaps need a separate query because the
+stream may have gaps. The preview splits the work in two groups.
 
 - **Direct** work is what the change itself schedules: the windows dirtied
   by the rules above, or forced by a recomputation, and the windows whose
