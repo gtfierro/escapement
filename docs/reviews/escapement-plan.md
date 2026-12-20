@@ -2,7 +2,9 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented and verified on local branches, awaiting a coordinated release. [G11](#g11--final-stabilization-review) records the build shutdown, unit recovery and declaration replacement fixes.
+**Current work · [Section I](#i--performance-and-recovery)**. I1 and I2 have local fixes. I3–I9 are agreed and ready for implementation. Start with recovery measurements and the regular regression checks so subsequent changes have a baseline.
+
+**A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented. See [H](#h--distribution) for distribution status. [G11](#g11--final-stabilization-review) records the build shutdown, unit recovery and declaration replacement fixes.
 
 This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-feedback.md). Use the review IDs to find the original requests. The [book](../index.md) describes shipped behavior. Update this page as decisions land, with a date, the decision, and a link to the change or verification before marking work complete.
 
@@ -10,14 +12,16 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 
 | Work | Review IDs | Release intent | Status and next step |
 |---|---|---|---|
-| A · Temporal control | 1.1, 1.4 | Target this release | **Implemented and verified** on local branches ([A6](#a6--implementation-record)) · Awaiting coordinated release |
-| B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Implemented and verified** on local branches ([B5](#b5--implementation-record)) · Awaiting coordinated release |
-| C · Stream lifecycle | 4.1, 4.2 | Target this release | **Implemented and verified** on local branches ([C6](#c6--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses source retirement (deferred with storage expansion) |
-| D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses recomputation (deferred with storage expansion) |
+| A · Temporal control | 1.1, 1.4 | Target this release | **Implemented and verified** on local branches ([A6](#a6--implementation-record)) · See [H](#h--distribution) |
+| B · Rebuild impact and progress | 1.2, 2.5, 3.1, 3.3 | Target this release | **Implemented and verified** on local branches ([B5](#b5--implementation-record)) · See [H](#h--distribution) |
+| C · Stream lifecycle | 4.1, 4.2 | Target this release | **Implemented and verified** on local branches ([C6](#c6--implementation-record)) · See [H](#h--distribution). PostgreSQL refuses source retirement (deferred with storage expansion) |
+| D · Explicit recomputation | 1.5 | Target this release | **Implemented and verified** on local branches ([D4](#d4--implementation-record)) · See [H](#h--distribution). PostgreSQL refuses recomputation (deferred with storage expansion) |
 | Code identity | 2.1–2.4 | Keep automatic invalidation | Implemented with B ([B5](#b5--implementation-record)) · Manual equivalence rejected |
-| E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · Awaiting coordinated release. PostgreSQL refuses pauses (deferred with storage expansion) |
-| F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | **Implemented and verified** on local branches ([F5](#f5--implementation-record)) · Awaiting coordinated release. Direct external table integration remains deferred. |
-| G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · Awaiting coordinated release. G6 deferred. See [G11](#g11--final-stabilization-review) for final stabilization |
+| E · Resource isolation and iteration speed | 3.4, 6.3, 7.3 | Incremental | **Implemented and verified** on local branches ([E4](#e4--implementation-record)) · See [H](#h--distribution). PostgreSQL refuses pauses (deferred with storage expansion) |
+| F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | **Implemented and verified** on local branches ([F5](#f5--implementation-record)) · See [H](#h--distribution). Direct external table integration remains deferred. |
+| G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · See [H](#h--distribution). G6 deferred. See [G11](#g11--final-stabilization-review) for final stabilization |
+| H · Distribution | 6.4 | Independent versions | Escapement published, Acquirium private |
+| I · Performance and recovery | Eichler migration | Validate at deployment scale | [I1–I2 local, I3–I9 agreed](#i--performance-and-recovery) |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1562,6 +1566,80 @@ Both full Python runs reported 352 warnings, mainly deprecations. Two conversion
 
 Proceed to Section H planning. Distribution still requires distinct versions, a matching pin and verified artifacts as described in the [release checklist](release-readiness.md#coordinated-release-checklist).
 
+## H · Distribution
+
+Escapement 0.5.0b1 was published from `e826dae`. Acquirium 0.4.3b5 remains a private candidate pending PR review. Keep versions independent. The fixes below postdate those builds.
+
+## I · Performance and recovery
+
+### I1–I2 · Local fixes
+
+- **I1 · Escapement** (`868ee09`). Batch whole-stream extent queries for deployment previews. The DuckDB test `preview_many_sources` took 17.18 s before and 65 ms after for 1,000 sources. The optimized run took 1.45 s for 30,000 sources. Two readings per source exercise query overhead. Archive-scale performance remains open.
+- **I2 · Acquirium** (`6a2375ed`). Resume migration with installed transforms. Compare physical readings even when a canonical transform changes their displayed values. All 13 migration and CLI tests passed. The separate client is staged on Eichler.
+
+### I3–I5 · Acquirium startup recovery
+
+**Agreed 2026-12-20, implementation pending.** Make verification inexpensive and repeatable. Keep the installed Escapement plan authoritative. On Eichler a startup sample caught `Transforms._adopt` copying a stored transform graph into RDFLib. Measure the other phases before attributing the full delay to that copy.
+
+- [ ] **I3 · Measure recovery.** Time plan loading, expected graph construction, graph comparison, binding resolution, compilation and configuration reconciliation. Compare elapsed time and peak memory before and after on the same deployment.
+- [ ] **I4 · Compare directly.** In `project_transform_sources`, avoid copying each existing graph into RDFLib just to compare it. Preserve literal normalization, repair missing or changed graphs and remove obsolete ones. Leave matching graphs and the source revision untouched.
+- [ ] **I5 · Remove duplicate work.** Within one recovery, reuse a verified projection if the plan and relevant graph revision still match. Preserve reconciliation after edits, pending publications and driver registration. Measure remaining compilation time before considering any broader shortcut.
+
+Verify unchanged restarts, changed bindings, missing and obsolete output metadata, equivalent string literals and interruption between plan publication and graph projection. Check that an unchanged restart avoids duplicate projection work and that interrupted recovery restores the same graph as a clean install.
+
+No new persistent identifier. The catalog digest covers stream resolution, not every output triple. The graph generation is written separately from graph contents. Neither alone proves a projection survived a crash. Defer persistent caching and unconditional graph rewrites.
+
+### I6a · Startup and deployment preview progress
+
+**Agreed 2026-12-20, implementation pending.** Use the existing logger. Announce meaningful stages before work starts and report elapsed time at completion. For long steps with known totals, periodically report completed and total items. Reuse counts already available. Skip time estimates, extra counting passes and interactive displays. Keep CLI JSON output parseable.
+
+### I6b · Validate configuration structure before startup
+
+**Agreed 2026-12-20, implementation pending.** Reuse the existing structural checks immediately after parsing server configuration, before opening storage or starting workers. Refuse invalid structure and identify the file, offending entry and keys. For server settings under `[[transforms]]` or `[[actors]]`, direct the user to `[server]`. Keep Python imports and dependency resolution under the existing declaration recovery policy.
+
+Test that misplaced resource settings prevent startup before the store opens, valid settings reach the server, and a structurally valid declaration with an import error still follows the existing recovery policy.
+
+### I7a · Verify larger chunks than we write
+
+**Agreed 2026-12-20, implementation pending.** Keep the source stationary for the run. Verify every received reading against the physical destination by timestamp, type and value, honoring explicit conflict choices. Rerun migration to reconcile subsequent changes.
+
+- Retain a bounded chunk per worker, initially targeting ten times the existing 10,000-row request limit. Split writes at that limit. Wait for publication, read back the chunk's range and compare with the retained rows before advancing. Flush the final partial chunk. Avoid a separate source verification pass.
+- Reuse the typed Arrow batches, range bounds, comparisons, conflict preflight and retry logic. Stream the destination through the comparison even if a sparse source range contains many destination-only readings. Preserve those extra readings. Preserve blank and null handling, source count checks and the distinction between kept conflicts and exact matches.
+- Use one logical verification range per chunk. The existing API can require separate numeric and text reads. Discuss the wire format in I7b. No new tuning option, checksums or persistent progress records.
+- Keep the current implementation as a baseline until the candidate proves faster and equally correct. Compare fresh copies and resumes on identical inputs and worker counts. Record wall time, transferred rows, request counts and peak memory. Verify mixed types, chunk boundaries, lost acknowledgments, restart after partial writes, all conflict policies and detection of incorrect stored values.
+
+### I7b · Typed export
+
+**Agreed 2026-12-20, implementation pending.** Expose `value_mode="typed"` on time-series reads. A stream DataFrame has `time`, nullable `number` (Float64) and nullable `text` (String). Each reading populates exactly one value column. Preserve the schema for empty and single-type results. Preserve existing time and stream identifiers on the wire and keep existing modes unchanged.
+
+Use one Arrow response for both types at one snapshot. Migration should use this mode where supported and retain the existing two reads for older servers. Determine support independently at each end. Surface unrelated errors. Verify mixed readings including numeric 1.0, text "1.0" and fault codes, range endpoints and batch boundaries.
+
+### I8 · Memory during migration and backfill
+
+**Agreed 2026-12-20, investigation pending.** Eichler exhausted swap and the kernel killed the destination on December 20. The process totals alone do not identify which operation drove memory growth.
+
+- [ ] Measure ingestion alone, backfill alone and both together. Record idle, peak, steady-state and post-run memory alongside throughput and live freshness. Repeat with more stored history while holding the active workload fixed, then vary worker counts with history fixed. Separate the source, migration client, destination and workers.
+- [ ] Extend `acquirium doctor` and its JSON output with current server and worker memory where available. Reuse the existing server peak from `/engine/status`. Label process scope and distinguish current from peak. Individual peaks may occur at different times and summed RSS can double-count shared pages.
+- [ ] Investigate retained allocations and unnecessary copies where measurements show growth. Recheck results and memory on the same workloads after each change. Revisit defaults only with evidence.
+
+Keep concurrent operation and explicit pause/resume. Defer automatic suspension, a global memory budget and new tuning parameters.
+
+### I9 · Performance regression tests across both systems
+
+**Agreed 2026-12-20, implementation pending.** Use three tiers. Keep machine-dependent time and memory thresholds out of regular CI.
+
+- [ ] **Regular tests.** Check results and count expensive operations on small deterministic fixtures. Extend the Escapement `preview_many_sources` case to count calls to the store's extent operation during preview only. For 1,000 distinct populated sources driving new unbounded instances with full coverage, one grouped call should suffice. Cross the 1,024-stream batch boundary and check that calls grow by batch, with no per-stream follow-up for fully covered ranges. Check partial overlaps separately against exact counts. In Acquirium, verify that unchanged recovery avoids repeated projection and that chunk verification avoids a second source pass.
+- [ ] **Opt-in benchmarks.** Reuse existing benchmark runners and deterministic generators. Compare the same workloads before and after each change, checking results as well as cost.
+- [ ] **Deployment acceptance.** Rehearse on Eichler before production cutover. Record the actual archive size, settings, verification results and resource use. Track this separately from library release checks.
+
+| Synthetic workload | Shape | Measure |
+| --- | --- | --- |
+| Wide | 30,000 streams with short histories | Graph projection, compilation, preview and restart |
+| Deep | Hundreds of millions of readings across fewer streams | Migration, range reads, storage and recomputation |
+| Concurrent | Historical ingestion, live writes and backfill together | Throughput, live freshness, memory and completion of background work |
+
+Emit machine-readable results using the existing reporting mechanisms. Include revisions, workload parameters and seed, hardware, settings, elapsed time, memory scope and units, applicable throughput or latency metrics, and correctness checks. Keep results comparable across releases without adding a benchmarking service.
+
 ## Follow-up decisions
 
 - **Model training (1.3) · Acquirium** — Document a training actor that fits a model on its own schedule and an inference transform that scores readings independently. For example, train weekly and score hourly. Keep training policy and model handling in Acquirium. The proposed handoff uses timestamped, immutable model versions. How the transform accesses the applicable version remains open. Verify that correcting a March reading in December uses the model effective in March.
@@ -1674,3 +1752,10 @@ Proceed to Section H planning. Distribution still requires distinct versions, a 
 | 2026-12-18 | G8 · Document resource trade-offs and troubleshooting without runtime warnings. | Section G implementation |
 | 2026-12-18 | G9–G10 · Implemented and verified [Section G](#g10--implementation-record) in Acquirium through `b33b7b7f` and Escapement `d396d39`. Corrections keep only the latest unit per stream; a running driver reports a conflict at its next registration. | Coordinate the A–G release. Fix the build flight hang first. |
 | 2026-12-19 | G11 · [Final stabilization](#g11--final-stabilization-review) verified build progress, fault handling, interruption-safe corrections and running-server replacements. | Discuss paired versions and distribution. |
+| 2026-12-20 | [I3–I5](#i3i5--acquirium-startup-recovery) · Compare graphs directly and eliminate duplicate projection within recovery. Keep restart verification and add no persistent state. | I6 · Startup progress and diagnostics |
+| 2026-12-20 | I6a · Use timed log messages and available counts during startup and deployment previews. | I6b · Misplaced resource settings |
+| 2026-12-20 | I6b · Refuse invalid configuration structure before opening storage. Preserve declaration recovery for Python errors. | I7 · Migration throughput |
+| 2026-12-20 | I7a · Verify from retained source chunks larger than individual writes. Benchmark against the existing implementation before replacing it. | I7b · Typed export |
+| 2026-12-20 | I7b · Expose typed reads and use them for migration where available. | I8 · Memory during migration and backfill |
+| 2026-12-20 | I8 · Measure isolated and concurrent workloads and improve memory reporting before changing controls. | I9 · Performance regression tests |
+| 2026-12-20 | I9 · Test operation counts in CI, measure large synthetic cases separately and retain Eichler acceptance before cutover. | Section I implementation |
