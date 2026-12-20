@@ -2,7 +2,7 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · [Section I](#i--performance-and-recovery)**. I1 and I2 have local fixes. I3–I9 are agreed and ready for implementation. Start with recovery measurements and the regular regression checks so subsequent changes have a baseline.
+**Current work · [Section I](#i--performance-and-recovery)**. I1–I9 are implemented locally. See [measurements and remaining acceptance](#i10--local-implementation-and-measurements-20-december-2026). Deployment acceptance remains open.
 
 **A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented. See [H](#h--distribution) for distribution status. [G11](#g11--final-stabilization-review) records the build shutdown, unit recovery and declaration replacement fixes.
 
@@ -21,7 +21,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | F · Read-only calculation trials | 3.2, 6.1 | Acquirium first | **Implemented and verified** on local branches ([F5](#f5--implementation-record)) · See [H](#h--distribution). Direct external table integration remains deferred. |
 | G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · See [H](#h--distribution). G6 deferred. See [G11](#g11--final-stabilization-review) for final stabilization |
 | H · Distribution | 6.4 | Independent versions | Escapement published, Acquirium private |
-| I · Performance and recovery | Eichler migration | Validate at deployment scale | [I1–I2 local, I3–I9 agreed](#i--performance-and-recovery) |
+| I · Performance and recovery | Eichler migration | Validate at deployment scale | [Implemented locally, acceptance pending](#i--performance-and-recovery) |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1579,11 +1579,11 @@ Escapement 0.5.0b1 was published from `e826dae`. Acquirium 0.4.3b5 remains a pri
 
 ### I3–I5 · Acquirium startup recovery
 
-**Agreed 2026-12-20, implementation pending.** Make verification inexpensive and repeatable. Keep the installed Escapement plan authoritative. On Eichler a startup sample caught `Transforms._adopt` copying a stored transform graph into RDFLib. Measure the other phases before attributing the full delay to that copy.
+**Implemented locally 2026-12-20.** Make verification inexpensive and repeatable. Keep the installed Escapement plan authoritative. On Eichler a startup sample caught `Transforms._adopt` copying a stored transform graph into RDFLib. Measure the other phases before attributing the full delay to that copy.
 
-- [ ] **I3 · Measure recovery.** Time plan loading, expected graph construction, graph comparison, binding resolution, compilation and configuration reconciliation. Compare elapsed time and peak memory before and after on the same deployment.
-- [ ] **I4 · Compare directly.** In `project_transform_sources`, avoid copying each existing graph into RDFLib just to compare it. Preserve literal normalization, repair missing or changed graphs and remove obsolete ones. Leave matching graphs and the source revision untouched.
-- [ ] **I5 · Remove duplicate work.** Within one recovery, reuse a verified projection if the plan and relevant graph revision still match. Preserve reconciliation after edits, pending publications and driver registration. Measure remaining compilation time before considering any broader shortcut.
+- [x] **I3 · Measure recovery.** Time plan loading, expected graph construction, graph comparison, binding resolution, compilation and configuration reconciliation. Compare elapsed time and peak memory before and after on the same deployment.
+- [x] **I4 · Compare directly.** In `project_transform_sources`, avoid copying each existing graph into RDFLib just to compare it. Preserve literal normalization, repair missing or changed graphs and remove obsolete ones. Leave matching graphs and the source revision untouched.
+- [x] **I5 · Remove duplicate work.** Within one recovery, reuse a verified projection if the plan and relevant graph revision still match. Preserve reconciliation after edits, pending publications and driver registration. Measure remaining compilation time before considering any broader shortcut.
 
 Verify unchanged restarts, changed bindings, missing and obsolete output metadata, equivalent string literals and interruption between plan publication and graph projection. Check that an unchanged restart avoids duplicate projection work and that interrupted recovery restores the same graph as a clean install.
 
@@ -1591,17 +1591,17 @@ No new persistent identifier. The catalog digest covers stream resolution, not e
 
 ### I6a · Startup and deployment preview progress
 
-**Agreed 2026-12-20, implementation pending.** Use the existing logger. Announce meaningful stages before work starts and report elapsed time at completion. For long steps with known totals, periodically report completed and total items. Reuse counts already available. Skip time estimates, extra counting passes and interactive displays. Keep CLI JSON output parseable.
+**Implemented locally 2026-12-20.** Use the existing logger. Announce meaningful stages before work starts and report elapsed time at completion. For long steps with known totals, periodically report completed and total items. Reuse counts already available. Skip time estimates, extra counting passes and interactive displays. Keep CLI JSON output parseable.
 
 ### I6b · Validate configuration structure before startup
 
-**Agreed 2026-12-20, implementation pending.** Reuse the existing structural checks immediately after parsing server configuration, before opening storage or starting workers. Refuse invalid structure and identify the file, offending entry and keys. For server settings under `[[transforms]]` or `[[actors]]`, direct the user to `[server]`. Keep Python imports and dependency resolution under the existing declaration recovery policy.
+**Implemented locally 2026-12-20.** Reuse the existing structural checks immediately after parsing server configuration, before opening storage or starting workers. Refuse invalid structure and identify the file, offending entry and keys. For server settings under `[[transforms]]` or `[[actors]]`, direct the user to `[server]`. Keep Python imports and dependency resolution under the existing declaration recovery policy.
 
 Test that misplaced resource settings prevent startup before the store opens, valid settings reach the server, and a structurally valid declaration with an import error still follows the existing recovery policy.
 
 ### I7a · Verify larger chunks than we write
 
-**Agreed 2026-12-20, implementation pending.** Keep the source stationary for the run. Verify every received reading against the physical destination by timestamp, type and value, honoring explicit conflict choices. Rerun migration to reconcile subsequent changes.
+**Implemented locally 2026-12-20.** Keep the source stationary for the run. Verify every received reading against the physical destination by timestamp, type and value, honoring explicit conflict choices. Rerun migration to reconcile subsequent changes.
 
 - Retain a bounded chunk per worker, initially targeting ten times the existing 10,000-row request limit. Split writes at that limit. Wait for publication, read back the chunk's range and compare with the retained rows before advancing. Flush the final partial chunk. Avoid a separate source verification pass.
 - Reuse the typed Arrow batches, range bounds, comparisons, conflict preflight and retry logic. Stream the destination through the comparison even if a sparse source range contains many destination-only readings. Preserve those extra readings. Preserve blank and null handling, source count checks and the distinction between kept conflicts and exact matches.
@@ -1610,26 +1610,26 @@ Test that misplaced resource settings prevent startup before the store opens, va
 
 ### I7b · Typed export
 
-**Agreed 2026-12-20, implementation pending.** Expose `value_mode="typed"` on time-series reads. A stream DataFrame has `time`, nullable `number` (Float64) and nullable `text` (String). Each reading populates exactly one value column. Preserve the schema for empty and single-type results. Preserve existing time and stream identifiers on the wire and keep existing modes unchanged.
+**Implemented locally 2026-12-20.** Expose `value_mode="typed"` on time-series reads. A stream DataFrame has `time`, nullable `number` (Float64) and nullable `text` (String). Each reading populates exactly one value column. Preserve the schema for empty and single-type results. Preserve existing time and stream identifiers on the wire and keep existing modes unchanged.
 
 Use one Arrow response for both types at one snapshot. Migration should use this mode where supported and retain the existing two reads for older servers. Determine support independently at each end. Surface unrelated errors. Verify mixed readings including numeric 1.0, text "1.0" and fault codes, range endpoints and batch boundaries.
 
 ### I8 · Memory during migration and backfill
 
-**Agreed 2026-12-20, investigation pending.** Eichler exhausted swap and the kernel killed the destination on December 20. The process totals alone do not identify which operation drove memory growth.
+**Measured locally 2026-12-20.** Eichler exhausted swap and the kernel killed the destination on December 20. The process totals alone do not identify which operation drove memory growth.
 
-- [ ] Measure ingestion alone, backfill alone and both together. Record idle, peak, steady-state and post-run memory alongside throughput and live freshness. Repeat with more stored history while holding the active workload fixed, then vary worker counts with history fixed. Separate the source, migration client, destination and workers.
-- [ ] Extend `acquirium doctor` and its JSON output with current server and worker memory where available. Reuse the existing server peak from `/engine/status`. Label process scope and distinguish current from peak. Individual peaks may occur at different times and summed RSS can double-count shared pages.
-- [ ] Investigate retained allocations and unnecessary copies where measurements show growth. Recheck results and memory on the same workloads after each change. Revisit defaults only with evidence.
+- [x] Measure ingestion alone, backfill alone and both together. Record idle, peak, steady-state and post-run memory alongside throughput and live freshness. Repeat with more stored history while holding the active workload fixed, then vary worker counts with history fixed. Separate the source, migration client, destination and workers.
+- [x] Extend `acquirium doctor` and its JSON output with current server and worker memory where available. Reuse the existing server peak from `/engine/status`. Label process scope and distinguish current from peak. Individual peaks may occur at different times and summed RSS can double-count shared pages.
+- [x] Investigate retained allocations and unnecessary copies where measurements show growth. Recheck results and memory on the same workloads after each change. Revisit defaults only with evidence.
 
 Keep concurrent operation and explicit pause/resume. Defer automatic suspension, a global memory budget and new tuning parameters.
 
 ### I9 · Performance regression tests across both systems
 
-**Agreed 2026-12-20, implementation pending.** Use three tiers. Keep machine-dependent time and memory thresholds out of regular CI.
+**Implemented locally 2026-12-20.** Use three tiers. Keep machine-dependent time and memory thresholds out of regular CI.
 
-- [ ] **Regular tests.** Check results and count expensive operations on small deterministic fixtures. Extend the Escapement `preview_many_sources` case to count calls to the store's extent operation during preview only. For 1,000 distinct populated sources driving new unbounded instances with full coverage, one grouped call should suffice. Cross the 1,024-stream batch boundary and check that calls grow by batch, with no per-stream follow-up for fully covered ranges. Check partial overlaps separately against exact counts. In Acquirium, verify that unchanged recovery avoids repeated projection and that chunk verification avoids a second source pass.
-- [ ] **Opt-in benchmarks.** Reuse existing benchmark runners and deterministic generators. Compare the same workloads before and after each change, checking results as well as cost.
+- [x] **Regular tests.** Check results and count expensive operations on small deterministic fixtures. Extend the Escapement `preview_many_sources` case to count calls to the store's extent operation during preview only. For 1,000 distinct populated sources driving new unbounded instances with full coverage, one grouped call should suffice. Cross the 1,024-stream batch boundary and check that calls grow by batch, with no per-stream follow-up for fully covered ranges. Check partial overlaps separately against exact counts. In Acquirium, verify that unchanged recovery avoids repeated projection and that chunk verification avoids a second source pass.
+- [x] **Opt-in benchmarks.** Reuse existing benchmark runners and deterministic generators. Compare the same workloads before and after each change, checking results as well as cost.
 - [ ] **Deployment acceptance.** Rehearse on Eichler before production cutover. Record the actual archive size, settings, verification results and resource use. Track this separately from library release checks.
 
 | Synthetic workload | Shape | Measure |
@@ -1639,6 +1639,298 @@ Keep concurrent operation and explicit pause/resume. Defer automatic suspension,
 | Concurrent | Historical ingestion, live writes and backfill together | Throughput, live freshness, memory and completion of background work |
 
 Emit machine-readable results using the existing reporting mechanisms. Include revisions, workload parameters and seed, hardware, settings, elapsed time, memory scope and units, applicable throughput or latency metrics, and correctness checks. Keep results comparable across releases without adding a benchmarking service.
+
+### I10 · Local implementation and measurements, 20 December 2026
+
+Escapement `95e1000` extends I1 using the counting store already used for
+fault tests. Counting begins immediately before preview. On DuckDB, 1,000
+sources took one call and 1,025 took two. At 30,000 sources, 30 calls took
+1.444 s in preview (4.89 s including fixture setup, 451,100 KiB process peak).
+The bounded instance sharing an unbounded driver's sparse history counted
+two of three rows. The pinned epoch, gap handling and uncertainty rules are
+unchanged. See [Previews](../execution.md#previews).
+
+Acquirium `2e96e96e`, `5c9828eb` and `01682d1f` implement I3–I5. Recovery
+reads the published plan, converts output records to expected Oxigraph
+quads one graph at a time and scans stored quads under the store lock.
+Membership and cardinality together detect extra and missing triples.
+Simple strings and typed strings compare in storage form. Changed graphs
+are replaced and obsolete graphs cleared. Restart verifies again even
+when catalog and graph generations survived an interruption. Reconciliation
+can reuse that check only with the same adopted state, unchanged source
+generation and identical compiled plan. Pending publications still settle
+through adoption. Staged selections exclude published outputs without
+materializing retained RDFLib graphs. Inference reuses the source snapshot
+when refreshing dependencies and holds immutable shapes by reference.
+
+I6 in `cdd9929a` and `01682d1f` separates the six readiness phases from
+post-health driver and declaration installation. Progress uses elapsed
+time and existing collection lengths. Invalid declaration tables stop
+startup before the manager opens storage. Python import failures still
+leave the installed plan available. Loading the reference index first could
+validate broken derived metadata before recovery had repaired it. The
+server now projects first and ensures the index is current before serving.
+
+I7 in `4225d1e6`, `2a8d8184` and `0cff3b10` retains I2's physical view on
+both ends. A typed stream read returns UTC nanosecond time and separate
+nullable number and text columns. Each endpoint explicitly advertises
+typed export through engine status. Absent support selects two legacy
+reads. Actual export errors propagate. The merge verifies up to 100,000
+retained readings per worker against a streaming destination range.
+Only conflicts already observed under keep can retain another value.
+The earlier verification treated a newly corrupted write as another
+conflict to keep. Exact nanosecond bounds also avoid fetching neighboring
+readings on typed servers. Rehearsals in `f6383ab7` cover both the archived
+copier and the current one, including a lost reply within a chunk.
+
+#### Wide deployment
+
+Linux x86-64, 16 logical CPUs, about 93.6 GiB RAM, CPython 3.12.14,
+Acquirium 0.4.3b5, local Escapement 0.5.0b1, Polars 1.44.2 and PyOxigraph
+0.5.11. Runs used four Polars threads and one OpenBLAS and OpenMP thread.
+These are individual measurements on a shared host. The Acquirium
+benchmark used a disposable DuckDB directory with 30,000 instances and
+two readings per input. It checked the full plan and all 60,000 output
+readings after restart. The rehearsal omits bundled ontologies and
+embedding construction. The peak includes an independently loaded plan
+and verification in the same Python process.
+
+| Phase | Acquirium 6a2375ed | Revised |
+|---|---:|---:|
+| Open manager | 21.40 s | 16.31 s |
+| Independent plan read | 0.75 s | 0.84 s |
+| Restart including graph indexing, after open | 108.92 s | 48.42 s |
+| Unchanged deployment preview | 25.68 s | 4.48 s |
+| Reapply same configured declaration | 37.35 s | 2.02 s |
+| Projection calls across these stages | 3 | 1 |
+| Process peak RSS | 2,882 MiB | 2,543 MiB |
+
+The original three adoptions spent 21.87 s constructing expected RDFLib
+graphs and 49.17 s projecting them. The new single projection took 3.46 s
+including construction. Before moving indexing after adoption, a control
+with indexing first spent 38.32 s preparing the query graph and references
+and 9.83 s recovering. Binding resolution including compilation across
+restart, preview and reapplication fell from 43.06 s to 9.89 s in that
+control. Compilation itself took 9.96 s and 9.88 s respectively. In the
+final order the first binding query pays for cold inference, so its
+inclusive compilation timer also includes graph preparation. This leaves
+real costs in opening storage, rebuilding inferred graphs and compiling
+selections. No persistent cache or new generation was introduced.
+
+#### Historical copy
+
+Two loopback servers, one migration worker, 250,001 numeric readings one
+nanosecond apart. The resume removed one reading in the middle. The
+archived I2 module and the replacement used the same server APIs and
+generator. Counts below are Arrow reads on source and target. Peaks are
+sampled RSS in MiB, in source, migration client and destination order.
+
+| Case | Seconds | Source requests / rows | Destination requests / rows | Write requests | Peaks |
+|---|---:|---:|---:|---:|---|
+| Fresh I2 | 4.71 | 4 / 500,002 | 2 / 250,001 | 27 | 771 / 261 / 749 |
+| Fresh I7 | 3.31 | 1 / 250,001 | 3 / 250,001 | 26 | 753 / 278 / 785 |
+| Resume I2 | 1.21 | 6 / 252,001 | 6 / 251,999 | 1 | 794 / 267 / 789 |
+| Resume I7 | 0.84 | 2 / 250,002 | 3 / 250,001 | 1 | 759 / 271 / 832 |
+
+An intermediate implementation waited on every 10,000-row request and
+took 6.14 s fresh. The existing Arrow client splits each column and waits
+on its last receipt, covering preceding admissions. Reusing that behavior
+restored throughput. The baseline count of 27 writes comes from the HTTP
+log because its eight client calls included internal splits. The final
+runner counts receipts. Retaining chunks costs memory. The fresh client
+peak rose by 17 MiB. A full preflight still reads matching rows on resume.
+
+#### Memory and concurrency
+
+Acquirium `88599919` reports server current and lifetime peak RSS separately.
+Doctor also samples current RSS for each visible descendant, including
+workers. There is no process-tree peak. Shared pages can appear under more
+than one PID. Status inspection does not enumerate workers on each poll.
+
+In the following loopback runs each server used a 512 MB DuckDB setting.
+The copy used two streams with 100,001 rows each. Recomputation worked on
+100,001 other readings in one-second buckets. Its independent expected
+means and every sampled live read were checked. History adds unrelated
+stored rows. Worker counts apply to migration, live and build pools, with
+one worker per pool unless stated. The measurement interval was 100 ms.
+The middle column is median RSS during the middle half of the phase.
+All memory columns are MiB. Per-process samples are in the linked results.
+
+| Work | Elapsed (s) | Destination idle / middle / peak / end | Source peak | Client peak | Observed worker peaks | Longest live write to read |
+|---|---:|---|---:|---:|---|---|
+| Copy | 3.12 | 542 / 721 / 767 / 739 | 694 | 270 | none | — |
+| Recompute | 1.94 | 668 / 689 / 699 / 677 | 660 | 234 | 209 | — |
+| Together | 11.48 | 675 / 747 / 816 / 763 | 724 | 270 | 208 | 1.83 s |
+| Recompute, 400k history | 1.04 | 776 / 760 / 778 / 764 | 682 | 234 | 208 | — |
+| Together, 400k history | 2.72 | 766 / 811 / 887 / 857 | 742 | 270 | 208 | 0.433 s |
+| Recompute, 400k history, two workers | 0.88 | 837 / 784 / 837 / 783 | 661 | 234 | 208 each | — |
+| Together, 400k history, two workers | 1.90 | 762 / 805 / 868 / 868 | 724 | 271 | 208 each | 0.462 s |
+
+Additional history raised the idle resident set in these runs. A second
+Python worker added another roughly 208 MiB process. Client peaks remained
+near 270 MiB under concurrent load. On one stream of 1,000,001 rows the
+copy took 11.23 s at 89,057 rows/s, with 101 write requests, 11 destination
+reads and a single source read. Source, client and destination peaked at
+962, 282 and 870 MiB. Repairing one gap took 1.11 s. Read amplification
+fell but the server can retain data after copying. A DuckDB buffer setting
+cannot bound the server RSS or the worker processes. Background tests
+overlapped these measurements, especially the first concurrency run. Do
+not attribute latency differences to the amount of history alone.
+
+Repeating the no-history concurrent case took 2.88 s with seven live reads
+and a 405 ms maximum delay. In a separate sustained test, each of 80
+repairs deleted the same single destination timestamp. Each repair read
+250,002 source and 250,001 destination rows. After the initial copy and
+again after the last repair, client RSS was 256 and 259 MiB. The stationary
+source grew from 706 to 1,702 MiB and the target from 758 to 1,675 MiB.
+This shows growth with operations even at fixed archive size.
+
+To isolate this effect, repeat individual requests on the same server.
+Health, engine status, registration queries and single-row lookups were
+roughly flat. Unbounded full-stream reads reproduced the growth even
+without writes. On 302 such reads server RSS climbed from 766 MiB to
+2,676 MiB. Growth slowed after about 150 reads. Linux glibc `mallinfo2`
+showed allocated arena bytes rising from 206 to 209 MiB and free arena
+space from 316 to 2,551 MiB. Python collection and a diagnostic trim
+did not restore the baseline in a separate run. This implicates allocator
+retention. It establishes neither a fixed upper bound nor the cause of
+the site incident.
+
+As a control, launching the same 80-repair workload with the existing
+glibc environment setting `MALLOC_ARENA_MAX=4` gave final RSS of 667 MiB
+on the source and 675 MiB on the target. Median repair time was 0.90 s
+versus 0.80 s with defaults, under different background load. A separate
+trial encoding full storage pages directly into Arrow without moving them
+through the row queue still reached 1,798 and 1,727 MiB. That change was
+discarded. Neither process-wide allocator policy nor server defaults were
+changed. Test any allocator choice separately on the deployment hardware,
+including the effect on live latency and concurrent writers.
+
+[Machine-readable results](../../benchmarks/results/section-i.jsonl) include
+the wide comparisons, engine-only preview, paired migration runs, workload
+matrix and every tenth repair. `harness_base` is the checkout under which
+the runner executed. `acquirium` identifies the implementation being
+measured, including archived code or changes committed after measurement.
+The engine-only run uses the counting test from `95e1000`. Acquirium
+`05d2b346` adds `--resumes` for repeat runs. Use `--rows 250001 --resumes 80`
+with one stream and one worker to repeat the allocator comparison.
+
+#### Larger concurrent rehearsal
+
+At 5,000,001 rows per stream with two archive streams and an independent
+5,000,001-row backfill, the 512 MB setting proved insufficient. Isolated
+recomputation succeeded in 103.87 s. During overlap the live reader saw
+an empty Arrow response after headers were sent. The server log identified
+a DuckDB allocation failure at the 488.2 MiB limit. Shutdown reported
+a failed block pin. The benchmark failed and the store was set aside.
+Do not treat an incomplete Arrow stream as an empty result.
+
+Acquirium `485a48bf` records the existing DuckDB limit in the benchmark.
+On fresh stores with `ACQUIRIUM_DUCKDB_MEMORY_LIMIT=2GB` on both servers,
+isolated recomputation took 45.65 s. The concurrent run finished in
+113.35 s, verifying 10,000,002 rows at 88,225 rows/s with two source
+reads, 1,002 writes and 102 destination reads. Every mean and all 199 live
+checks passed. The longest observed delay was 1.001 s. Peak RSS was
+1,300 MiB on the source, 288 MiB in the client, 3,185 MiB on the destination
+and 208 MiB in its worker. Destination RSS ended at 1,710 MiB. Host load
+also changed between runs. This is evidence for testing explicit limits
+at the intended scale. It does not establish a safe default.
+
+#### Verification tiers and reproduction
+
+Small CI checks exercise grouped and partial extents, graph repair,
+projection counts, early validation, typed schema and readback boundaries.
+The new recovery test fails on `6a2375ed` with three projections instead
+of one. Acquirium `f2247328` documents the opt-in workloads in
+`benchmarks/README.md`. Use a new scratch directory, record the exact wheel
+hash and checkout, and run the same parameters on both revisions. Run the
+wide case twice against the same directory. History cases require a fresh
+directory each time. For engine-only preview, use the release test with
+`PREVIEW_SOURCES=30000` and `--nocapture`. The JSON line reports the number
+of sources, seconds and extent calls. Use the normal release features
+`bench,replay-rebuild`. Keep machine-specific thresholds out of CI.
+
+#### Local verification
+
+These checks used the local Linux cp311-abi3 wheel built from `b58df62`,
+SHA-256 `936cfcb1505bef248384cddd8566b50ef308796a4e3c294a9bdf37a0c240e8c3`.
+The Escapement changes since that build are tests and documentation.
+The local pair retains the published version strings. Identify it by
+commit and artifact hash before comparing results.
+
+- Escapement `make check` and `make verify` passed. This includes release
+  metadata and bundle checks, formatting, all-feature Clippy, 75 unit and
+  459 main integration cases, one Parquet and four policy cases, 39
+  bindings tests and the tanks example. The six ignored main cases all
+  passed separately, including Benicia, preview, reader throughput,
+  recomputation stress, file faults and spill recovery. Default Clippy,
+  PostgreSQL feature compilation and `make release-check` also passed,
+  including wheel smoke tests on CPython 3.11–3.14. One repeat build
+  for the discarded experiment filled the temporary build filesystem.
+  Both Clippy configurations passed again on a larger scratch filesystem.
+- Experimental `make test-postgres` with embedded PostgreSQL 18.7.0 passed
+  524 main cases and ignored 15. The existing `engine::queries::backends_agree`
+  failure reproduced. A snapshot at applied sequence zero describes five
+  source and five derived streams in PostgreSQL. The other backends return
+  none. See [release readiness](release-readiness.md). No TimescaleDB
+  service was configured. This is separate from Acquirium's experiment
+  ledger and the supported DuckDB release checks.
+- The first Acquirium service run passed 2,102 cases, failed six and skipped
+  two. The standard run passed 2,062, failed five and skipped 47 including
+  the 45 service cases. The startup test exposed an extra two stages
+  counted before readiness. The other five failures compared volatile
+  process RSS when checking rejected integer admissions. Keep the engine
+  state assertion and exclude the process sample. Focused reruns passed.
+  The final full run against loopback PostgreSQL 16 and Mosquitto 2.0.18
+  passed 2,112 cases with two skips and 351 warnings in 50m18s. All 45
+  service cases passed. The skipped model fixtures require a unitless
+  alias and a MilliL-PER-MIN alias.
+- All five archived layout 8 and 10 rehearsals passed after updating the
+  harness for migration ownership and injecting a lost response after
+  one actual request. Both documentation sites, both building PCA scripts
+  including the 280,704-reading workshop, simulation and package smoke
+  checks passed. Acquirium used an isolated environment with the local
+  Escapement wheel, MQTT and Pyomo extras and cloudpickle.
+- Section H still applies. These changes require review, distinct build
+  identities and compatible dependencies before distribution. Recheck
+  clean installs and the rehearsal against the actual release artifacts.
+  The local synthetic runs do not certify an archive of hundreds of
+  millions of readings or the Eichler deployment.
+
+#### Foreground Eichler acceptance, pending separate authorization
+
+1. Before the rehearsal, record hardware, disk and swap headroom, original
+   versions, a complete backup and a tested restore. Count streams, rows,
+   covered time, corrections and gaps. Keep the original reader with its
+   store. Fence source writes, drain accepted operations and record the
+   watermark. Use isolated copies with live drivers and external actor
+   side effects disabled. Check both TOML files, unique ports and separate
+   graph, ledger and engine paths. Keep `recreate = false`.
+2. Start each server in its own foreground terminal with
+   `acquirium server --config FILE`. Save timestamped logs. Check
+   `acquirium doctor --json --config FILE`, layout, faults, configured
+   settings and startup installation. Record time to health separately
+   from declaration installation. Sample host available memory, swap
+   activity, disk and per-PID RSS throughout. Agree on stop conditions
+   for pressure, live delay, error rates and disk headroom before loading.
+3. Run `acquirium migrate --from source.toml --to target.toml --dry-run`.
+   Resolve registration or value conflicts before copying. Start with one
+   worker and the default failure policy. Record rows, requests, throughput
+   and any skipped blanks. Interrupt only the rehearsal client partway,
+   restart the destination cleanly and rerun. Check every source reading
+   via the migration comparison, including text, exact timestamps and
+   corrections. Check destination-only rows separately.
+4. Measure ingestion alone, backfill alone and both with an independent
+   synthetic live stream. Keep migrated inputs stationary. Record observed
+   live delay, backlog, completion, worker memory and host pressure. Vary
+   one explicit setting at a time. Pause or resume expensive transforms
+   explicitly if required. Verify cleaner outputs by independent replay
+   and canonical versus stored results. Repeat the unchanged preview,
+   restart and compare identities, bindings, projected metadata and values.
+5. Preserve logs, JSON and discrepancies. Verify a fenced restore and
+   rollback with ordered replay of any accepted deltas, including deletes
+   and replacements. H4 still requires the full corrected-cleaner replay.
+   Require a separate H5 cutover decision. No site actions were taken here.
 
 ## Follow-up decisions
 
@@ -1759,3 +2051,4 @@ Emit machine-readable results using the existing reporting mechanisms. Include r
 | 2026-12-20 | I7b · Expose typed reads and use them for migration where available. | I8 · Memory during migration and backfill |
 | 2026-12-20 | I8 · Measure isolated and concurrent workloads and improve memory reporting before changing controls. | I9 · Performance regression tests |
 | 2026-12-20 | I9 · Test operation counts in CI, measure large synthetic cases separately and retain Eichler acceptance before cutover. | Section I implementation |
+| 2026-12-20 | [I10](#i10--local-implementation-and-measurements-20-december-2026) · Local implementation, verification and measured limits. Keep explicit resource controls. | Separate deployment acceptance |
