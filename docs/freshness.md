@@ -375,3 +375,24 @@ drain does not wait for builds, and the pause stays in the store.
 - **Retention** keeps every epoch from the oldest of `G`, the oldest
   `reflects` and the cursor a build in progress read at
   ([Storage](storage.md#retention)).
+
+## Checking a subset of builds
+
+Rust `Snapshot::behind()` and Python `snapshot.behind()` return the unfinished
+instances at one epoch, keyed in Python by `(template, key)`. They use the
+same reasons as `describe` without enumerating source streams or duplicating
+records for multiple ports.
+
+For a published activation at input epoch A, first check that the snapshot's
+`evaluated` has reached A. For the instances changed and the readers they
+can affect, a record with `reflects < A` still matters. A failure, pause or
+hold can prevent completion. A record reflecting A or later belongs to
+later work. This is the epoch comparison used by `snapshot_built`, restricted
+to the chosen instances. It does not request computation. Changes published
+in the same epoch share the barrier. The caller must verify that the selected
+definitions and bindings are still installed, including across removal and
+reuse. Missing instances have no records either.
+
+Python `snapshot.plan_versions(after, template=name)` filters the three
+tables before converting them to Python. The store still reads changes for
+all templates in that interval. Plan rows can outlive readable snapshots.

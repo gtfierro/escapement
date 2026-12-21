@@ -896,10 +896,20 @@ lifetime visible at this snapshot. Retirement emits no per-row
 deletions. When updating a copy, use `changed_since` to invalidate
 ended or reused names. `streams=None` reads every visible stream.
 
+### `Snapshot.behind`
+
+```python
+Snapshot.behind()
+```
+
+Map unfinished (template, key) pairs to their describe() behind
+records. Current instances are omitted. Check evaluated before
+comparing reflects with a fixed input epoch.
+
 ### `Snapshot.plan_versions`
 
 ```python
-Snapshot.plan_versions(after=None)
+Snapshot.plan_versions(after=None, *, template=None)
 ```
 
 The rows the plan tables have held that the snapshot can see.
@@ -908,6 +918,7 @@ Returns a dictionary of `templates`, `instances` and `bindings`, each
 row with the fields of plan JSON plus `since` and `until` epochs,
 `until` being `None` for a row active at the snapshot. With `after`,
 only the rows that began or ended after that epoch.
+With `template`, filter all three tables before JSON conversion.
 
 ## Receipt
 

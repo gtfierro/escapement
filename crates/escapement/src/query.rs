@@ -424,6 +424,17 @@ impl Snapshot {
             .collect())
     }
 
+    /// Unfinished instances at this snapshot, once per instance regardless
+    /// of output count. Reasons and frontiers agree with [Self::describe].
+    /// After evaluation reaches a target epoch, records reflecting an older
+    /// epoch may still need work through that target (docs/freshness.md,
+    /// "Maintenance records"). Check plan identity separately.
+    pub fn behind(&self) -> Result<BTreeMap<InstanceId, Behind>> {
+        let plan = self.store.active(self.epoch)?;
+        let records = self.store.maintenance(self.epoch)?;
+        self.behind_of(&plan, &records, plan.instances.keys())
+    }
+
     /// Why each of `ids` is behind at the snapshot, as `describe` gives it
     /// for their outputs, under `plan` and `records`, the plan and records
     /// at the snapshot. Instances that are current, or not in the plan,

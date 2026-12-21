@@ -1235,24 +1235,43 @@ impl Snapshot {
             .map_err(error)
     }
 
+    /// Map unfinished (template, key) pairs to their describe() behind
+    /// records. Current instances are omitted. Check evaluated before
+    /// comparing reflects with a fixed input epoch.
+    fn behind<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let records = py.detach(|| self.inner.behind()).map_err(error)?;
+        let result = PyDict::new(py);
+        for (id, record) in records {
+            result.set_item((id.template, id.key), describe_behind(py, record)?)?;
+        }
+        Ok(result)
+    }
+
     /// The rows the plan tables have held that the snapshot can see.
     ///
     /// Returns a dictionary of `templates`, `instances` and `bindings`, each
     /// row with the fields of plan JSON plus `since` and `until` epochs,
     /// `until` being `None` for a row active at the snapshot. With `after`,
     /// only the rows that began or ended after that epoch.
-    #[pyo3(signature = (after=None))]
+    /// With `template`, filter all three tables before JSON conversion.
+    #[pyo3(signature = (after=None, *, template=None))]
     fn plan_versions<'py>(
         &self,
         py: Python<'py>,
         after: Option<u64>,
+        template: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         json(
             py,
             py.detach(|| {
-                self.inner
-                    .plan_versions(after)
-                    .map(|rows| rows.json().to_string())
+                self.inner.plan_versions(after).map(|mut rows| {
+                    if let Some(name) = template {
+                        rows.templates.retain(|r| r.row.id == name);
+                        rows.instances.retain(|r| r.row.template == name);
+                        rows.bindings.retain(|r| r.row.template == name);
+                    }
+                    rows.json().to_string()
+                })
             })
             .map_err(error)?,
         )
