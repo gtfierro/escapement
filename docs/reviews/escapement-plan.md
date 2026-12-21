@@ -2077,6 +2077,163 @@ Ordinary `acquirium status` succeeds when it retrieves a report containing opera
 - Keep event time separate from driver activity. A backfill today can write observations from years ago. A driver's recent write says nothing about when each individual stream last reported.
 - Verify empty and mixed-age streams, successful empty polls, event-driven silence, failed collection, retry, backfill and driver restart. Defer configured intervals, silence thresholds and automatic gap alerts.
 
+### Section J implementation record · 21 December 2026
+
+Implemented on the integration branches starting at Escapement `e81134a`
+and Acquirium `8e1b9634`. The design notes above record the decisions at
+the time they were made. See Acquirium `docs/how-to/observe.md` for the
+operator workflow and Escapement `docs/freshness.md` for the barrier.
+
+- **J1 and J2.** The same immediate, serial CLI refresh loop serves list,
+  inspection and status. Exiting closes the viewer session. Python stores
+  compact admission or reattachment text for a recomputation. Explicit reads
+  return independent reports, including skipped and superseded ranges, holds
+  and upper bounds on remaining work. No notebook session or polling task.
+- **J3a.** Acquirium counts input readiness at adoption and uses the sparse
+  maintenance map on each inspection. The ordinary list no longer expands
+  details or computes per-instance versions. Name handles resolve again on
+  reads. Their wait targets stay pinned. Scope and status filters run before
+  expansion. History groups retained beginnings and endings, including a
+  bounded example per direction. Activity counts recorded outcomes, which
+  cannot establish every successful evaluation. The pages cover 32 epochs
+  by default, at most 256. Reading versions use the physical stream lifetime,
+  an explicit time range and a response row cap.
+- **J3b.** A receipt establishes admission. Installation additionally requires
+  publication, adoption and actor reconciliation. If publication times out,
+  the receipt remains usable and retrying reload completes reconciliation.
+  New actor output registrations leave reconciliation to the install, so a
+  refresh of the old plan cannot hide a binding edit or wait on global builds.
+  A successful installation returns a fixed epoch, the actual receipt when
+  submitted, summaries and generation tokens for affected names.
+- **J3c.** One status request samples components independently. A missing
+  section is reported alongside the remaining facts. Current and peak server
+  RSS and current descendant RSS have different scopes. Check exits are 0
+  for a complete observation without errors, 1 for operational errors, 2
+  for invalid options and 3 for incomplete observations or lost contact.
+- **J3d.** Driver health distinguishes source attempts, successful polls
+  including zero rows, failures and acknowledged submissions. A lost reply
+  leaves acceptance unknown. Polling hooks must raise on failure
+  and confirm an empty poll with an empty frame or explicit result. A quiet
+  event tick leaves source contact unknown. These observations reset on restart.
+  Bounds for selected streams share a published snapshot and observation
+  time. A pending handle's receipt is honored within the batch request.
+  No per-stream freshness scan runs in routine status.
+
+#### Synchronization and limits
+
+At adoption compare runnable instances, definitions and bindings and follow
+physical outputs to downstream readers. Store only the current affected
+scopes and generation per transform. At a pinned observation first compare
+identity, then require the evaluation cursor to reach the input epoch and
+check relevant unfinished records for older `reflects` values. Inspect holds
+for failed or paused roots. No work is scheduled by observing it. Later writes
+cannot extend the target. A subsequent change to any affected name, even
+another scope, conservatively invalidates its barrier. Removal and restart
+also invalidate previous targets. An unchanged reload has no changed work.
+Use the original report for catch-up. A timeout leaves admitted work intact.
+
+A local reproduction blocked one calculation inside a build pass. An
+independent new installation published at epoch 11 and evaluation reached
+11. After 15 seconds its **own** initial build record was still outstanding.
+Previously built scopes could return immediately. A scoped predicate
+excludes unrelated records but cannot reserve execution capacity or bypass
+a shared pass. Independent scheduling would require a separate design.
+The existing global built wait remains available.
+
+Escapement `d77e262` adds Rust and Python `Snapshot.behind()` and filters
+Python plan versions by template before JSON conversion. `61da3f4` skips
+idle instance walks and reads epoch headers without large DuckDB pass notes.
+No new store layout, durable deployment registry or audit log. Active
+maintenance can still require an engine graph walk and one record per
+unfinished instance. Wide single activations and pass notes can be expensive
+even for a small history response. Before the retention floor the first
+readable snapshot can contain more plan changes than the returned page.
+The version response cap does not bound every underlying storage read.
+
+#### Observation measurements
+
+Acquirium `python -m benchmarks.recovery DIRECTORY --streams 30000 --inspect`
+on a local recovered Section I fixture with 30,000 ready scopes and no
+readings. Replayed the starting Acquirium `_inspect` on the same manager and
+wheel. Each sample models one API request in process. Server times exclude
+HTTP, client times cover JSON decoding and, for list, table formatting.
+List, status and starting list use medians of three successive samples.
+Other rows are single observations. Concurrent tests affected timings.
+
+| Operation | Server ms | JSON encode ms | Client ms | Compact bytes |
+|---|---:|---:|---:|---:|
+| Starting list | 409.711 | 42.836 | 98.893 | 13,055,746 |
+| Summary list | 4.739 | 0.016 | 0.038 | 301 |
+| Status | 5.921 | 0.036 | 0.035 | 1,225 |
+| Full inspection | 457.853 | 43.100 | 98.095 | 13,055,754 |
+| Failed filter, no matches | 20.155 | 0.024 | 0.056 | 242 |
+| One scope | 10.402 | 0.027 | 0.060 | 638 |
+| Activity | 129.601 | 0.036 | 0.029 | 665 |
+| History | 916.559 | 0.035 | 0.028 | 411 |
+| All output bounds | 1,442.780 | 11.658 | 20.748 | 2,970,001 |
+
+A second comparison under different load measured 1,129.647, 6.797 and
+7.224 ms respectively for the first three rows. The unmodified baseline
+measured 987 ms. RSS during the last three list/status pairs ranged from
+1,899,249,664 to 1,900,580,864 bytes including the open store. Whole-run
+peak was 2,534,821,888 bytes. A refresh uses one snapshot maintenance query,
+one live pause read and one request-to-epoch lookup for nonzero applied
+sequences, with no recompile or scope hashing. Batch bounds use one
+information call for the resolved keys. No SQL statement trace or
+production-scale historical throughput measurement was collected.
+
+The PCA example agreed offline, against stored inputs and after deployment.
+The local workshop loaded 280,704 readings. Installation took 0.180 s,
+the initial state was activating, a concurrent write took 0.036 s and
+first deployment completion took 2.260 s. Peak server and client RSS
+were 794.1 and 201.3 MiB respectively. This exercises overlapping work
+without measuring isolated causality or sustained ingestion slowdown.
+
+A second workshop with the final engine wheel measured 0.163 s to install,
+0.032 s for the concurrent write and 1.821 s to first deployment completion.
+Server and client peaks were 838.5 and 209.9 MiB. A separate real CLI probe
+loaded a pointwise threshold on a disposable server. An input with unsupported
+timestamp precision (123456789 ns) blocked with one failed instance and
+exit 1. With a microsecond-aligned input (123456000 ns) reload reported
+installation and catch-up at target 7. Status at epoch 9 showed one current
+instance and no pending writes. The empty server check emitted parseable JSON.
+
+#### Verification and outstanding gates
+
+- Escapement release-mode tests passed (75 and 459 unit tests, one Parquet
+  and four policy tests). Six opt-in measurements, stress and fault fixtures
+  were ignored. Formatting, all-feature Clippy, release metadata checks,
+  tanks and the MyST book passed. The binding reference initially needed
+  regeneration. Two concurrent binding tests timed out on initial activation.
+  All 39 passed on rerun with one Polars deprecation warning. The local
+  abi3 wheel passed the release validation script on Python 3.11–3.14.
+- Acquirium `a2819e12` includes the operator guide, CLI and API reference.
+  The Jupyter Book built without warnings. Focused runs on isolated wheels
+  passed, including 62 deployment, conflict and watch tests, 18 integration
+  and observation checks, 36 driver and status tests and 23 migration,
+  pause and recomputation tests. These sets overlap. The migration runs
+  used disposable stores and the archived layout 8 interpreter. Both
+  current and pinned copiers passed. The added CLI admission, wait and
+  timeout test passed alongside the other lightweight status checks.
+- The service-backed run with local PostgreSQL 16 and Mosquitto 2.0.18
+  collected 2,122 cases on an earlier working tree. It finished with
+  2,117 passed, three failed, two skipped and 352 warnings in 44m37s.
+  Both skips were absent unit-conversion fixture cases (an alias without
+  units and MilliL-PER-MIN). The restart test reused a closed server port,
+  a reader asserted the previous stale label instead of held, and the
+  summary lost the pause annotation. Reconnected the test to the running
+  server with the original target, checked the explicit held state, and
+  restored the pause details. All three passed on the updated checkout
+  together with all ten operational tests (13 passed). Only the earlier
+  run covered the entire suite. The local services
+  were stopped. The final integrated Escapement test rerun passed.
+
+The wide tests and service runs use local synthetic data. No production
+system was contacted. Before release repeat the full service suite with the
+exact packaged pair, measure active campus-width backfills under ingestion
+and run the remaining release-readiness gates. These results do not change
+the package pins, release requirements or site acceptance decision.
+
 ## Follow-up decisions
 
 - **Historical driver backfill · Acquirium (deferred)** — Use the existing Niagara history reader for one-off migration gaps or outage recovery as needed. Revisit a shared driver API for reading a specified interval without advancing the live checkpoint if this becomes a recurring need.
@@ -2208,3 +2365,4 @@ Ordinary `acquirium status` succeeds when it retrieves a report containing opera
 | 2026-12-21 | J3c · Separate routine status from diagnostics, sharing the underlying observations. | J3c · Unattended checks |
 | 2026-12-21 | J3c · Report classified issues and use explicit `--check` exit codes for scripts. | J3d · Collection freshness |
 | 2026-12-21 | J3d · Expose driver activity and stream event times separately. Leave reporting expectations to operators. | Section J implementation |
+| 2026-12-21 | Section J · Use snapshot maintenance, fixed deployment epochs and volatile generations. Keep observation explicit. Shared build capacity still governs scheduling. | Verify packaged pair and measure active wide workloads |
