@@ -18,6 +18,7 @@ build-backend = "maturin"
 
 [tool.maturin]
 python-source = "python"
+exclude = ["**/__pycache__/**", "**/*.pyc"]
 module-name = "escapement._native"
 editable-profile = "release"
 strip = true

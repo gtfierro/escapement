@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from zipfile import ZipFile
 from tempfile import TemporaryDirectory
 
 from release_bundle import python_version
@@ -30,6 +31,10 @@ def verify(wheel, temp, environment):
         output = temp / "wheel"
         run("uv", "build", "--wheel", "--python", "3.11", PACKAGE, "--out-dir", output, env=environment)
         wheel, = output.glob("*.whl")
+    # An editable build may leave interpreter-specific bytecode in the source tree.
+    with ZipFile(wheel) as archive:
+        if any(name.endswith(".pyc") for name in archive.namelist()):
+            raise SystemExit("wheel contains cached Python bytecode")
     for minor in ("3.11", "3.12", "3.13", "3.14"):
         venv = temp / minor
         run("uv", "venv", "--python", minor, venv, env=environment)
