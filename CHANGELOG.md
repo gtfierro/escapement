@@ -6,6 +6,24 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## 0.5.0-beta.2
+
+Install with `pip install escapement-db==0.5.0b2`. The DuckDB store remains
+on layout 11. Stores created with 0.5.0b1 can reopen without migration.
+
+- Deployment previews batch extent queries for unbounded driving streams
+  on new and redefined instances. Where a window range covers only part of
+  a stream, the preview still queries that range for an exact row count.
+- `Snapshot.behind()` reports unfinished instances once per instance across
+  all output ports. Use it to check progress and identify failures, pauses
+  and upstream holds at a published epoch.
+- `Snapshot.plan_versions()` accepts a `template` filter and an inclusive
+  `through` epoch for paging one template's retained history. DuckDB filters
+  the rows before they reach Python.
+- Progress queries reuse the validated dependency graph and avoid loading
+  full pass reports when only the evaluation cursor is needed.
+- Wheels exclude cached Python bytecode from local builds.
+
 ## 0.5.0-beta.1
 
 - **Breaking.** DuckDB layout 11 is the only layout this build creates or
