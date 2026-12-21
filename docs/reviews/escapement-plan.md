@@ -2,7 +2,9 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · [Section I](#i--performance-and-recovery)**. I1–I9 are implemented locally. See [measurements and remaining acceptance](#i10--local-implementation-and-measurements-20-december-2026). Deployment acceptance remains open.
+**Current work · [Section J](#j--interactive-feedback-and-operational-observability)**. CLI refresh intervals are implemented. Live notebook feedback and operational summaries are under investigation.
+
+**[Section I](#i--performance-and-recovery)**. I1–I9 are implemented locally. See [measurements and remaining acceptance](#i10--local-implementation-and-measurements-20-december-2026). Deployment acceptance remains open.
 
 **A through G implemented.** [Temporal control](#a6--implementation-record), [rebuild impact and progress](#b5--implementation-record), [the stream lifecycle](#c6--implementation-record), [explicit recomputation](#d4--implementation-record), [resource isolation and iteration speed](#e4--implementation-record), [read-only calculation trials](#f5--implementation-record) and [beta usability and diagnostics](#g10--implementation-record) are implemented. See [H](#h--distribution) for distribution status. [G11](#g11--final-stabilization-review) records the build shutdown, unit recovery and declaration replacement fixes.
 
@@ -22,6 +24,7 @@ This plan tracks work from the [Acquirium feedback review](2026-12-16-acquirium-
 | G · Beta usability and diagnostics | 3.5, 4.3, 4.4, 5.1, 6.1, 6.3–6.5 | Target the beta | **Implemented and verified** on local branches ([G10](#g10--implementation-record)) · See [H](#h--distribution). G6 deferred. See [G11](#g11--final-stabilization-review) for final stabilization |
 | H · Distribution | 6.4 | Independent versions | Escapement published, Acquirium private |
 | I · Performance and recovery | Eichler migration | Validate at deployment scale | [Implemented locally, acceptance pending](#i--performance-and-recovery) |
+| J · Interactive feedback and observability | Developer and operator workflows | Acquirium first | [Watch intervals implemented, investigation ongoing](#j--interactive-feedback-and-operational-observability) |
 | Storage backends | 7.1, 7.2 | Keep the local layout (11 after A), defer S3 and PostgreSQL expansion | Track deployment-specific evidence separately per [developer guidance](../../AGENTS.md) |
 
 ## A · Temporal control
@@ -1932,6 +1935,93 @@ commit and artifact hash before comparing results.
    and replacements. H4 still requires the full corrected-cleaner replay.
    Require a separate H5 cutover decision. No site actions were taken here.
 
+## J · Interactive feedback and operational observability
+
+### J1 · Watch intervals
+
+**Implemented locally 21 December 2026.** Every watch interface should accept
+a refresh interval in seconds. Acquirium `8e1b9634` covers both existing CLI
+watches. Escapement has no corresponding watch command.
+
+```sh
+acquirium transform list --watch -n 10
+acquirium transform inspect cleaning --watch --interval 0.5
+```
+
+The first read is immediate. Wait after each completed frame, with a default
+delay of two seconds. A slow read cannot start another overlapping request.
+The header reports the chosen delay. Ctrl+C stops the viewer and leaves
+server work alone. Reject zero, negative and nonfinite values and an interval
+without a watch. Use `interval=` in future Python watch interfaces. Leave
+server wait timeouts and driver collection intervals independent.
+
+Six tests failed before the change. All 48 CLI unit tests, including the
+ten watch tests, passed afterwards. The Acquirium book built successfully.
+
+### J2 · A live recomputation display
+
+**Investigated 21 December 2026. Proposed for Acquirium.** Start with
+`acq.recompute(...)`. It returns a `Recomputation` immediately after admission.
+`acq.recomputation(request_id)` reattaches after a restart. The server already
+returns the request ID, sequence, applied frontier, epoch, state and instance
+details. Use `status()` for a fresh observation and `wait(timeout=...)` for
+synchronization. Keep ordinary Python representation free of network calls.
+
+A temporary IPython kernel probe used a real `Recomputation` subclass with a
+scripted status source. It emitted one initial display and three updates with
+the same display ID. A second cell ran between updates. This demonstrates
+nonblocking kernel output with the existing IPython dependency. It did not
+test a notebook frontend, network failures or cell disposal.
+
+Proposed behavior:
+
+- Start observation only when a handle is displayed in a supported notebook.
+  Show a compact static snapshot elsewhere. Allow explicit
+  `job.watch(interval=5)` to select a delay. Keep the last observation time
+  and server epoch visible. Refresh by replacing the displayed snapshot,
+  leaving previously returned Python values unchanged.
+- Use a separate client connection for background reads. Keep one read in
+  flight, avoid multiplying watchers on redisplay and release the session
+  on exit. A failed read should mark the observation stale and allow manual
+  reconnection. It cannot establish that a calculation failed.
+- Stop on completion, failure, explicit viewer cancellation or a bounded
+  viewing lifetime. Clearing cell output alone cannot be relied upon to
+  stop a kernel task. A paused job can stay pending indefinitely. Preserve
+  access to skipped, superseded and held instances. Label remaining windows
+  as an upper bound. Avoid deriving a completion percentage from it.
+- Test normal completion, reattachment, held work, retry after failure,
+  disconnect, duplicate display, cancellation and resource cleanup. Verify
+  actual rendering in Jupyter and VS Code before enabling automatic updates.
+  Prefer a static snapshot if reliable cleanup requires extra infrastructure.
+
+### J3 · Cost of observation and unattended operation
+
+**Investigation.** `Transforms._inspect` selects outputs and reads failures
+at an engine snapshot, then builds instance descriptions with bindings and
+version digests. The CLI keeps its own history of frontier movement in
+`views.Progress`. Doctor collects several reports and summarizes transform
+details on the client. These observations can span different epochs.
+`acq.reload()` returns a configuration report. It carries no durable
+per-deployment completion handle. A global wait for outstanding builds
+can include unrelated work.
+
+A local probe repeated the minimal active instance from
+`tests/unit/test_cli_watch.py` with unique scopes. For 30,000 instances,
+compact JSON took 3,600,065 bytes and the rendered table took 1,560,143
+UTF-8 bytes. This measured client payload shape only. Real bindings,
+failures, server inspection and transport were excluded.
+
+- Measure server time, bytes and client rendering for real wide inspection
+  and recomputation before choosing a summary endpoint. Keep detail available
+  on demand. Avoid repeated full inspections solely to render a few counts.
+- For unattended operation, inventory `engine_status()`, `engine_snapshot()`,
+  startup, driver, actor and transform reports alongside doctor. Distinguish
+  sampled health from guarantees about a specific write or request.
+  Prefer one-shot summaries with explicit watching for long-lived resources.
+- Keep alerts about collection gaps separate from engine faults. A silent
+  change-of-value point needs different expectations from a periodic meter.
+  No monitoring database or server-side polling service is proposed.
+
 ## Follow-up decisions
 
 - **Historical driver backfill · Acquirium (deferred)** — Use the existing Niagara history reader for one-off migration gaps or outage recovery as needed. Revisit a shared driver API for reading a specified interval without advancing the live checkpoint if this becomes a recurring need.
@@ -2053,3 +2143,4 @@ commit and artifact hash before comparing results.
 | 2026-12-20 | I8 · Measure isolated and concurrent workloads and improve memory reporting before changing controls. | I9 · Performance regression tests |
 | 2026-12-20 | I9 · Test operation counts in CI, measure large synthetic cases separately and retain Eichler acceptance before cutover. | Section I implementation |
 | 2026-12-20 | [I10](#i10--local-implementation-and-measurements-20-december-2026) · Local implementation, verification and measured limits. Keep explicit resource controls. | Separate deployment acceptance |
+| 2026-12-21 | [J1](#j1--watch-intervals) · Support a configurable delay in seconds everywhere a viewer watches progress. Investigate live notebook updates with a static fallback. | J2 · Recomputation display lifecycle |
