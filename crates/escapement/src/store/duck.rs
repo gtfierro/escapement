@@ -1174,7 +1174,7 @@ fn load_names(conn: &Connection, query: &str) -> Result<Names> {
 
 /// The plan active at `epoch`, read from the plan tables.
 fn load_plan(conn: &Connection, epoch: Epoch, names: &Names) -> Result<Plan> {
-    stored_plan(&load_history(conn, &active_at(epoch), epoch, names)?.at(epoch))
+    stored_plan(&load_history(conn, &active_at(epoch), epoch, names, None)?.at(epoch))
 }
 
 /// The plan rows that satisfy `filter`, as seen through `through`.
@@ -1183,15 +1183,23 @@ fn load_history(
     filter: &str,
     through: Epoch,
     names: &Names,
+    template: Option<&str>,
 ) -> Result<PlanHistory> {
+    let (by_id, by_template) = if template.is_some() {
+        (" AND id = ?", " AND template = ?")
+    } else {
+        ("", "")
+    };
     let mut history = PlanHistory::default();
     let mut statement = conn
         .prepare(&format!(
             "SELECT id, definition::VARCHAR, annotations::VARCHAR, since, until \
-             FROM templates WHERE {filter}"
+             FROM templates WHERE {filter}{by_id}"
         ))
         .map_err(Error::backend)?;
-    let mut found = statement.query([]).map_err(Error::backend)?;
+    let mut found = statement
+        .query(params_from_iter(template))
+        .map_err(Error::backend)?;
     while let Some(r) = found.next().map_err(Error::backend)? {
         let text = |i| r.get::<_, String>(i).map_err(Error::backend);
         let row = template_row(text(0)?, &text(1)?, &text(2)?)?;
@@ -1204,10 +1212,12 @@ fn load_history(
     let mut statement = conn
         .prepare(&format!(
             "SELECT template, key, parameters::VARCHAR, outputs::VARCHAR, annotations::VARCHAR, \
-             since, until, active_from, active_until FROM instances WHERE {filter}"
+             since, until, active_from, active_until FROM instances WHERE {filter}{by_template}"
         ))
         .map_err(Error::backend)?;
-    let mut found = statement.query([]).map_err(Error::backend)?;
+    let mut found = statement
+        .query(params_from_iter(template))
+        .map_err(Error::backend)?;
     while let Some(r) = found.next().map_err(Error::backend)? {
         let text = |i| r.get::<_, String>(i).map_err(Error::backend);
         let active = (
@@ -1230,11 +1240,11 @@ fn load_history(
     let mut statement = conn
         .prepare(&format!(
             "SELECT template, instance, role, stream, valid_from, valid_to, context, since, until \
-             FROM bindings WHERE {filter}"
+             FROM bindings WHERE {filter}{by_template}"
         ))
         .map_err(Error::backend)?;
     let stored = statement
-        .query_map([], |r| {
+        .query_map(params_from_iter(template), |r| {
             let binding: StoredBinding = (
                 r.get(0)?,
                 r.get(1)?,
@@ -2302,6 +2312,24 @@ impl Store for DuckStore {
             &seen_through(through, after),
             through,
             &names(&conn)?,
+            None,
+        )
+    }
+
+    fn template_versions(
+        &self,
+        name: &str,
+        through: Epoch,
+        after: Option<Epoch>,
+    ) -> Result<PlanHistory> {
+        check_plan_versions(through, after, self.published.load(Ordering::Acquire))?;
+        let conn = self.reader()?;
+        load_history(
+            &conn,
+            &seen_through(through, after),
+            through,
+            &names(&conn)?,
+            Some(name),
         )
     }
 

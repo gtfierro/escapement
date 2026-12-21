@@ -909,7 +909,7 @@ comparing reflects with a fixed input epoch.
 ### `Snapshot.plan_versions`
 
 ```python
-Snapshot.plan_versions(after=None, *, template=None)
+Snapshot.plan_versions(after=None, *, template=None, through=None)
 ```
 
 The rows the plan tables have held that the snapshot can see.
@@ -919,6 +919,8 @@ row with the fields of plan JSON plus `since` and `until` epochs,
 `until` being `None` for a row active at the snapshot. With `after`,
 only the rows that began or ended after that epoch.
 With `template`, filter all three tables before JSON conversion.
+For one template, `through` limits the page to an inclusive epoch
+at or before the snapshot, even before reading retention.
 
 ## Receipt
 

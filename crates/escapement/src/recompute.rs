@@ -281,7 +281,7 @@ pub(crate) fn status(
         .filter(|(_, r)| r.pending())
         .map(|((_, id), _)| id)
         .collect();
-    let behind = snapshot.behind_of(&plan, &records, waiting)?;
+    let behind = snapshot.behind_of(&plan, &records, Some(waiting))?;
     let paused = store.pauses(epoch)?;
     let mut reach = Reach::new(store, epoch, &plan, counted)?;
     let mut instances = BTreeMap::new();

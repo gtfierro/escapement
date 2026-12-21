@@ -1254,24 +1254,29 @@ impl Snapshot {
     /// `until` being `None` for a row active at the snapshot. With `after`,
     /// only the rows that began or ended after that epoch.
     /// With `template`, filter all three tables before JSON conversion.
-    #[pyo3(signature = (after=None, *, template=None))]
+    /// For one template, `through` limits the page to an inclusive epoch
+    /// at or before the snapshot, even before reading retention.
+    #[pyo3(signature = (after=None, *, template=None, through=None))]
     fn plan_versions<'py>(
         &self,
         py: Python<'py>,
         after: Option<u64>,
         template: Option<String>,
+        through: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         json(
             py,
             py.detach(|| {
-                self.inner.plan_versions(after).map(|mut rows| {
-                    if let Some(name) = template {
-                        rows.templates.retain(|r| r.row.id == name);
-                        rows.instances.retain(|r| r.row.template == name);
-                        rows.bindings.retain(|r| r.row.template == name);
-                    }
-                    rows.json().to_string()
-                })
+                let rows = match template {
+                    Some(name) => self.inner.template_versions(
+                        &name,
+                        after,
+                        through.unwrap_or(self.inner.epoch()),
+                    ),
+                    None if through.is_none() => self.inner.plan_versions(after),
+                    None => Err(engine::Error::Refused("through requires a template".into())),
+                };
+                rows.map(|rows| rows.json().to_string())
             })
             .map_err(error)?,
         )

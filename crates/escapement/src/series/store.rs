@@ -512,6 +512,21 @@ pub trait Store: Send + Sync {
     /// `(after, through]`. Each table sorted.
     fn plan_versions(&self, through: Epoch, after: Option<Epoch>) -> Result<PlanHistory>;
 
+    /// Restrict plan history to one template. Stores may push the filter
+    /// into their table scans before decoding definitions and annotations.
+    fn template_versions(
+        &self,
+        name: &str,
+        through: Epoch,
+        after: Option<Epoch>,
+    ) -> Result<PlanHistory> {
+        let mut rows = self.plan_versions(through, after)?;
+        rows.templates.retain(|r| r.row.id == name);
+        rows.instances.retain(|r| r.row.template == name);
+        rows.bindings.retain(|r| r.row.template == name);
+        Ok(rows)
+    }
+
     /// Deletes the versions that ended at or before `before`, and makes it
     /// the retention point. Current values are untouched, and so are the
     /// plan and the maintenance records. A point earlier than the present

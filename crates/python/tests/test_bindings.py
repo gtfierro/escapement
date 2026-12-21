@@ -378,6 +378,10 @@ def test_minute_mean_alarm_late_correction_and_versions(tmp_path):
         assert len(initial.plan_versions()["templates"]) == 2
         assert initial.behind() == {}
         history = initial.plan_versions(template="mean")
+        assert not any(initial.plan_versions(template="mean", through=0).values())
+        assert not any(initial.plan_versions(template="not'present").values())
+        with pytest.raises(Refused):
+            initial.plan_versions(template="mean", through=initial.epoch + 1)
         assert [row["id"] for row in history["templates"]] == ["mean"]
         for table_name in ("instances", "bindings"):
             assert {row["template"] for row in history[table_name]} == {"mean"}

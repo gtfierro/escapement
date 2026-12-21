@@ -52,12 +52,11 @@ fn seed(engine: &Engine) -> Snapshot {
 }
 
 fn behind(snapshot: &Snapshot, stream: &str) -> Option<Behind> {
-    snapshot
-        .describe(Some(&[stream]))
-        .unwrap()
-        .pop()
-        .unwrap()
-        .behind
+    let row = snapshot.describe(Some(&[stream])).unwrap().pop().unwrap();
+    if let Some(id) = row.instance {
+        assert_eq!(snapshot.behind().unwrap().get(&id), row.behind.as_ref());
+    }
+    row.behind
 }
 
 /// `stream`'s instance is held by `by`, at its cap: the first anchor whose

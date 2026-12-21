@@ -11,7 +11,7 @@
 //! the earlier endpoint so clients can invalidate a retired name.
 
 use crate::geometry::{Interval, IntervalSet, Time, UNBOUNDED_END, UNBOUNDED_START};
-use crate::plan::{Active, Class, InstanceId, Plan};
+use crate::plan::{Active, Class, Dag, InstanceId};
 pub use crate::series::Values;
 use crate::series::batch::Reading;
 use crate::series::{
@@ -395,23 +395,21 @@ impl Snapshot {
             }
         };
         let records = self.store.maintenance(self.epoch)?;
-        let owners: BTreeMap<&str, &InstanceId> =
-            plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
+        let dag = plan.dag().map_err(|e| Error::Fault(format!("plan: {e}")))?;
         let cursor = self.evaluated()?;
         let activating = self.activating(cursor, &plan)?;
         let behind_of = Behinds {
-            plan: &plan,
+            dag,
             records: &records,
             reached: reached(&plan, &activating),
             activating: &activating,
-            owners: &owners,
             cursor,
             paused: self.store.pauses(self.epoch)?,
         };
         Ok(named
             .into_iter()
             .map(|(name, id, kind)| {
-                let instance = owners.get(name.as_str()).map(|i| (*i).clone());
+                let instance = dag.owner(&name).map(|(id, _)| id.clone());
                 let behind = instance.as_ref().and_then(|i| behind_of.behind(i));
                 Description {
                     stream: name,
@@ -432,18 +430,18 @@ impl Snapshot {
     pub fn behind(&self) -> Result<BTreeMap<InstanceId, Behind>> {
         let plan = self.store.active(self.epoch)?;
         let records = self.store.maintenance(self.epoch)?;
-        self.behind_of(&plan, &records, plan.instances.keys())
+        self.behind_of(&plan, &records, None)
     }
 
-    /// Why each of `ids` is behind at the snapshot, as `describe` gives it
+    /// Why each of `ids` (all when absent) is behind, as `describe` gives it
     /// for their outputs, under `plan` and `records`, the plan and records
     /// at the snapshot. Instances that are current, or not in the plan,
     /// are left out.
-    pub(crate) fn behind_of<'i>(
+    pub(crate) fn behind_of(
         &self,
         plan: &Active,
         records: &Records,
-        ids: impl IntoIterator<Item = &'i InstanceId>,
+        ids: Option<Vec<&InstanceId>>,
     ) -> Result<BTreeMap<InstanceId, Behind>> {
         let cursor = self.evaluated()?;
         let activating = self.activating(cursor, plan)?;
@@ -453,14 +451,21 @@ impl Snapshot {
         if records.is_empty() && activating.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let owners: BTreeMap<&str, &InstanceId> =
-            plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
+        let dag = plan.dag().map_err(|e| Error::Fault(format!("plan: {e}")))?;
+        // Without an unreached activation only recorded instances can
+        // be behind. A sparse repair should cost no walk of current scopes.
+        let ids = ids.unwrap_or_else(|| {
+            if activating.is_empty() {
+                records.keys().collect()
+            } else {
+                plan.instances.keys().collect()
+            }
+        });
         let behind_of = Behinds {
-            plan,
+            dag,
             records,
             reached: reached(plan, &activating),
             activating: &activating,
-            owners: &owners,
             cursor,
             paused: self.store.pauses(self.epoch)?,
         };
@@ -595,6 +600,22 @@ impl Snapshot {
     /// `after`, only those that began or ended after that epoch.
     pub fn plan_versions(&self, after: Option<Epoch>) -> Result<PlanRows> {
         Ok(self.store.plan_versions(self.epoch, after)?)
+    }
+
+    /// Read one template's retained plan rows through an earlier inclusive
+    /// endpoint. Reading retention can advance past both ends of the page.
+    pub fn template_versions(
+        &self,
+        template: &str,
+        after: Option<Epoch>,
+        through: Epoch,
+    ) -> Result<PlanRows> {
+        if through > self.epoch {
+            return Err(Error::Refused(
+                "plan history ends after the snapshot".into(),
+            ));
+        }
+        Ok(self.store.template_versions(template, through, after)?)
     }
 
     /// Refuses a snapshot before the retention point.
@@ -1059,12 +1080,11 @@ impl Iterator for EdgePages {
 /// the records at the snapshot, the instances an activation the evaluator
 /// has not reached changes, and the cursor `G`.
 struct Behinds<'a> {
-    plan: &'a Plan,
+    dag: &'a Dag,
     records: &'a Records,
     activating: &'a BTreeSet<InstanceId>,
     /// The instances that read an activating one, at any depth.
     reached: BTreeSet<InstanceId>,
-    owners: &'a BTreeMap<&'a str, &'a InstanceId>,
     cursor: Epoch,
     /// The templates paused at the snapshot.
     paused: BTreeMap<String, Epoch>,
@@ -1150,16 +1170,15 @@ impl Behinds<'_> {
     /// input holds it, since the evaluator has yet to work out its cap.
     fn upstream(&self, id: &InstanceId) -> Vec<InstanceId> {
         let recorded = self.records.contains_key(id);
-        self.plan
-            .bindings_of(id)
-            .filter_map(|b| self.owners.get(b.stream.as_str()).copied())
+        // The validated DAG already deduplicates and sorts sources.
+        self.dag
+            .sources(id)
+            .iter()
             .filter(|s| match recorded {
                 true => self.is_behind(s),
                 false => self.activating.contains(*s) || self.reached.contains(*s),
             })
             .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect()
     }
 
