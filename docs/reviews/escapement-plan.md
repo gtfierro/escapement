@@ -2,7 +2,7 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · [Section J](#j--interactive-feedback-and-operational-observability)**. CLI refresh intervals are implemented. Live notebook feedback and operational summaries are under investigation.
+**Current work · [Section J](#j--interactive-feedback-and-operational-observability)**. CLI refresh intervals are implemented. J2 favors on-demand reads. J3a–J3d are agreed and ready for implementation.
 
 **[Section I](#i--performance-and-recovery)**. I1–I9 are implemented locally. See [measurements and remaining acceptance](#i10--local-implementation-and-measurements-20-december-2026). Deployment acceptance remains open.
 
@@ -1958,7 +1958,9 @@ server wait timeouts and driver collection intervals independent.
 Six tests failed before the change. All 48 CLI unit tests, including the
 ten watch tests, passed afterwards. The Acquirium book built successfully.
 
-### J2 · A live recomputation display
+### J2 · On-demand recomputation status
+
+**Direction, 21 December 2026.** Rerunning a cell to refresh is sufficient. Keep the handle lightweight and fetch status and retained details on demand. Clarify which history is available and how long it is retained. Defer automatic updates unless a simple approach works across Jupyter and marimo. The live display notes below are exploratory.
 
 **Investigated 21 December 2026. Proposed for Acquirium.** Start with
 `acq.recompute(...)`. It returns a `Recomputation` immediately after admission.
@@ -1973,7 +1975,7 @@ the same display ID. A second cell ran between updates. This demonstrates
 nonblocking kernel output with the existing IPython dependency. It did not
 test a notebook frontend, network failures or cell disposal.
 
-Proposed behavior:
+If live display is revisited:
 
 - Start observation only when a handle is displayed in a supported notebook.
   Show a compact static snapshot elsewhere. Allow explicit
@@ -2021,6 +2023,59 @@ failures, server inspection and transport were excluded.
 - Keep alerts about collection gaps separate from engine faults. A silent
   change-of-value point needs different expectations from a periodic meter.
   No monitoring database or server-side polling service is proposed.
+
+### J3a · Compact summaries and lazy transform inspection
+
+**Agreed 21 December 2026, implementation pending.** Start with one server-side summary per transform. Count scopes by status, including unmatched or ambiguous inputs. Avoid building detailed bindings, outputs and version digests for every scope just to count them. Measure server cost and response size on a wide plan.
+
+```python
+transforms = acq.list_transforms()
+cleaning = transforms["cleaning"]
+cleaning.status()
+cleaning.instances(status="failed")
+cleaning.instance("urn:building:hall")
+cleaning.history()
+```
+
+Indexing the returned collection and displaying a handle use the summary already fetched. Explicit calls fetch fresh observations on demand. No hidden reads in ordinary representations, background polling or live mutation of previously returned results. Keep direct inspection by transform name, status filter or scope convenient. Full scope detail includes bindings, outputs, parameters, activity bounds, frontier, failures, holds and installed definition.
+
+**History by purpose · Agreed 21 December 2026.** Use existing retained records and support time filters where applicable. Show the available history boundary, including when older records have expired. Avoid a separate audit store.
+
+| Call | Question | Existing source |
+|---|---|---|
+| `transform.status()` | What is happening now? | Current inspection |
+| `transform.history()` | What changed in the deployment, definition, instances or bindings? | `Snapshot.plan_versions()` |
+| `transform.activity()` | What evaluation, failure and recovery activity was recorded? | `Engine.epochs()` and retained reports |
+| `instance.outputs[port].history()` | How did the stored readings change? | `Snapshot.versions()` |
+
+**Name reuse · Agreed 21 December 2026.** A transform handle refers to a name on a server. Fresh observations resolve the current installation. While absent, status reports absence and retained history remains available. Show removal and reinstallation as distinct events in that name's history. Keep existing identity checks for mutations and request IDs for tracking specific operations. Previously returned snapshots stay unchanged.
+
+### J3b · Deployment and backfill tracking
+
+**Agreed 21 December 2026, implementation pending.** Return a lightweight deployment report from `acq.reload()`. Preserve the receipt when available and the original breakdown of added, removed, changed and unchanged names. Expose name-based transform handles through `deployment.transforms`. Explicit `status()` and `wait()` use live observations. Report failures, pauses and replacements. Reuse existing mechanisms without a durable deployment registry.
+
+**Wait scope · Agreed 21 December 2026.** `deployment.wait(timeout=...)` covers directly changed instances and affected downstream readers through the deployment's input epoch. Later writes do not move that target. Exclude unrelated builds and avoid forcing work where values stayed unchanged. A single transform handle can wait for just that transform. Report failure, pause or replacement promptly when it blocks completion. A later installation under the same name cannot satisfy an earlier deployment's wait.
+
+Escapement's `snapshot_built` uses the oldest build across the server. Reuse its epoch semantics, checking only the relevant instances. Test with an unrelated earlier backfill, continuing ingestion, unchanged intermediate results and replacement during a wait.
+
+**Reload timing · Agreed 21 December 2026.** By default, `acq.reload()` and `acquirium reload` return once the configuration is validated and installed. Historical processing continues in the background. Distinguish admission, published installation and catch-up in the API, CLI and documentation. A receipt alone cannot establish installation. Use `acq.reload().wait()` or `acquirium reload --wait` for catch-up through the deployment epoch. Test that an unfinished backfill does not block ordinary reload.
+
+### J3c · Operational health
+
+**Agreed 21 December 2026, implementation pending.** Use `acq.status()` and `acquirium status` for routine monitoring. Return a structured, timestamped observation with server availability, uptime, memory, pending writes, evaluation and build progress, driver, actor and transform summaries, and items needing attention. Support `--json` and explicit `--watch -n 5` using J1's interval convention. Keep `doctor` for troubleshooting, configuration, versions and bug reports. Share compact summaries and avoid full instance inspections, persistent monitoring services and implicit polling.
+
+**Unattended checks · Agreed 21 December 2026.** Report facts and structured issues with severity, component and explanation. Expose `status.issues` and `status.errors`. Failed instances are errors, unit conflicts are warnings and intentional pauses are informational. Ordinary backfill and pending writes are progress. Leave overall health policy to operators.
+
+Ordinary `acquirium status` succeeds when it retrieves a report containing operational errors. For `acquirium status --check`, return 0 for a complete observation without errors, 1 for operational errors, 2 for invalid arguments and 3 when the server is unreachable or required observations are unavailable. Preserve available details when a report is incomplete.
+
+### J3d · Collection freshness
+
+**Agreed 21 December 2026, implementation pending.** Report observations and leave reporting expectations to the operator. A quiet change-of-value point and a missed periodic reading can look identical. Silence alone should not produce an error or fail `status --check`.
+
+- Expose driver activity through `acq.drivers[name]` and the status interfaces. Include `last_attempt`, `last_success`, `last_write` and `last_error`. Distinguish a successful collection with no new readings from an acknowledged write. A runner tick alone does not establish successful contact with the source. Use the existing driver health channel and report unavailable observations as unknown.
+- Offer `stream.latest_timestamp()` and `stream.age()` plus an efficient batch read for selected streams. Reuse the time-series bounds at a common snapshot and measure age against a common observation time. Identify streams with no readings explicitly. Keep these reads on demand so routine status avoids scanning the entire archive.
+- Keep event time separate from driver activity. A backfill today can write observations from years ago. A driver's recent write says nothing about when each individual stream last reported.
+- Verify empty and mixed-age streams, successful empty polls, event-driven silence, failed collection, retry, backfill and driver restart. Defer configured intervals, silence thresholds and automatic gap alerts.
 
 ## Follow-up decisions
 
@@ -2144,3 +2199,12 @@ failures, server inspection and transport were excluded.
 | 2026-12-20 | I9 · Test operation counts in CI, measure large synthetic cases separately and retain Eichler acceptance before cutover. | Section I implementation |
 | 2026-12-20 | [I10](#i10--local-implementation-and-measurements-20-december-2026) · Local implementation, verification and measured limits. Keep explicit resource controls. | Separate deployment acceptance |
 | 2026-12-21 | [J1](#j1--watch-intervals) · Support a configurable delay in seconds everywhere a viewer watches progress. Investigate live notebook updates with a static fallback. | J2 · Recomputation display lifecycle |
+| 2026-12-21 | J2 and J3a · Favor explicit refresh across notebooks and lightweight transform handles backed by compact server summaries. | J3a · Retained history |
+| 2026-12-21 | J3a · Separate deployment history, recorded activity, current status and output reading versions. | J3a · Name reuse |
+| 2026-12-21 | J3a · Follow names for observation, preserving mutation safeguards and request-specific tracking. | J3b · Deployment and backfill tracking |
+| 2026-12-21 | J3b · Use a lightweight deployment report with live transform references. | J3b · Wait scope |
+| 2026-12-21 | J3b · Wait for direct and downstream work through a fixed deployment epoch, excluding unrelated backfills. | J3b · Reload return timing |
+| 2026-12-21 | J3b · Return on installation by default. Wait for catch-up explicitly in Python or with CLI `--wait`. | J3c · Operational health |
+| 2026-12-21 | J3c · Separate routine status from diagnostics, sharing the underlying observations. | J3c · Unattended checks |
+| 2026-12-21 | J3c · Report classified issues and use explicit `--check` exit codes for scripts. | J3d · Collection freshness |
+| 2026-12-21 | J3d · Expose driver activity and stream event times separately. Leave reporting expectations to operators. | Section J implementation |
