@@ -1934,6 +1934,7 @@ commit and artifact hash before comparing results.
 
 ## Follow-up decisions
 
+- **Historical driver backfill · Acquirium (deferred)** — Use the existing Niagara history reader for one-off migration gaps or outage recovery as needed. Revisit a shared driver API for reading a specified interval without advancing the live checkpoint if this becomes a recurring need.
 - **Model training (1.3) · Acquirium** — Document a training actor that fits a model on its own schedule and an inference transform that scores readings independently. For example, train weekly and score hourly. Keep training policy and model handling in Acquirium. The proposed handoff uses timestamped, immutable model versions. How the transform accesses the applicable version remains open. Verify that correcting a March reading in December uses the model effective in March.
 - **Application work** — Keep graph edits and canonical presentation (4.5, 6.2), version diagnostics (6.4), units, namespaces and actor graph callbacks in Acquirium. Use existing engine interfaces where possible.
 
