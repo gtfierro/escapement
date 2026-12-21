@@ -1,6 +1,33 @@
 # Coordinated release readiness
 
-Reviewed 18 December 2026 against the [original feedback](2026-12-16-acquirium-feedback.md), [A–F decisions](escapement-plan.md) and both implementations. Section G (beta usability and diagnostics) was implemented afterwards on the same day; its results are in the [G10 record](escapement-plan.md#g10--implementation-record) and the rows marked G below.
+Originally reviewed 18 December 2026 against the [original feedback](2026-12-16-acquirium-feedback.md), [A–F decisions](escapement-plan.md) and both implementations. Section G (beta usability and diagnostics) was implemented afterwards on the same day; its results are in the [G10 record](escapement-plan.md#g10--implementation-record) and the rows marked G below.
+
+## Section J recommendation · 21 December 2026
+
+**Prepare Escapement 0.5.0b2 and a private Acquirium 0.4.3b6 candidate.**
+Keep distribution and site approval gated. The [stabilization record](escapement-plan.md#section-j-stabilization--21-december-2026)
+identifies the Linux artifacts, archived failures, release checks and
+workloads. The final service-backed suite passed 2,140 cases and skipped
+only two conversion fixtures. The complete supported engine suite passed
+separately from compilation and stress. Run timing fixtures in isolation.
+Keep the experimental PostgreSQL time-series catalog limitation visible.
+
+Acquirium currently pins `escapement-db==0.5.0b1`. The index build lacks
+the integration APIs. Verify wheel hashes even when version strings match.
+Before distributing, apply the checklist below to the newly versioned and
+pinned artifacts. Repeat clean installation, compatibility, restore,
+platform CI and workshop checks. Confirm client, server and workers use
+the same pair. Local evidence only covers the identified artifacts.
+
+The next controlled rehearsal should measure live acknowledgments and
+derived visibility under broad repairs, repeated plan changes, long worker
+runs, status polling and realistic correction rates. Measure tail latency,
+memory headroom and spill I/O over time, including separate worker RSS,
+full activity notes and selected stream extents. Test shutdown, recovery,
+retention, restored values and fenced rollback. Keep heavy archive queries
+out of routine monitoring. No change to the H4 replay and H5 approval gates.
+
+## Historical recommendation · 18 December 2026
 
 **Recommendation — stage a paired beta after packaging, and keep public distribution on hold.** The bounded analyst workflow works on disposable data. A normal Acquirium install still resolves the published Escapement 0.5.0a4, which lacks the required APIs and uses layout 10. The locally built wheel has the same version string and uses layout 11. Mixing them invalidates the test evidence. Give workshop participants isolated writable servers. There is no per-user deployment boundary. Full-scale Eichler cutover is a separate decision.
 

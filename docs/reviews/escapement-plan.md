@@ -2,7 +2,7 @@
 
 See the [release readiness review](release-readiness.md) for the December 18 stabilization results and release gates.
 
-**Current work · [Section J](#j--interactive-feedback-and-operational-observability)**. CLI refresh intervals are implemented. J2 favors on-demand reads. J3a–J3d are agreed and ready for implementation.
+**Current work · [Section J](#j--interactive-feedback-and-operational-observability)**. J1–J3d are implemented. See the [stabilization results](#section-j-stabilization--21-december-2026) and [release gates](release-readiness.md).
 
 **[Section I](#i--performance-and-recovery)**. I1–I9 are implemented locally. See [measurements and remaining acceptance](#i10--local-implementation-and-measurements-20-december-2026). Deployment acceptance remains open.
 
@@ -2234,6 +2234,229 @@ exact packaged pair, measure active campus-width backfills under ingestion
 and run the remaining release-readiness gates. These results do not change
 the package pins, release requirements or site acceptance decision.
 
+### Section J stabilization · 21 December 2026
+
+Started at Escapement `02b3ebe` and Acquirium `a2819e12`. This review
+updates the original Section J findings above. All measurements used local
+disposable stores. The two package versions and published pin are unchanged.
+
+#### Corrections and synchronization
+
+- Reproduced false supersession on DuckDB. Change East's start, install,
+  then change West's end. A transform-wide generation invalidated East.
+  Acquirium `ff7e3b0e` keeps a token per disjoint group of scopes touched
+  together in each transform. Changing any member retires that entire
+  target. The disjoint groups occupy at most the current runnable scope
+  count. No deployment log or per-request instance list is needed.
+  A new definition, parameter, output, binding or bound follows physical
+  output edges to affected readers. Shared readers invalidate overlapping
+  targets even if the reader's definition stayed unchanged. An independent
+  branch survives. Metadata alone leaves calculation identity intact.
+  Removal, recreation, A → B → A and restart cannot revive a token.
+  A transform wait covers all runnable scopes. Ordinary reads follow names.
+- A receipt precedes publication. The serialized install waits for publication
+  without waiting for evaluation, adopts the plan and captures its input
+  epoch and tokens. A pending receipt remains admitted. Check publication
+  and retry reload for actor reconciliation. The original receipt cannot
+  establish installation. An unchanged or actor-only reload and a removal
+  with no runnable changes have an empty barrier even during an earlier
+  build. Keep the original handle to await that work.
+- Progress takes plan state and a pinned snapshot together. Check identity
+  and evaluation through the fixed target before testing relevant records
+  with older `reflects`. A frontier alone cannot prove completion. Later
+  input does not move the target. Holds point to failed or paused upstream
+  calculations. Observing never forces an unchanged downstream value.
+- Reproduced a successful response five simulated seconds into a one-second
+  wait and a delayed first reply on loopback. Acquirium `e61f30f4` budgets
+  HTTP requests and sleeps with the remaining monotonic time. It accepts
+  terminal replies at the deadline and rejects late ones. This includes
+  transform and deployment waits, CLI catch-up after installation and
+  recomputation. Zero requests one ordinary read. None leaves the overall
+  budget open. DNS, connect, separate read inactivity limits and decoding
+  preclude a hard wall-clock bound. Transport failures stay distinct.
+  Repeated waits leave server work intact. The older global receipt wait
+  still uses its server-side timeout contract.
+- Pending publication had masked failures. A real failed instance and a
+  pending publication now retain the actionable failure in counts and
+  details. A malformed driver row previously broke issue collection.
+  `bfd632b8` isolates malformed sections and bounds plan pages even before
+  the reading floor. Seven new client and barrier cases and two real engine
+  regressions failed on the starting code. Focused corrected runs passed.
+- Escapement `7d0d2c3` reuses the validated dependency graph. With no
+  pending activation `behind()` considers only recorded instances. With an
+  activation it can still walk the plan. DuckDB filters templates, instances
+  and bindings by template and epoch before decoding, alongside the stream
+  dictionary read. The Python and Rust page endpoints are documented in
+  [Freshness](../freshness.md#checking-a-subset-of-builds). Scope filtering
+  still happens in Acquirium. Activity can decode whole pass notes. Version
+  limits bound the response, so select event time ranges for large streams.
+  A separate DuckDB probe compared one-epoch pages, including empty pages,
+  with full pages before and after pruning, checked four versions of a
+  corrected value and saw install, remove and reinstall. Pruning reached
+  the requested evaluated epoch 21. The probe retained its plan history.
+
+#### Execution capacity
+
+The evaluator can commit either of two disjoint flights first. If planning
+a second flight finds no work, it waits for a flight to finish before
+planning again. A later independent install can wait behind a blocked
+pass even with spare workers. This is head-of-line blocking. It is distinct
+from waiting for an unrelated maintenance record. It also differs from the
+G11 lost completion signal after panic. No scheduler change.
+
+Acquirium `c36f76f4` adds `python -m benchmarks.build_capacity`. An
+already-current barrier completed on its first read in all six cases.
+The cheap initial build was outstanding during all 24 live writes, whose
+derived results were verified. Under load the median admission was 64 ms
+and median verified visibility 407 ms, with a cold maximum of 4.27 s.
+One live and one build worker and two live and three build workers both
+recovered after release. A paused source held its reader until resume.
+Python raise, exit 17 and timeout blocked the reader and allowed the
+independent build to finish. A short close returned false and reopening
+recovered all four calculations.
+
+The initial 75-second probe timed out. A timestamped replay showed the
+30-second allowance plus per-window time applies per attempt. A timeout
+or crash gets one retry. Installing the independent calculation discarded
+the first pass. Four attempts began at 0, 29.6, 60.9 and 92.4 seconds
+relative to first function entry. The repeated wait saw a recorded timeout
+at 123.9 seconds. No deadlock or indefinite starvation appeared under a
+stable plan. Repeated plan invalidations can keep discarding work. There is
+no finite fairness or deployment latency bound under arbitrary changes.
+
+#### Active observations and memory
+
+[Machine-readable evidence](../../benchmarks/results/section-j-stabilization.jsonl)
+includes source revisions, wheel hashes, installed versions, frame samples,
+worker attempts and memory measurements. See Acquirium `benchmarks/README.md`
+for commands and field definitions. Linux x86-64, 16 logical CPUs, 93.6 GiB
+RAM. Timings are local observations under changing host load, with no CI
+threshold. CPU seconds include the process's concurrent engine work and
+in-process viewer, excluding worker children. These probes count HTTP
+requests. They did not instrument every internal storage statement.
+
+For 30,000 scopes, four frames per phase, median milliseconds. Each frame
+takes an independent snapshot and behind query, a server summary listing
+and one real HTTP status read. The partial and broad samples hold the
+transform paused while seeding one reading per selected scope. Resume
+observes actual maintenance. The comparison uses the starting pair and
+the final wheels. The starting run exceeded the 10-second drain on teardown
+after sampling. The final harness explicitly drains the build.
+
+| Phase | Behind before / after | List before / after | HTTP before / after | Final decode and render |
+|---|---:|---:|---:|---:|
+| Current | 13.2 / 16.4 | 11.0 / 15.6 | 77.9 / 60.0 | 0.33 |
+| 3,000 records | 63.9 / 22.1 | 53.1 / 13.6 | 115.0 / 69.0 | 0.28 |
+| 30,000 records | 80.8 / 97.5 | 99.1 / 91.4 | 106.2 / 109.3 | 0.21 |
+| Resumed | 96.0 / 81.5 | 98.4 / 97.9 | 158.7 / 141.6 | 0.11 |
+
+The main benefit was sparse maintenance. Broad work remains proportional
+to outstanding records. Resumed status was about 1.5 kB. Tail latency
+matters. The starting partial run included 6.34 s and the corrected broad
+run 0.81 s. Repeating during compilation and stress gave a 950 ms resumed
+median. Peak RSS was about 3.15 GB in both comparison runs.
+
+A separate 30,000-scope run reserved one live scope, verifying each derived
+reading while 29,999 built. The first trial overlapped heavy compilation
+and took 175.1 s without monitoring and 67.9 s with it as load fell.
+The repeat took 62.1 and 70.5 s (483 and 425 scopes/s), 498 and 594 CPU
+seconds, and 3.01 and 3.12 GB ending RSS (3.44 GB overall peak).
+Median engine admission was 21.2 ms in both phases, verified visibility
+256 and 258 ms over 132 and 147 writes. The 114 HTTP status requests,
+spaced 0.5 s after each completion, took median 112 ms, maximum 176 ms.
+Median size was 1,637 bytes and decode and render took 0.136 ms.
+The second build adds an anchor to the existing archive. Warm-up, archive
+growth and concurrent tests prevent assigning the difference to polling.
+
+The deeper run checked all 5,001 bucket means from 500,001 readings.
+Four full repairs without, with, with and without a viewer took 10.53,
+14.32, 15.60 and 10.91 s under contention. Under lighter load the same
+sequence took 4.72, 4.27, 3.95 and 3.68 s. The two monitored phases issued
+31 status requests each (31 and 26 ms medians). Median HTTP admission
+ranged from 23 to 28 ms and verified visibility from 243 to 262 ms.
+After repair, 810 requests at fixed size left server RSS at 900 MB from
+903 MB, client RSS near 242 MB, 59 server and nine client descriptors,
+no additional threads and zero sampled client Arrow bytes.
+
+Twenty in-process cycles on the reopened wide archive gave median server
+times of 9.6 ms for summaries (303 bytes), 22.1 ms for status, 272 ms
+for detail (13.06 MB), 14.6 ms for failed-only and 14.7 ms for one scope.
+Activity took 321 ms, an empty history page 63 ms and batch freshness
+4.37 s (4.95 MB). These are explicit operations. RSS rose from 1.615 to
+1.881 GB after warm-up, with the last four cycles within 5 MB. A diagnostic
+glibc trim reduced it to 1.823 GB. Descriptors and threads stayed at 41
+and 197. GC-tracked counts rose by two per retained benchmark sample.
+Separate runs of 200 status reads before and after bulk reads showed
+stable post-trim RSS. Activity added about 62 MB and freshness about
+78 MB including a one-time rise of about 60,000 tracked objects that
+stayed level over subsequent batches. This is consistent with caching and
+native allocation retention. It does not rule out longer-term growth.
+No allocator or resource default changed.
+
+#### Packaged pair and verification
+
+Built Linux x86-64 wheels from Escapement `3b191f3` and Acquirium
+`bfd632b8`. Subsequent commits contain documentation, probes and evidence.
+The first engine wheel included stale 3.12 and 3.14 bytecode. Added an
+archive check that rejected it, excluded caches and rebuilt. Installed
+both explicit files into a clean CPython 3.12.14 environment. Verified
+the import roots and all 117 installed package files byte for byte.
+`uv pip check` passed. Full resolution is in the artifact record.
+
+| Artifact | SHA-256 |
+|---|---|
+| `escapement_db-0.5.0b1-cp311-abi3-linux_x86_64.whl` | `13ddb1224401369dcb78fa034343e20dd3b8c6e00abb913c9dbb582255c588d9` |
+| `acquirium-0.4.3b5-py3-none-any.whl` | `a20caf9357965e2f4b0cb723477866d5c5990edbf0fca84d4bfd09a6ae24a044` |
+
+- Formatting, locked all-feature Clippy with warnings denied, PostgreSQL
+  feature compilation, release metadata and three bundle tests passed.
+  Local wheel validation passed on CPython 3.11–3.14. Both documentation
+  builds passed. The experimental PostgreSQL time-series catalog discrepancy
+  remains separate from the verified PostgreSQL experiment ledger.
+- The first supported release suite ran alongside stress and compilation.
+  Two timing assumptions failed. The driver interleaving fixture observed
+  `sspspspspspsspp` (five intervening passes where six were expected).
+  The pause fixture timed out on its initial build before pausing.
+  Repeated `make test` independently with no changes. All 75 and 459 Rust
+  tests plus one Parquet and four policy tests passed, six ignored.
+  All 39 binding tests passed with one Polars warning. Tanks returned the
+  expected earlier and later values and reread the earlier epoch.
+- Opt-in recomputation stress, large-plan preview and file error recovery
+  passed. The reader timing fixture initially missed the lease pause signal
+  during a stalled scan when incorrectly run alongside other work. All 28
+  scan permutations passed alone under the shared benchmark lock. The
+  14.5-million-reading Benicia and 4-million-row spill fixtures remained
+  opt-in and were not run. No timeout or assertion changed.
+- The final wheels passed the full Acquirium standard suite (2,095 passed,
+  47 skipped, 360 warnings, 51m04s) and disposable PostgreSQL 16 and
+  Mosquitto 2.0.18 suite (2,140 passed, two skipped, 360 warnings,
+  52m39s). The standard run skipped 42 PostgreSQL cases and three MQTT
+  cases in addition to two missing conversion fixtures shared by both
+  runs (alias without units and MilliL-PER-MIN). All three prior failures
+  passed in the full service run. Both services shut down. Layout 8 and
+  10 rehearsals passed all five cases, 36 warnings. Real loopback CLI
+  status checks, installation, history, activity and output reads passed.
+- The building PCA example passed. Under simultaneous Rust suites,
+  compilation and wide benchmarks, the workshop's existing 30 s global
+  receipt wait on the 250.0 correction timed out at sequence 338. Load
+  exceeded 100 on 16 logical CPUs. The unchanged workshop passed under
+  lighter load in 84.26 s including installation in 0.192 s, a concurrent
+  write in 0.029 s and first deployment completion in 2.027 s. Server and
+  client peaks were 810 and 210 MiB.
+- Rebuilt the archived `02b3ebe` engine tests separately. Both supported
+  timing cases and the isolated reader fixture passed. The archived
+  `a2819e12` workshop also passed with the earlier local engine in 82.48 s.
+  Exact concurrent overload was not replayed, so attribution to contention
+  is plausible rather than proven.
+
+Prepare Escapement 0.5.0b2 and a private Acquirium 0.4.3b6 candidate.
+No supported correctness failure remains reproducible in these checks.
+Keep distribution gated on a distinct engine version, correct consumer
+pin, new artifact hashes, supported platform CI, migration and rollback
+checks. The published 0.5.0b1 cannot substitute for the tested build.
+See [release readiness](release-readiness.md) for the hardware rehearsal
+and H4/H5 gates. No production system was queried or changed.
+
 ## Follow-up decisions
 
 - **Historical driver backfill · Acquirium (deferred)** — Use the existing Niagara history reader for one-off migration gaps or outage recovery as needed. Revisit a shared driver API for reading a specified interval without advancing the live checkpoint if this becomes a recurring need.
@@ -2366,3 +2589,4 @@ the package pins, release requirements or site acceptance decision.
 | 2026-12-21 | J3c · Report classified issues and use explicit `--check` exit codes for scripts. | J3d · Collection freshness |
 | 2026-12-21 | J3d · Expose driver activity and stream event times separately. Leave reporting expectations to operators. | Section J implementation |
 | 2026-12-21 | Section J · Use snapshot maintenance, fixed deployment epochs and volatile generations. Keep observation explicit. Shared build capacity still governs scheduling. | Verify packaged pair and measure active wide workloads |
+| 2026-12-21 | Section J stabilization · Track disjoint scope groups, preserve fixed barriers and budget observation time. Verified local wheels and active workloads. | Prepare distinct paired candidates and verify on deployment hardware |
