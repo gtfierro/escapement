@@ -655,7 +655,9 @@ def test_close_without_draining_wakes_a_waiter_and_keeps_the_request(tmp_path):
     path = tmp_path / "data.duckdb"
     engine = Engine.open(path, module_paths=[tmp_path], epoch_requests=1)
     try:
-        engine.snapshot(after=engine.activate("deploy", plan))
+        # Gate a live pass. If the initial build takes in the first write,
+        # its evaluated snapshot can still show an empty, backfilling output.
+        built(engine, engine.activate("deploy", plan))
         first = engine.write("probe", "first", rows(("src", 1, 1.0)))
         deadline = time.monotonic() + 10
         while not started.exists() and time.monotonic() < deadline:
@@ -795,7 +797,8 @@ def test_close_reports_its_timeout_and_a_later_close_waits_again(tmp_path):
     path = tmp_path / "data.duckdb"
     engine = Engine.open(path, module_paths=[tmp_path], epoch_requests=1)
     try:
-        engine.snapshot(after=engine.activate("deploy", plan))
+        # The timeout below needs the live pass over the write to be held.
+        built(engine, engine.activate("deploy", plan))
         engine.write("probe", "first", rows(("src", 1, 1.0)))
         eventually(started.exists)
         engine.write("probe", "pending", rows(("src", 2, 2.0)))
