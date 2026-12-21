@@ -401,7 +401,7 @@ impl Snapshot {
         if self.epoch == 0 {
             return Ok(0);
         }
-        let record = self.store.epochs(self.epoch - 1, 1)?.pop();
+        let record = self.store.epoch_headers(self.epoch - 1, 1)?.pop();
         Ok(record.map_or(0, |r| r.evaluated))
     }
 

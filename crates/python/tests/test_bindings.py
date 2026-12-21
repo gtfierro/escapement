@@ -1213,6 +1213,7 @@ def test_pause_holds_a_template_until_resumed(tmp_path):
         assert numbers == [10, 10, 10]
         (found,) = engine.snapshot().describe(["shifted"])
         assert (found["behind"]["reason"], found["behind"]["since"]) == ("paused", epoch)
+        assert engine.snapshot().behind() == {found["instance"]: found["behind"]}
         built(engine, engine.resume("r1", "shifted"))
         assert engine.pauses() == {}
         with pytest.raises(NotFound):

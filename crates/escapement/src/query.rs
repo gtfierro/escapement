@@ -445,10 +445,16 @@ impl Snapshot {
         records: &Records,
         ids: impl IntoIterator<Item = &'i InstanceId>,
     ) -> Result<BTreeMap<InstanceId, Behind>> {
-        let owners: BTreeMap<&str, &InstanceId> =
-            plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
         let cursor = self.evaluated()?;
         let activating = self.activating(cursor, plan)?;
+        // An idle observation is common even on wide plans. No record
+        // and no unreached activation means no holds either, so avoid
+        // rebuilding the output index and visiting every instance.
+        if records.is_empty() && activating.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let owners: BTreeMap<&str, &InstanceId> =
+            plan.outputs().map(|(stream, id, _)| (stream, id)).collect();
         let behind_of = Behinds {
             plan,
             records,
@@ -478,7 +484,7 @@ impl Snapshot {
             return Ok(BTreeSet::new());
         }
         let span = usize::try_from(self.epoch - cursor).unwrap_or(usize::MAX);
-        let activated = (self.store.epochs(cursor, span)?)
+        let activated = (self.store.epoch_headers(cursor, span)?)
             .iter()
             .any(|r| r.epoch <= self.epoch && r.activated);
         if !activated {

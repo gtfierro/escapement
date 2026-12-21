@@ -515,6 +515,38 @@ fn configure(conn: &Connection, memory_limit: Option<u64>, spill_limit: Option<u
 }
 
 impl DuckStore {
+    /// Keep large JSON pass notes out of cursor and activation checks.
+    fn epoch_rows(&self, after: Epoch, limit: usize, notes: bool) -> Result<Vec<EpochRecord>> {
+        let conn = self.reader()?;
+        let columns = if notes {
+            "committed, report::VARCHAR"
+        } else {
+            "NULL, NULL"
+        };
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT epoch, first_request, last_request, activated, {columns}, evaluated \
+                 FROM epochs WHERE epoch > ? ORDER BY epoch LIMIT ?",
+            ))
+            .map_err(Error::backend)?;
+        let rows = statement
+            .query_map(params![bigint(after)?, crate::store::limit(limit)], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .map_err(Error::backend)?
+            .collect::<std::result::Result<Vec<StoredEpoch>, _>>()
+            .map_err(Error::backend)?;
+        rows.into_iter().map(epoch_row).collect()
+    }
+
     /// Open one directory of layout [`LAYOUT`](crate::store::LAYOUT) or create a store at an empty location.
     /// In-memory fixtures get an isolated, automatically removed directory.
     pub fn open(path: &Path, options: &Options) -> Result<Self> {
@@ -2478,30 +2510,11 @@ impl Store for DuckStore {
     }
 
     fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
-        let conn = self.reader()?;
-        let mut statement = conn
-            .prepare(
-                "SELECT epoch, first_request, last_request, activated, committed, \
-                        report::VARCHAR, evaluated \
-                 FROM epochs WHERE epoch > ? ORDER BY epoch LIMIT ?",
-            )
-            .map_err(Error::backend)?;
-        let rows = statement
-            .query_map(params![bigint(after)?, crate::store::limit(limit)], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })
-            .map_err(Error::backend)?
-            .collect::<std::result::Result<Vec<StoredEpoch>, _>>()
-            .map_err(Error::backend)?;
-        rows.into_iter().map(epoch_row).collect()
+        self.epoch_rows(after, limit, true)
+    }
+
+    fn epoch_headers(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        self.epoch_rows(after, limit, false)
     }
 
     fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {

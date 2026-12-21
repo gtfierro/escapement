@@ -578,6 +578,13 @@ pub trait Store: Send + Sync {
     /// The records of the epochs after `after`, at most `limit`, in order.
     fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>>;
 
+    /// Like [Store::epochs], but the caller needs only the headers and
+    /// permits the store to omit notes. A single wide pass can record
+    /// thousands of instance reports that a cursor read never uses.
+    fn epoch_headers(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        self.epochs(after, limit)
+    }
+
     /// The last request that epoch `epoch` or an earlier one applied, 0 for
     /// none. Any published epoch can be read, even before the retention
     /// point, because pruning removes no epoch records.
