@@ -448,6 +448,19 @@ Each build pass has its own `pass_rows` budget and keeps its changes until
 commit, so two in flight can hold about twice as many rows as one. Manual
 engines run one pass at a time.
 
+Extra workers do not reserve a turn for a calculation added later.
+If planning a second flight found no eligible disjoint work, the evaluator
+waits for a flight to finish before trying again, even if live evaluation
+has since activated an unrelated calculation. Instances within a pass
+also publish together. An already current calculation can satisfy a scoped
+wait throughout this delay. A new calculation awaiting its first build
+cannot. Independent live work still uses its own pool.
+
+A worker's run allowance limits one attempt. A timeout or crash can cost
+a retry. A concurrent activation can then discard the pass, requiring
+another turn with its own retry. There is no fixed elapsed bound on catch-up
+or fairness guarantee across repeated invalidations.
+
 The build then commits on top of earlier publications, with **optimistic
 concurrency**. It read sources at its own `G0` and derived streams at the
 epoch it started from. Before it commits, it **reconciles**, dropping the turn

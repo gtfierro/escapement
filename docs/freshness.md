@@ -393,6 +393,25 @@ in the same epoch share the barrier. The caller must verify that the selected
 definitions and bindings are still installed, including across removal and
 reuse. Missing instances have no records either.
 
-Python `snapshot.plan_versions(after, template=name)` filters the three
-tables before converting them to Python. The store still reads changes for
-all templates in that interval. Plan rows can outlive readable snapshots.
+A caller can invalidate a target when a subsequent edit changes one of its
+instances or a dependency. An edit to an independent scope of the same
+template leaves the original target intact. A matching final definition
+alone cannot prove continuity across replacement and restoration. Acquirium
+keeps process-local tokens for disjoint sets of affected scopes, discarding
+a whole token on overlap. Restart invalidates those tokens. Waiting for an
+empty set gives no guarantee about earlier builds.
+
+With no pending activation, `behind()` visits the maintenance records and
+uses the validated dependency graph to resolve upstream holds. While an
+activation is outstanding it can visit the full plan, including readers
+whose own definition is unchanged. A caller retrieving every unfinished
+instance still pays for every returned record.
+
+Python `snapshot.plan_versions(after, template=name, through=end)` and Rust
+`Snapshot::template_versions` select changes in `(after, end]` through at most
+the snapshot epoch. In Python, omit `through` for the snapshot epoch.
+Plan rows can outlive readable snapshots. Read them from a later snapshot
+when the page ends before reading retention. DuckDB filters all three
+tables before decoding rows. Loading the stream dictionary and decoding
+all matching rows of a wide activation can still be expensive. Other
+stores can filter after reading changes for all templates.
