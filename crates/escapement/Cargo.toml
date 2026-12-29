@@ -12,7 +12,7 @@ authors.workspace = true
 [dependencies]
 # The versions DuckDB uses, so record batches pass without conversion.
 arrow-array = "=60.1.0"
-arrow-ipc = "=60.1.0"
+arrow-ipc = { version = "=60.1.0", features = ["zstd"] }
 arrow-schema = "=60.1.0"
 # Bundle plan JSON and segment Parquet support so DuckDB never
 # downloads the extension.

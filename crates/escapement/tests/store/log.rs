@@ -7,7 +7,6 @@ use crate::common::store::{Duck, all_versions, streams};
 use crate::common::store::{Pg, postgres};
 use crate::support::contract::Fixture;
 use escapement::geometry::Interval;
-use escapement::plan::sha256_hex;
 use escapement::series::view::apply_and_publish;
 use escapement::series::{
     Changes, Entry, Op, Publication, Request, RequestId, Row, Sequence, Store, StreamId, Value,
@@ -58,7 +57,7 @@ fn check_stored_payloads(entries: &[Entry], stored: &[(String, Vec<u8>)]) {
     assert_eq!(stored.len(), entries.len());
     for (entry, (digest, payload)) in entries.iter().zip(stored) {
         assert_eq!(payload, entry.payload());
-        assert_eq!(digest, &sha256_hex(payload));
+        assert_eq!(digest, entry.digest());
     }
 }
 

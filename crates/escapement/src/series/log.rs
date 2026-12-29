@@ -112,20 +112,23 @@ pub struct Entry {
     request: Request,
     payload: Vec<u8>,
     digest: String,
+    size: usize,
     grouped: bool,
 }
 
 impl Entry {
-    /// Encode a request once, retaining the bytes and their retry digest.
+    /// Encode a request once, retaining the bytes to store, the retry digest
+    /// and the encoding's size before compression.
     pub fn new(id: RequestId, request: Request) -> Result<Self> {
-        let (payload, digest) = match &request {
+        let (payload, digest, size) = match &request {
             Request::Write { deletes, rows } => {
-                crate::series::write_ipc::encode_with_digest(deletes, rows)?
+                let encoded = crate::series::write_ipc::encode(deletes, rows)?;
+                (encoded.payload, encoded.digest, encoded.size)
             }
             _ => {
                 let payload = request.encode()?.into_bytes();
-                let digest = sha256_hex(&payload);
-                (payload, digest)
+                let (digest, size) = (sha256_hex(&payload), payload.len());
+                (payload, digest, size)
             }
         };
         Ok(Self {
@@ -133,6 +136,7 @@ impl Entry {
             request,
             payload,
             digest,
+            size,
             grouped: false,
         })
     }
@@ -168,12 +172,18 @@ impl Entry {
         &self.request
     }
 
-    /// The bytes stored in the inbox.
+    /// The bytes stored in the inbox. A write's are compressed.
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
 
-    /// The SHA-256 digest of the stored bytes.
+    /// The length of the encoded request before compression, which the
+    /// admission limits count.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The SHA-256 digest of the encoded request before compression.
     pub fn digest(&self) -> &str {
         &self.digest
     }

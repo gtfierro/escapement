@@ -1,4 +1,10 @@
 //! The Arrow IPC payloads for pending writes.
+//!
+//! A payload is written to disk once and dropped when its epoch publishes,
+//! but every reading passes through it with its full stream name. Buffers are
+//! compressed to keep that cost near the size of the readings themselves. The
+//! retry digest and the request's size come from the same stream without
+//! compression, so neither depends on the compressor or its version.
 
 use crate::geometry::Interval;
 use crate::plan::sha256_hex;
@@ -6,7 +12,11 @@ use crate::series::{Error, Request, Result, Row, Value};
 use arrow_array::builder::{Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
-use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
+use arrow_ipc::{
+    CompressionType,
+    reader::StreamReader,
+    writer::{IpcWriteOptions, StreamWriter},
+};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::Arc;
 
@@ -20,11 +30,30 @@ fn schema() -> Schema {
     ])
 }
 
+/// An encoded write request.
+pub(super) struct Encoded {
+    /// The bytes to store.
+    pub payload: Vec<u8>,
+    /// The SHA-256 digest of the request's stream without compression.
+    pub digest: String,
+    /// The length of that stream.
+    pub size: usize,
+}
+
+/// One batch as an Arrow IPC stream. The stream records how its buffers
+/// are compressed, so [`decode`] reads either form.
+fn to_ipc(batch: &RecordBatch, compression: Option<CompressionType>) -> Result<Vec<u8>> {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression)
+        .map_err(Error::backend)?;
+    let mut writer = StreamWriter::try_new_with_options(Vec::new(), &batch.schema(), options)
+        .map_err(Error::backend)?;
+    writer.write(batch).map_err(Error::backend)?;
+    writer.into_inner().map_err(Error::backend)
+}
+
 /// Encode a write request as an Arrow IPC stream and compute its retry digest.
-pub(super) fn encode_with_digest(
-    deletes: &[(String, Interval)],
-    rows: &[Row],
-) -> Result<(Vec<u8>, String)> {
+pub(super) fn encode(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Encoded> {
     let len = deletes.len() + rows.len();
     let mut stream = StringBuilder::new();
     let mut time = Int64Builder::with_capacity(len);
@@ -60,12 +89,21 @@ pub(super) fn encode_with_digest(
         Arc::new(number.finish()),
         Arc::new(text.finish()),
     ];
-    let batch = RecordBatch::try_new(schema.clone(), columns).map_err(Error::backend)?;
-    let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(Error::backend)?;
-    writer.write(&batch).map_err(Error::backend)?;
-    let payload = writer.into_inner().map_err(Error::backend)?;
-    let digest = sha256_hex(&payload);
-    Ok((payload, digest))
+    let batch = RecordBatch::try_new(schema, columns).map_err(Error::backend)?;
+    let plain = to_ipc(&batch, None)?;
+    let (digest, size) = (sha256_hex(&plain), plain.len());
+    // A write of a few readings can grow under compression.
+    let compressed = to_ipc(&batch, Some(CompressionType::ZSTD))?;
+    let payload = if compressed.len() < size {
+        compressed
+    } else {
+        plain
+    };
+    Ok(Encoded {
+        payload,
+        digest,
+        size,
+    })
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Request> {
@@ -112,4 +150,87 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Request> {
         });
     }
     Ok(Request::Write { deletes, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(readings: impl Iterator<Item = (String, i64, Option<Value>)>) -> Vec<Row> {
+        readings
+            .map(|(stream, time, value)| Row {
+                stream,
+                time,
+                value,
+            })
+            .collect()
+    }
+
+    /// 5,000 readings of three streams, as an import sends them.
+    fn import() -> Vec<Row> {
+        write((0..5000).map(|i| {
+            let value = Value::number(i as f64 / 7.0).unwrap();
+            (format!("urn:x#{}", i % 3), i, Some(value))
+        }))
+    }
+
+    /// The digests 0.5.0-beta.2 stored for the same requests. A request
+    /// resent after an upgrade must still match the one it repeats.
+    #[test]
+    fn digests_match_those_of_uncompressed_releases() {
+        let mixed = write(
+            [
+                ("a", 1, Some(Value::Number(1.5))),
+                ("a", 2, Some(Value::Text("fault".into()))),
+                ("b", 3, None),
+            ]
+            .map(|(s, t, v)| (s.to_owned(), t, v))
+            .into_iter(),
+        );
+        let deletes = [("c".to_owned(), Interval::ALL)];
+        assert_eq!(
+            encode(&deletes, &mixed).unwrap().digest,
+            "e4f0630e73852bf6e3fff4d656934bb2f67542e5970ad0abc73f558ac845046b"
+        );
+        assert_eq!(
+            encode(&[], &import()).unwrap().digest,
+            "9b33a6798079f1c43cdd5f8d6ef78dfde6778a5a0dfad12c43230bbb18fe28eb"
+        );
+    }
+
+    #[test]
+    fn imports_shrink_and_small_writes_never_grow() {
+        let rows = import();
+        let large = encode(&[], &rows).unwrap();
+        assert!(large.payload.len() * 3 < large.size);
+        assert_eq!(
+            decode(&large.payload).unwrap(),
+            Request::Write {
+                deletes: vec![],
+                rows
+            }
+        );
+        let one = write([("a".to_owned(), 9, Some(Value::Number(2.0)))].into_iter());
+        let small = encode(&[], &one).unwrap();
+        assert!(small.payload.len() <= small.size);
+        assert_eq!(
+            small.digest,
+            "350ae0a62f2e58bc3480df4aa806a16769e79e86bfe06c04ce34c23f6e034935"
+        );
+    }
+
+    /// A store closed by an earlier release can hold uncompressed requests.
+    #[test]
+    fn payloads_of_earlier_releases_still_decode() {
+        let rows = import();
+        let stored = encode(&[], &rows).unwrap().payload;
+        let batch = StreamReader::try_new(stored.as_slice(), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let plain = to_ipc(&batch, None).unwrap();
+        assert!(plain.len() > stored.len());
+        assert_eq!(decode(&plain).unwrap(), decode(&stored).unwrap());
+    }
 }

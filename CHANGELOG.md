@@ -6,6 +6,15 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## Unreleased
+
+- Writes waiting to publish are stored compressed. A bulk import repeats the
+  full stream name on every reading, and storing it uncompressed was most of
+  what an import wrote to disk. Request digests and the `max_request_bytes`
+  limit are unchanged, and pending writes of earlier releases still publish.
+  A release before this one cannot read a store closed with compressed
+  writes still pending.
+
 ## 0.5.0-beta.2
 
 Install with `pip install escapement-db==0.5.0b2`. The DuckDB store remains

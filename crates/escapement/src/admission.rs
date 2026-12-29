@@ -426,7 +426,7 @@ impl Shared {
         catalog: Option<Catalog>,
     ) -> Result<Receipt> {
         let settings = &self.settings;
-        let size = entry.payload().len();
+        let size = entry.size();
         // Plans must be admitted whole. The admission
         // batch budget gives large requests their own transaction.
         if matches!(entry.request(), Request::Write { .. } | Request::Retry(_))
