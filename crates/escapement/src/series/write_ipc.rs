@@ -93,7 +93,10 @@ pub(super) fn encode(deletes: &[(String, Interval)], rows: &[Row]) -> Result<Enc
     let batch = RecordBatch::try_new(schema, columns).map_err(Error::backend)?;
     let plain = to_ipc(&batch, None)?;
     let (digest, size) = (sha256_hex(&plain), plain.len());
-    // A write of a few readings can grow under compression.
+    // When a write contains only a few readings, the compression metadata
+    // can take up more space than compression saves. We already have the
+    // plain stream from computing the retry digest, so we can keep whichever
+    // stream is smaller.
     let compressed = to_ipc(&batch, Some(CompressionType::ZSTD))?;
     let payload = if compressed.len() < size {
         compressed
