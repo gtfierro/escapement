@@ -1,10 +1,11 @@
-//! The Arrow IPC payloads for pending writes.
+//! The log stores each pending write as an Arrow IPC stream until its
+//! epoch publishes. A bulk import repeats the full stream name for every
+//! reading, so compressing the buffers can save space in the log.
 //!
-//! A payload is written to disk once and dropped when its epoch publishes,
-//! but every reading passes through it with its full stream name. Buffers are
-//! compressed to keep that cost near the size of the readings themselves. The
-//! retry digest and the request's size come from the same stream without
-//! compression, so neither depends on the compressor or its version.
+//! We compute the retry digest and count the bytes for admission before
+//! compression. That way, changing the compressor or upgrading it cannot
+//! change which writes we recognize as retries or which fit under the
+//! request limit. See `docs/execution.md`, “The log”.
 
 use crate::geometry::Interval;
 use crate::plan::sha256_hex;
