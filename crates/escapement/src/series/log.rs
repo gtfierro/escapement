@@ -172,7 +172,8 @@ impl Entry {
         &self.request
     }
 
-    /// The bytes stored in the inbox. A write's are compressed.
+    /// Return the bytes stored in the inbox. For writes, we store the
+    /// compressed Arrow stream only if it takes up less space.
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
