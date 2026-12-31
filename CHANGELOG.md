@@ -6,6 +6,17 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## Unreleased
+
+- `catalog.duckdb` shrinks after a large sealing. Sealing a bulk import left
+  the file at its full size, 22 GB for a store with 0.8 GB in it, because
+  DuckDB returns only free space at the end of the file and small tables were
+  written there meanwhile. Once nothing is left to settle or seal, maintenance
+  copies the tables that remain into the free space, if that returns 1 GiB or
+  more and at least twice what it writes. Publication and admission wait for
+  about a second at most. An open snapshot delays the shrink until it ends,
+  and a long queue or a very large history puts it off.
+
 ## 0.5.0-beta.2
 
 Install with `pip install escapement-db==0.5.0b2`. The DuckDB store remains

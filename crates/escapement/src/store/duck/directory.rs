@@ -24,6 +24,7 @@ pub(super) struct Directory {
     pub hooks: Hooks,
     pub policy: StoragePolicy,
     pub staging_reserve: Option<u64>,
+    pub shrink: super::shrink::Progress,
     #[cfg(feature = "replay-profile")]
     pub catalog_open: crate::profile::Sample,
     /// None selects a survivor copy for the replay only.
@@ -349,6 +350,7 @@ impl Directory {
             generations,
             hooks: options.hooks.clone(),
             staging_reserve: options.staging_reserve,
+            shrink: super::shrink::Progress::default(),
             policy,
             #[cfg(feature = "replay-profile")]
             catalog_open: ("catalog_open", replay.0, start, end),
@@ -411,6 +413,7 @@ impl Directory {
                 db.execute_batch(&format!("DROP TABLE {name}"))
                     .map_err(Error::backend)
             })?;
+        self.shrink.sealed = true;
         Ok(true)
     }
 }
