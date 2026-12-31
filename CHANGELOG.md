@@ -6,6 +6,14 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## Unreleased
+
+- `Engine.open` takes `epoch_rows`, the most rows one source epoch applies,
+  1,000,000 by default. `epoch_requests` alone does not bound an epoch once
+  `max_request_rows` is raised: 99 waiting requests of 160,000 rows ran out of
+  a 3 GB `memory_limit`, and every retry took the same requests and failed the
+  same way. A write that holds more than `epoch_rows` is applied alone.
+
 ## 0.5.0-beta.2
 
 Install with `pip install escapement-db==0.5.0b2`. The DuckDB store remains

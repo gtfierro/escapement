@@ -3,8 +3,9 @@
 //! evaluates nothing and reads no plan for a write: the evaluator's next
 //! pass brings the derived streams to the epoch (`crate::evaluator`).
 //!
-//! An epoch takes up to `epoch_requests` requests. An activation ends the
-//! epoch's requests, so that the writes after it are checked against the
+//! An epoch takes up to `epoch_requests` requests, as many as hold at most
+//! `epoch_rows` rows, or one that holds more. An activation ends the epoch's
+//! requests, so that the writes after it are checked against the
 //! plan it activates; retries join, as names in the epoch's note. A
 //! retirement takes an epoch of its own: the writes admitted before it
 //! publish first, under the identity it ends, and a put after it creates a
@@ -22,8 +23,8 @@ use crate::series::{
     Changes, Epoch, EpochNote, NewStream, Op, Publication, Request, Sequence, StreamId, StreamInfo,
     StreamKind, view,
 };
-use crate::{Error, Result, Shared, State, now};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{Error, Result, Settings, Shared, State, now};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Tells the evaluator the driver has stopped, however its thread ends, so
@@ -98,6 +99,9 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
         Ok(Some((epoch, through, catalog, backfilling))) => {
             state.status.published = *epoch;
             state.status.applied = *through;
+            while state.waiting.front().is_some_and(|w| w.0 <= *through) {
+                state.waiting.pop_front();
+            }
             state.status.fault = None;
             // Wake the evaluator so it can run a live pass beside any
             // builds in progress.
@@ -121,6 +125,27 @@ pub(crate) fn step(shared: &Shared) -> Result<Option<Epoch>> {
     }
     shared.changed.notify_all();
     result.map(|r| r.map(|(epoch, ..)| epoch))
+}
+
+/// How many of the waiting requests, each a sequence and its rows, the next
+/// epoch has room for: at least one, however many rows it holds.
+///
+/// Known before they are read, so that one read returns them. A queue can
+/// hold gigabytes while a bulk load outruns publication.
+///
+/// The list can still hold a request already applied, one that was published
+/// between its append and its entry here.
+fn room(waiting: &VecDeque<(Sequence, usize)>, applied: Sequence, settings: &Settings) -> usize {
+    let (mut taken, mut held) = (0, 0usize);
+    let waiting = waiting.iter().skip_while(|(seq, _)| *seq <= applied);
+    for (_, rows) in waiting.take(settings.epoch_requests) {
+        held = held.saturating_add(*rows);
+        if held > settings.epoch_rows {
+            break;
+        }
+        taken += 1;
+    }
+    taken.max(1)
 }
 
 /// The requests one epoch applies, from those pending, in order.
@@ -168,17 +193,18 @@ type Published = (
 fn publish(shared: &Shared) -> Result<Option<Published>> {
     let store = &*shared.store;
     // Only `step` changes them, one at a time.
-    let (base, applied, mut catalog) = {
+    let (base, applied, mut catalog, room) = {
         let state = shared.state();
         (
             state.status.published,
             state.status.applied,
             state.catalog.clone(),
+            room(&state.waiting, state.status.applied, &shared.settings),
         )
     };
     #[cfg(feature = "replay-profile")]
     let start = crate::profile::now();
-    let taken = compose(store.pending(applied, shared.settings.epoch_requests)?);
+    let taken = compose(store.pending(applied, room)?);
     let Some(&(through, _)) = taken.last() else {
         return Ok(None);
     };
