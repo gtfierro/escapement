@@ -755,7 +755,7 @@ impl<'a> Dirty<'a> {
             .zip(&spans)
             .flat_map(|(b, set)| set.iter().map(move |i| (b.id, *i)))
             .collect();
-        // `view::apply` reads at most `READ_INTERVALS` intervals of a
+        // `Store::touched` reads at most `READ_INTERVALS` intervals of a
         // stream, filling the gaps between them; past that many, the hull
         // holds whatever it reads.
         let mut bodies = anchors::bodies(&w.window, &self.dirty.union(&w.gone));

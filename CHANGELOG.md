@@ -6,6 +6,16 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## Unreleased
+
+- One batch can hold readings far apart in time without reading everything
+  stored between them. The lookup of what each written reading held before
+  covered every stream of the batch over the batch's whole time range, and
+  sorted it. An import of old readings with one current reading in it took
+  seconds per batch on a large store, and with more current readings arriving
+  meanwhile the queue could stop draining. The lookup now reads only the
+  56-day spans a batch touches, and single readings by their exact times.
+
 ## 0.5.0-beta.2
 
 Install with `pip install escapement-db==0.5.0b2`. The DuckDB store remains
