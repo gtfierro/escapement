@@ -147,10 +147,14 @@ impl Upkeep for DuckStore {
         if directory.policy.seal_after.is_some() && directory.seal_next(None, flush)? {
             return Ok(true);
         }
-        Ok(self
+        if self
             .generations
             .collect_batch(&directory.db, &self.root, &self.hooks)?
-            != 0)
+            != 0
+        {
+            return Ok(true);
+        }
+        self.shrink(&mut directory, super::shrink::LEAST_FREE)
     }
 
     fn begin_import(&self, kind: StreamKind, interval: Interval) -> Result<()> {

@@ -17,6 +17,7 @@ pub use repack::{DiskUsage, RepackReport};
 mod retire;
 mod segments;
 mod settle;
+mod shrink;
 mod upkeep;
 #[cfg(windows)]
 mod windows;
