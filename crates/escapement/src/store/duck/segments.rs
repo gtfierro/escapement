@@ -6,12 +6,14 @@
 
 use super::index::{Run, inspect};
 use crate::geometry::{Interval, UNBOUNDED_START};
+use crate::plan::hex;
 use crate::series::{Error, Result, StreamId, StreamKind};
 use crate::store::Hooks;
 use duckdb::{Connection, params, params_from_iter};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 /// Empty sealed spans live in the span catalog. These tables contain
@@ -187,8 +189,16 @@ pub(super) fn checked_path(root: &Path, id: &str, path: &str, kind: StreamKind) 
 pub(super) fn digest(path: &Path) -> Result<String> {
     let mut file = File::open(path).map_err(Error::backend)?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).map_err(Error::backend)?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(Error::backend(e)),
+        }
+    }
+    Ok(hex(&hash.finalize()))
 }
 
 /// Establish a measured weight per occupied stream before cutting groups.

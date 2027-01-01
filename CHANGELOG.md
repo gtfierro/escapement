@@ -15,6 +15,9 @@ release notes.
   seconds per batch on a large store, and with more current readings arriving
   meanwhile the queue could stop draining. The lookup now reads only the
   56-day spans a batch touches, and single readings by their exact times.
+- Large stores open faster. Opening checks the SHA-256 of every sealed file,
+  which it did one file at a time and, on ARM, without the processor's SHA
+  instructions. It now checks several files at once. The check is the same.
 
 ## 0.5.0-beta.2
 
