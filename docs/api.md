@@ -35,7 +35,7 @@ the engine, applying the pending requests unless the block raised.
 ### `Engine.open`
 
 ```python
-Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, spill_limit=None, staging_reserve=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, settlement_rows=1000000, max_request_bytes=4194304)
+Engine.open(target, *, python=None, workers=4, schema=None, module_paths=None, epoch_requests=128, epoch_rows=1000000, max_pending=10000, max_request_rows=10000, batch_rows=65536, history_epochs=None, memory_limit=None, spill_limit=None, staging_reserve=None, pass_rows=500000, build_workers=None, partition_interval=4838400, stream_groups=8, seal_after=4838400, retention=2592000, change_log_rows=1000000, settlement_rows=1000000, max_request_bytes=4194304)
 ```
 
 Open the store at `target` and start the epoch driver and the
@@ -52,6 +52,8 @@ evaluator.
 - `module_paths`: where `activate` looks for function modules;
   `sys.path` by default.
 - `epoch_requests`: the most requests one epoch applies.
+- `epoch_rows`: the most rows and range deletes one epoch applies.
+  A write that holds more is applied alone.
 - `max_pending`: the most requests waiting at once. A full inbox
   raises `Capacity`.
 - `max_request_rows`: the most rows and range deletes in one write.

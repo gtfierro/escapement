@@ -91,8 +91,8 @@ fn uses(plan: &Plan) -> (BTreeMap<String, InstanceId>, BTreeMap<String, Instance
 
 impl Book {
     /// What the store's streams, its published plan and its pending
-    /// requests settle.
-    fn load(store: &dyn Store) -> Result<Self> {
+    /// requests settle, and those requests with the rows each holds.
+    fn load(store: &dyn Store) -> Result<(Self, VecDeque<(Sequence, usize)>)> {
         let active = store.active(store.published()?)?;
         let (outputs, bound) = uses(active.plan());
         let mut book = Self {
@@ -109,13 +109,15 @@ impl Book {
             instances: active.instances.keys().cloned().collect(),
             templates: active.templates.keys().cloned().collect(),
         };
+        let mut waiting = VecDeque::new();
         for (seq, request) in store.pending(book.applied, usize::MAX)? {
+            waiting.push_back((seq, rows_of(&request)));
             // Accepted requests passed these checks; module bytes were
             // stored with them.
             book.settle(store, false, &request, &[], seq)
                 .map_err(|e| Error::Fault(format!("pending request {seq}: {e}")))?;
         }
-        Ok(book)
+        Ok((book, waiting))
     }
 
     /// Settles what `request`, appended as `seq`, names, or says why it
@@ -338,6 +340,14 @@ pub(crate) fn named(plan: &Plan) -> BTreeSet<(&str, &str)> {
         .collect()
 }
 
+/// The rows and range deletes a request holds.
+fn rows_of(request: &Request) -> usize {
+    match request {
+        Request::Write { deletes, rows } => deletes.len() + rows.len(),
+        _ => 0,
+    }
+}
+
 /// `error` for every ticket of `tickets`.
 fn fail(tickets: impl IntoIterator<Item = u64>, error: impl Fn() -> Error) -> Answers {
     tickets.into_iter().map(|t| (t, Err(error()))).collect()
@@ -351,13 +361,15 @@ fn reused(id: &RequestId) -> Error {
 }
 
 impl Admission {
-    /// What `store` settled.
-    pub fn open(store: &dyn Store) -> Result<Self> {
-        Ok(Self {
+    /// What `store` settled, and the requests waiting in it with their rows.
+    pub fn open(store: &dyn Store) -> Result<(Self, VecDeque<(Sequence, usize)>)> {
+        let (book, waiting) = Book::load(store)?;
+        let admission = Self {
             queue: Mutex::new(Queue::default()),
             answered: Condvar::new(),
-            book: Mutex::new(Some(Book::load(store)?)),
-        })
+            book: Mutex::new(Some(book)),
+        };
+        Ok((admission, waiting))
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
@@ -513,7 +525,11 @@ impl Shared {
             .map_err(Error::from)
             .and_then(|known| {
                 if slot.is_none() {
-                    *slot = Some(Book::load(store)?);
+                    // The append that failed may have committed. Take the
+                    // requests waiting from the store as well.
+                    let (book, waiting) = Book::load(store)?;
+                    *slot = Some(book);
+                    self.state().waiting = waiting;
                 }
                 Ok(known)
             });
@@ -604,6 +620,8 @@ impl Shared {
                 }));
                 let mut state = self.state();
                 state.status.accepted = state.status.accepted.max(last);
+                let rows = entries.iter().map(|e| rows_of(e.request()));
+                state.waiting.extend((first..).zip(rows));
                 state.status.admissions += 1;
                 // Timestamp the frontier while still holding state. The driver
                 // can see this group as soon as we release the lock, even if

@@ -76,12 +76,16 @@ A source epoch and the live pass after it. Writers append to the log; the driver
 
 ### Source epochs
 
-The driver takes up to `epoch_requests` pending requests in order:
+The driver takes up to `epoch_requests` pending requests in order, and
+stops once they hold `epoch_rows` rows:
 
-- Writes and retries batch together, whatever their size. A bulk import
-  therefore makes a few large source epochs rather than many small ones: each
-  source epoch costs a publication and a live pass however few keys it holds,
-  and the live pass's budget, not the epoch's size, bounds what it reads.
+- Writes and retries batch together. A bulk import therefore makes a few
+  large source epochs rather than many small ones: each source epoch costs a
+  publication and a live pass however few keys it holds, and the live pass's
+  budget, not the epoch's size, bounds what it reads. `epoch_rows` bounds the
+  memory a publication needs. A write that holds more rows is published
+  alone. Do not lower `epoch_rows` to reduce latency: every epoch has a fixed
+  cost, so many small ones delay a large correction's derived values.
 - A plan activation or a catalog publish ends the batch, so later writes
   validate against the new plan.
 - A retirement takes a source epoch of its own. The writes admitted before

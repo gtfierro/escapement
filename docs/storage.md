@@ -158,6 +158,18 @@ leaves the bytes in place and removes the queue entry. These files
 can continue to occupy disk space. Keep the store directory under the
 exclusive control of its owner.
 
+Sealing also frees space inside `catalog.duckdb`. DuckDB reuses it, but
+returns it to the file system only at the end of the file. Once nothing is
+left to settle, seal or collect, maintenance copies all tables that remain
+into the free space near the start, and the file shrinks at the next
+checkpoint. It does so when that returns 1 GiB or more and at least twice
+what it writes, and never during an import. It copies one native table a
+turn, beside publication. Publication and admission wait only for the copy of
+the other tables, about a second at most: it is put off while more than 16
+requests or 64 MiB of payloads wait, or those tables hold over 5 million
+rows. An open snapshot delays the shrink until it ends. `flush` and a
+draining close finish a shrink that is due before they return.
+
 `engine.status()["upkeep"]` reports cumulative work since open. Divide
 the increase in `parquet_rows` by the increase in `settled_rows` to
 measure output per change over a load, including its final flush.

@@ -89,6 +89,9 @@ pub struct Settings {
     pub repair: crate::repair::Settings,
     /// The most requests one epoch applies.
     pub epoch_requests: usize,
+    /// The most rows and range deletes one epoch applies. A request that
+    /// holds more is applied alone.
+    pub epoch_rows: usize,
     /// The most requests pending at once. A full inbox refuses new ones.
     pub max_pending: u64,
     /// The most bytes of a write or retry request's encoding, before
@@ -126,6 +129,7 @@ impl Default for Settings {
         Self {
             repair: crate::repair::Settings::default(),
             epoch_requests: 128,
+            epoch_rows: 1_000_000,
             max_pending: 10_000,
             max_request_bytes: 4 << 20,
             max_request_rows: 10_000,
@@ -456,6 +460,9 @@ pub(crate) struct Shared {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub status: Status,
+    /// Every request accepted and not yet applied, in order, with the rows
+    /// and range deletes it holds. Moves with `accepted` and `applied`.
+    pub waiting: std::collections::VecDeque<(Sequence, usize)>,
     /// Registered under the same lock as E and cut selection.
     log_pins: std::collections::BTreeMap<Epoch, usize>,
     /// A loader advanced its boundary. Revisit seals even if S is caught up.
@@ -719,7 +726,10 @@ impl Engine {
     /// unless `settings.manual`. The evaluator starts from the stored
     /// cursor: a pass a crash interrupted is run again.
     pub fn open(store: Arc<dyn Store>, executors: Executors, settings: Settings) -> Result<Self> {
-        if settings.epoch_requests == 0 || settings.admission_requests == 0 {
+        if settings.epoch_requests == 0
+            || settings.epoch_rows == 0
+            || settings.admission_requests == 0
+        {
             return Err(Error::Refused(
                 "epochs and admissions need room for at least one request".into(),
             ));
@@ -744,7 +754,9 @@ impl Engine {
             ));
         }
         let records = store.maintenance(published)?;
+        let (admission, waiting) = admission::Admission::open(&*store)?;
         let state = State {
+            waiting,
             catalog: catalog_revision(&*store, published)?,
             status: Status {
                 published,
@@ -775,7 +787,6 @@ impl Engine {
             driving: !settings.manual,
             ..State::default()
         };
-        let admission = admission::Admission::open(&*store)?;
         // Loaded before any thread starts, so that no pass evaluates a
         // template a committed epoch paused.
         let pauses = Arc::new(pause::Pauses::new(store.pauses(published)?));

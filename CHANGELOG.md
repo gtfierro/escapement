@@ -8,6 +8,19 @@ release notes.
 
 ## Unreleased
 
+- `catalog.duckdb` shrinks after a large sealing. Sealing a bulk import left
+  the file at its full size, 22 GB for a store with 0.8 GB in it, because
+  DuckDB returns only free space at the end of the file and small tables were
+  written there meanwhile. Once nothing is left to settle or seal, maintenance
+  copies the tables that remain into the free space, if that returns 1 GiB or
+  more and at least twice what it writes. Publication and admission wait for
+  about a second at most. An open snapshot delays the shrink until it ends,
+  and a long queue or a very large history puts it off.
+- `Engine.open` takes `epoch_rows`, the most rows one source epoch applies,
+  1,000,000 by default. `epoch_requests` alone does not bound an epoch once
+  `max_request_rows` is raised: 99 waiting requests of 160,000 rows ran out of
+  a 3 GB `memory_limit`, and every retry took the same requests and failed the
+  same way. A write that holds more than `epoch_rows` is applied alone.
 - Writes waiting to publish are stored compressed. A bulk import repeats the
   full stream name on every reading, and storing it uncompressed was most of
   what an import wrote to disk. Request digests and the `max_request_bytes`
