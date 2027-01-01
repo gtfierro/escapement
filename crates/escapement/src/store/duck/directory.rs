@@ -11,6 +11,7 @@ use crate::geometry::{Interval, UNBOUNDED_END, UNBOUNDED_START};
 use crate::series::{Error, Result, StreamId, StreamKind};
 use crate::store::{Hooks, Options, StoragePolicy};
 use duckdb::{Connection, params};
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -123,6 +124,9 @@ fn check_entry(path: &Path, directory: bool) -> Result<()> {
 
 /// Verify committed files before considering any retirement or orphan work.
 /// An unrelated file in a store never participates in the query.
+///
+/// This reads every sealed file, so it takes most of the time a large store
+/// needs to open. The files are independent: check several at once.
 fn verify(db: &Connection, root: &Path) -> Result<()> {
     let mut query = db
         .prepare("SELECT file_id,path,kind,bytes,digest FROM segments")
@@ -138,17 +142,24 @@ fn verify(db: &Connection, root: &Path) -> Result<()> {
             ))
         })
         .map_err(Error::backend)?;
-    for row in rows {
-        let (id, path, kind, size, digest) = row.map_err(Error::backend)?;
-        let full = segments::checked_path(root, &id, &path, StreamKind::parse(&kind)?)
+    let files = rows
+        .collect::<duckdb::Result<Vec<_>>>()
+        .map_err(Error::backend)?;
+    let check = |(id, path, kind, size, digest): &(String, String, String, u64, String)| {
+        let full = segments::checked_path(root, id, path, StreamKind::parse(kind)?)
             .map_err(|e| Error::Invalid(format!("unusable segment {id} at {path}: {e}")))?;
-        if fs::metadata(&full).map_err(Error::backend)?.len() != size
-            || segments::digest(Path::new(&full))? != digest
+        if fs::metadata(&full).map_err(Error::backend)?.len() != *size
+            || segments::digest(Path::new(&full))? != *digest
         {
             return Err(Error::Invalid(format!("damaged segment {id} at {path}")));
         }
+        Ok(())
+    };
+    // The first failure in the manifest's order, whichever is found first.
+    match files.par_iter().find_map_first(|file| check(file).err()) {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Pick the oldest eligible owner in the staging snapshot. The loader

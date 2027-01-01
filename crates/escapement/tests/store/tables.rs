@@ -17,7 +17,7 @@ use escapement::plan::{BindingRow, Canonical, InstanceRow, Json, Plan, TemplateR
 use escapement::series::view::{self, apply_and_publish};
 use escapement::series::{
     Changes, Dated, Edge, End, Op, PlanHistory, Publication, Store, StreamId, StreamInfo, Value,
-    Version, plan_streams,
+    Values, Version, plan_streams,
 };
 #[cfg(feature = "postgres")]
 use escapement::store::Options;
@@ -609,6 +609,204 @@ fn many_requests(store: &dyn Store) {
 #[test]
 fn duckdb_many_requests() {
     many_requests(Duck::new().store());
+}
+
+/// Batches that mix distant times, as an import beside current readings, or
+/// one late reading beside many current ones: single readings, whole
+/// intervals and range deletes, over keys that hold a value, held one before
+/// or never did, read back as the reference does at every epoch.
+#[test]
+fn duckdb_requests_far_apart() {
+    const DAY: i64 = 86_400_000_000_000;
+    const YEAR: i64 = 365 * DAY;
+    let duck = Duck::new();
+    let store = duck.store();
+    let reference = MemoryStore::new();
+    let put = |s: u32, time: i64, v: f64| Op::Put {
+        stream: StreamId(s),
+        time,
+        value: Value::Number(v),
+    };
+    // Twelve streams with a week of readings in each of four distant years,
+    // one of them before 1970, and text among the numbers.
+    let starts = [-3 * YEAR, 0, 20 * YEAR, 50 * YEAR];
+    let mut first: Vec<Op> = Vec::new();
+    for s in 0..12 {
+        for (y, start) in starts.iter().enumerate() {
+            for d in 0..7 {
+                first.push(put(s, start + d * DAY, (y * 100) as f64 + d as f64));
+            }
+        }
+    }
+    first.push(Op::Put {
+        stream: StreamId(4),
+        time: 20 * YEAR + DAY / 2,
+        value: Value::Text("fault".into()),
+    });
+    // An import and current readings in one batch: new, corrected, repeated
+    // and deleted readings, one of them late.
+    let mut mixed: Vec<Op> = (0..12)
+        .flat_map(|s| {
+            [
+                put(s, 50 * YEAR + 8 * DAY, 1.0),
+                put(s, 50 * YEAR + DAY, 301.0),
+                put(s, 20 * YEAR + 2 * DAY, -1.0),
+            ]
+        })
+        .collect();
+    mixed.push(put(3, -3 * YEAR + 5 * DAY + 1, 7.0));
+    mixed.push(Op::Delete {
+        stream: StreamId(5),
+        interval: Interval::point(-3 * YEAR + DAY),
+    });
+    mixed.push(Op::Delete {
+        stream: StreamId(6),
+        interval: Interval::new(20 * YEAR + DAY, 50 * YEAR + 2 * DAY),
+    });
+    // An import across a span boundary (every 56 days) beside a current day.
+    for s in 0..12 {
+        for h in 0..100 {
+            mixed.push(put(s, 55 * DAY + h * DAY / 50, h as f64));
+            mixed.push(put(s, 50 * YEAR + 9 * DAY + h * DAY / 100, h as f64));
+        }
+    }
+    let again = [
+        put(6, 20 * YEAR + 3 * DAY, 9.0),
+        put(5, -3 * YEAR + DAY, 8.0),
+        put(3, 50 * YEAR + 8 * DAY, 2.0),
+    ];
+    for ops in [&first[..], &mixed[..], &again[..]] {
+        for target in [store, &reference as &dyn Store] {
+            let new = if target.published().unwrap() == 0 {
+                streams(12)
+            } else {
+                Vec::new()
+            };
+            apply_and_publish(target, &new, ops).unwrap();
+        }
+    }
+    // Every key touched above, beside others that never held a reading, and
+    // intervals from within one span to several decades.
+    let mut requests: Vec<(StreamId, Interval)> = (0..12)
+        .flat_map(|s| {
+            starts.iter().flat_map(move |start| {
+                (0..9).flat_map(move |d| {
+                    [0, 1, DAY / 2].map(|t| (StreamId(s), Interval::point(start + d * DAY + t)))
+                })
+            })
+        })
+        .collect();
+    let points = requests.clone();
+    requests.push((StreamId(2), Interval::new(DAY, 3 * DAY)));
+    requests.push((StreamId(6), Interval::new(-4 * YEAR, 50 * YEAR)));
+    requests.push((StreamId(7), Interval::ALL));
+    for epoch in 1..=3 {
+        for asked in [&points, &requests] {
+            for values in [None, Some(Values::Number), Some(Values::Text)] {
+                let found = store.range(epoch, asked, values).unwrap();
+                assert!(epoch == 3 || values == Some(Values::Text) || found.len() > 300);
+                assert_eq!(found, reference.range(epoch, asked, values).unwrap());
+            }
+        }
+    }
+}
+
+/// A long interval and thousands of single readings of the same stream in one
+/// call: the readings in both are returned once.
+#[test]
+fn duckdb_dense_requests_beside_a_long_one() {
+    const MINUTE: i64 = 60_000_000_000;
+    const DAY: i64 = 1440 * MINUTE;
+    let duck = Duck::new();
+    let store = duck.store();
+    let reference = MemoryStore::new();
+    // A span starts four days into 1970, and each is 56 days wide.
+    let span = 4 * DAY + 5 * 56 * DAY;
+    let mut ops: Vec<Op> = (0..500)
+        .map(|h| Op::Put {
+            stream: StreamId(0),
+            time: span - 100 * DAY + h * 6 * 60 * MINUTE,
+            value: Value::Number(h as f64),
+        })
+        .collect();
+    ops.push(Op::Put {
+        stream: StreamId(1),
+        time: span + DAY,
+        value: Value::Number(-1.0),
+    });
+    for target in [store, &reference as &dyn Store] {
+        apply_and_publish(target, &streams(2), &ops).unwrap();
+    }
+    // Two spans and ten days, a reading ten days after it, and another
+    // stream's many times in between.
+    let long = Interval::new(span - 112 * DAY, span + 10 * DAY);
+    let mut asked = vec![
+        (StreamId(0), long),
+        (StreamId(0), Interval::point(span + 20 * DAY)),
+        (StreamId(0), Interval::new(span + 11 * DAY, span + 12 * DAY)),
+    ];
+    asked.extend((0..5000).map(|i| (StreamId(1), Interval::point(span + DAY + i * 5 * MINUTE))));
+    let found = store.range(1, &asked, None).unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|r| r.time > span + 2 * DAY && r.time < long.end)
+    );
+    assert!(found.windows(2).all(|w| w[0].key() < w[1].key()));
+    assert_eq!(found, reference.range(1, &asked, None).unwrap());
+}
+
+/// Thousands of single readings in one stretch, against as many stored
+/// readings, against several times as many, and against none.
+#[test]
+fn duckdb_dense_requests() {
+    const MINUTE: i64 = 60_000_000_000;
+    let duck = Duck::new();
+    let store = duck.store();
+    let reference = MemoryStore::new();
+    let every = |step: usize, shift: i64| {
+        (0..8u32).flat_map(move |s| {
+            (0..2000)
+                .step_by(step)
+                .map(move |m| (StreamId(s), m as i64 * MINUTE + shift))
+        })
+    };
+    let puts = |step, shift, v: f64| -> Vec<Op> {
+        every(step, shift)
+            .map(|(stream, time)| Op::Put {
+                stream,
+                time,
+                value: Value::Number(v + (time / MINUTE % 7) as f64),
+            })
+            .collect()
+    };
+    // A load, corrections of every second and of every third reading, some
+    // of which repeat what is stored, and readings between the stored ones.
+    let batches = [
+        puts(1, 0, 0.0),
+        puts(2, 0, 1.0),
+        puts(3, 0, 1.0),
+        puts(1, MINUTE / 2, 5.0),
+    ];
+    for (i, ops) in batches.iter().enumerate() {
+        for target in [store, &reference as &dyn Store] {
+            let new = if i == 0 { streams(8) } else { Vec::new() };
+            apply_and_publish(target, &new, ops).unwrap();
+        }
+    }
+    for epoch in 1..=4 {
+        for (step, shift) in [(1, 0), (2, 0), (3, 0), (1, MINUTE / 2), (1, 1)] {
+            let asked: Vec<_> = every(step, shift)
+                .map(|(s, t)| (s, Interval::point(t)))
+                .collect();
+            for values in [None, Some(Values::Number), Some(Values::Text)] {
+                assert_eq!(
+                    store.range(epoch, &asked, values).unwrap(),
+                    reference.range(epoch, &asked, values).unwrap()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(feature = "postgres")]

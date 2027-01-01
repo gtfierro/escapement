@@ -6,6 +6,7 @@ mod backup;
 mod catalog;
 mod directory;
 mod generation;
+mod groups;
 #[cfg(test)]
 mod hybrid_tests;
 mod index;
@@ -223,14 +224,19 @@ fn fill_requests(
     Ok(())
 }
 
-/// Beyond this many intervals, [`Store::range`] filters on the hull and
-/// joins the intervals rather than writing one predicate term each. DuckDB
+/// Beyond this many intervals, [`Store::range`] reads span by span
+/// ([`groups`]) and, in each, filters on the hull and joins the intervals
+/// rather than writing one predicate term each. DuckDB
 /// checks every term against the statistics of every row group, so the
 /// predicate's cost grows with its terms. On a table of 3 billion readings,
 /// for one-hour windows: 20 intervals took 28 ms as terms and 23 ms joined,
 /// 64 took 40 ms and 26 ms, 300 took 217 ms and 30 ms. With a single
 /// interval the two are within a millisecond.
 const RANGE_TERMS: usize = 8;
+
+/// From this many single readings, a lookup first asks for the stored rows
+/// between them, in case those are few ([`DuckStore::between`]).
+const DENSE_POINTS: usize = 4096;
 
 /// The first `limit` readings of each request from its requested end, in
 /// one query. Requests are numbered by their index in the call.
@@ -772,6 +778,169 @@ impl DuckStore {
         Ok(plan)
     }
 
+    /// The readings in each stream's intervals, in order, read span by span
+    /// when there are many ([`groups`]).
+    fn lookup(
+        &self,
+        epoch: Epoch,
+        merged: &BTreeMap<StreamId, IntervalSet>,
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
+        self.read(
+            |p, r| check_read(epoch, p, r),
+            |conn| {
+                if merged.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if merged.values().map(IntervalSet::len).sum::<usize>() <= RANGE_TERMS {
+                    return self.intervals(conn, epoch, merged, values);
+                }
+                let requests = merged
+                    .iter()
+                    .flat_map(|(&stream, set)| set.iter().map(move |&i| (stream, i)));
+                let groups = groups::by_span(&self.options.storage, requests)?;
+                let lookups = groups.spans.len() + usize::from(!groups.long.is_empty());
+                let mut rows = if groups.long.is_empty() {
+                    Vec::new()
+                } else {
+                    self.intervals(conn, epoch, &sql::merge(&groups.long), values)?
+                };
+                for group in &groups.spans {
+                    rows.extend(if group.points() {
+                        self.points(conn, epoch, group, values)?
+                    } else {
+                        self.intervals(conn, epoch, &sql::merge(&group.requests), values)?
+                    });
+                }
+                // Each lookup is in order, but one stream can be in several.
+                if lookups > 1 {
+                    rows.sort_unstable_by_key(Reading::key);
+                }
+                Ok(rows)
+            },
+        )
+    }
+
+    /// The readings in each stream's intervals, in order, in one query.
+    fn intervals(
+        &self,
+        conn: &Connection,
+        epoch: Epoch,
+        merged: &BTreeMap<StreamId, IntervalSet>,
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
+        let selection = sql::select_with(merged, RANGE_TERMS);
+        let plan = self.selection(conn, epoch, &selection, values)?;
+        let inner = &plan.relation;
+        let query = if selection.exact {
+            format!(
+                "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
+                 ORDER BY stream, event_time"
+            )
+        } else {
+            // The intervals of a stream are disjoint, so the latest that
+            // starts at or before a reading is the only one that can hold
+            // it.
+            fill_requests(
+                conn,
+                selection
+                    .intervals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(s, lo, hi))| (i, s, lo, hi, 0, false)),
+            )?;
+            format!(
+                "SELECT x.stream::UINTEGER, x.event_time, x.value, x.text FROM ({inner}) x \
+                 ASOF JOIN requests q \
+                   ON x.stream = q.stream AND x.event_time >= q.lo \
+                 WHERE x.event_time < q.hi ORDER BY 1, 2"
+            )
+        };
+        query_readings(conn, &query, &plan.paths)
+    }
+
+    /// [`intervals`](Self::intervals) for a group of single readings. An
+    /// equality join hashes the requests and streams the stored readings
+    /// past them, where the join for longer intervals first sorts every
+    /// stored reading in the hull.
+    fn points(
+        &self,
+        conn: &Connection,
+        epoch: Epoch,
+        group: &groups::Group,
+        values: Option<Values>,
+    ) -> Result<Vec<Reading>> {
+        let plan = read::as_of(
+            conn,
+            &self.root,
+            epoch,
+            group.hull,
+            Some(&group.streams),
+            &self.hooks,
+        )?;
+        let stored = format!(
+            "SELECT * FROM {} WHERE true{}",
+            plan.relation,
+            sql::value_clause(values)
+        );
+        if group.requests.len() >= DENSE_POINTS
+            && let Some(mut rows) = self.between(conn, &stored, &plan.paths, group)?
+        {
+            // Only this group's requests: another lookup returns the
+            // readings of the others, also those between these.
+            let asked = sql::merge(&group.requests);
+            rows.retain(|r| asked[&r.stream].contains(r.time));
+            return Ok(rows);
+        }
+        fill_requests(
+            conn,
+            group
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, (s, at))| (i, s.0, at.start, at.end, 0, false)),
+        )?;
+        let query = format!(
+            "SELECT x.stream::UINTEGER, x.event_time, x.value, x.text \
+             FROM ({stored}) x \
+             JOIN requests q ON x.stream = q.stream AND x.event_time = q.lo ORDER BY 1, 2"
+        );
+        query_readings(conn, &query, &plan.paths)
+    }
+
+    /// Every reading `stored` selects in the group's hull, in order, or
+    /// `None` when there are over twice as many as the group asks for. A
+    /// bulk load finds nothing stored there, and a correction of a dense
+    /// stretch about as many readings as it writes. Neither needs its
+    /// requests written out and joined.
+    fn between(
+        &self,
+        conn: &Connection,
+        stored: &str,
+        paths: &[String],
+        group: &groups::Group,
+    ) -> Result<Option<Vec<Reading>>> {
+        // Counted, not read up to a LIMIT. DuckDB 2.0.0 stopped for good in
+        // the limited query after a few corrections of 160,000 readings.
+        let count: usize = conn
+            .query_row(
+                &format!("SELECT count(*) FROM ({stored}) x"),
+                params_from_iter(paths),
+                |r| r.get(0),
+            )
+            .map_err(Error::backend)?;
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if count > 2 * group.requests.len() {
+            return Ok(None);
+        }
+        let query = format!(
+            "SELECT stream::UINTEGER, event_time, value, text FROM ({stored}) x ORDER BY 1, 2"
+        );
+        query_readings(conn, &query, paths).map(Some)
+    }
+
     /// Runs `f` on a reader connection once `check`, given the published
     /// epoch and the retention point, passes, holding off pruning until it
     /// returns.
@@ -913,27 +1082,32 @@ impl DuckStore {
             }
             #[cfg(feature = "replay-profile")]
             let checking = crate::profile::now();
-            let first = changes.iter().map(|(k, _)| k.time).min().unwrap();
-            let last = changes.iter().map(|(k, _)| k.time).max().unwrap();
-            let ids: Vec<_> = altered.iter().copied().collect();
-            let visible = read::as_of(
-                &tx,
-                &self.root,
-                epoch - 1,
-                Interval::new(first, last + 1),
-                Some(&ids),
-                &self.hooks,
-            )?;
-            let moved: usize = tx
-                .query_row(
-                    &format!(
-                        "SELECT count(*) FROM {} v SEMI JOIN keys k USING(stream,event_time)",
-                        visible.relation
-                    ),
-                    params_from_iter(&visible.paths),
-                    |r| r.get(0),
-                )
-                .map_err(Error::backend)?;
+            let mut moved = 0;
+            let altered = changes
+                .iter()
+                .map(|(k, _)| (k.stream, Interval::point(k.time)));
+            for group in groups::by_span(&self.options.storage, altered)?.spans {
+                let visible = read::as_of(
+                    &tx,
+                    &self.root,
+                    epoch - 1,
+                    group.hull,
+                    Some(&group.streams),
+                    &self.hooks,
+                )?;
+                moved += tx
+                    .query_row(
+                        &format!(
+                            "SELECT count(*) FROM {} v SEMI JOIN (SELECT * FROM keys \
+                             WHERE event_time >= {} AND event_time < {}) k \
+                             USING(stream,event_time)",
+                            visible.relation, group.hull.start, group.hull.end
+                        ),
+                        params_from_iter(&visible.paths),
+                        |r| r.get::<_, usize>(0),
+                    )
+                    .map_err(Error::backend)?;
+            }
             if moved != ended {
                 return Err(mismatched(moved as u64, changes));
             }
@@ -1942,43 +2116,17 @@ impl Store for DuckStore {
         requests: &[(StreamId, Interval)],
         values: Option<Values>,
     ) -> Result<Vec<Reading>> {
-        self.read(
-            |p, r| check_read(epoch, p, r),
-            |conn| {
-                let merged = sql::merge(requests);
-                if merged.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let selection = sql::select_with(&merged, RANGE_TERMS);
-                let plan = self.selection(conn, epoch, &selection, values)?;
-                let inner = &plan.relation;
-                let query = if selection.exact {
-                    format!(
-                        "SELECT stream::UINTEGER, event_time, value, text FROM ({inner}) x \
-                     ORDER BY stream, event_time"
-                    )
-                } else {
-                    // The intervals of a stream are disjoint, so the latest that
-                    // starts at or before a reading is the only one that can hold
-                    // it.
-                    fill_requests(
-                        conn,
-                        selection
-                            .intervals
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(s, lo, hi))| (i, s, lo, hi, 0, false)),
-                    )?;
-                    format!(
-                        "SELECT x.stream::UINTEGER, x.event_time, x.value, x.text FROM ({inner}) x \
-                     ASOF JOIN requests q \
-                       ON x.stream = q.stream AND x.event_time >= q.lo \
-                     WHERE x.event_time < q.hi ORDER BY 1, 2"
-                    )
-                };
-                query_readings(conn, &query, &plan.paths)
-            },
-        )
+        self.lookup(epoch, &sql::merge(requests), values)
+    }
+
+    /// Single readings are looked up by their exact times, so filling the
+    /// gaps between them would only add to what is read.
+    fn touched(
+        &self,
+        epoch: Epoch,
+        touched: &BTreeMap<StreamId, IntervalSet>,
+    ) -> Result<Vec<Reading>> {
+        self.lookup(epoch, touched, None)
     }
 
     fn stream_range(

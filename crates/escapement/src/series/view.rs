@@ -254,27 +254,18 @@ pub fn changed(
 /// Applies `ops` to `changes`, reading the published readings they touch
 /// from `store` at the changes' base epoch.
 ///
-/// Each stream's touched intervals are read as at most [`READ_INTERVALS`]
-/// intervals, the smallest gaps between them filled: a correction of ninety
-/// days of minutes is one read, not 129,600. The readings in the gaps are
-/// ignored.
+/// The store may return readings beside the touched ones ([`Store::touched`]),
+/// which are ignored.
 pub fn apply(store: &dyn Store, changes: &mut Changes, ops: &[Op]) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
-    let read: Vec<(StreamId, Interval)> = by_stream(Changes::touched(ops))
-        .into_iter()
-        .flat_map(|(stream, set)| {
-            set.coalesce(READ_INTERVALS)
-                .into_iter()
-                .map(move |interval| (stream, interval))
-        })
-        .collect();
-    let published = store.range(changes.base(), &read, None)?;
+    let published = store.touched(changes.base(), &by_stream(Changes::touched(ops)))?;
     changes.apply(ops, &published)
 }
 
-/// The most intervals of one stream [`apply`] reads.
+/// The most intervals of one stream [`Store::touched`] reads, unless the
+/// store can look single readings up.
 pub const READ_INTERVALS: usize = 64;
 
 /// Builds the next epoch from `ops` and publishes it, adding `streams`.
