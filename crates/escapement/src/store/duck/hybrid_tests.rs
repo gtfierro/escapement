@@ -615,6 +615,70 @@ fn damaged_manifest_file_blocks_collection() {
     reject();
 }
 
+/// Files are checked several at once, but the error names the first damaged
+/// file in the manifest every time.
+#[test]
+fn every_file_is_checked_and_the_first_damaged_one_is_named() {
+    use crate::series::view::apply_and_publish;
+    use crate::series::{Op, StreamInfo, Value};
+
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("store");
+    let store = super::DuckStore::open(&path, &options()).unwrap();
+    let streams = [StreamInfo {
+        id: StreamId(0),
+        name: "s".into(),
+        kind: StreamKind::Source,
+    }];
+    let puts: Vec<Op> = (1..=40)
+        .map(|i| Op::Put {
+            stream: StreamId(0),
+            time: -100 * i,
+            value: Value::Number(i as f64),
+        })
+        .collect();
+    apply_and_publish(&store, &streams, &puts).unwrap();
+    use crate::store::Upkeep;
+    while store.maintain_once(1, false).unwrap() {}
+    let files: Vec<String> = store
+        .reader()
+        .unwrap()
+        .prepare("SELECT path FROM segments")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|p| p.unwrap())
+        .collect();
+    assert_eq!(files.len(), 40);
+    drop(store);
+    drop(Directory::open(&path, &options()).unwrap());
+    for damaged in [vec![39], vec![5, 6, 38], vec![0, 39]] {
+        let whole: Vec<_> = damaged
+            .iter()
+            .map(|&i: &usize| {
+                (
+                    path.join(&files[i]),
+                    std::fs::read(path.join(&files[i])).unwrap(),
+                )
+            })
+            .collect();
+        for (file, bytes) in &whole {
+            let mut bytes = bytes.clone();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+            std::fs::write(file, bytes).unwrap();
+        }
+        for _ in 0..5 {
+            let error = Directory::open(&path, &options()).err().unwrap();
+            assert!(error.to_string().contains(&files[damaged[0]]), "{error}");
+        }
+        for (file, bytes) in &whole {
+            std::fs::write(file, bytes).unwrap();
+        }
+    }
+    drop(Directory::open(&path, &options()).unwrap());
+}
+
 /// One span has a tombstone for an existing key. The other changes a
 /// newly inserted key twice, so it needs history but no native delete.
 #[test]
