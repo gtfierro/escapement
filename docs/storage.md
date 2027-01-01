@@ -167,7 +167,8 @@ what it writes, and never during an import. It copies one native table a
 turn, beside publication. Publication and admission wait only for the copy of
 the other tables, about a second at most: it is put off while more than 16
 requests or 64 MiB of payloads wait, or those tables hold over 5 million
-rows. An open snapshot delays the shrink until it ends.
+rows. An open snapshot delays the shrink until it ends. `flush` and a
+draining close finish a shrink that is due before they return.
 
 `engine.status()["upkeep"]` reports cumulative work since open. Divide
 the increase in `parquet_rows` by the increase in `settled_rows` to

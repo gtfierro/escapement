@@ -27,7 +27,8 @@ const MOST_HELD_BYTES: u64 = 64 << 20;
 const MOST_WAITING: u64 = 16;
 
 /// How far a shrink has come. The maintenance writer owns it and copies one
-/// table a turn, so that a flush, a close or new work never waits for all.
+/// table a turn, so that new work and an immediate stop wait for one table at
+/// most. A flush or a draining close runs every turn before it returns.
 #[derive(Default)]
 pub(super) struct Progress {
     /// A seal has dropped a table since the last checkpoint, which alone
