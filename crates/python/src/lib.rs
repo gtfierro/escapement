@@ -263,7 +263,7 @@ type Span = (Option<i64>, Option<i64>);
 impl NativeEngine {
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, settlement_rows, max_request_bytes, history_epochs=None, memory_limit=None, spill_limit=None, staging_reserve=None, pass_rows=None, build_workers=None))]
+    #[pyo3(signature = (target, *, schema, python, paths, workers, epoch_requests, epoch_rows, max_pending, max_request_rows, batch_rows, partition_interval, stream_groups, seal_after, retention, change_log_rows, settlement_rows, max_request_bytes, history_epochs=None, memory_limit=None, spill_limit=None, staging_reserve=None, pass_rows=None, build_workers=None))]
     fn open(
         py: Python<'_>,
         target: &str,
@@ -272,6 +272,7 @@ impl NativeEngine {
         paths: Vec<PathBuf>,
         workers: usize,
         epoch_requests: usize,
+        epoch_rows: usize,
         max_pending: u64,
         max_request_rows: usize,
         batch_rows: usize,
@@ -315,6 +316,7 @@ impl NativeEngine {
         pool.workers = workers;
         let mut settings = engine::Settings {
             epoch_requests,
+            epoch_rows,
             max_pending,
             max_request_rows,
             max_request_bytes,
