@@ -8,6 +8,13 @@ release notes.
 
 ## Unreleased
 
+- One batch can hold readings far apart in time without reading everything
+  stored between them. The lookup of what each written reading held before
+  covered every stream of the batch over the batch's whole time range, and
+  sorted it. An import of old readings with one current reading in it took
+  seconds per batch on a large store, and with more current readings arriving
+  meanwhile the queue could stop draining. The lookup now reads only the
+  56-day spans a batch touches, and single readings by their exact times.
 - Large stores open faster. Opening checks the SHA-256 of every sealed file,
   which it did one file at a time and, on ARM, without the processor's SHA
   instructions. It now checks several files at once. The check is the same.

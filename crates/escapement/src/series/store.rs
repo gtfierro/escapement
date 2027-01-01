@@ -340,6 +340,33 @@ pub trait Store: Send + Sync {
         values: Option<Values>,
     ) -> Result<Vec<Reading>>;
 
+    /// The readings at the times in `touched`, as of `epoch`, and perhaps
+    /// others of the same streams, in any order. A batch's effect depends on
+    /// what each key it writes held before ([`view::apply`]).
+    ///
+    /// By default each stream's times are read as at most
+    /// [`view::READ_INTERVALS`] intervals, the smallest gaps between them
+    /// filled: a correction of ninety days of minutes is one read, not
+    /// 129,600.
+    ///
+    /// [`view::apply`]: crate::series::view::apply
+    /// [`view::READ_INTERVALS`]: crate::series::view::READ_INTERVALS
+    fn touched(
+        &self,
+        epoch: Epoch,
+        touched: &BTreeMap<StreamId, IntervalSet>,
+    ) -> Result<Vec<Reading>> {
+        let read: Vec<(StreamId, Interval)> = touched
+            .iter()
+            .flat_map(|(&stream, set)| {
+                set.coalesce(crate::series::view::READ_INTERVALS)
+                    .into_iter()
+                    .map(move |interval| (stream, interval))
+            })
+            .collect();
+        self.range(epoch, &read, None)
+    }
+
     /// Streams every reading of `streams` in `interval` matching `values`, as
     /// of `epoch`, in the order `streams` lists them and by `time` (or `time`
     /// descending when `newest_first`), yielding pages of roughly `page_rows`
