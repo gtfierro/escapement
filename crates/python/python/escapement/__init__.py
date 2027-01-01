@@ -99,6 +99,7 @@ class Engine:
         schema=None,
         module_paths=None,
         epoch_requests=128,
+        epoch_rows=1_000_000,
         max_pending=10_000,
         max_request_rows=10_000,
         batch_rows=65_536,
@@ -130,6 +131,8 @@ class Engine:
         - `module_paths`: where `activate` looks for function modules;
           `sys.path` by default.
         - `epoch_requests`: the most requests one epoch applies.
+        - `epoch_rows`: the most rows and range deletes one epoch applies.
+          A write that holds more is applied alone.
         - `max_pending`: the most requests waiting at once. A full inbox
           raises `Capacity`.
         - `max_request_rows`: the most rows and range deletes in one write.
@@ -189,7 +192,7 @@ class Engine:
         inner = NativeEngine.open(
             os.fspath(target), schema=schema, python=python or sys.executable,
             paths=paths, workers=workers,
-            epoch_requests=epoch_requests, max_pending=max_pending,
+            epoch_requests=epoch_requests, epoch_rows=epoch_rows, max_pending=max_pending,
             max_request_rows=max_request_rows, batch_rows=batch_rows,
             history_epochs=history_epochs, memory_limit=memory_limit,
             spill_limit=spill_limit, staging_reserve=staging_reserve,

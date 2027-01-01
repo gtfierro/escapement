@@ -170,6 +170,112 @@ fn failed_drain_joins_worker_and_keeps_pending_work_for_restart() {
     engine.close(true).unwrap();
 }
 
+/// The source epochs that apply `receipts`, numbered from 1.
+fn source_epochs(engine: &Engine, receipts: &[Receipt]) -> Vec<usize> {
+    let epochs: Vec<Epoch> = (engine.epochs_of(receipts).unwrap())
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    let mut distinct = epochs.clone();
+    distinct.dedup();
+    assert!(distinct.is_sorted(), "{epochs:?}");
+    epochs
+        .iter()
+        .map(|e| distinct.binary_search(e).unwrap() + 1)
+        .collect()
+}
+
+/// An epoch stops before the request that would take it past `epoch_rows`.
+/// A larger request is applied, alone.
+#[test]
+fn an_epoch_holds_at_most_epoch_rows() {
+    for backend in [Backend::memory(), Backend::duckdb()] {
+        let mut settings = settings(true);
+        settings.epoch_rows = 5;
+        let engine =
+            Engine::open(backend.store(), executors(&Raising::default()), settings).unwrap();
+        let mut time = 0;
+        let receipts: Vec<Receipt> = [2, 3, 1, 2, 3, 6, 5, 1, 9]
+            .iter()
+            .enumerate()
+            .map(|(i, &rows)| {
+                let rows = (0..rows)
+                    .map(|_| {
+                        time += 1;
+                        put("src", time, time as f64)
+                    })
+                    .collect();
+                write(&engine, &format!("w{i}"), rows)
+            })
+            .collect();
+        while engine.step().unwrap().is_some() {}
+        assert_eq!(engine.status().pending(), 0);
+        assert_eq!(
+            source_epochs(&engine, &receipts),
+            [1, 1, 2, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(numbers_of(&engine.snapshot(), "src").len(), 32);
+        engine.close(true).unwrap();
+    }
+}
+
+/// A failed append may have committed. The requests it left in the store
+/// still count towards an epoch's rows.
+#[test]
+fn an_append_with_a_lost_reply_still_counts() {
+    let backend = Backend::duckdb();
+    let faulty = Faulty::new(backend.store());
+    let mut settings = settings(true);
+    settings.epoch_rows = 5;
+    let executors = executors(&Raising::default());
+    let engine = Engine::open(faulty.clone(), executors, settings).unwrap();
+    let rows = |from: i64, n: i64| (from..from + n).map(|t| put("src", t, 1.0)).collect();
+    faulty.fail("append_reply", 1);
+    let lost = engine.write(RequestId::new("probe", "a"), Vec::new(), rows(0, 3));
+    assert!(matches!(lost, Err(Error::Fault(_))), "{lost:?}");
+    let b = write(&engine, "b", rows(10, 3));
+    let c = write(&engine, "c", rows(20, 2));
+    // Resending the lost one finds it.
+    let a = write(&engine, "a", rows(0, 3));
+    assert_eq!([a.sequence, b.sequence, c.sequence], [1, 2, 3]);
+    while engine.step().unwrap().is_some() {}
+    assert_eq!(source_epochs(&engine, &[a, b, c]), [1, 2, 2]);
+    assert_eq!(numbers_of(&engine.snapshot(), "src").len(), 8);
+    engine.close(true).unwrap();
+}
+
+/// Both limits apply, whichever a queue meets first, and the rows of the
+/// requests waiting in a store are known again after it reopens.
+#[test]
+fn a_reopened_queue_keeps_both_limits() {
+    let mut backend = Backend::duckdb();
+    let mut settings = settings(true);
+    settings.epoch_requests = 60;
+    settings.epoch_rows = 100;
+    let open = |backend: &Backend| {
+        let executors = executors(&Raising::default());
+        Engine::open(backend.store(), executors, settings.clone()).unwrap()
+    };
+    let engine = open(&backend);
+    // Sixty requests of one row, ten of thirty, and one of one.
+    let receipts: Vec<Receipt> = (0..71)
+        .map(|i| {
+            let rows = if (60..70).contains(&i) { 30 } else { 1 };
+            let rows = (0..rows).map(|r| put("src", i * 100 + r, 1.0)).collect();
+            write(&engine, &format!("w{i}"), rows)
+        })
+        .collect();
+    engine.close(false).unwrap();
+    backend.reopen();
+    let engine = open(&backend);
+    assert_eq!(engine.status().pending(), 71);
+    while engine.step().unwrap().is_some() {}
+    let epochs = source_epochs(&engine, &receipts);
+    assert!(epochs[..60].iter().all(|e| *e == 1), "{epochs:?}");
+    assert_eq!(epochs[60..], [2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5]);
+    engine.close(true).unwrap();
+}
+
 #[test]
 fn retry_reaches_a_repair_accepted_beyond_one_epoch() {
     let backend = Backend::memory();

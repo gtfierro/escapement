@@ -275,7 +275,10 @@ impl Store for Faulty {
         keep: u64,
     ) -> Result<Sequence> {
         self.check("append")?;
-        self.inner.append(entries, modules, catalogs, keep)
+        let last = self.inner.append(entries, modules, catalogs, keep)?;
+        // Committed, but the caller hears of a failure.
+        self.check("append_reply")?;
+        Ok(last)
     }
     fn pending(&self, after: Sequence, limit: usize) -> Result<Vec<(Sequence, Request)>> {
         self.inner.pending(after, limit)
