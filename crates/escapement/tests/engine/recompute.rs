@@ -1069,11 +1069,11 @@ fn recompute_crash_worker() {
         }
         hook.publish_with(epoch, publication, &mut || {
             if before {
-                std::process::exit(73);
+                crate::common::exit_now(73);
             }
             Ok(())
         })?;
-        std::process::exit(74);
+        crate::common::exit_now(74);
     });
     let probe = Probe::default();
     probe.offset(1.);

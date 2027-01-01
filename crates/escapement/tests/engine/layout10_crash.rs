@@ -138,7 +138,7 @@ pub(crate) fn crash_child() -> Option<(std::path::PathBuf, Hook)> {
     let path = std::env::var_os(CHILD_STORE).expect("disposable store");
     let hook: Hook = Arc::new(move |event| {
         if event == phase {
-            std::process::exit(EXITED_AT_PHASE);
+            crate::common::exit_now(EXITED_AT_PHASE);
         }
         Ok(())
     });

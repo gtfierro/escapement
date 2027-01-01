@@ -127,11 +127,11 @@ fn crash_worker() {
     let faulty = Faulty::with_publisher(store, move |epoch, publication| {
         hook.publish_with(epoch, publication, &mut || {
             if before {
-                std::process::exit(73);
+                crate::common::exit_now(73);
             }
             Ok(())
         })?;
-        std::process::exit(74);
+        crate::common::exit_now(74);
     });
     open(faulty, settings(true)).step().unwrap();
     panic!("expected exit during publication");

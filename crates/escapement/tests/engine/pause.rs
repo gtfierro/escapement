@@ -308,7 +308,7 @@ fn pause_exit_worker() {
     let w = write(&engine, "in-child", vec![put("src", 23, 5.)]);
     engine.snapshot_after(w, TIMEOUT).unwrap();
     assert_eq!(probe.take("t/a"), Vec::<i64>::new());
-    std::process::exit(75);
+    crate::common::exit_now(75);
 }
 
 /// A process killed with the template paused, after writes it accepted,
