@@ -105,7 +105,8 @@ evaluator.
   changes. Smaller batches settle on an idle timer.
 - `settlement_rows` sets the target number of changed rows per
   settlement transaction. A single larger epoch settles whole.
-- `max_request_bytes` limits each encoded request to 4 MiB by default.
+- `max_request_bytes` limits each encoded request, before compression, to
+  4 MiB by default.
 
 ### `Engine.write`
 

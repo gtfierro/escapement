@@ -30,6 +30,9 @@ receipt guarantees durability, not visibility yet.
 
 - Each `(source, request_id)` is deduplicated: resending identical contents
   returns the original receipt; different contents raise `Refused`.
+- Each write's readings are compressed with zstd, or stored uncompressed when
+  that is smaller. The retry digest and `max_request_bytes` both use the
+  uncompressed form.
 - Concurrent callers share admission transactions.
 - When `max_pending` requests are queued, admission refuses new requests with
   `Capacity`.

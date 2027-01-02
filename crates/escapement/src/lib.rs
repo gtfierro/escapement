@@ -94,7 +94,8 @@ pub struct Settings {
     pub epoch_rows: usize,
     /// The most requests pending at once. A full inbox refuses new ones.
     pub max_pending: u64,
-    /// The most bytes of a write or retry request's encoding.
+    /// The most bytes of a write or retry request's encoding, before
+    /// compression.
     pub max_request_bytes: usize,
     /// The most rows and range deletes in one write.
     pub max_request_rows: usize,

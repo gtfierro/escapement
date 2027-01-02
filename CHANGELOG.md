@@ -21,6 +21,12 @@ release notes.
   `max_request_rows` is raised: 99 waiting requests of 160,000 rows ran out of
   a 3 GB `memory_limit`, and every retry took the same requests and failed the
   same way. A write that holds more than `epoch_rows` is applied alone.
+- Writes waiting to publish are stored compressed. A bulk import repeats the
+  full stream name on every reading, and storing it uncompressed was most of
+  what an import wrote to disk. Request digests and the `max_request_bytes`
+  limit are unchanged, and pending writes of earlier releases still publish.
+  A release before this one cannot read a store closed with compressed
+  writes still pending.
 - One batch can hold readings far apart in time without reading everything
   stored between them. The lookup of what each written reading held before
   covered every stream of the batch over the batch's whole time range, and

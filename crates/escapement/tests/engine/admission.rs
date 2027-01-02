@@ -548,8 +548,7 @@ fn encoded_request_limits_and_retries(backend: Backend) {
         },
     )
     .unwrap()
-    .payload()
-    .len();
+    .size();
     let engine = backend.engine(Settings {
         max_request_rows: 1,
         max_request_bytes: bytes,
