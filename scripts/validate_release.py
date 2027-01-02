@@ -45,11 +45,22 @@ def verify(wheel, temp, environment):
 
 
 def compatibility(wheel, app, temp, environment):
-    """Overlay only Escapement on Acquirium's locked environment and run its suites."""
-    if not (app / "tests/rehearse_layout8.py").is_file():
-        raise SystemExit("Use an Acquirium checkout that contains the layout 8 and layout 10 rehearsals.")
+    """Overlay only Escapement on Acquirium's locked environment and run its suite.
+
+    LEGACY_PYTHON has the previous release. It seeds the store that
+    rehearse_upgrade.py opens in place, and runs the server that Acquirium's
+    migration test copies from and rolls back to.
+    """
+    migration = app / "tests/integration/test_migration_restore.py"
+    # An older checkout would ignore LEGACY_PYTHON and test one release alone.
+    if not migration.is_file() or "LEGACY_PYTHON" not in migration.read_text():
+        raise SystemExit(f"Use an Acquirium checkout whose {migration.relative_to(app)} reads LEGACY_PYTHON.")
     if not environment.get("LEGACY_PYTHON"):
-        raise SystemExit("Set LEGACY_PYTHON to an interpreter with the previous Acquirium and its layout 8 Escapement.")
+        raise SystemExit("Set LEGACY_PYTHON to an interpreter with the previous Acquirium and Escapement releases.")
+    # The suite runs in the checkout. Keep the symlink: resolving it would
+    # leave the virtual environment.
+    legacy = environment["LEGACY_PYTHON"] = os.path.abspath(environment["LEGACY_PYTHON"])
+    run(legacy, "-I", "-c", "import acquirium, escapement", env=environment)
     venv = temp / "consumer"
     environment["UV_PROJECT_ENVIRONMENT"] = str(venv)
     run("uv", "sync", "--locked", "--python", "3.12", "--extra", "mqtt", "--extra", "pyomo",
@@ -65,14 +76,16 @@ def compatibility(wheel, app, temp, environment):
     # the tested checkout without resolving its existing Escapement pin again.
     run("uv", "pip", "install", "--python", python, "--no-deps", "--editable", app, env=environment)
     environment["ESCAPEMENT_PYTHON"] = str(python)
-    run(python, "-m", "pytest", "-q", "-rs", "-o", f"cache_dir={temp / 'pytest'}",
-        "tests/unit", "tests/rehearse_layout8.py", "tests/rehearse_layout10.py", cwd=app, env=environment)
+    # This takes seconds and also refuses a LEGACY_PYTHON that has the candidate.
+    run(python, "-I", ROOT / "scripts/rehearse_upgrade.py", legacy, cwd=temp, env=environment)
+    run(python, "-m", "pytest", "-q", "-rs", "-o", f"cache_dir={temp / 'pytest'}", "tests",
+        cwd=app, env=environment)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, help="test an existing wheel")
-    parser.add_argument("--acquirium", type=Path, help="run Acquirium's tests and migration rehearsals")
+    parser.add_argument("--acquirium", type=Path, help="rehearse an upgrade and run Acquirium's tests")
     args = parser.parse_args()
     if args.acquirium and not args.wheel:
         parser.error("--acquirium requires the candidate --wheel")

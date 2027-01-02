@@ -29,8 +29,9 @@ test:
 release-check:
 	python3 scripts/validate_release.py $(if $(WHEEL),--wheel "$(WHEEL)")
 
-# Use a checkout of the Acquirium candidate and an isolated LEGACY_PYTHON
-# environment. This target runs the consumer suite against WHEEL.
+# Use a checkout of the Acquirium candidate. LEGACY_PYTHON is an interpreter
+# with the previous Acquirium and Escapement releases. This target rehearses
+# an upgrade to WHEEL and runs the consumer suite against it.
 release-compat:
 	python3 scripts/validate_release.py --wheel "$(WHEEL)" --acquirium "$(ACQUIRIUM)"
 
