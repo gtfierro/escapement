@@ -1171,9 +1171,14 @@ impl Engine {
             }
             return Err(Error::Timeout);
         }
-        // Hold the current retention floor across the epoch lookup so pruning
-        // cannot overtake the epoch we are about to pin.
-        let hold = Leases::pin(&self.shared.leases, state.status.retention);
+        // Hold the applying epoch across the lookup, so pruning cannot
+        // overtake the epoch we are about to pin, which is no earlier. Not
+        // the current retention point: the evaluator moves the cursor before
+        // it prunes, so that prune can run during the lookup. Held back to
+        // the old point, it would leave the history until another epoch
+        // publishes.
+        let floor = state.status.retention.max(applying);
+        let hold = Leases::pin(&self.shared.leases, floor);
         let published = state.status.published;
         drop(state);
         // The cursor only moves forward, so the epochs from the applying one
@@ -1255,9 +1260,17 @@ impl Engine {
             .checked_add(timeout)
             .ok_or_else(|| Error::Refused("timeout is too large".into()))?;
         let state = self.shared.state();
-        // Hold the current retention floor across the epoch lookup so pruning
-        // cannot overtake the epoch we are about to pin.
-        let hold = Leases::pin(&self.shared.leases, state.status.retention);
+        // Hold the earliest epoch that can have applied the request, so
+        // pruning cannot overtake the epoch we are about to pin. A request
+        // still waiting takes an epoch after the published one. Holding the
+        // current retention point through that wait would stop the prunes of
+        // the epochs that end it.
+        let floor = if state.status.applied < receipt.sequence {
+            state.status.published + 1
+        } else {
+            state.status.retention
+        };
+        let hold = Leases::pin(&self.shared.leases, floor);
         drop(state);
         let epoch = self.applying(receipt, deadline)?;
         let snapshot = self.snapshot_at(epoch)?;
