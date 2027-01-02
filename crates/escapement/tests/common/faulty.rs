@@ -284,12 +284,20 @@ impl Store for Faulty {
         self.inner.pending(after, limit)
     }
     fn epochs(&self, after: Epoch, limit: usize) -> Result<Vec<EpochRecord>> {
+        if let Some(hooks) = &self.upkeep_hooks {
+            // Engine::snapshot_after holds its lease and looks for its epoch.
+            hooks.at("epochs.lookup").map_err(Error::backend)?;
+        }
         self.inner.epochs(after, limit)
     }
     fn applied_at(&self, epoch: Epoch) -> Result<Sequence> {
         self.inner.applied_at(epoch)
     }
     fn epochs_of(&self, sequences: &[Sequence]) -> Result<Vec<Option<Epoch>>> {
+        if let Some(hooks) = &self.upkeep_hooks {
+            // Engine::snapshot_applied holds its lease and looks for its epoch.
+            hooks.at("epochs_of.lookup").map_err(Error::backend)?;
+        }
         self.inner.epochs_of(sequences)
     }
     fn module(&self, module: &str, digest: &str) -> Result<Option<Module>> {

@@ -7,8 +7,10 @@ use crate::common::fixture::{numbers_of, put, write};
 use crate::common::{Backend, eventually, reference, settings};
 use crate::support::MemoryStore;
 use escapement::series::Store;
+use escapement::store::Hooks;
 use escapement::{Engine, Error, Range, Read, Settings};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 fn keeping(history_epochs: u64, manual: bool) -> Settings {
@@ -168,4 +170,96 @@ fn the_driver_prunes_after_each_epoch() {
         assert!(eventually(10, || engine.status().retention >= evaluated));
     }
     engine.close(true).unwrap();
+}
+
+const WAIT: Duration = Duration::from_secs(15);
+
+/// An engine that keeps one epoch, and a gate that stops the next reader to
+/// reach `phase`, holding its lease, until the test resumes it.
+struct Gated {
+    store: Arc<crate::common::faulty::Faulty>,
+    engine: Arc<Engine>,
+    armed: Arc<AtomicBool>,
+    reached: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+}
+
+fn gated(phase: &'static str) -> Gated {
+    let (reach, reached) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let resumed = Mutex::new(resumed);
+    let armed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&armed);
+    let hooks = Hooks::new(
+        Arc::new(|| 0),
+        Arc::new(move |at| {
+            if at == phase && flag.swap(false, Ordering::AcqRel) {
+                reach.send(()).unwrap();
+                resumed.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let store = crate::common::faulty::Faulty::with_upkeep(Arc::new(MemoryStore::new()), hooks);
+    let engine = Arc::new(Engine::open(store.clone(), reference(), keeping(1, true)).unwrap());
+    Gated {
+        store,
+        engine,
+        armed,
+        reached,
+        resume,
+    }
+}
+
+/// A reader wakes when the cursor moves, which is before the evaluator
+/// prunes. What it holds to look up its epoch must not stop that prune: with
+/// no later epoch to prune again, the history would stay.
+#[test]
+fn a_reader_finding_its_epoch_does_not_hold_back_the_prune() {
+    let gate = gated("epochs.lookup");
+    let engine = &gate.engine;
+    publish(engine, 1);
+    // Move the cursor without its prune, as a reader that wakes early sees.
+    gate.store.fail("prune", 2);
+    let receipt = write(engine, "w2", vec![put("a", 10, 2.0)]);
+    engine.step().unwrap().unwrap();
+    let status = engine.status();
+    assert_eq!((status.evaluated, status.retention), (3, 1));
+
+    gate.armed.store(true, Ordering::Release);
+    let reading = Arc::clone(engine);
+    let reader = std::thread::spawn(move || reading.snapshot_after(receipt, WAIT).unwrap());
+    gate.reached.recv_timeout(WAIT).unwrap();
+    let retention = engine.prune(4);
+    gate.resume.send(()).unwrap();
+    let snapshot = reader.join().unwrap();
+    assert_eq!(retention.unwrap(), 3);
+    // The prune passed the old history and nothing the reader needs.
+    assert_eq!(snapshot.epoch(), 4);
+    assert_eq!(numbers_of(&snapshot, "a"), vec![(10, 2.0)]);
+}
+
+/// What a reader holds while it waits for its request to be applied, and
+/// then looks up the epoch, must not stop the prunes of that epoch and its
+/// pass.
+#[test]
+fn a_reader_waiting_for_its_request_does_not_hold_back_the_prune() {
+    let gate = gated("epochs_of.lookup");
+    let engine = &gate.engine;
+    publish(engine, 1);
+    let receipt = write(engine, "w2", vec![put("a", 10, 2.0)]);
+    gate.armed.store(true, Ordering::Release);
+    let reading = Arc::clone(engine);
+    let reader = std::thread::spawn(move || reading.snapshot_applied(receipt, WAIT).unwrap());
+    // Nothing shows that the reader has begun to wait. One that begins late
+    // makes this test less, and never fail.
+    std::thread::sleep(Duration::from_millis(200));
+    engine.step().unwrap().unwrap();
+    gate.reached.recv_timeout(WAIT).unwrap();
+    let retention = engine.status().retention;
+    gate.resume.send(()).unwrap();
+    let snapshot = reader.join().unwrap();
+    assert_eq!(retention, 3);
+    assert_eq!(snapshot.epoch(), 3);
+    assert_eq!(numbers_of(&snapshot, "a"), vec![(10, 2.0)]);
 }
