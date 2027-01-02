@@ -20,6 +20,18 @@ use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// End a test's child process with `code`, as a crash would: nothing is
+/// closed, flushed or destroyed.
+///
+/// `std::process::exit` is not that. It runs the C++ static destructors
+/// while DuckDB's threads still run, and a thread that then uses a destroyed
+/// object kills the child with a signal instead of `code`. That failed a few
+/// percent of runs at random.
+pub fn exit_now(code: i32) -> ! {
+    // SAFETY: `_exit` takes no pointers and never returns.
+    unsafe { libc::_exit(code) }
+}
+
 /// A store the tests can close and open again from what it saved.
 pub struct Backend {
     store: Option<Arc<dyn Store>>,

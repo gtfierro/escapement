@@ -434,7 +434,7 @@ fn crash_pass_worker() {
         hook.publish_with(epoch, publication, &mut || {
             // The live pass, which gives both instances records.
             if epoch == 2 {
-                std::process::exit(73);
+                crate::common::exit_now(73);
             }
             Ok(())
         })

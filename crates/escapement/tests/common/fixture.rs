@@ -21,11 +21,11 @@ pub fn crash_duck(path: &std::path::Path, before: bool) -> ! {
     let store = super::faulty::Faulty::with_publisher(store, move |epoch, publication| {
         hook.publish_with(epoch, publication, &mut || {
             if before {
-                std::process::exit(73);
+                crate::common::exit_now(73);
             }
             Ok(())
         })?;
-        std::process::exit(74);
+        crate::common::exit_now(74);
     });
     let engine =
         Engine::open(store, executors(&Raising::default()), super::settings(true)).unwrap();

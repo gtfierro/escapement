@@ -49,7 +49,7 @@ fn fault(path: &Path, phase: &str) -> ! {
         assert_eq!(phase, "sync-error");
         assert!(error.to_string().contains("fsync failed"));
     }
-    std::process::exit(79);
+    crate::common::exit_now(79);
 }
 
 /// Return errors from a Parquet write and a WAL sync, then terminate
