@@ -6,6 +6,18 @@ release workflow publishes a tag `vX.Y.Z` only when this file has a
 `## X.Y.Z` heading, and the section under that heading becomes the GitHub
 release notes.
 
+## 0.5.0-beta.4
+
+Install with `pip install escapement-db==0.5.0b4`. The DuckDB store remains
+on layout 11. Stores created with 0.5.0b1 or later can reopen without
+migration.
+
+- With `history_epochs` set, old history is pruned after each epoch even while
+  a reader looks up the epoch of its write. Such a reader could hold back the
+  prune, and the history then stayed until another epoch published.
+- The release check `make release-compat` works with current Acquirium again,
+  and also opens a store that the previous release left with writes waiting.
+
 ## 0.5.0-beta.3
 
 Install with `pip install escapement-db==0.5.0b3`. The DuckDB store remains
