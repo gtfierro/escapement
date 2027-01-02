@@ -22,14 +22,22 @@ The local wheel checks install binary dependencies in fresh environments. The
 same smoke test exercises a Python worker, initial writes, sealing, a correction,
 a backup, and reopening on every release platform.
 
-Use the Acquirium candidate checkout and a separate interpreter with the
-previous Acquirium and Escapement layout 8 packages installed. The consumer
-check uses Acquirium's locked dependencies and replaces its Escapement
-package with the candidate wheel. It runs the unit suite and both migration
-rehearsals on disposable stores. Run the layout 8 rehearsal on Linux or macOS.
+`make release-compat` checks a candidate wheel against Acquirium and against
+the previous release. It needs two Acquirium checkouts: the candidate, and one
+whose lock file selects the previous Escapement release. Run `uv sync --locked`
+in the second to create its interpreter. The check uses the candidate's locked
+dependencies, replaces its Escapement package with the wheel, and runs on
+disposable stores:
+
+- `scripts/rehearse_upgrade.py` opens a store that the previous release left
+  with writes still waiting, and checks every reading, retry and derived value.
+- Acquirium's whole test suite runs on the candidate. Its migration test copies
+  from a server on the previous release, and restores and rolls back to it.
+
+Run it on Linux or macOS. It takes about 20 minutes, mostly in the suite.
 
 ```sh
-LEGACY_PYTHON=/path/to/legacy/bin/python make release-compat \
+LEGACY_PYTHON=/path/to/previous-acquirium/.venv/bin/python make release-compat \
   WHEEL=/path/to/candidate.whl ACQUIRIUM=/path/to/acquirium
 ```
 
